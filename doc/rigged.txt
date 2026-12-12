@@ -1,0 +1,44 @@
+*rigged.txt*  Agent-assisted programming with durable local sessions
+
+SETUP                                                       *rigged-setup*
+
+Build the Rust sidecar with `cargo install --path . --locked` from the plugin
+directory, then configure:
+>lua
+    require('rigged').setup({ provider = 'openai', model = 'gpt-4.1-mini' })
+<
+Requires Neovim 0.10+ and OPENAI_API_KEY in Neovim's environment. The `binary`
+option can name an absolute sidecar path. `root` and `db` override the project
+root and local SQLite state file. Use `provider = 'mock'` explicitly for offline
+fixtures; missing credentials never select mock mode automatically.
+
+COMMANDS                                                    *rigged-commands*
+
+:Rigged                     Open the activity pane.
+:RiggedAsk [prompt]          Ask about the current named UTF-8 file buffer.
+:RiggedReview [id]           Review the captured base and proposal in a diff tab.
+:RiggedApply [id]            Apply only if the live buffer still matches its base.
+:RiggedReject [id]           Reject an unprepared proposal.
+:RiggedCancel                Cancel the active run and fence delayed results.
+:RiggedSessions              Select or create a project session.
+:RiggedResume {id}           Restore a recorded session for another turn.
+:RiggedSearch [query]        Search recorded project events.
+
+EDITS                                                       *rigged-edits*
+
+An accepted proposal changes the buffer without saving the file. It is one undo
+operation. A user edit, reload, changed file format, or obsolete editor lease
+causes a stale proposal to be rejected. Start another run from current content.
+
+The first version captures one existing regular file, including unsaved text,
+up to 1 MiB. It does not run shell commands or edit multiple files. The provider
+can call read_buffer and propose_edit, which never write files themselves.
+
+RECOVERY                                                    *rigged-recovery*
+
+State defaults to stdpath('state')/rigged/<root-hash>.sqlite3. Sessions include
+captured source, prompts, tool results, proposal receipts, and successful native
+Rig messages. Interrupted runs are retained and never automatically rerun.
+Prepared edits without a receipt become unknown and are never reapplied.
+
+vim:tw=78:ts=8:noet:ft=help:norl:

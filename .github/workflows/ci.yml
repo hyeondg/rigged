@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --locked
+      - name: Build sidecar
+        run: cargo build --locked
+      - name: Protocol and recovery integration
+        run: python3 tests/protocol.py
+      - name: Neovim baseline and stable integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for version in v0.10.4 v0.13.0; do
+            directory="$RUNNER_TEMP/nvim-$version"
+            mkdir -p "$directory"
+            archive="$directory/nvim-linux-x86_64.tar.gz"
+            base="https://github.com/neovim/neovim/releases/download/$version"
+            curl --fail --location --silent --show-error "$base/nvim-linux-x86_64.tar.gz" --output "$archive"
+            if [ "$version" = v0.13.0 ]; then
+              expected=c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0
+            else
+              curl --fail --location --silent --show-error "$base/nvim-linux-x86_64.tar.gz.sha256sum" --output "$directory/checksum"
+              expected=$(cut -d ' ' -f 1 "$directory/checksum")
+            fi
+            actual=$(sha256sum "$archive" | cut -d ' ' -f 1)
+            test "$actual" = "$expected"
+            tar -xzf "$archive" -C "$directory"
+            "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim.lua
+            "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_integration.lua
+          done

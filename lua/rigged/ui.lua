@@ -1,0 +1,130 @@
+local M = {}
+local activity_buf
+local review_buffers = {}
+
+local function scratch(name, lines, filetype)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, name)
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'hide'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undolevels = -1
+  vim.bo[buf].filetype = filetype or 'markdown'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, true, lines)
+  vim.bo[buf].modifiable = false
+  return buf
+end
+
+local function ensure()
+  if not activity_buf or not vim.api.nvim_buf_is_valid(activity_buf) then
+    activity_buf = scratch('rigged://activity', {
+      '# Rigged',
+      '',
+      'Use :RiggedAsk <prompt> from a source buffer.',
+      'Review proposals with :RiggedReview; apply with :RiggedApply or reject with :RiggedReject.',
+      '',
+    })
+  end
+  return activity_buf
+end
+
+function M.open()
+  local buf = ensure()
+  local windows = vim.fn.win_findbuf(buf)
+  if #windows > 0 then
+    vim.api.nvim_set_current_win(windows[1])
+    return
+  end
+  vim.cmd('botright vsplit')
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.wo.wrap = true
+  vim.wo.number = false
+  vim.wo.relativenumber = false
+end
+
+function M.reset(title)
+  local buf = ensure()
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, true, { '# Rigged — ' .. title:gsub('[\r\n]', ' '), '' })
+  vim.bo[buf].modifiable = false
+end
+
+function M.append(lines)
+  if type(lines) == 'string' then
+    lines = vim.split(lines, '\n', { plain = true })
+  end
+  local buf = ensure()
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, -1, -1, true, lines)
+  vim.bo[buf].modifiable = false
+end
+
+function M.message(title, text)
+  M.append({ '## ' .. title:gsub('[\r\n]', ' '), '' })
+  M.append(tostring(text or ''))
+  M.append({ '' })
+end
+
+function M.error(message)
+  M.message('Error', message)
+  vim.notify('Rigged: ' .. tostring(message), vim.log.levels.ERROR)
+end
+
+function M.proposal(proposal)
+  local before = table.concat(proposal.base.lines, '\n') .. (proposal.base.endofline and '\n' or '')
+  local after = table.concat(proposal.replacement_lines, '\n') .. (proposal.base.endofline and '\n' or '')
+  local ok, diff = pcall(vim.diff, before, after, { result_type = 'unified', ctxlen = 3 })
+  M.message('Proposal ' .. proposal.id, proposal.base.path .. '\n' .. proposal.reason)
+  M.append({ 'Status: ' .. proposal.status, '', '```diff' })
+  M.append(ok and diff ~= '' and diff or '(No textual difference)')
+  M.append({ '```', '', ':RiggedReview ' .. proposal.id, ':RiggedApply ' .. proposal.id, ':RiggedReject ' .. proposal.id, '' })
+end
+
+function M.review(proposal)
+  local key = proposal.id
+  local pair = review_buffers[key]
+  if not pair or not vim.api.nvim_buf_is_valid(pair[1]) or not vim.api.nvim_buf_is_valid(pair[2]) then
+    local extension = vim.fn.fnamemodify(proposal.base.path, ':e')
+    local filetype = vim.filetype.match({ filename = proposal.base.path }) or extension
+    pair = {
+      scratch('rigged://proposal/' .. key .. '/before', proposal.base.lines, filetype),
+      scratch('rigged://proposal/' .. key .. '/after', proposal.replacement_lines, filetype),
+    }
+    review_buffers[key] = pair
+  end
+  vim.cmd('tabnew')
+  vim.api.nvim_win_set_buf(0, pair[1])
+  vim.cmd('diffthis')
+  vim.cmd('rightbelow vsplit')
+  vim.api.nvim_win_set_buf(0, pair[2])
+  vim.cmd('diffthis')
+  vim.notify('Review ' .. proposal.base.path .. '. Use :RiggedApply ' .. key .. ' or :RiggedReject ' .. key)
+end
+
+function M.event(event)
+  local payload = event.payload
+  local text
+  if type(payload) == 'table' then
+    if payload.truncated and type(payload.summary) == 'string' then
+      text = payload.summary .. '\n(Stored event is larger than this display.)'
+    elseif type(payload.answer) == 'string' then
+      text = payload.answer
+    elseif type(payload.prompt) == 'string' then
+      text = payload.prompt
+    elseif type(payload.message) == 'string' then
+      text = payload.message
+    elseif type(payload.name) == 'string' then
+      text = payload.name
+    end
+  end
+  if not text then
+    local ok, json = pcall(vim.json.encode, payload)
+    text = ok and json or tostring(payload)
+    if #text > 1400 then
+      text = text:sub(1, 1400) .. ' …'
+    end
+  end
+  M.message(tostring(event.sequence) .. ' · ' .. event.kind, text)
+end
+
+return M
