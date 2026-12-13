@@ -148,6 +148,58 @@ impl Store {
         rows.into_iter().map(decode_event).collect()
     }
 
+    /// Complete, oldest-first replay with count and encoded-size bounds. Unlike
+    /// the UI resume window, an event payload is never silently truncated.
+    pub fn event_page(
+        &self,
+        session: &str,
+        after: &str,
+        limit: usize,
+        conversation_only: bool,
+    ) -> Result<Value> {
+        load_session(&self.connection, session)?;
+        let after: i64 = after
+            .parse()
+            .context("invalid_params: after_sequence must be an integer string")?;
+        if after < 0 {
+            bail!("invalid_params: after_sequence must not be negative");
+        }
+        let limit = limit.clamp(1, 100);
+        let mut statement = self.connection.prepare(
+            "SELECT e.sequence,e.id,e.session_id,e.run_id,e.kind,b.bytes,e.created_at \
+             FROM events e JOIN blobs b ON b.hash=e.payload_hash WHERE e.session_id=? AND e.sequence>? \
+             AND (?=0 OR e.kind IN ('run.started','run.completed','tool.called','tool.result','proposal.created','run.failed','run.cancelled','run.interrupted')) \
+             ORDER BY e.sequence LIMIT ?",
+        )?;
+        let rows = statement
+            .query_map(
+                params![session, after, conversation_only, (limit + 1) as i64],
+                event_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut done = true;
+        for row in rows {
+            let event = decode_event(row)?;
+            let size = serde_json::to_vec(&event)?.len();
+            if size > MAX_FRAME_BYTES - 4096 {
+                bail!("result_too_large: a stored event exceeds the replay frame limit");
+            }
+            if events.len() == limit || bytes + size > MAX_FRAME_BYTES - 4096 {
+                done = false;
+                break;
+            }
+            bytes += size;
+            events.push(event);
+        }
+        let next = events
+            .last()
+            .map(|e| e.sequence.clone())
+            .unwrap_or_else(|| after.to_string());
+        Ok(json!({"events":events,"next_sequence":next,"done":done}))
+    }
+
     pub fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
         validate_path(&self.root, &input.path)?;
         validate_lines(&input.lines)?;
@@ -538,45 +590,36 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let proposal = load_proposal(&tx, id)?;
-        let run = load_run(&tx, &proposal.run_id)?;
-        ensure_generation(&run, parse_generation(&proposal.run_generation)?)?;
-        if !matches!(run.status.as_str(), "running" | "completed") {
-            bail!(
-                "invalid_state: proposals from a {} run cannot be applied",
-                run.status
-            );
-        }
-        if proposal.status == "applying" {
-            // A repeated prepare never creates a second admission token.
-            return Ok(proposal);
-        }
-        if proposal.status != "proposed" {
-            bail!(
-                "invalid_state: proposal is {}; it cannot be prepared again",
-                proposal.status
-            );
-        }
-        let token = new_id();
-        let event_id = new_id();
-        append_event(
-            &tx,
-            &event_id,
-            &proposal.session_id,
-            Some(&proposal.run_id),
-            "proposal.prepared",
-            &json!({
-                "proposal_id": id, "apply_token": token, "generation": proposal.run_generation
-            }),
-            &[proposal_last_event(&tx, id)?],
-        )?;
-        require_cas(tx.execute(
-            "UPDATE proposals SET status='applying',apply_token=?,last_event_id=? WHERE id=? AND status='proposed'",
-            params![token, event_id, id],
-        )?)?;
-        let result = load_proposal(&tx, id)?;
+        let result = prepare_proposal_in(&tx, id)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Admission token and recoverable canonical intent share one SQLite commit.
+    /// A failed journal insert must not leave a prepared proposal behind.
+    pub fn prepare_canonical_proposal(
+        &mut self,
+        id: &str,
+        op_id: &str,
+        input: &Value,
+        edit: &Value,
+    ) -> Result<Value> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let proposal = prepare_proposal_in(&tx, id)?;
+        let intent = json!({"proposal_id":id,"apply_token":proposal.apply_token,"edit":edit});
+        tx.execute(
+            "INSERT INTO canonical_commits(op_id,proposal_id,fingerprint,intent) VALUES (?,?,?,?)",
+            params![
+                op_id,
+                id,
+                hash_bytes(&serde_json::to_vec(input)?),
+                serde_json::to_string(&intent)?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(intent)
     }
 
     pub fn record_proposal(
@@ -1108,6 +1151,47 @@ fn now() -> String {
         .to_string()
 }
 
+fn prepare_proposal_in(tx: &Transaction<'_>, id: &str) -> Result<Proposal> {
+    let proposal = load_proposal(tx, id)?;
+    let run = load_run(tx, &proposal.run_id)?;
+    ensure_generation(&run, parse_generation(&proposal.run_generation)?)?;
+    if !matches!(run.status.as_str(), "running" | "completed") {
+        bail!(
+            "invalid_state: proposals from a {} run cannot be applied",
+            run.status
+        );
+    }
+    if proposal.status == "applying" {
+        // A repeated prepare never creates a second admission token.
+        return Ok(proposal);
+    }
+    if proposal.status != "proposed" {
+        bail!(
+            "invalid_state: proposal is {}; it cannot be prepared again",
+            proposal.status
+        );
+    }
+    let token = new_id();
+    let event_id = new_id();
+    append_event(
+        tx,
+        &event_id,
+        &proposal.session_id,
+        Some(&proposal.run_id),
+        "proposal.prepared",
+        &json!({
+            "proposal_id": id, "apply_token": token, "generation": proposal.run_generation
+        }),
+        &[proposal_last_event(tx, id)?],
+    )?;
+    require_cas(tx.execute(
+        "UPDATE proposals SET status='applying',apply_token=?,last_event_id=? WHERE id=? AND status='proposed'",
+        params![token, event_id, id],
+    )?)?;
+    let result = load_proposal(tx, id)?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,6 +1268,81 @@ mod tests {
                 "Improve code",
             )
             .unwrap()
+    }
+
+    #[test]
+    fn canonical_prepare_and_journal_admission_are_atomic() {
+        let project = Project::new();
+        let mut store = project.open();
+        let _assignments = crate::assignment::Assignments::open(&project.db).unwrap();
+        let (session, snapshot) = setup(&mut store);
+        let run = start(&mut store, &session, &snapshot, "change");
+        let proposal = proposal(&mut store, &run);
+        store.connection.execute_batch("CREATE TEMP TRIGGER deny_commit BEFORE INSERT ON canonical_commits BEGIN SELECT RAISE(ABORT,'injected journal failure'); END;").unwrap();
+        let input = json!({"op_id":"commit-1","proposal_id":proposal.id});
+        assert!(
+            store
+                .prepare_canonical_proposal(&proposal.id, "commit-1", &input, &json!({}))
+                .is_err()
+        );
+        let unchanged = store.get_proposal(&proposal.id).unwrap();
+        assert_eq!(unchanged.status, "proposed");
+        assert!(unchanged.apply_token.is_none());
+        assert!(
+            !store
+                .events(&session.id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "proposal.prepared")
+        );
+        store
+            .connection
+            .execute_batch("DROP TRIGGER deny_commit;")
+            .unwrap();
+        let intent = store
+            .prepare_canonical_proposal(&proposal.id, "commit-1", &input, &json!({}))
+            .unwrap();
+        assert_eq!(
+            store
+                .get_proposal(&proposal.id)
+                .unwrap()
+                .apply_token
+                .as_deref(),
+            intent["apply_token"].as_str()
+        );
+        assert_eq!(
+            store
+                .connection
+                .query_row("SELECT count(*) FROM canonical_commits", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn acp_conversation_replay_excludes_oversized_nonconversation_manifests() {
+        let project = Project::new();
+        let mut store = project.open();
+        let (session, snapshot) = setup(&mut store);
+        let run = start(&mut store, &session, &snapshot, "explain");
+        store
+            .record_tool_event(
+                &run.id,
+                &run.generation,
+                "model.request_prepared",
+                &json!({"history":"x".repeat(MAX_FRAME_BYTES-2048)}),
+            )
+            .unwrap();
+        store
+            .complete_run(&run.id, &run.generation, "answer", &messages())
+            .unwrap();
+        let page = store.event_page(&session.id, "0", 100, true).unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
+        assert_eq!(page["events"][0]["kind"], "run.started");
+        assert_eq!(page["events"][1]["kind"], "run.completed");
+        assert_eq!(page["done"], true);
+        assert!(store.event_page(&session.id, "0", 100, false).is_err());
     }
 
     #[test]

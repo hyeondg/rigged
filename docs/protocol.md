@@ -8,7 +8,9 @@ Responses have `{"v":1,"id":"...","result":...}` or
 Notifications have `{"v":1,"event":"...","data":...}`. The frontend must frame
 partial reads, schedule UI work, and fail pending requests on sidecar exit.
 Request IDs are deduplicated within one connection. The client never retries an
-uncertain mutation automatically after reconnect; it resumes durable state.
+uncertain legacy mutation automatically after reconnect; it resumes durable state.
+Workspace mutations additionally use durable `op_id` receipts, permitting exact
+retries across connections without executing the operation twice.
 Proposal and completion admission also checks encoded JSON size, with envelope
 headroom. An oversized result fails its run without terminating the sidecar.
 
@@ -22,7 +24,8 @@ UTF-8 lines with no LF or NUL characters. SHA-256 hashes `lines.join("\n")` as U
 without an implicit final newline. Final newline and fileformat are separate
 preconditions. MVP supports UTF-8, unix/dos line endings and regular named files.
 Symlinks, binary buffers, non-UTF-8 encodings, unnamed and special buffers are
-rejected. Files are captured on demand, not as continuous keystroke history.
+rejected. These legacy snapshots are captured on demand; attached shared documents
+use the continuous UTF-8 text protocol below.
 
 `Session = {id,title,root,created_at}`.
 `Run = {id,session_id,snapshot_id,prompt,provider,model,status,generation,answer}`;
@@ -40,6 +43,7 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 | `session.open` | `{title?:string}` | Session |
 | `session.list` | `{}` | `{sessions:[Session]}` |
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
+| `session.events` | `{session_id,after_sequence?:string,limit?:1..100,conversation_only?:bool}` | `{events,next_sequence,done}`; oldest-first, untruncated selected events |
 | `buffer.capture` | `{session_id,path,lines,endofline,fileformat,lease}` | Snapshot |
 | `run.start` | `{session_id,snapshot_id,prompt,provider?:"openai"|"mock",model?:string,mock_replacement_lines?:[string],mock_delay_ms?:integer}` | Run; execution continues asynchronously |
 | `run.cancel` | `{run_id}` | Run, with incremented generation and durable cancellation |
@@ -47,6 +51,7 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 | `proposal.prepare` | `{proposal_id}` | Proposal, with persisted `applying` state and fresh apply_token |
 | `proposal.record` | `{proposal_id,apply_token,status:"applied"|"stale"|"failed"|"unknown",observed_hash?:string,detail?:string}` | Proposal |
 | `proposal.reject` | `{proposal_id}` | Proposal |
+| `proposal.commit` | `{op_id,proposal_id,document_id,expected_version}` | `{proposal,document}`; checked canonical application |
 | `memory.search` | `{query,limit?:integer}` | `{events:[Event]}` using project-scoped FTS |
 
 `session.resume` returns a bounded recent view (at most 200 events and 16 proposals,
@@ -59,6 +64,96 @@ requires OPENAI_API_KEY. Mock is an explicit offline fixture: the replacement is
 `mock_replacement_lines`, or the prompt split into lines when omitted. No model API
 call is made in mock mode. The frontend exposes mock mode only by explicit setup.
 
+`conversation_only:true` selects conversation/tool/proposal lifecycle events for
+ACP replay, excluding large internal prepared-request manifests. The default
+includes all event kinds. A single event that cannot fit a frame produces an
+explicit error rather than a silently truncated payload.
+
+## Replicated workspace values
+
+`DocumentView = {document_id,path,text,version,content_hash,byte_length,line_count,
+path_candidates}`. Text is UTF-8, ranges are half-open byte ranges, and hashes
+cover the entire canonical text, including any final LF. Unlike legacy snapshots,
+the shared text does not store its final LF outside the text. Neovim's adapter
+uses normalized LF coordinates and retains local fileformat for disk saves.
+
+A `version` is opaque: a workspace UUID plus an encoded native causal frontier.
+Do not compare versions as timestamps or ordered counters. A frontier covers
+the local project's text and immutable discussion records at one view.
+
+All mutating methods below require a unique `op_id` and canonical JSON params.
+An exact local retry returns the persisted result; changed parameters under the
+same ID fail. A replicated operation already observed from another peer returns
+`already_applied`; read current state to obtain its local projection.
+
+### Document and synchronization methods
+
+| Method | Params | Result/behavior |
+| --- | --- | --- |
+| `workspace.status` | `{}` | Identity, frontier, engine/index, retention and undo scope |
+| `document.open` | `{op_id,path,text?}` | Create an unseen path or join its existing document; supplied text never overwrites an existing document |
+| `document.list` | `{}` | Document metadata and current frontier |
+| `document.read` | `{document_id,version?}` | Current or historical `DocumentView` |
+| `document.edit` | `{op_id,document_id,base_version,edits:[{start,end,text}]}` | Validated nonoverlapping splices against the observed text base |
+| `document.replace` | `{op_id,document_id,base_version,text,origin?:"agent"}` | Refined native diff; agent origin uses a distinct peer and is excluded from local user undo |
+| `document.rename` | `{op_id,document_id,path,author?}` | Append a path claim acknowledging observed renames; logical identity is preserved |
+| `document.undo` / `document.redo` | `{op_id,document_id}` | Selective local text effect within the current service session |
+| `workspace.export` | `{version?}` | `{format,workspace_id,version,data}`; base64 full-history native snapshot |
+| `workspace.import` | `{op_id,envelope}` | Validate and merge; return version and document metadata |
+
+Metadata-only changes do not invalidate a document edit base. Intervening text
+operations do, even when later undo restores the same bytes. Missing history,
+workspace mismatch, invalid UTF-8 boundaries, overlapping splices, or conflicting
+immutable records fail before a durable effect. The service never publishes
+`workspace.record` as a caller mutation method.
+
+### Annotation methods
+
+| Method | Params | Result/behavior |
+| --- | --- | --- |
+| `annotation.create` | `{op_id,document_id,version,start,end,body,author?,intent?:"fragment"|"symbol"|"historical",part?:"declaration"|"body"|"signature"}` | Immutable original quote/cursors, host-derived semantic selector, and projected thread |
+| `annotation.list` | `{document_id?}` | Threads attached originally or currently to that document, including semantic candidates |
+| `annotation.read` / `annotation.resolve` | `{annotation_id,version?}` | Full thread at one observed view; `resolve` is a read operation |
+| `annotation.reply` | `{op_id,annotation_id,body,author?}` | Append a reply; does not execute mentions |
+| `annotation.rebind` | `{op_id,annotation_id,document_id,version,start,end,supersedes:[claim_id],evidence?,author?}` | Append an atomic target claim acknowledging observed predecessors |
+| `annotation.set_status` | `{op_id,annotation_id,status:"open"|"resolved",supersedes?,author?}` | Record workflow decision and observed replies |
+| `semantic.symbols` | `{document_id?}` | Parse metadata and versioned occurrences in registered documents |
+
+A thread returns `original`, `semantic`, `claims`, `replies`, `status`,
+`status_claims`, `resolution`, and (when available) `semantic_resolution`.
+The native resolution reports `present_unchanged`, `present_modified`,
+`partially_deleted`, `deleted`, `ambiguous`, or `unavailable_history`.
+Semantic resolution adds evidence confidence, method, target candidates, and
+index coverage. It may report `present`, `pending`, `ambiguous`, or `deleted`.
+Inferred candidates are not automatic authority for direct writes.
+
+The original range is never rewritten by rebinding. A resolution decision does
+not hide a newly observed reply; such a reply derives an open thread and its
+`reopened_by_reply_ids`. Concurrent binding or workflow decisions remain visible.
+
+### Assignment and permission methods
+
+| Method | Params | Result/behavior |
+| --- | --- | --- |
+| `annotation.assign` | `{op_id,annotation_id,agent_id?:"rigged",mode?:"review"|"direct",grant_id?,provider?,model?,mock_replacement_lines?,mock_delay_ms?}` | Durable local task and run identity; explicit dispatch only |
+| `task.get` | `{task_id}` | Local execution state |
+| `task.list` | `{}` | Local tasks and replicated immutable assignment records |
+| `permission.grant` | `{op_id,document_id,agent_id?:"rigged",ttl_seconds?:1..86400}` | Explicit local direct-edit grant, default TTL 3600 seconds |
+| `permission.revoke` | `{grant_id}` | Revoke that local grant |
+
+The frontend submits an assignment separately when a user creates a comment
+containing `@rigged`. The storage API does not parse or execute text mentions.
+Imported assignment records never dispatch runs and never import local grants.
+Review is the default mode. Direct permission is checked again at application.
+
+Assigned-run proposals additionally return `document_id`, `base_version`,
+`task_id`, and `mode`. They use `proposal.commit`, not the obsolete synthetic
+editor lease. The canonical broker accepts Unix/canonical snapshots, verifies
+the materialized base including final LF, and checks the retained text frontier.
+Its prepare token and intent are atomically journaled, then its native operation
+ID provides recovery across a later crash. An explicit exact retry may finish
+the journal; reconnect alone never applies it.
+
 ## Notifications
 
 `run.started` => Run; `tool.called` and `tool.result` =>
@@ -68,6 +163,11 @@ call is made in mock mode. The frontend exposes mock mode only by explicit setup
 notifications. No notifications should be required to recover a completed session.
 Oversized tool arguments/results are summarized in live notifications with a
 `truncated` marker, encoded byte count, and hash; the complete event remains in SQLite.
+
+`workspace.changed` carries `{version}` and invalidates local document/thread
+projections. It is not an edit operation and must not be echoed as one.
+`task.updated` carries the execution record. Clients refresh canonical text only
+when their local observation sequence permits safe projection.
 
 ## Apply and cancellation
 
@@ -87,3 +187,24 @@ On sidecar startup, unfinished model runs become interrupted; applying proposals
 become unknown. Session resume restores history and proposals but never reruns
 an ambiguous effect. Persist successful structured Rig message suffixes for later
 turns; prompt history is project/session-scoped and tool-result pairs stay intact.
+
+## ACP transport
+
+`rigged acp --db <file> --root <root> --provider <openai|mock> --model <model>`
+uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
+methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and
+`session/cancel`, with standard `session/update` and
+`session/request_permission` messages and optional client `fs/read_text_file`.
+The adapter advertises its supported subset and rejects nonempty `mcpServers`.
+
+`_rigged/<local.method>` forwards workspace requests using their local params.
+`session/prompt` accepts `_meta.rigged.document_id` as a registered-document
+target. Allowing a document-bound edit invokes the canonical broker. An external
+file attachment without a document binding yields a retained reviewed proposal;
+it does not cause a non-atomic `fs/write_text_file` call. Session replay never
+requests permissions or replays edits.
+
+ACP schema/documents were checked against the stable protocol repository at
+[`6cfd016aa671d049c7ae35a0354f09b68168050c`](https://github.com/agentclientprotocol/agent-client-protocol/tree/6cfd016aa671d049c7ae35a0354f09b68168050c).
+This adapter does not implement MCP servers, terminals, ACP v2, or every optional
+ACP method. Replication remains a Rigged extension rather than an ACP guarantee.

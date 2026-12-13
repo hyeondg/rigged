@@ -2,6 +2,7 @@ local M = {}
 local Transport = require('rigged.transport')
 local buffers = require('rigged.buffers')
 local ui = require('rigged.ui')
+local Workspace = require('rigged.workspace')
 local uv = vim.uv or vim.loop
 local state = {
   opts = nil,
@@ -49,8 +50,10 @@ local function remember_run(run)
 end
 
 local cancel_run
+local request
 
 local function notification(event, data)
+  if state.workspace then state.workspace:on_event(event, data) end
   if event == 'run.started' then
     remember_run(data)
     if not state.fences[data.id] then
@@ -62,7 +65,7 @@ local function notification(event, data)
     end
   elseif event == 'run.proposal' then
     state.proposals[data.id] = data
-    if state.session and state.session.id == data.session_id then
+    if data.document_id or (state.session and state.session.id == data.session_id) then
       state.latest_proposal = data.id
       ui.proposal(data)
     end
@@ -90,6 +93,9 @@ local function notification(event, data)
   elseif event == 'tool.result' then
     local ok, result = pcall(vim.json.encode, data.result)
     ui.message('Tool result · ' .. data.name, ok and result or '')
+  elseif event == 'task.updated' then
+    state.tasks[data.id] = data
+    ui.message('Task ' .. data.status, data.id .. (type(data.detail) == 'string' and ('\n' .. data.detail) or ''))
   end
 end
 
@@ -98,6 +104,7 @@ function M.setup(opts)
   if vim.fn.has('nvim-0.10') ~= 1 then
     error('Rigged requires Neovim 0.10 or newer')
   end
+  if state.workspace then state.workspace:close() end
   if state.client then
     state.shutting_down = true
     state.client:stop()
@@ -134,11 +141,21 @@ function M.setup(opts)
   state.shutting_down = false
   state.waiters, state.runs, state.fences, state.cancel_sent = {}, {}, {}, {}
   state.proposals, state.applying, state.latest_proposal = {}, {}, nil
+  state.commit_ids, state.last_assignment = {}, nil
+  state.tasks = {}
+  state.last_grant = nil
+  state.workspace = Workspace.new({
+    root = root, outbox_dir = opts.outbox_dir or (db .. '.pending'),
+    request = function(method, params, callback) request(method, params, callback) end,
+    message = ui.message, error = ui.error, open = function() M.open() end,
+    review_text = ui.review_text,
+  })
   local group = vim.api.nvim_create_augroup('RiggedLifecycle', { clear = true })
   vim.api.nvim_create_autocmd('VimLeavePre', {
     group = group,
     callback = function()
       state.shutting_down = true
+      if state.workspace then state.workspace:close() end
       if state.client then
         state.client:stop()
       end
@@ -189,6 +206,7 @@ local function service(callback)
         state.fences[id] = true
       end
       state.active_run = nil
+      if state.workspace then state.workspace:disconnected(message) end
       if not state.shutting_down then
         ui.message('Sidecar connection closed', message .. '\nSaved sessions can be reopened with :RiggedSessions.')
       end
@@ -217,7 +235,7 @@ local function service(callback)
   end)
 end
 
-local function request(method, params, callback)
+request = function(method, params, callback)
   service(function(err, client)
     if err then
       callback(err)
@@ -396,6 +414,29 @@ function M.apply(id)
   id = proposal_id(id)
   if not id then ui.error('No proposal is selected'); return end
   if state.applying[id] then ui.error('This proposal is already being applied'); return end
+  local known = state.proposals[id]
+  if not known then
+    request('proposal.get', { proposal_id = id }, function(err, proposal)
+      if err then ui.error(error_text(err)); return end
+      state.proposals[id] = proposal
+      M.apply(id)
+    end)
+    return
+  end
+  if known.document_id then
+    if state.fences[known.run_id] then ui.error('This run is locally fenced; its proposal cannot be applied'); return end
+    state.applying[id] = true
+    state.commit_ids[id] = state.commit_ids[id] or Workspace.operation_id()
+    request('proposal.commit', { proposal_id = id, document_id = known.document_id,
+      expected_version = known.base_version, op_id = state.commit_ids[id] }, function(err, result)
+      state.applying[id] = nil
+      if err then ui.error(error_text(err)); return end
+      state.proposals[id] = result.proposal
+      ui.message('Shared proposal applied', id .. '\nThe canonical document was updated; attached buffers will reconcile the result.')
+      state.workspace:on_event('workspace.changed')
+    end)
+    return
+  end
   state.applying[id] = true
   request('proposal.prepare', { proposal_id = id }, function(err, proposal)
     if err then state.applying[id] = nil; ui.error(error_text(err)); return end
@@ -455,6 +496,173 @@ function M.search(query)
   end)
 end
 
+function M.attach()
+  ensure_setup()
+  local buf = source_buffer()
+  if not buf then ui.error('Select a named file buffer before attaching'); return end
+  state.workspace:attach(buf)
+end
+
+function M.comment(body, range)
+  ensure_setup()
+  local buf = source_buffer()
+  if not buf then ui.error('Select a named file buffer before commenting'); return end
+  if type(body) ~= 'string' or body:match('^%s*$') then
+    vim.ui.input({ prompt = 'Comment (use @rigged to assign): ' }, function(value)
+      if value and not value:match('^%s*$') then M.comment(value, range) end
+    end)
+    return
+  end
+  state.workspace:comment(buf, body, range, function(err, annotation)
+    if err then ui.error(error_text(err)); return end
+    ui.message('Comment created', annotation.annotation_id)
+    local agents = {}
+    for position, agent in body:gmatch('()@([%w_%-]+)') do
+      if position == 1 or not body:sub(position - 1, position - 1):match('[%w_@]') then agents[agent] = true end
+    end
+    for agent in pairs(agents) do M.assign(annotation.annotation_id, { agent_id = agent }) end
+  end)
+end
+
+function M.threads()
+  ensure_setup()
+  local buf = source_buffer()
+  if not buf then ui.error('Select a named file buffer to list its threads'); return end
+  state.workspace:threads(buf)
+end
+
+function M.reply(args)
+  ensure_setup()
+  local id, body = (args or ''):match('^(%S+)%s*(.*)$')
+  id = id or state.workspace.last_annotation
+  if not id then ui.error('Use :RiggedReply <annotation_id> <message>'); return end
+  if not body or body == '' then
+    vim.ui.input({ prompt = 'Reply: ' }, function(value)
+      if value and not value:match('^%s*$') then state.workspace:reply(id, value) end
+    end)
+  else state.workspace:reply(id, body) end
+end
+
+function M.resolve(id)
+  ensure_setup()
+  id = id and id ~= '' and id or state.workspace.last_annotation
+  if not id then ui.error('Use :RiggedResolve <annotation_id>'); return end
+  state.workspace:resolve(id)
+end
+
+function M.assign(id, opts)
+  ensure_setup()
+  opts = opts or {}
+  local agent = opts.agent_id or 'rigged'
+  if agent ~= 'rigged' then
+    ui.message('Unknown agent', '@' .. agent .. ' is not configured. The comment remains saved; no task was started.')
+    return
+  end
+  if not id or id == '' then id = state.workspace.last_annotation end
+  if not id then ui.error('Select an annotation ID to assign'); return end
+  local function assign(grant_id)
+    local params = { op_id = Workspace.operation_id(), annotation_id = id, agent_id = agent,
+      provider = state.opts.provider, model = state.opts.model, mode = opts.mode or 'review', grant_id = grant_id }
+    if state.opts.provider == 'mock' then
+      params.mock_replacement_lines = state.opts.mock_replacement_lines
+      params.mock_delay_ms = state.opts.mock_delay_ms
+    end
+    request('annotation.assign', params, function(err, task)
+      if err then ui.error(error_text(err)); return end
+      state.last_assignment = task
+      ui.message('Annotation assigned', id .. '\nTask: ' .. task.id .. '\nMode: ' .. (task.mode or params.mode))
+    end)
+  end
+  if opts.mode == 'direct' then
+    request('annotation.read', { annotation_id = id }, function(err, annotation)
+      if err then ui.error(error_text(err)); return end
+      local targets = Workspace.resolution(annotation).targets or {}
+      if #targets ~= 1 then ui.error('Direct assignment requires one resolved annotation target'); return end
+      request('permission.grant', { op_id = Workspace.operation_id(), document_id = targets[1].document_id,
+        agent_id = agent }, function(grant_error, grant)
+        if grant_error then ui.error(error_text(grant_error)); return end
+        state.last_grant = grant.grant_id or grant.id
+        if type(state.last_grant) ~= 'string' then ui.error('The service returned an invalid permission grant'); return end
+        ui.message('Direct edit permission granted', state.last_grant .. '\nRevoke with :RiggedRevoke ' .. state.last_grant)
+        assign(state.last_grant)
+      end)
+    end)
+  else assign() end
+end
+
+function M.revoke(id)
+  ensure_setup()
+  local recent = state.last_assignment and state.last_assignment.grant_id
+  id = id and id ~= '' and id or (type(recent) == 'string' and recent) or state.last_grant
+  if not id then ui.error('Use :RiggedRevoke <grant_id>'); return end
+  request('permission.revoke', { grant_id = id }, function(err)
+    if err then ui.error(error_text(err)); return end
+    ui.message('Direct edit permission revoked', id)
+    if state.last_grant == id then state.last_grant = nil end
+  end)
+end
+
+function M.rebind(id, range)
+  ensure_setup()
+  local buf = source_buffer()
+  if not buf then ui.error('Select the new annotation target in a source buffer'); return end
+  if not id or id == '' then id = state.workspace.last_annotation end
+  if not id then ui.error('Use :RiggedRebind <annotation_id> on the intended range'); return end
+  state.workspace:rebind(buf, id, range)
+end
+
+function M.undo()
+  ensure_setup()
+  local buf = source_buffer()
+  if buf then state.workspace:undo(buf, false) else ui.error('Select an attached source buffer') end
+end
+
+function M.redo()
+  ensure_setup()
+  local buf = source_buffer()
+  if buf then state.workspace:undo(buf, true) else ui.error('Select an attached source buffer') end
+end
+
+local function packet_file(path, export)
+  ensure_setup()
+  if not path or path == '' then
+    vim.ui.input({ prompt = export and 'New export file: ' or 'Workspace packet to import: ', completion = 'file' }, function(value)
+      if value and value ~= '' then packet_file(value, export) end
+    end)
+    return
+  end
+  path = vim.fn.fnamemodify(path, ':p')
+  if export then state.workspace:export(path) else state.workspace:import(path) end
+end
+
+function M.sync_export(path) packet_file(path, true) end
+function M.sync_import(path) packet_file(path, false) end
+
+function M.recover()
+  ensure_setup()
+  state.workspace:recover(source_buffer())
+end
+
+function M.reconcile()
+  ensure_setup()
+  state.workspace:reconcile(source_buffer())
+end
+
+-- Public asynchronous extension hook. It keeps framing and reconnect behavior
+-- identical for the UI and clients using the shared-document API from Lua.
+function M.request(method, params, callback)
+  request(method, params or {}, callback or function(err)
+    if err then ui.error(error_text(err)) end
+  end)
+end
+
+function M.flush(callback, buf)
+  ensure_setup()
+  buf = buf or source_buffer()
+  if not buf then callback({ code = 'invalid_buffer', message = 'Select a named source buffer' }); return end
+  state.workspace:flush(buf, callback)
+end
+
 cancel_run = function(id)
   state.fences[id] = true -- Fence locally before any asynchronous request.
   if state.cancel_sent[id] then return end
@@ -470,12 +678,19 @@ cancel_run = function(id)
   end)
 end
 
-function M.cancel()
+function M.cancel(id)
+  if id and id ~= '' then cancel_run(id); return end
   if state.starting then
     state.starting.cancelled = true
   end
-  if state.active_run then
-    cancel_run(state.active_run)
+  local running = {}
+  for run_id, run in pairs(state.runs) do
+    if not terminal(run.status) and not state.fences[run_id] then running[#running + 1] = run_id end
+  end
+  if #running > 1 then
+    vim.ui.select(running, { prompt = 'Run to cancel' }, function(choice) if choice then cancel_run(choice) end end)
+  elseif #running == 1 then
+    cancel_run(running[1])
   elseif state.starting then
     ui.message('Cancellation requested', 'Pending startup is fenced; no later start response will admit an edit.')
   else
@@ -485,6 +700,7 @@ end
 
 function M.stop()
   state.shutting_down = true
+  if state.workspace then state.workspace:close() end
   for id, _ in pairs(state.runs) do state.fences[id] = true end
   if state.client then state.client:stop() end
 end
@@ -502,6 +718,10 @@ function M.status()
     runs = vim.deepcopy(state.runs),
     root = state.opts and state.opts.root,
     last_search = vim.deepcopy(state.last_search),
+    workspace = state.workspace and state.workspace:status(),
+    last_assignment = vim.deepcopy(state.last_assignment),
+    tasks = vim.deepcopy(state.tasks or {}),
+    last_grant = state.last_grant,
   }
 end
 

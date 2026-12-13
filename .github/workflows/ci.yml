@@ -24,6 +24,10 @@ jobs:
         run: cargo build --locked
       - name: Protocol and recovery integration
         run: python3 tests/protocol.py
+      - name: Replicated workspace and assignment integration
+        run: python3 tests/workspace.py
+      - name: ACP session and review integration
+        run: python3 tests/acp.py
       - name: Neovim baseline and stable integration
         shell: bash
         run: |
@@ -45,4 +49,5 @@ jobs:
             tar -xzf "$archive" -C "$directory"
             "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim.lua
             "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_integration.lua
+            RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_workspace.lua
           done

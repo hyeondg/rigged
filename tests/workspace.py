@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Replicated documents, semantic comments and execution authority over real pipes.
+
+All model work uses the explicit mock provider. Source files are never modified
+by these tests' sidecars; canonical state is read back from independent replicas.
+"""
+from pathlib import Path
+import tempfile
+import unittest
+import uuid
+import sqlite3
+from protocol import Client
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="rigged-workspace-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.a = self.client("a")
+
+    def client(self, name):
+        root = self.root / name
+        root.mkdir(exist_ok=True)
+        client = Client(root, self.root / (name + ".sqlite3"))
+        self.addCleanup(client.close)
+        client.request("hello")
+        return client
+
+    def mutate(self, client, method, params):
+        return client.request(method, dict(op_id=str(uuid.uuid4()), **params))
+
+    def open(self, text, path="src/main.rs", client=None):
+        return self.mutate(client or self.a, "document.open", {"path": path, "text": text})
+
+    def read(self, document, client=None):
+        return (client or self.a).request("document.read", {"document_id": document["document_id"]})
+
+    def edit(self, document, edits, client=None):
+        return self.mutate(client or self.a, "document.edit", {
+            "document_id": document["document_id"], "base_version": document["version"], "edits": edits,
+        })
+
+    def sync(self, sender, recipient):
+        return self.mutate(recipient, "workspace.import", {"envelope": sender.request("workspace.export")})
+
+    def annotate(self, document, quote, body="Explain this expression.", intent="fragment"):
+        start = document["text"].encode().index(quote.encode())
+        return self.mutate(self.a, "annotation.create", {
+            "document_id": document["document_id"], "version": document["version"],
+            "start": start, "end": start + len(quote.encode()), "body": body,
+            "author": "human:test", "intent": intent,
+        })
+
+    def assign(self, annotation, replacement, **extra):
+        request = dict(op_id=str(uuid.uuid4()), annotation_id=annotation["annotation_id"],
+            agent_id="rigged", provider="mock", model="offline-fixture",
+            mock_replacement_lines=replacement, **extra)
+        return self.a.request("annotation.assign", request), request
+
+    def test_two_process_offline_edits_and_annotations_converge_after_restart(self):
+        doc = self.open("fn café() { value(); }\n")
+        note = self.annotate(doc, "value()")
+        b = self.client("b")
+        self.sync(self.a, b)
+        left = self.read(doc)
+        right = self.read(doc, b)
+        self.edit(left, [{"start": 0, "end": 0, "text": "// human\n"}])
+        end = len(right["text"].encode())
+        self.edit(right, [{"start": end, "end": end, "text": "// agent\n"}], b)
+        self.sync(self.a, b)
+        self.sync(b, self.a)
+        expected = "// human\nfn café() { value(); }\n// agent\n"
+        self.assertEqual(self.read(doc)["text"], expected)
+        self.assertEqual(self.read(doc, b)["text"], expected)
+        self.sync(b, self.a)
+        self.assertEqual(self.read(doc)["text"], expected)
+        before = self.a.request("annotation.read", {"annotation_id": note["annotation_id"]})
+        self.assertEqual(before["original"]["quote"], "value()")
+        self.assertEqual(before["resolution"]["targets"][0]["quote"], "value()")
+        self.a.close()
+        self.a = self.client("a")
+        self.assertEqual(self.read(doc)["text"], expected)
+        after = self.a.request("annotation.read", {"annotation_id": note["annotation_id"]})
+        self.assertEqual(after["original"], before["original"])
+
+    def test_semantic_move_rename_copy_ambiguity_and_historical_views(self):
+        code = "fn compute(x: i32) -> i32 { x + 1 }"
+        doc = self.open(code, "old.rs")
+        note = self.annotate(doc, code, intent="symbol")
+        historical = note["version"]
+        current = self.read(doc)
+        self.edit(current, [{"start": 0, "end": len(code.encode()), "text": ""}])
+        moved = self.open("fn calculate(x: i32) -> i32 { x + 1 }", "new.rs")
+        resolved = self.a.request("annotation.resolve", {"annotation_id": note["annotation_id"]})
+        self.assertEqual(resolved["semantic_resolution"]["confidence"], "inferred")
+        self.assertEqual(resolved["semantic_resolution"]["targets"][0]["document_id"], moved["document_id"])
+        listed = self.a.request("annotation.list", {"document_id": moved["document_id"]})
+        self.assertEqual(listed["annotations"][0]["annotation_id"], note["annotation_id"])
+        old = self.a.request("annotation.read", {"annotation_id": note["annotation_id"], "version": historical})
+        self.assertEqual(old["semantic_resolution"]["targets"][0]["document_id"], doc["document_id"])
+        self.open("fn calculate(x: i32) -> i32 { x + 1 }", "copy.rs")
+        ambiguous = self.a.request("annotation.read", {"annotation_id": note["annotation_id"]})
+        self.assertEqual(ambiguous["semantic_resolution"]["status"], "ambiguous")
+        self.assertEqual(ambiguous["original"]["quote"], code)
+
+    def test_plain_comments_do_not_dispatch_and_review_assignment_is_once(self):
+        text = "fn main() {}\n"
+        doc = self.open(text)
+        note = self.annotate(doc, "main", body="@rigged Add a comment.")
+        self.assertEqual(self.a.request("task.list")["tasks"], [])
+        task, request = self.assign(note, ["// reviewed", "fn main() {}", ""])
+        self.assertEqual(task["mode"], "review")
+        proposal = self.a.event("run.proposal", task["run_id"])
+        self.a.event("run.completed", task["run_id"])
+        self.assertEqual(self.read(doc)["text"], text)
+        repeat = self.a.request("annotation.assign", request)
+        self.assertEqual(repeat["id"], task["id"])
+        self.assertEqual(len(self.a.request("session.list")["sessions"]), 1)
+        self.assertEqual(proposal["document_id"], doc["document_id"])
+        commit = dict(op_id=str(uuid.uuid4()), proposal_id=proposal["id"], document_id=doc["document_id"], expected_version=proposal["base_version"])
+        result = self.a.request("proposal.commit", commit)
+        self.assertEqual(result["proposal"]["status"], "applied")
+        self.assertEqual(self.read(doc)["text"], "// reviewed\nfn main() {}\n")
+        self.assertEqual(result, self.a.request("proposal.commit", commit))
+        events = self.a.request("session.events", {"session_id": proposal["session_id"]})["events"]
+        context = [e for e in events if e["kind"] == "run.context_pinned"][0]["payload"]
+        self.assertTrue(context["available"])
+        self.assertEqual(context["annotations"][0]["annotation_id"], note["annotation_id"])
+        b = self.client("b")
+        self.sync(self.a, b)
+        self.assertTrue(b.request("task.list")["replicated_assignments"])
+        self.assertEqual(b.request("task.list")["tasks"], [])
+        self.assertEqual(b.request("session.list")["sessions"], [])
+
+    def test_direct_grant_is_explicit_scoped_and_rechecked_at_application(self):
+        text = "fn main() {}\n"
+        doc = self.open(text)
+        note = self.annotate(doc, "main", body="@rigged Add a comment.")
+        missing = self.a.request_raw("annotation.assign", {
+            "op_id": str(uuid.uuid4()), "annotation_id": note["annotation_id"], "mode": "direct", "provider": "mock",
+        })
+        self.assertEqual(missing["error"]["code"], "permission_denied")
+        grant = self.mutate(self.a, "permission.grant", {"document_id": doc["document_id"], "agent_id": "rigged"})
+        task, _ = self.assign(note, ["// direct", "fn main() {}", ""], mode="direct", grant_id=grant["id"])
+        proposal = self.a.event("run.proposal", task["run_id"])
+        self.a.event("run.completed", task["run_id"])
+        self.assertEqual(proposal["status"], "applied")
+        self.assertEqual(self.read(doc)["text"], "// direct\nfn main() {}\n")
+        task, _ = self.assign(note, ["// must review", "fn main() {}", ""], mode="direct", grant_id=grant["id"], mock_delay_ms=250)
+        self.a.request("permission.revoke", {"grant_id": grant["id"]})
+        second = self.a.event("run.proposal", task["run_id"])
+        self.a.event("run.completed", task["run_id"])
+        self.assertEqual(second["status"], "proposed")
+        state = self.a.request("task.get", {"task_id": task["id"]})
+        self.assertEqual(state["status"], "awaiting_review")
+        self.assertIn("permission_denied", state["detail"])
+        self.assertEqual(self.read(doc)["text"], "// direct\nfn main() {}\n")
+
+    def test_stale_review_and_operation_reuse_cannot_overwrite_newer_text(self):
+        doc = self.open("fn main() {}\n")
+        note = self.annotate(doc, "main")
+        task, _ = self.assign(note, ["fn changed() {}", ""])
+        proposal = self.a.event("run.proposal", task["run_id"])
+        self.a.event("run.completed", task["run_id"])
+        live = self.read(doc)
+        edited = self.edit(live, [{"start": 0, "end": 0, "text": "// concurrent\n"}])
+        failure = self.a.request_raw("proposal.commit", dict(op_id=str(uuid.uuid4()), proposal_id=proposal["id"], document_id=doc["document_id"], expected_version=proposal["base_version"]))
+        self.assertEqual(failure["error"]["code"], "stale_version")
+        self.assertEqual(self.read(doc)["text"], edited["text"])
+        self.assertEqual(self.a.request("proposal.get", {"proposal_id": proposal["id"]})["status"], "proposed")
+
+    def test_canonical_broker_checks_the_materialized_final_newline(self):
+        for name, text, should_apply in [("without.rs", "old", False), ("with.rs", "old\n", True)]:
+            doc = self.open(text, name)
+            session = self.a.request("session.open", {"title": "EOF regression"})
+            snapshot = self.a.request("buffer.capture", {
+                "session_id": session["id"], "path": name, "lines": ["old"], "endofline": True,
+                "fileformat": "unix", "lease": {"editor_id": "test", "bufnr": 1, "generation": "1", "changedtick": "1"},
+            })
+            run = self.a.request("run.start", {"session_id": session["id"], "snapshot_id": snapshot["id"],
+                "prompt": "Change old to new.", "provider": "mock", "mock_replacement_lines": ["new"]})
+            proposal = self.a.event("run.proposal", run["id"])
+            self.a.event("run.completed", run["id"])
+            response = self.a.request_raw("proposal.commit", {"op_id": str(uuid.uuid4()), "proposal_id": proposal["id"],
+                "document_id": doc["document_id"], "expected_version": doc["version"]})
+            if should_apply:
+                self.assertEqual(response["result"]["document"]["text"], "new\n")
+            else:
+                self.assertEqual(response["error"]["code"], "stale_version")
+                self.assertEqual(self.read(doc)["text"], "old")
+
+    def test_explicit_commit_retry_recovers_before_or_after_the_crdt_effect(self):
+        for phase in ["before_effect", "before_receipt"]:
+            with self.subTest(phase=phase):
+                doc = self.open("fn main() {}\n", phase + ".rs")
+                note = self.annotate(doc, "main")
+                task, _ = self.assign(note, ["// once", "fn main() {}", ""])
+                proposal = self.a.event("run.proposal", task["run_id"])
+                self.a.event("run.completed", task["run_id"])
+                command = dict(op_id=str(uuid.uuid4()), proposal_id=proposal["id"], document_id=doc["document_id"], expected_version=proposal["base_version"])
+                # Fault injection at actual durable boundaries, not a timing
+                # assertion. The sidecar remains the only application writer.
+                with sqlite3.connect(self.root / "a.sqlite3") as db:
+                    if phase == "before_effect":
+                        db.execute("CREATE TRIGGER injected_crash BEFORE UPDATE ON workspace_state BEGIN SELECT RAISE(ABORT,'injected effect failure'); END")
+                    else:
+                        db.execute("CREATE TRIGGER injected_crash BEFORE UPDATE ON proposals WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END")
+                response = self.a.request_raw("proposal.commit", command)
+                self.assertIn("error", response)
+                self.a.close(kill=True)
+                with sqlite3.connect(self.root / "a.sqlite3") as db:
+                    db.execute("DROP TRIGGER injected_crash")
+                self.a = self.client("a")
+                self.assertEqual(self.a.request("proposal.get", {"proposal_id": proposal["id"]})["status"], "unknown")
+                expected = "fn main() {}\n" if phase == "before_effect" else "// once\nfn main() {}\n"
+                self.assertEqual(self.read(doc)["text"], expected)
+                recovered = self.a.request("proposal.commit", command)
+                self.assertEqual(recovered["proposal"]["status"], "applied")
+                self.assertEqual(self.read(doc)["text"], "// once\nfn main() {}\n")
+                self.assertEqual(self.a.request("task.get", {"task_id": task["id"]})["status"], "applied")
+                self.assertEqual(recovered, self.a.request("proposal.commit", command))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

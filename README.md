@@ -1,8 +1,11 @@
 # Rigged
 
-A Neovim plugin for agent-assisted programming with durable sessions and
-version-checked edits. Lua owns the live editor buffers; a Rust sidecar uses
-[Rig](https://rig.rs/) for model/tool execution and SQLite for local history.
+A Neovim workspace for collaborative agent programming: replicated text,
+positional discussions, semantic attachment, and reviewed agent edits. A Rust
+sidecar combines [Loro](https://loro.dev/) CRDTs, a summarized rope index,
+Tree-sitter, [Rig](https://rig.rs/), and SQLite. Neovim is a client of the shared
+document model. A separate command exposes an
+[Agent Client Protocol](https://agentclientprotocol.com/) v1 session/review adapter.
 
 The storage model is inspired by [DeltaDB](https://delta.dev/deltadb): retain
 the relationship between a conversation, the code it examined, a proposed
@@ -10,26 +13,29 @@ change, and the outcome actually observed.
 
 ## Current implementation
 
-This first version supports a complete **single-buffer** workflow:
+The implementation supports both shared documents and the original captured-buffer workflow:
 
-- Capture a named UTF-8 buffer, including unsaved changes and its editor lease.
-- Ask an OpenAI model through Rig's typed `read_buffer` and `propose_edit` tools.
-- Inspect the tool activity and review a native Neovim before/after diff.
-- Apply a proposal only when its buffer identity, attachment generation,
-  changedtick, exact content, line endings, and final-newline setting still match.
-- Keep the edit as one undo operation; saving the file remains a normal editor action.
-- Reopen sessions and search their recorded events with SQLite FTS5.
-- Cancel active runs and preserve interrupted or ambiguous outcomes on restart.
-- Exercise the same protocol with an explicit offline mock provider.
+- Attach UTF-8 buffers and continuously synchronize acknowledged text edits.
+- Edit independent replicas while disconnected, then merge full-history sync packets.
+- Retain comments, replies, original quotations, native CRDT anchors, and concurrent binding claims.
+- Follow Rust, Python, and JavaScript declarations and fragments using Tree-sitter evidence.
+- Display positional threads with extmarks and distinguish inferred, ambiguous, deleted, and pending targets.
+- Start work through explicit assignments or a locally submitted `@rigged` mention.
+- Review proposals by default; explicitly grant document-scoped direct editing when desired.
+- Preserve other replicas' and canonical agent edits during selective local undo.
+- Query pinned discussions and symbol occurrences through Rig tools, with durable tool receipts and prepared-request records.
+- Reopen sessions, search local event history, and fence cancelled or interrupted runs.
+- Use ACP sessions, attachment reads, tool updates, review permissions, and replay.
 
-The agent tools operate only on the captured buffer. They do not invoke a shell
-or write files. Applied changes go through the Lua buffer broker.
+Each agent run still proposes changes to one captured document. Shared proposals
+are admitted by the canonical CRDT broker; legacy proposals use the editor lease
+broker. Source files are saved through the editor. There is no shell tool.
 
 ## Requirements
 
 - Neovim **0.10 or newer**.
 - Rust **1.97.1**, selected by `rust-toolchain.toml` (rustup installs it as needed).
-- A C compiler for the bundled SQLite dependency.
+- A C compiler for bundled SQLite and Tree-sitter grammars.
 - `OPENAI_API_KEY` for the OpenAI provider. Mock mode needs no key.
 
 SQLite is bundled. Python is used only for development tests.
@@ -64,14 +70,82 @@ require('rigged').setup({
 
 The project root is the nearest Git root at setup time, falling back to the
 current working directory. Set `root = '/absolute/project/path'` explicitly when
-needed. Run setup again to switch projects. Each sidecar owns one database;
-another editor using the same database is refused rather than starting a
-competing writer.
+needed. Run setup again to switch projects. Each replica must use its own `db`
+path. One process owns a database; several replicas communicate through sync
+packets rather than opening the same SQLite file concurrently.
 
 The plugin starts the sidecar when first needed. It inherits `OPENAI_API_KEY`
 from Neovim's environment; credentials are not plugin configuration fields.
 
 ## Use
+
+### Shared documents and positional discussions
+
+Open a source file and attach it. A line range becomes the annotation's original
+UTF-8 span; its original quote and version remain available after later edits.
+
+```vim
+:RiggedAttach
+:10,15RiggedComment Explain the ownership invariant in this block.
+:RiggedThreads
+:10,15RiggedComment @rigged Simplify this block while preserving its behavior.
+:RiggedReview
+:RiggedApply
+```
+
+A normal comment stores context. The local comment command interprets a submitted
+mention as an explicit assignment. Importing, rendering, replying to, or replaying
+a comment does not execute its mentions. The configured agent identity is
+currently `rigged`.
+
+| Command | Shared-workspace action |
+| --- | --- |
+| `:RiggedAttach` | Attach the current named buffer and synchronize edits |
+| `:[range]RiggedComment [text]` | Create a positional discussion; `@rigged` assigns it |
+| `:RiggedThreads` | Inspect discussions, original evidence, and current attachment |
+| `:RiggedReply [annotation-id] [text]` | Append a reply |
+| `:RiggedResolve [annotation-id]` | Record a resolution decision |
+| `:[range]RiggedRebind annotation-id` | Confirm a current target and acknowledge observed binding claims |
+| `:RiggedAssign [annotation-id]` | Start a new reviewed assignment |
+| `:RiggedAssignDirect [annotation-id]` | Explicitly grant direct edits for this document and assign work |
+| `:RiggedRevoke [grant-id]` | Revoke an explicit direct-edit grant |
+| `:RiggedUndo` / `:RiggedRedo` | Selective local text undo/redo in this service session |
+| `:RiggedSyncExport [path]` | Save a native full-history replication packet |
+| `:RiggedSyncImport [path]` | Merge a packet and refresh attached buffers |
+| `:RiggedRecover` / `:RiggedReconcile` | Inspect preserved local changes and submit an explicitly reconciled buffer |
+
+Direct grants last one hour by default, are scoped to one document and agent,
+and are checked again when a proposal is applied. A revoked grant or changed
+preimage leaves the proposal for review. An inferred semantic move must first
+be confirmed with a rebind before direct editing is authorized.
+
+Use `RiggedUndo` for collaborative text. Native Neovim undo remains an ordinary
+new buffer edit and can include projected remote content. Selective undo stacks
+last for the current sidecar session; the resulting text operations are durable.
+Shared agent work should use assignments, whose canonical edits are excluded
+from user undo. The legacy `RiggedAsk` buffer workflow retains ordinary editor
+undo semantics.
+
+### Offline synchronization
+
+Initialize the first replica with `RiggedAttach`, then export a packet. On a
+second checkout, configure a different database and import that packet **before
+attaching files**. This establishes the same workspace and document identities.
+Both replicas can then edit independently and exchange packets in either order.
+Duplicate updates are idempotent.
+
+```vim
+:RiggedSyncExport /tmp/rigged-a.json
+:RiggedSyncImport /tmp/rigged-b.json
+```
+
+Packet exchange is explicit; this release has no network relay or automatic peer
+discovery. Text edits are durable after sidecar acknowledgement. If an editor
+loses an acknowledgement, its outbox retains the exact pending mutation and
+local text. Disjoint local changes can be reconciled automatically; overlapping
+changes are preserved for explicit review. Neither side is silently overwritten.
+
+### Captured-buffer workflow
 
 Open an existing regular source file, then run:
 
@@ -83,7 +157,7 @@ Open an existing regular source file, then run:
 
 Review opens the captured base and proposed replacement in a separate diff tab.
 Apply updates the original buffer and leaves it modified. Use normal Neovim
-save and undo commands afterward.
+save and undo commands afterward when using the captured-buffer workflow.
 
 | Command | Action |
 | --- | --- |
@@ -127,14 +201,24 @@ cancellation in mock mode.
 The default database is
 `stdpath('state')/rigged/<project-root-hash>.sqlite3`; it is outside the source
 repository. Override it with the `db` setup option. Captured code, prompts,
-tool results, and completed structured model messages are retained locally.
+tool results, shared text history, annotations, and completed structured model messages are retained locally.
 Online model requests use the configured provider.
 
 The database contains immutable content blobs, captures, events, causal parent
 edges, run input manifests, proposal intent, application receipts, and a
 rebuildable lexical index. Request manifests record the selected snapshot,
-prompt, provider/model, and prior successful message history. They do not claim
-to reproduce raw provider HTTP requests.
+prompt, provider/model, and prior successful message history. Each live Rig
+completion dispatch additionally records its prepared completion request before
+the provider handler runs. Tool results await their SQLite receipt before being
+returned to Rig. These records distinguish observed context, included request
+content, and handler outcomes; they do not assert model attention or reproduce
+HTTP credentials and headers.
+
+Loro snapshots retain complete operation history and serialized cursors.
+Document paths are catalog data rather than identity. Rope indexes and syntax
+trees are derived projections. Concurrent rebindings and resolution decisions
+remain separate records. A reply not observed by a resolution decision reopens
+the discussion without deleting that earlier decision.
 
 After a crash:
 
@@ -142,10 +226,44 @@ After a crash:
 - A proposal prepared without a receipt becomes `unknown`; it is not reapplied.
 - An identical receipt can be acknowledged again without duplicating history.
 - A conflicting receipt is rejected.
+- Shared proposals have a durable commit journal and native operation receipt.
+  An explicit identical retry can finish recording an already committed effect;
+  startup does not automatically replay it.
+- Imported assignments remain data. Only the recorded local executor can start
+  a locally admitted assignment, and interrupted tasks require a new assignment.
 
 Session resume restores history for a new turn. This version does not restore a
 provider call in the middle of execution. The recent UI view is bounded and
 indicates truncation; full records remain in SQLite.
+
+## ACP adapter
+
+Configure an ACP-capable client to launch:
+
+```sh
+rigged acp --db /absolute/state/rigged.sqlite3 --root /absolute/project \
+  --provider openai --model gpt-4.1-mini
+```
+
+The adapter implements stable v1 JSON-RPC initialization, new/load session,
+prompts, cancellation, tool and text updates, paginated history replay, and
+review permission requests. It reads attached files through the client when
+that capability is available, so unsaved content can be supplied. A coding
+prompt needs one text resource, resource link, or registered document target.
+
+Rigged extension methods such as `_rigged/document.open`,
+`_rigged/annotation.read`, and `_rigged/proposal.commit` forward to the workspace
+owner. A prompt can select a registered document with
+`"_meta":{"rigged.document_id":"<document-id>"}`. An approved document-bound
+proposal uses the version-checked canonical broker. For ordinary external
+buffer attachments, approval retains the proposal for explicit checked
+application; the adapter does not issue an unversioned client filesystem write.
+
+This is a documented **ACP session/review subset**, not complete ACP conformance.
+Nonempty `mcpServers` lists are rejected; terminal execution, MCP server support,
+ACP v2, and all optional session methods are outside this adapter. The Neovim
+plugin continues using the local workspace protocol for continuous replication
+and comments. ACP itself does not define peer replication or annotation storage.
 
 ## Development
 
@@ -155,8 +273,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 python3 tests/protocol.py
+python3 tests/workspace.py
+python3 tests/acp.py
 nvim --headless -u NONE -l tests/neovim.lua
 nvim --headless -u NONE -l tests/neovim_integration.lua
+RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_workspace.lua
 ```
 
 `RIGGED_BIN` selects an alternative sidecar for the protocol and integration
@@ -170,23 +291,34 @@ Neovim baseline and current stable release.
 | --- | --- |
 | `lua/rigged/` | Transport, buffer broker, review UI, session commands |
 | `plugin/rigged.lua` | Neovim command registration |
-| `src/agent.rs` | Rig adapter and typed immutable-buffer tools |
-| `src/service.rs` | JSONL owner loop, run supervision, cancellation |
+| `src/workspace.rs` | Loro state, native anchors, replication, rope indexes, selective undo |
+| `src/semantic.rs` | Versioned Tree-sitter occurrences and conservative semantic resolution |
+| `src/assignment.rs` | Local grants, executor receipts, and canonical commit journal |
+| `src/acp.rs` | Stable ACP v1 session/review adapter |
+| `src/agent.rs` | Rig tools, pinned context reads, durable result/request hooks |
+| `src/service.rs` | Workspace owner, assignment dispatch, proposal admission, cancellation |
 | `src/store.rs` | Transactions, provenance, history, proposal receipts |
 | `src/protocol.rs` | Shared application records and protocol envelopes |
-| `migrations/001_initial.sql` | Implemented storage schema |
+| `migrations/` | Session and replicated-workspace storage schemas |
 | `docs/protocol.md` | Versioned local protocol |
 | `docs/design/` | Broader architecture and reference schema |
 
-## Scope of the first version
+## Current boundaries
 
-The following remain future work: multi-file proposals, snapshot-based command
-workspaces, additional providers, streamed answer text, per-step durable
-`AgentRun` checkpoints, continuous edit capture, semantic/vector retrieval,
-multi-agent branches, CRDT replication, and an actual Delta CLI adapter.
+- Each document is limited to 1 MiB; JSON frames and full-history sync packets
+  must fit 8 MiB. Large-history incremental/chunked transfer is not implemented.
+- Semantic indexing covers registered documents in Rust, Python, and JavaScript.
+  It uses full parses of immutable text, reports incomplete/error coverage, and
+  does not claim a complete disk-wide index. LSP enrichment is not implemented.
+- Structural matches are inferred candidates. Copy, split, merge, and ambiguous
+  fragment relocation need explicit binding decisions. Following a comment
+  does not relocate concurrent code edits into a moved function.
+- Proposals change one document. Multi-file refactor transactions, agent shells,
+  automatic peer networking, additional model providers, vector search, streamed
+  answer deltas, and durable mid-loop `AgentRun` resumption remain future work.
+- No DeltaDB SDK or CLI is required. DeltaDB and Zed inform the design; the
+  implementation uses Loro and Ropey without copying Zed's text implementation.
 
-The current adapter uses Rig's `AgentRunner`; the application records tool
-activity and completed message suffixes around it. The broader design describes
-the future durable driver. Buffers are captured on demand, up to 1 MiB, with
-UTF-8 and Unix/DOS line endings. Unnamed, binary, special, non-UTF-8, and symlink
-buffers are outside this initial implementation.
+See [the implemented data model](docs/design/replicated-workspace.md) and
+[the protocol reference](docs/protocol.md) for structures, admission rules, and
+the distinction between historical evidence and a current semantic projection.

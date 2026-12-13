@@ -1,0 +1,489 @@
+use super::*;
+use crate::store::Store;
+use tempfile::TempDir;
+
+struct TestWorkspace {
+    directory: TempDir,
+    root: PathBuf,
+    db: PathBuf,
+    workspace: Workspace,
+}
+
+impl TestWorkspace {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let db = directory.path().join("state.sqlite3");
+        drop(Store::open(&db, &root).unwrap());
+        let workspace = Workspace::open(&db, &root).unwrap();
+        Self {
+            directory,
+            root,
+            db,
+            workspace,
+        }
+    }
+    fn restart(&mut self) {
+        self.workspace = Workspace::open(&self.db, &self.root).unwrap();
+    }
+    fn request(&mut self, method: &str, mut input: Value) -> Value {
+        if !input.as_object().unwrap().contains_key("op_id") {
+            input["op_id"] = uuid().into();
+        }
+        self.workspace.request(method, input).unwrap()
+    }
+    fn create(&mut self, path: &str, text: &str) -> Value {
+        self.request("document.open", json!({"path":path,"text":text}))
+    }
+    fn read(&self, id: &str) -> DocumentView {
+        self.workspace.document(id, None).unwrap()
+    }
+    fn edit(&mut self, id: &str, start: usize, end: usize, text: &str) -> Value {
+        let base = self.read(id).version;
+        self.request(
+            "document.edit",
+            json!({"document_id":id,"base_version":base,
+            "edits":[{"start":start,"end":end,"text":text}]}),
+        )
+    }
+    fn export(&mut self) -> Value {
+        self.request("workspace.export", json!({}))
+    }
+    fn import(&mut self, envelope: Value) -> Value {
+        self.request("workspace.import", json!({"envelope":envelope}))
+    }
+}
+
+#[test]
+fn offline_edits_converge_and_survive_duplicate_import_and_restart() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("main.rs", "abc");
+    let id = doc["document_id"].as_str().unwrap();
+    let mut b = TestWorkspace::new();
+    b.import(a.export());
+    a.edit(id, 1, 1, "α");
+    b.edit(id, 1, 1, "한");
+    let from_a = a.export();
+    let from_b = b.export();
+    a.import(from_b.clone());
+    b.import(from_a);
+    assert_eq!(a.read(id).text, b.read(id).text);
+    assert!(a.read(id).text.contains('α'));
+    assert!(a.read(id).text.contains('한'));
+    let before = a.read(id).text;
+    a.import(from_b);
+    assert_eq!(a.read(id).text, before);
+    let replica = a.workspace.replica_id();
+    a.restart();
+    assert_eq!(a.read(id).text, before);
+    assert_eq!(a.workspace.replica_id(), replica);
+    assert_ne!(a.workspace.replica_id(), b.workspace.replica_id());
+}
+
+#[test]
+fn unicode_anchors_survive_edits_restart_and_keep_original_deletion_evidence() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("unicode.rs", "ab한🙂z");
+    let id = doc["document_id"].as_str().unwrap();
+    let annotation = a.request(
+        "annotation.create",
+        json!({
+            "document_id":id,"version":doc["version"],"start":2,"end":9,"body":"Inspect Unicode",
+            "semantic":{"symbol_id":"symbol-1","intent":"selected_subtree"},
+        }),
+    );
+    let annotation_id = annotation["annotation_id"].as_str().unwrap();
+    assert_eq!(annotation["original"]["quote"], "한🙂");
+    a.edit(id, 0, 0, "é");
+    a.restart();
+    let attached = a.workspace.annotation(annotation_id, None).unwrap();
+    assert_eq!(attached["resolution"]["status"], "present_unchanged");
+    assert_eq!(attached["resolution"]["targets"][0]["start"], 4);
+    assert_eq!(attached["resolution"]["targets"][0]["end"], 11);
+    assert_eq!(attached["semantic"]["symbol_id"], "symbol-1");
+    a.edit(id, 4, 11, "");
+    let deleted = a.workspace.annotation(annotation_id, None).unwrap();
+    assert_eq!(deleted["resolution"]["status"], "deleted");
+    assert_eq!(deleted["original"]["quote"], "한🙂");
+    assert_eq!(deleted["original"]["start"], 2);
+    assert_eq!(
+        a.workspace
+            .document(id, Some(doc["version"].as_str().unwrap()))
+            .unwrap()
+            .text,
+        "ab한🙂z"
+    );
+}
+
+#[test]
+fn invalid_or_stale_edits_are_atomic() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("a.txt", "a🙂b");
+    let id = doc["document_id"].as_str().unwrap();
+    let before = a.export();
+    let bad=a.workspace.request("document.edit",json!({"op_id":"invalid-boundary","document_id":id,
+        "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}));
+    assert!(bad.unwrap_err().to_string().contains("UTF-8"));
+    assert_eq!(before, a.export());
+    a.edit(id, 0, 1, "x");
+    let before = a.export();
+    let stale = a.workspace.request(
+        "document.edit",
+        json!({"op_id":"stale","document_id":id,
+        "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"z"}]}),
+    );
+    assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));
+    assert_eq!(before, a.export());
+    assert_eq!(a.read(id).text, "x🙂b");
+    a.edit(id, 0, 1, "a");
+    assert_eq!(a.read(id).text, "a🙂b");
+    assert!(
+        a.workspace
+            .validate_text_base(id, doc["version"].as_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .starts_with("stale_version:"),
+        "equal bytes must not hide intervening edit history"
+    );
+}
+
+#[test]
+fn idempotent_retry_is_exact_and_mismatched_retry_is_rejected() {
+    let mut a = TestWorkspace::new();
+    let input = json!({"op_id":"create-once","path":"a.txt","text":"original"});
+    let first = a.workspace.request("document.open", input.clone()).unwrap();
+    assert_eq!(
+        a.workspace.request("document.open", input.clone()).unwrap(),
+        first
+    );
+    a.restart();
+    assert_eq!(a.workspace.request("document.open", input).unwrap(), first);
+    let conflicting = a
+        .workspace
+        .request(
+            "document.open",
+            json!({
+                "op_id":"create-once","path":"a.txt","text":"different",
+            }),
+        )
+        .unwrap_err();
+    assert!(conflicting.to_string().starts_with("idempotency_conflict:"));
+    assert_eq!(a.workspace.documents().unwrap().len(), 1);
+}
+
+#[test]
+fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("a.rs", "one two three");
+    let id = doc["document_id"].as_str().unwrap();
+    let annotation = a.request(
+        "annotation.create",
+        json!({"document_id":id,"version":doc["version"],
+        "start":0,"end":3,"body":"Question"}),
+    );
+    let annotation_id = annotation["annotation_id"].as_str().unwrap();
+    let mut b = TestWorkspace::new();
+    b.import(a.export());
+    a.request(
+        "annotation.rebind",
+        json!({"op_id":"claim-A","annotation_id":annotation_id,
+        "document_id":id,"version":a.read(id).version,"start":4,"end":7,"supersedes":[]}),
+    );
+    b.request(
+        "annotation.rebind",
+        json!({"op_id":"claim-B","annotation_id":annotation_id,
+        "document_id":id,"version":b.read(id).version,"start":8,"end":13,"supersedes":[]}),
+    );
+    let ea = a.export();
+    let eb = b.export();
+    a.import(eb);
+    b.import(ea);
+    let merged = a.workspace.annotation(annotation_id, None).unwrap();
+    assert_eq!(merged["resolution"]["status"], "ambiguous");
+    assert_eq!(
+        merged["resolution"]["claim_ids"],
+        json!(["claim-A", "claim-B"])
+    );
+    assert_eq!(
+        merged["resolution"],
+        b.workspace.annotation(annotation_id, None).unwrap()["resolution"]
+    );
+    let resolved = a.request(
+        "annotation.rebind",
+        json!({"annotation_id":annotation_id,"document_id":id,
+        "version":a.read(id).version,"start":4,"end":7,"supersedes":["claim-A","claim-B"]}),
+    );
+    assert_eq!(resolved["resolution"]["status"], "present_unchanged");
+    assert_eq!(resolved["claims"].as_array().unwrap().len(), 3);
+    assert_eq!(resolved["original"]["quote"], "one");
+}
+
+#[test]
+fn selective_undo_excludes_other_documents_metadata_and_imported_edits() {
+    let mut a = TestWorkspace::new();
+    let first = a.create("first.txt", "A");
+    let second = a.create("second.txt", "B");
+    let first_id = first["document_id"].as_str().unwrap();
+    let second_id = second["document_id"].as_str().unwrap();
+    let mut b = TestWorkspace::new();
+    b.import(a.export());
+    a.edit(first_id, 1, 1, "local");
+    a.edit(second_id, 1, 1, "other");
+    let annotation = a.request(
+        "annotation.create",
+        json!({"document_id":first_id,
+        "version":a.read(first_id).version,"start":0,"end":1,"body":"Keep this"}),
+    );
+    b.edit(first_id, 0, 0, "remote");
+    a.import(b.export());
+    a.request("document.undo", json!({"document_id":first_id}));
+    assert_eq!(a.read(first_id).text, "remoteA");
+    assert_eq!(a.read(second_id).text, "Bother");
+    assert!(
+        a.workspace
+            .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+            .is_ok()
+    );
+    a.request("document.redo", json!({"document_id":first_id}));
+    assert_eq!(a.read(first_id).text, "remoteAlocal");
+    a.restart();
+    assert!(
+        a.workspace
+            .request(
+                "document.undo",
+                json!({"op_id":uuid(),"document_id":first_id})
+            )
+            .unwrap_err()
+            .to_string()
+            .starts_with("undo_unavailable:")
+    );
+}
+
+#[test]
+fn agent_replacement_preserves_unchanged_anchors_and_is_excluded_from_user_undo() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("a.txt", "first KEEP last");
+    let id = doc["document_id"].as_str().unwrap();
+    let annotation = a.request(
+        "annotation.create",
+        json!({"document_id":id,"version":doc["version"],
+        "start":6,"end":10,"body":"Preserve identity"}),
+    );
+    a.edit(id, 0, 0, "local ");
+    let current = a.read(id);
+    a.request(
+        "document.replace",
+        json!({"document_id":id,"base_version":current.version,
+        "text":"local changed KEEP ending","origin":"agent:run-1"}),
+    );
+    let resolved = a
+        .workspace
+        .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(resolved["resolution"]["status"], "present_unchanged");
+    assert_eq!(
+        resolved["resolution"]["targets"][0]["surviving_original_characters"],
+        4
+    );
+    a.request("document.undo", json!({"document_id":id}));
+    assert_eq!(a.read(id).text, "changed KEEP ending");
+    a.request("document.redo", json!({"document_id":id}));
+    assert_eq!(a.read(id).text, "local changed KEEP ending");
+}
+
+#[test]
+fn selected_span_excludes_external_boundary_insertions_and_keeps_internal_insertions() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("a.txt", "a한🙂z");
+    let id = doc["document_id"].as_str().unwrap();
+    let annotation = a.request(
+        "annotation.create",
+        json!({"document_id":id,"version":doc["version"],
+        "start":1,"end":8,"body":"Selected span"}),
+    );
+    let annotation_id = annotation["annotation_id"].as_str().unwrap();
+    a.edit(id, 8, 8, "outside-right");
+    a.edit(id, 1, 1, "outside-left");
+    let resolved = a.workspace.annotation(annotation_id, None).unwrap();
+    assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한🙂");
+    assert_eq!(resolved["resolution"]["status"], "present_unchanged");
+    let start = resolved["resolution"]["targets"][0]["start"]
+        .as_u64()
+        .unwrap() as usize;
+    a.edit(id, start + 3, start + 3, "inside");
+    let resolved = a.workspace.annotation(annotation_id, None).unwrap();
+    assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한inside🙂");
+    assert_eq!(resolved["resolution"]["status"], "present_modified");
+    let at_creation = a
+        .workspace
+        .documents_at_version(doc["version"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(at_creation[0].text, "a한🙂z");
+}
+
+#[test]
+fn import_cannot_delete_an_existing_immutable_claim() {
+    let mut a = TestWorkspace::new();
+    let doc = a.create("a.txt", "abc");
+    let annotation = a.request(
+        "annotation.create",
+        json!({"document_id":doc["document_id"],
+        "version":doc["version"],"start":0,"end":1,"body":"Retain evidence"}),
+    );
+    let before = a.export();
+    let before_documents = serde_json::to_value(a.workspace.documents().unwrap()).unwrap();
+    let before_annotation = a
+        .workspace
+        .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+        .unwrap();
+    let before_records: BTreeMap<_, _> = MAPS
+        .iter()
+        .map(|namespace| (*namespace, read_map(&a.workspace.doc, namespace).unwrap()))
+        .collect();
+    let forged = LoroDoc::new();
+    forged
+        .import(&BASE64.decode(before["data"].as_str().unwrap()).unwrap())
+        .unwrap();
+    forged
+        .get_map(map_root("annotations"))
+        .delete(annotation["annotation_id"].as_str().unwrap())
+        .unwrap();
+    forged.commit();
+    let bad = json!({"format":FORMAT,"workspace_id":before["workspace_id"],
+        "data":BASE64.encode(forged.export(ExportMode::Snapshot).unwrap())});
+    let error = a
+        .workspace
+        .request(
+            "workspace.import",
+            json!({"op_id":"bad-import","envelope":bad}),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("deletes or overwrites immutable")
+    );
+    // Native snapshots are not canonical encodings: reading a previously lazy
+    // empty container can change exported bytes without creating an operation.
+    // Compare causal frontiers and authoritative records to test atomicity.
+    assert_eq!(a.workspace.version(), before["version"].as_str().unwrap());
+    assert_eq!(
+        serde_json::to_value(a.workspace.documents().unwrap()).unwrap(),
+        before_documents
+    );
+    assert_eq!(
+        a.workspace
+            .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+            .unwrap(),
+        before_annotation
+    );
+    for (namespace, records) in &before_records {
+        assert_eq!(read_map(&a.workspace.doc, namespace).unwrap(), *records);
+    }
+    let rejected_receipts: i64 = a
+        .workspace
+        .connection
+        .query_row(
+            "SELECT count(*) FROM workspace_receipts WHERE op_id='bad-import'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rejected_receipts, 0);
+    a.restart();
+    assert_eq!(a.workspace.version(), before["version"].as_str().unwrap());
+    assert_eq!(
+        a.workspace
+            .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+            .unwrap(),
+        before_annotation
+    );
+}
+
+#[test]
+fn concurrent_reply_reopens_resolution_without_discarding_the_decision() {
+    let mut a = TestWorkspace::new();
+    let document = a.create("a.txt", "text");
+    let annotation = a.request(
+        "annotation.create",
+        json!({"document_id":document["document_id"],
+        "version":document["version"],"start":0,"end":4,"body":"Discussion"}),
+    );
+    let id = annotation["annotation_id"].as_str().unwrap();
+    let mut b = TestWorkspace::new();
+    b.import(a.export());
+    let resolved = a.request(
+        "annotation.set_status",
+        json!({"annotation_id":id,"status":"resolved"}),
+    );
+    assert_eq!(resolved["status"], "resolved");
+    b.request(
+        "annotation.reply",
+        json!({"op_id":"offline-reply","annotation_id":id,"body":"An additional concern"}),
+    );
+    let ea = a.export();
+    let eb = b.export();
+    a.import(eb);
+    b.import(ea);
+    for replica in [&a, &b] {
+        let thread = replica.workspace.annotation(id, None).unwrap();
+        assert_eq!(thread["status"], "open");
+        assert_eq!(thread["reopened_by_reply_ids"], json!(["offline-reply"]));
+        assert_eq!(thread["status_claims"][0]["status"], "resolved");
+    }
+    let resolved = a.request(
+        "annotation.set_status",
+        json!({"annotation_id":id,"status":"resolved"}),
+    );
+    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(
+        resolved["status_claims"][0]["observed_reply_ids"],
+        json!(["offline-reply"])
+    );
+}
+
+#[test]
+fn root_binding_immutable_records_and_replicated_assignments() {
+    let mut a = TestWorkspace::new();
+    a.create("a.txt", "a");
+    a.workspace
+        .put_record(
+            "assignments",
+            "assignment-1",
+            json!({"assignment_id":"assignment-1",
+        "executor_replica":a.workspace.replica_id(),"agent":"reviewer"}),
+        )
+        .unwrap();
+    assert!(
+        a.workspace
+            .put_record("assignments", "assignment-1", json!({"different":true}))
+            .is_err()
+    );
+    let mut b = TestWorkspace::new();
+    b.import(a.export());
+    assert_eq!(
+        a.workspace.records("assignments").unwrap(),
+        b.workspace.records("assignments").unwrap()
+    );
+    let wrong_root = a.directory.path().join("wrong-root");
+    fs::create_dir(&wrong_root).unwrap();
+    assert!(
+        Workspace::open(&a.db, &wrong_root)
+            .err()
+            .unwrap()
+            .to_string()
+            .starts_with("root_mismatch:")
+    );
+    let connection = Connection::open(&a.db).unwrap();
+    assert!(
+        connection
+            .execute("DELETE FROM workspace_receipts", [])
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute("UPDATE workspace_changes SET method='tampered'", [])
+            .is_err()
+    );
+}

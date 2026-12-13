@@ -22,6 +22,8 @@ local function ensure()
       '',
       'Use :RiggedAsk <prompt> from a source buffer.',
       'Review proposals with :RiggedReview; apply with :RiggedApply or reject with :RiggedReject.',
+      'Use :RiggedAttach to join shared editing; :RiggedComment and :RiggedThreads manage annotations.',
+      'Exchange replica packets with :RiggedSyncExport / :RiggedSyncImport.',
       '',
     })
   end
@@ -99,6 +101,19 @@ function M.review(proposal)
   vim.api.nvim_win_set_buf(0, pair[2])
   vim.cmd('diffthis')
   vim.notify('Review ' .. proposal.base.path .. '. Use :RiggedApply ' .. key .. ' or :RiggedReject ' .. key)
+end
+
+function M.review_text(path, local_text, shared_text)
+  local stamp = tostring((vim.uv or vim.loop).hrtime())
+  local left = scratch('rigged://reconcile/' .. stamp .. '/local', vim.split(local_text, '\n', { plain = true }))
+  local right = scratch('rigged://reconcile/' .. stamp .. '/shared', vim.split(shared_text, '\n', { plain = true }))
+  vim.cmd('tabnew')
+  vim.api.nvim_win_set_buf(0, left)
+  vim.cmd('diffthis')
+  vim.cmd('rightbelow vsplit')
+  vim.api.nvim_win_set_buf(0, right)
+  vim.cmd('diffthis')
+  M.message('Reconcile ' .. path, 'Left: preserved local text. Right: shared text. Edit the source buffer, then :RiggedReconcile submits your explicit resolution.')
 end
 
 function M.event(event)

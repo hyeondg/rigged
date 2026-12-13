@@ -56,6 +56,18 @@ local function run()
   end
 
   do
+    local buf = source({ 'first', 'unchanged', 'last' })
+    local base = assert(buffers.capture(buf, root))
+    local ns = vim.api.nvim_create_namespace('rigged-granular-proposal-test')
+    local mark = vim.api.nvim_buf_set_extmark(buf, ns, 1, 3, {})
+    local result = buffers.apply(proposal(base, { 'FIRST', 'unchanged', 'LAST' }, 'granular'), root, admitted)
+    same(result.status, 'applied', 'a proposal with separate edits applies successfully')
+    same(vim.api.nvim_buf_get_extmark_by_id(buf, ns, mark, {}), { 1, 3 }, 'proposal splices preserve marks in unchanged lines')
+    vim.cmd('undo')
+    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), base.lines, 'all proposal splices form one undo unit')
+  end
+
+  do
     local buf = source({ 'same text' })
     local base = assert(buffers.capture(buf, root))
     vim.cmd('edit!')

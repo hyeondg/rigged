@@ -14,5 +14,8 @@ check:
 test: build
     cargo test --locked
     python3 tests/protocol.py
+    python3 tests/workspace.py
+    python3 tests/acp.py
     nvim --headless -u NONE -l tests/neovim.lua
     nvim --headless -u NONE -l tests/neovim_integration.lua
+    RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_workspace.lua

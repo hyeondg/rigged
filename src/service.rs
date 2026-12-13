@@ -10,8 +10,11 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 use crate::{
     agent::{self, AgentEvent, AgentInput, AgentOutput, Draft},
+    assignment::{Assignment, Assignments, string},
     protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, StartParams},
+    semantic::{self, ParsedDocument, SemanticSelector},
     store::Store,
+    workspace::Workspace,
 };
 
 enum RuntimeMessage {
@@ -29,6 +32,8 @@ enum RuntimeMessage {
 
 struct Service {
     store: Store,
+    workspace: Workspace,
+    assignments: Assignments,
     root: PathBuf,
     tasks: HashMap<String, JoinHandle<()>>,
     runtime_tx: mpsc::Sender<RuntimeMessage>,
@@ -107,6 +112,7 @@ impl Service {
             "hello" => Ok(json!({
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
+                "capabilities": ["replicated_documents", "positional_annotations", "semantic_resolution", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -119,104 +125,38 @@ impl Service {
                 let p: SessionRef = params(&request.params)?;
                 self.resume_view(&p.session_id)
             }
+            "session.events" => self.store.event_page(
+                string(&request.params, "session_id")?,
+                request.params["after_sequence"].as_str().unwrap_or("0"),
+                request.params["limit"].as_u64().unwrap_or(100) as usize,
+                request.params["conversation_only"]
+                    .as_bool()
+                    .unwrap_or(false),
+            ),
             "buffer.capture" => {
                 let p: CaptureParams = params(&request.params)?;
                 validate_source_path(&self.root, &p.path)?;
                 Ok(serde_json::to_value(self.store.capture(p)?)?)
             }
-            "run.start" => {
-                let p: StartParams = params(&request.params)?;
-                ensure!(
-                    matches!(p.provider.as_str(), "openai" | "mock"),
-                    "invalid_params: supported providers are openai and mock"
-                );
-                ensure!(
-                    !p.prompt.trim().is_empty(),
-                    "invalid_params: prompt cannot be empty"
-                );
-                ensure!(
-                    p.prompt.len() <= 256 * 1024,
-                    "invalid_params: prompt exceeds 256 KiB"
-                );
-                ensure!(
-                    p.mock_delay_ms <= 30_000,
-                    "invalid_params: mock delay exceeds 30 seconds"
-                );
-                if p.provider == "openai" {
-                    ensure!(
-                        std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
-                        "provider_configuration: OPENAI_API_KEY is required"
-                    );
-                    ensure!(
-                        p.mock_replacement_lines.is_none() && p.mock_delay_ms == 0,
-                        "invalid_params: mock options require provider mock"
-                    );
-                }
-                let snapshot = self.store.snapshot(&p.snapshot_id)?;
-                ensure!(
-                    snapshot.session_id == p.session_id,
-                    "invalid_params: snapshot belongs to another session"
-                );
-                let history = self.store.history(&p.session_id)?;
-                let run = self.store.start_run(&p)?;
-                let run_id = run.id.clone();
-                let generation = run.generation.clone();
-                let tx = self.runtime_tx.clone();
-                let input = AgentInput {
-                    snapshot,
-                    prompt: p.prompt.clone(),
-                    model: p.model.clone(),
-                    history,
-                };
-                let task = tokio::spawn(async move {
-                    let (notice_tx, mut notices) = mpsc::channel(32);
-                    let future: std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<AgentOutput>> + Send>,
-                    > = if p.provider == "mock" {
-                        Box::pin(mock_run(
-                            input,
-                            p.mock_replacement_lines,
-                            p.mock_delay_ms,
-                            notice_tx,
-                        ))
-                    } else {
-                        Box::pin(agent::run(input, notice_tx))
-                    };
-                    tokio::pin!(future);
-                    loop {
-                        tokio::select! {
-                            Some(event) = notices.recv() => {
-                                if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { break; }
-                            }
-                            output = &mut future => {
-                                while let Ok(event) = notices.try_recv() {
-                                    if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { return; }
-                                }
-                                let _ = tx.send(RuntimeMessage::Finished { run_id, generation, output }).await;
-                                break;
-                            }
-                        }
-                    }
-                });
-                self.tasks.insert(run.id.clone(), task);
-                // The reply is queued by the caller before model/tool notifications
-                // can be processed by the owner loop.
-                Ok(serde_json::to_value(run)?)
-            }
+            "run.start" => self.start_run(params(&request.params)?),
             "run.cancel" => {
                 let p: RunRef = params(&request.params)?;
                 let run = self.store.cancel_run(&p.run_id)?;
                 if let Some(task) = self.tasks.remove(&p.run_id) {
                     task.abort();
                 }
+                self.update_task(&p.run_id, "cancelled", None)?;
                 self.emit("run.cancelled", &run).await?;
                 Ok(serde_json::to_value(run)?)
             }
             "proposal.get" => {
                 let p: ProposalRef = params(&request.params)?;
-                Ok(serde_json::to_value(
-                    self.store.get_proposal(&p.proposal_id)?,
-                )?)
+                self.proposal_view(&self.store.get_proposal(&p.proposal_id)?)
+            }
+            "proposal.commit" => {
+                let result = self.commit_proposal(&request.params)?;
+                self.workspace_changed().await?;
+                Ok(result)
             }
             "proposal.prepare" => {
                 let p: ProposalRef = params(&request.params)?;
@@ -245,8 +185,563 @@ impl Service {
                 let limit = p.limit.unwrap_or(20).clamp(1, 100);
                 Ok(json!({"events": self.store.search(&p.query, limit)?}))
             }
+            "permission.grant" => {
+                self.workspace
+                    .document(string(&request.params, "document_id")?, None)?;
+                self.assignments.grant(&request.params)
+            }
+            "permission.revoke" => self
+                .assignments
+                .revoke(string(&request.params, "grant_id")?),
+            "annotation.assign" => {
+                let result = self.assign(&request.params)?;
+                if let Some(id) = result.run_id.as_deref() {
+                    self.emit("run.started", self.store.get_run(id)?).await?;
+                }
+                self.emit("task.updated", &result).await?;
+                Ok(serde_json::to_value(result)?)
+            }
+            "task.get" => Ok(serde_json::to_value(
+                self.assignments.get(string(&request.params, "task_id")?)?,
+            )?),
+            "task.list" => Ok(
+                json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
+            ),
+            "semantic.symbols" => {
+                let filter = request.params["document_id"].as_str();
+                let docs = self.parsed_documents()?;
+                Ok(
+                    json!({"documents":docs.into_iter().filter(|d|filter.is_none_or(|id|id==d.document_id)).collect::<Vec<_>>(),"scope":"registered_documents"}),
+                )
+            }
+            method
+                if method.starts_with("document.")
+                    || method.starts_with("workspace.")
+                    || method.starts_with("annotation.") =>
+            {
+                ensure!(
+                    method != "workspace.record",
+                    "permission_denied: service records are not a public mutation method"
+                );
+                let mut input = request.params.clone();
+                if matches!(method, "document.open" | "document.rename") {
+                    validate_source_path(&self.root, string(&input, "path")?)?;
+                }
+                if method == "annotation.create" {
+                    self.attach_semantic_selector(&mut input)?;
+                }
+                let annotation_document_filter = if method == "annotation.list" {
+                    input["document_id"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
+                if method == "annotation.list"
+                    && let Some(object) = input.as_object_mut()
+                {
+                    object.remove("document_id");
+                }
+                let mut result = self.workspace.request(method, input)?;
+                if matches!(
+                    method,
+                    "annotation.create"
+                        | "annotation.read"
+                        | "annotation.resolve"
+                        | "annotation.reply"
+                        | "annotation.rebind"
+                        | "annotation.set_status"
+                ) {
+                    self.enrich_annotation(&mut result)?;
+                } else if method == "annotation.list"
+                    && let Some(items) = result["annotations"].as_array_mut()
+                {
+                    let documents = self.parsed_documents()?;
+                    for item in items.iter_mut() {
+                        Self::enrich_with_documents(item, &documents)?;
+                    }
+                    if let Some(document) = annotation_document_filter {
+                        items.retain(|a| {
+                            a["original"]["document_id"].as_str() == Some(document.as_str())
+                                || ["resolution", "semantic_resolution"].iter().any(|key| {
+                                    a[*key]["targets"].as_array().is_some_and(|targets| {
+                                        targets.iter().any(|t| {
+                                            t["document_id"].as_str() == Some(document.as_str())
+                                        })
+                                    })
+                                })
+                        });
+                    }
+                }
+                if matches!(
+                    method,
+                    "document.open"
+                        | "document.edit"
+                        | "document.replace"
+                        | "document.rename"
+                        | "document.undo"
+                        | "document.redo"
+                        | "workspace.import"
+                        | "annotation.create"
+                        | "annotation.reply"
+                        | "annotation.rebind"
+                        | "annotation.set_status"
+                ) {
+                    self.workspace_changed().await?;
+                }
+                Ok(result)
+            }
             _ => bail!("unknown_method: {}", request.method),
         }
+    }
+
+    fn start_run(&mut self, p: StartParams) -> Result<Value> {
+        ensure!(
+            matches!(p.provider.as_str(), "openai" | "mock"),
+            "invalid_params: supported providers are openai and mock"
+        );
+        ensure!(
+            !p.prompt.trim().is_empty(),
+            "invalid_params: prompt cannot be empty"
+        );
+        ensure!(
+            p.prompt.len() <= 256 * 1024,
+            "invalid_params: prompt exceeds 256 KiB"
+        );
+        ensure!(
+            p.mock_delay_ms <= 30_000,
+            "invalid_params: mock delay exceeds 30 seconds"
+        );
+        if p.provider == "openai" {
+            ensure!(
+                std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
+                "provider_configuration: OPENAI_API_KEY is required"
+            );
+            ensure!(
+                p.mock_replacement_lines.is_none() && p.mock_delay_ms == 0,
+                "invalid_params: mock options require provider mock"
+            );
+        }
+        let snapshot = self.store.snapshot(&p.snapshot_id)?;
+        ensure!(
+            snapshot.session_id == p.session_id,
+            "invalid_params: snapshot belongs to another session"
+        );
+        let history = self.store.history(&p.session_id)?;
+        let workspace_context = self.pinned_context(&snapshot)?;
+        let run = self.store.start_run(&p)?;
+        self.store.record_tool_event(
+            &run.id,
+            &run.generation,
+            "run.context_pinned",
+            &workspace_context,
+        )?;
+        let run_id = run.id.clone();
+        let generation = run.generation.clone();
+        let tx = self.runtime_tx.clone();
+        let input = AgentInput {
+            snapshot,
+            prompt: p.prompt.clone(),
+            model: p.model.clone(),
+            history,
+            workspace_context,
+        };
+        let task = tokio::spawn(async move {
+            let (notice_tx, mut notices) = mpsc::channel(32);
+            let future: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<AgentOutput>> + Send>,
+            > = if p.provider == "mock" {
+                Box::pin(mock_run(
+                    input,
+                    p.mock_replacement_lines,
+                    p.mock_delay_ms,
+                    notice_tx,
+                ))
+            } else {
+                Box::pin(agent::run(input, notice_tx))
+            };
+            tokio::pin!(future);
+            loop {
+                tokio::select! {
+                    Some(event) = notices.recv() => {
+                        if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { break; }
+                    }
+                    output = &mut future => {
+                        while let Ok(event) = notices.try_recv() {
+                            if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { return; }
+                        }
+                        let _ = tx.send(RuntimeMessage::Finished { run_id, generation, output }).await;
+                        break;
+                    }
+                }
+            }
+        });
+        self.tasks.insert(run.id.clone(), task);
+        // The reply is queued by the caller before model/tool notifications
+        // can be processed by the owner loop.
+        Ok(serde_json::to_value(run)?)
+    }
+
+    fn parsed_documents(&self) -> Result<Vec<ParsedDocument>> {
+        self.workspace
+            .documents()?
+            .into_iter()
+            .map(|d| semantic::extract(&d.document_id, &d.path, &d.version, &d.text))
+            .collect()
+    }
+
+    fn parsed_documents_at(&self, version: &str) -> Result<Vec<ParsedDocument>> {
+        self.workspace
+            .documents_at_version(version)?
+            .into_iter()
+            .map(|d| semantic::extract(&d.document_id, &d.path, &d.version, &d.text))
+            .collect()
+    }
+
+    fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
+        let document = self.workspace.document(
+            string(input, "document_id")?,
+            Some(string(input, "version")?),
+        )?;
+        let parsed = semantic::extract(
+            &document.document_id,
+            &document.path,
+            &document.version,
+            &document.text,
+        )?;
+        let start = input["start"]
+            .as_u64()
+            .context("invalid_params: start must be a UTF-8 byte offset")?
+            as usize;
+        let end = input["end"]
+            .as_u64()
+            .context("invalid_params: end must be a UTF-8 byte offset")? as usize;
+        let selector = semantic::selector(
+            &parsed,
+            string(input, "op_id")?,
+            start,
+            end,
+            input["intent"].as_str().unwrap_or("fragment"),
+            input["part"].as_str().unwrap_or("declaration"),
+        )?;
+        // Semantic evidence is extracted by this host, never trusted from
+        // model/client-supplied hashes or parser node identities.
+        input["semantic"] = serde_json::to_value(selector)?;
+        Ok(())
+    }
+
+    fn enrich_annotation(&self, annotation: &mut Value) -> Result<()> {
+        if annotation["semantic"].is_null() {
+            return Ok(());
+        }
+        let documents = self.parsed_documents_at(string(annotation, "version")?)?;
+        Self::enrich_with_documents(annotation, &documents)
+    }
+
+    fn enrich_with_documents(annotation: &mut Value, documents: &[ParsedDocument]) -> Result<()> {
+        if annotation["semantic"].is_null() {
+            return Ok(());
+        }
+        let selector: SemanticSelector = serde_json::from_value(annotation["semantic"].clone())
+            .context("invalid_semantic_record: unsupported annotation selector")?;
+        let explicit = annotation["resolution"]["claim_ids"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
+        if explicit {
+            annotation["semantic_resolution"] = json!({"status":annotation["resolution"]["status"],
+                "targets":annotation["resolution"]["targets"],"method":"explicit_binding_claim",
+                "confidence":if annotation["resolution"]["status"]=="ambiguous"{"ambiguous"}else{"confirmed"},
+                "symbol_id":selector.symbol_id,"semantic_equivalence_proven":false});
+        } else {
+            annotation["semantic_resolution"] =
+                semantic::resolve(&selector, documents, &annotation["resolution"]);
+        }
+        Ok(())
+    }
+
+    fn pinned_context(&mut self, snapshot: &protocol::Snapshot) -> Result<Value> {
+        let status = self.workspace.request("workspace.status", json!({}))?;
+        let joined = snapshot.lines.join("\n");
+        let materialized = if snapshot.endofline {
+            format!("{joined}\n")
+        } else {
+            joined.clone()
+        };
+        let matched = self
+            .workspace
+            .documents()?
+            .into_iter()
+            .find(|d| d.path == snapshot.path && d.text == materialized);
+        if matched.is_none() {
+            return Ok(
+                json!({"available":false,"version":status["version"],"scope":"captured_buffer_only",
+                "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}),
+            );
+        }
+        let mut annotations = self.workspace.request("annotation.list", json!({}))?["annotations"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let documents = self.parsed_documents()?;
+        for annotation in &mut annotations {
+            Self::enrich_with_documents(annotation, &documents)?;
+        }
+        let symbols = documents
+            .into_iter()
+            .flat_map(|d| d.occurrences)
+            .collect::<Vec<_>>();
+        let value = json!({"available":true,"version":status["version"],"scope":"registered_documents",
+            "document_id":matched.unwrap().document_id,"annotations":annotations,"symbols":symbols,
+            "text_snapshot_id":snapshot.id,"text_hash":snapshot.content_hash});
+        ensure!(
+            serde_json::to_vec(&value)?.len() <= 2 * 1024 * 1024,
+            "context_too_large: pinned annotation context exceeds 2 MiB; narrow the workspace"
+        );
+        Ok(value)
+    }
+
+    async fn workspace_changed(&mut self) -> Result<()> {
+        let status = self.workspace.request("workspace.status", json!({}))?;
+        self.emit("workspace.changed", json!({"version":status["version"]}))
+            .await
+    }
+
+    fn proposal_view(&self, proposal: &protocol::Proposal) -> Result<Value> {
+        let mut value = serde_json::to_value(proposal)?;
+        if let Some(task) = self.assignments.for_run(&proposal.run_id)? {
+            value["document_id"] = task.document_id.into();
+            value["base_version"] = task.base_version.into();
+            value["task_id"] = task.id.into();
+            value["mode"] = task.mode.into();
+        }
+        Ok(value)
+    }
+
+    fn assign(&mut self, input: &Value) -> Result<Assignment> {
+        let op_id = string(input, "op_id")?;
+        if let Some(task) = self.assignments.previous(op_id, input)? {
+            return Ok(task);
+        }
+        let agent_id = input["agent_id"].as_str().unwrap_or("rigged");
+        ensure!(
+            agent_id == "rigged",
+            "unknown_agent: only the configured rigged agent is available"
+        );
+        let mode = input["mode"].as_str().unwrap_or("review");
+        ensure!(
+            matches!(mode, "review" | "direct"),
+            "invalid_params: mode must be review or direct"
+        );
+        let mut annotation = self
+            .workspace
+            .annotation(string(input, "annotation_id")?, None)?;
+        self.enrich_annotation(&mut annotation)?;
+        let resolution = if annotation["semantic_resolution"].is_object() {
+            &annotation["semantic_resolution"]
+        } else {
+            &annotation["resolution"]
+        };
+        ensure!(
+            matches!(
+                resolution["status"].as_str(),
+                Some(
+                    "present"
+                        | "partial"
+                        | "present_unchanged"
+                        | "present_modified"
+                        | "partially_deleted"
+                )
+            ),
+            "unresolved_target: rebind the annotation before assigning work"
+        );
+        if mode == "direct" {
+            ensure!(
+                resolution["confidence"]
+                    .as_str()
+                    .is_none_or(|c| c == "confirmed"),
+                "unresolved_target: inferred attachment needs explicit rebinding before direct edits"
+            );
+        }
+        let targets = resolution["targets"]
+            .as_array()
+            .context("unresolved_target: annotation has no resolved target")?;
+        ensure!(
+            targets.len() == 1,
+            "unresolved_target: assignment requires one unambiguous document target"
+        );
+        let document = self
+            .workspace
+            .document(string(&targets[0], "document_id")?, None)?;
+        let grant_id = input["grant_id"].as_str().map(str::to_owned);
+        if mode == "direct" {
+            self.assignments.authorize(
+                grant_id
+                    .as_deref()
+                    .context("permission_denied: direct mode needs grant_id")?,
+                &document.document_id,
+                agent_id,
+            )?;
+        }
+        let provider = input["provider"].as_str().unwrap_or("openai");
+        ensure!(
+            matches!(provider, "openai" | "mock"),
+            "invalid_params: supported providers are openai and mock"
+        );
+        if provider == "openai" {
+            ensure!(
+                std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
+                "provider_configuration: OPENAI_API_KEY is required"
+            );
+        }
+        let instruction = annotation["body"]
+            .as_str()
+            .context("invalid_annotation: missing body")?
+            .to_owned();
+        let mut task = Assignment {
+            id: uuid::Uuid::new_v4().to_string(),
+            op_id: op_id.into(),
+            annotation_id: string(input, "annotation_id")?.into(),
+            agent_id: agent_id.into(),
+            executor_replica: self.workspace.replica_id(),
+            document_id: document.document_id.clone(),
+            base_version: document.version.clone(),
+            instruction: instruction.clone(),
+            mode: mode.into(),
+            grant_id,
+            status: "starting".into(),
+            run_id: None,
+            detail: None,
+        };
+        self.assignments.insert(&task, input)?;
+        self.workspace
+            .put_record("assignments", &task.id, serde_json::to_value(&task)?)?;
+        let outcome = (|| -> Result<Value> {
+            let session = self
+                .store
+                .create_session(&format!("Assignment {}", &task.id[..8]))?;
+            let snapshot = self.store.capture(CaptureParams {
+                session_id: session.id.clone(),
+                path: document.path.clone(),
+                lines: document.text.split('\n').map(str::to_owned).collect(),
+                endofline: false,
+                fileformat: "unix".into(),
+                lease: protocol::BufferLease {
+                    editor_id: format!("workspace:{}", self.workspace.replica_id()),
+                    bufnr: 1,
+                    generation: "1".into(),
+                    changedtick: "1".into(),
+                },
+            })?;
+            let prompt = format!(
+                "Explicit assignment from a positional discussion.\nInstruction:\n{instruction}\n\nOriginal code evidence:\n{}\n\nCurrent attachment evidence:\n{}\n\nRead query_threads/read_thread for further discussion. Prepare an edit for the captured document.",
+                annotation["original"]["quote"].as_str().unwrap_or(""),
+                resolution
+            );
+            let p: StartParams = params(
+                &json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":prompt,
+                "provider":provider,"model":input["model"].as_str().unwrap_or("gpt-4.1-mini"),
+                "mock_replacement_lines":input["mock_replacement_lines"],"mock_delay_ms":input["mock_delay_ms"].as_u64().unwrap_or(0)}),
+            )?;
+            self.start_run(p)
+        })();
+        match outcome {
+            Ok(run) => {
+                task.run_id = run["id"].as_str().map(str::to_owned);
+                task.status = "running".into();
+            }
+            Err(error) => {
+                task.status = "failed".into();
+                task.detail = Some(format!("{error:#}"));
+                self.assignments.save(&task)?;
+                return Err(error);
+            }
+        }
+        self.assignments.save(&task)?;
+        Ok(task)
+    }
+
+    fn update_task(
+        &mut self,
+        run_id: &str,
+        status: &str,
+        detail: Option<String>,
+    ) -> Result<Option<Assignment>> {
+        let Some(mut task) = self.assignments.for_run(run_id)? else {
+            return Ok(None);
+        };
+        if task.status == status && task.detail == detail {
+            return Ok(Some(task));
+        }
+        task.status = status.into();
+        task.detail = detail;
+        let event_id = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(
+                &json!({"task_id":task.id,"run_id":run_id,"status":status,"detail":task.detail})
+            )?)
+        );
+        self.workspace.put_record("task_events",&event_id,json!({"id":event_id,"task_id":task.id,"run_id":run_id,"executor_replica":task.executor_replica,"status":status,"detail":task.detail}))?;
+        self.assignments.save(&task)?;
+        Ok(Some(task))
+    }
+
+    fn commit_proposal(&mut self, input: &Value) -> Result<Value> {
+        let op_id = string(input, "op_id")?;
+        let proposal_id = string(input, "proposal_id")?;
+        let document_id = string(input, "document_id")?;
+        let expected_version = string(input, "expected_version")?;
+        let intent = if let Some((intent, result)) =
+            self.assignments.commit_journal(op_id, input)?
+        {
+            if let Some(result) = result {
+                return Ok(result);
+            }
+            intent
+        } else {
+            let proposal = self.store.get_proposal(proposal_id)?;
+            ensure!(
+                proposal.status == "proposed",
+                "invalid_state: only an unprepared proposal can enter the canonical broker"
+            );
+            ensure!(
+                proposal.base.fileformat == "unix",
+                "unsupported_representation: canonical broker requires a Unix/canonical snapshot; recapture the shared document"
+            );
+            let current = self.workspace.document(document_id, None)?;
+            let base = self
+                .workspace
+                .document(document_id, Some(expected_version))?;
+            self.workspace
+                .validate_text_base(document_id, expected_version)?;
+            let preimage = materialized_text(&proposal.base, &proposal.base.lines);
+            ensure!(
+                base.text == current.text
+                    && current.text == preimage
+                    && current.path == proposal.base.path,
+                "stale_version: proposal preimage no longer matches the shared document"
+            );
+            let edit = json!({"op_id":format!("proposal:{proposal_id}"),"document_id":document_id,"base_version":expected_version,
+                    "text":materialized_text(&proposal.base,&proposal.replacement_lines),"origin":"agent"});
+            self.store
+                .prepare_canonical_proposal(proposal_id, op_id, input, &edit)?
+        };
+        let proposal = self.store.get_proposal(proposal_id)?;
+        let run = self.store.get_run(&proposal.run_id)?;
+        ensure!(
+            matches!(run.status.as_str(), "running" | "completed")
+                && run.generation == proposal.run_generation,
+            "stale_generation: run authority has been revoked"
+        );
+        let document = self
+            .workspace
+            .request("document.replace", intent["edit"].clone())?;
+        let result_hash = format!(
+            "{:x}",
+            Sha256::digest(proposal.replacement_lines.join("\n").as_bytes())
+        );
+        let recorded=self.store.record_proposal(proposal_id,string(&intent,"apply_token")?,"applied",Some(&result_hash),Some("Canonical CRDT mutation committed with a durable operation receipt; disk unchanged"))?;
+        let result = json!({"proposal":self.proposal_view(&recorded)?,"document":document});
+        self.update_task(&proposal.run_id, "applied", None)?;
+        self.assignments.finish_commit(op_id, &result)?;
+        Ok(result)
     }
 
     async fn runtime_message(&mut self, message: RuntimeMessage) -> Result<()> {
@@ -262,6 +757,31 @@ impl Service {
                     }
                     AgentEvent::ToolResult { name, result } => {
                         ("tool.result", json!({"name": name, "result": result}))
+                    }
+                    AgentEvent::Durable {
+                        kind,
+                        payload,
+                        acknowledgement,
+                    } => {
+                        let result =
+                            self.store
+                                .record_tool_event(&run_id, &generation, &kind, &payload);
+                        match result {
+                            Ok(record) => {
+                                let _ = acknowledgement.send(Ok(record.id.clone()));
+                                if kind == "tool.result" {
+                                    let mut data = payload;
+                                    data["run_id"] = json!(run_id);
+                                    data["session_id"] = json!(record.session_id);
+                                    data["receipt_id"] = json!(record.id);
+                                    self.emit(&kind, data).await?;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = acknowledgement.send(Err(format!("{error:#}")));
+                            }
+                        }
+                        return Ok(());
                     }
                 };
                 match self
@@ -311,7 +831,47 @@ impl Service {
                         ) {
                             Ok(run) => {
                                 if let Some(proposal) = proposal {
-                                    self.emit("run.proposal", proposal).await?;
+                                    self.update_task(&run_id, "awaiting_review", None)?;
+                                    if let Some(task) = self.assignments.for_run(&run_id)?
+                                        && task.mode == "direct"
+                                    {
+                                        let result = (|| -> Result<Value> {
+                                            self.assignments.authorize(
+                                                task.grant_id.as_deref().context(
+                                                    "permission_denied: direct grant is missing",
+                                                )?,
+                                                &task.document_id,
+                                                &task.agent_id,
+                                            )?;
+                                            self.commit_proposal(&json!({"proposal_id":proposal.id,"document_id":task.document_id,"expected_version":task.base_version,"op_id":format!("direct:{}",proposal.id)}))
+                                        })();
+                                        match result {
+                                            Ok(_) => {
+                                                self.workspace_changed().await?;
+                                            }
+                                            Err(error) => {
+                                                self.update_task(
+                                                    &run_id,
+                                                    "awaiting_review",
+                                                    Some(format!(
+                                                        "Direct application deferred: {error:#}"
+                                                    )),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                    self.emit(
+                                        "run.proposal",
+                                        self.proposal_view(
+                                            &self.store.get_proposal(&proposal.id)?,
+                                        )?,
+                                    )
+                                    .await?;
+                                } else {
+                                    self.update_task(&run_id, "completed", None)?;
+                                }
+                                if let Some(task) = self.assignments.for_run(&run_id)? {
+                                    self.emit("task.updated", task).await?;
                                 }
                                 self.emit("run.completed", run).await?;
                             }
@@ -342,6 +902,7 @@ impl Service {
         let detail = detail.replace('\0', "\\0");
         match self.store.fail_run(id, generation, &detail) {
             Ok(run) => {
+                self.update_task(id, "failed", Some(detail.clone()))?;
                 self.emit(
                     "run.failed",
                     json!({"run_id": id, "session_id": run.session_id, "message": detail}),
@@ -354,9 +915,11 @@ impl Service {
     }
 
     fn shutdown(&mut self) {
-        for (id, task) in self.tasks.drain() {
+        for (id, task) in self.tasks.drain().collect::<Vec<_>>() {
             task.abort();
-            let _ = self.store.cancel_run(&id);
+            if self.store.cancel_run(&id).is_ok() {
+                let _ = self.update_task(&id, "cancelled", None);
+            }
         }
     }
 
@@ -369,6 +932,7 @@ impl Service {
         let mut remaining = 6 * 1024 * 1024usize;
         let mut selected_proposals = Vec::new();
         for proposal in proposals.into_iter().rev().take(16) {
+            let proposal = self.proposal_view(&proposal)?;
             let size = serde_json::to_vec(&proposal)?.len();
             if size > remaining {
                 break;
@@ -411,6 +975,16 @@ impl Service {
 fn is_fenced(error: &anyhow::Error) -> bool {
     let text = error.to_string();
     text.starts_with("stale_generation:") || text.starts_with("invalid_state:")
+}
+
+/// Shared text uses LF coordinates. Legacy captures represent their final LF
+/// separately; a joined-lines hash alone cannot establish canonical equality.
+fn materialized_text(snapshot: &protocol::Snapshot, lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    if snapshot.endofline {
+        text.push('\n');
+    }
+    text
 }
 
 fn validate_source_path(root: &std::path::Path, relative: &str) -> Result<()> {
@@ -488,7 +1062,12 @@ async fn mock_run(
 
 /// A bounded, single-owner protocol loop. The store never crosses an await into
 /// a model call, and delayed results are checked against durable generations.
-pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
+pub async fn serve(
+    store: Store,
+    workspace: Workspace,
+    assignments: Assignments,
+    root: PathBuf,
+) -> Result<()> {
     let (output_tx, mut output_rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -507,6 +1086,8 @@ pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
         store,
+        workspace,
+        assignments,
         root,
         tasks: HashMap::new(),
         runtime_tx,
@@ -592,6 +1173,56 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn late_provider_failure_cannot_change_a_cancelled_assignment() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("state.sqlite3");
+        let store = Store::open(&db, root.path()).unwrap();
+        let workspace = Workspace::open(&db, root.path()).unwrap();
+        let assignments = Assignments::open(&db).unwrap();
+        let (output, _output_rx) = mpsc::channel(16);
+        let (runtime_tx, _runtime_rx) = mpsc::channel(16);
+        let mut service = Service {
+            store,
+            workspace,
+            assignments,
+            root: root.path().to_owned(),
+            tasks: HashMap::new(),
+            runtime_tx,
+            output,
+        };
+        let document = service
+            .workspace
+            .request(
+                "document.open",
+                json!({"op_id":"open","path":"main.rs","text":"fn main() {}"}),
+            )
+            .unwrap();
+        let annotation=service.workspace.request("annotation.create",json!({"op_id":"comment","document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
+        let task=service.assign(&json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"provider":"mock","mock_delay_ms":30_000})).unwrap();
+        let run_id = task.run_id.as_deref().unwrap();
+        let generation = service.store.get_run(run_id).unwrap().generation;
+        service.store.cancel_run(run_id).unwrap();
+        service.update_task(run_id, "cancelled", None).unwrap();
+        service
+            .fail(run_id, &generation, "late provider error")
+            .await
+            .unwrap();
+        assert_eq!(
+            service.assignments.get(&task.id).unwrap().status,
+            "cancelled"
+        );
+        assert!(
+            !service
+                .workspace
+                .records("task_events")
+                .unwrap()
+                .iter()
+                .any(|e| e["status"] == "failed")
+        );
+        service.shutdown();
+    }
+
+    #[tokio::test]
     async fn oversized_tool_notifications_preserve_identity_and_bound_the_live_view() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(&root.path().join("state.sqlite3"), root.path()).unwrap();
@@ -599,6 +1230,8 @@ mod tests {
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
             store,
+            workspace: Workspace::open(&root.path().join("state.sqlite3"), root.path()).unwrap(),
+            assignments: Assignments::open(&root.path().join("state.sqlite3")).unwrap(),
             root: root.path().to_owned(),
             tasks: HashMap::new(),
             runtime_tx,

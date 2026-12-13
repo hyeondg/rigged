@@ -1,4 +1,5 @@
 local M = {}
+local text = require('rigged.text')
 local uv = vim.uv or vim.loop
 local attachments = {}
 local next_generation = 0
@@ -256,7 +257,7 @@ function M.apply(proposal, root, is_current)
       return
     end
     admitted[token] = { proposal_id = proposal.id, receipt = { status = 'unknown', detail = 'Application outcome is unresolved' } }
-    vim.api.nvim_buf_set_lines(buf, 0, -1, true, proposal.replacement_lines)
+    text.set_buffer(buf, table.concat(proposal.replacement_lines, '\n') .. (proposal.base.endofline and '\n' or ''))
     local observed = vim.api.nvim_buf_get_lines(buf, 0, -1, true)
     receipt = { status = 'applied', observed_hash = M.content_hash(observed), detail = 'Applied to the unsaved Neovim buffer' }
   end)

@@ -1,4 +1,4 @@
-*rigged.txt*  Agent-assisted programming with durable local sessions
+*rigged.txt*  Collaborative text, positional discussions, and agent programming
 
 SETUP                                                       *rigged-setup*
 
@@ -24,6 +24,40 @@ COMMANDS                                                    *rigged-commands*
 :RiggedResume {id}           Restore a recorded session for another turn.
 :RiggedSearch [query]        Search recorded project events.
 
+SHARED DOCUMENTS                                            *rigged-workspace*
+
+:RiggedAttach               Attach the current source buffer to replicated text.
+:[range]RiggedComment [text] Add a positional comment; @rigged assigns work.
+:RiggedThreads              View original evidence and current thread targets.
+:RiggedReply [id] [text]     Append a reply without dispatching mentions.
+:RiggedResolve [id]         Record a discussion resolution.
+:[range]RiggedRebind [id]    Confirm a source target and supersede seen claims.
+:RiggedAssign [id]          Explicitly assign a reviewed task.
+:RiggedAssignDirect [id]    Grant document-scoped direct edits and assign work.
+:RiggedRevoke [grant-id]    Revoke a local direct-edit grant.
+:RiggedUndo / :RiggedRedo   Selective local shared-text undo and redo.
+:RiggedSyncExport [file]    Write a full-history replication packet.
+:RiggedSyncImport [file]    Merge a packet without executing imported tasks.
+:RiggedRecover             Review preserved local and shared text.
+:RiggedReconcile           Submit the explicitly reconciled source buffer.
+
+Each replica requires a distinct db path. Bootstrap another replica by importing
+a packet before attaching its buffers. Packet exchange is explicit; there is no
+automatic network relay. Accepted text edits persist in the local sidecar while
+disconnected. Pending editor operations are retained under <db>.pending.
+
+Neovim extmarks display current attachment. Durable comments retain their
+original quotation, causal version, and CRDT insertion identities. Tree-sitter
+supports Rust, Python, and JavaScript semantic candidates. Inferred moves are
+labelled; ambiguous, pending, and deleted targets do not render as precise marks.
+Use RiggedRebind to confirm a candidate before authorizing direct edits.
+
+Use RiggedUndo for shared text: it excludes imported and canonical agent edits.
+Its stack lasts for the current sidecar session; resulting operations persist.
+Native undo remains an ordinary new edit and is not collaborative selective undo.
+Legacy RiggedAsk retains its editor-buffer undo workflow. Shared agent work uses
+annotation assignments.
+
 EDITS                                                       *rigged-edits*
 
 An accepted proposal changes the buffer without saving the file. It is one undo
@@ -32,7 +66,14 @@ causes a stale proposal to be rejected. Start another run from current content.
 
 The first version captures one existing regular file, including unsaved text,
 up to 1 MiB. It does not run shell commands or edit multiple files. The provider
-can call read_buffer and propose_edit, which never write files themselves.
+can call read_buffer, query_threads, read_thread, find_symbols, and propose_edit.
+Tool reads use the captured text and pinned discussion view. Source files are
+never saved automatically.
+
+Shared assignment proposals use a canonical version-checked broker. Review is
+the default. RiggedAssignDirect explicitly grants one document and agent for one
+hour; the grant is rechecked before applying and can be revoked. Importing or
+replaying an assignment never starts another agent.
 
 RECOVERY                                                    *rigged-recovery*
 
@@ -40,5 +81,25 @@ State defaults to stdpath('state')/rigged/<root-hash>.sqlite3. Sessions include
 captured source, prompts, tool results, proposal receipts, and successful native
 Rig messages. Interrupted runs are retained and never automatically rerun.
 Prepared edits without a receipt become unknown and are never reapplied.
+An explicit identical canonical commit request can resume its durable journal;
+startup alone does not replay it. Local queued/running assignments become
+interrupted and need a new explicit assignment.
+
+ACP                                                         *rigged-acp*
+
+An ACP client may launch:
+>
+    rigged acp --db /absolute/state.sqlite3 --root /absolute/project
+<
+The stable v1 session/review subset supports initialization, new/load, prompt,
+cancel, tool updates, client attachment reads, permissions, and paginated replay.
+Use _meta.rigged.document_id for a registered shared target. _rigged/<method>
+forwards workspace extension requests. Approved document-bound proposals use
+the canonical broker. External file drafts remain pending explicit checked
+application; no unversioned client file-write request is issued.
+
+MCP server lists, terminals, ACP v2, and optional methods outside this documented
+subset are unsupported. The Neovim plugin uses the local workspace protocol for
+continuous text synchronization and comments.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

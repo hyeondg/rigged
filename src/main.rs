@@ -2,7 +2,7 @@ use std::{fs::OpenOptions, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rigged::{service, store::Store};
+use rigged::{acp, assignment::Assignments, service, store::Store, workspace::Workspace};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -13,6 +13,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Expose the supported Agent Client Protocol v1 session/review interface.
+    Acp {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value = "openai")]
+        provider: String,
+        #[arg(long, default_value = "gpt-4.1-mini")]
+        model: String,
+    },
     /// Serve the versioned JSONL protocol on stdin/stdout.
     Serve {
         /// SQLite state file. Keep this outside the source repository.
@@ -28,6 +39,12 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
+        Command::Acp {
+            db,
+            root,
+            provider,
+            model,
+        } => acp::serve(db, root, provider, model).await?,
         Command::Serve { db, root } => {
             let root = root.canonicalize().context("project root does not exist")?;
             anyhow::ensure!(root.is_dir(), "project root must be a directory");
@@ -56,7 +73,9 @@ async fn main() -> Result<()> {
             fs2::FileExt::try_lock_exclusive(&owner_lock)
                 .context("another Rigged sidecar owns this state database")?;
             let store = Store::open(&db, &root)?;
-            service::serve(store, root).await?;
+            let workspace = Workspace::open(&db, &root)?;
+            let assignments = Assignments::open(&db)?;
+            service::serve(store, workspace, assignments, root).await?;
             drop(owner_lock);
         }
     }
