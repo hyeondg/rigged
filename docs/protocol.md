@@ -1,6 +1,10 @@
 # Rigged local protocol v1
 
 The sidecar command is `rigged serve --db <absolute SQLite file> --root <project root>`.
+Pass `--treesitter-config <local manifest>` to load native Tree-sitter grammars
+and declaration queries. This option is also accepted by `rigged acp`; the ACP
+adapter forwards it to the database-owning service. With no manifest, semantic
+indexing is unconfigured and positional annotation operations remain available.
 stdin/stdout are UTF-8 JSON lines; stderr is diagnostics. Each frame is limited to
 8 MiB. Client requests have `{"v":1,"id":"request-id","method":"...","params":{}}`.
 Responses have `{"v":1,"id":"...","result":...}` or
@@ -118,6 +122,26 @@ immutable records fail before a durable effect. The service never publishes
 | `annotation.rebind` | `{op_id,annotation_id,document_id,version,start,end,supersedes:[claim_id],evidence?,author?}` | Append an atomic target claim acknowledging observed predecessors |
 | `annotation.set_status` | `{op_id,annotation_id,status:"open"|"resolved",supersedes?,author?}` | Record workflow decision and observed replies |
 | `semantic.symbols` | `{document_id?}` | Parse metadata and versioned occurrences in registered documents |
+| `semantic.status` | `{}` | Local grammar configuration, load status, fingerprints, and diagnostics |
+| `semantic.bind` | `{document_id,language:string\|null}` | Select a configured parser for this document locally and return its parsed projection; null clears the override |
+
+`semantic.bind` changes only a process-local interpretation of the document.
+It does not change a CRDT frontier, replicate a binding, or load an executable
+parser. Neovim uses it to apply the editor's filetype-to-language mapping and
+restores bindings when reconnecting. Standalone clients can instead configure
+exact document paths, filenames, and extensions in the manifest. Parser and
+query configuration is read only at service startup and is never accepted from
+annotation records or agent tool arguments.
+
+Parsed documents include `index_status`, `diagnostic`, `extraction_mode`,
+`coverage`, `parser_fingerprint`, and the existing source/version/occurrence
+fields. `index_status` is `ready`, `unconfigured`, `parser_unavailable`,
+`parser_error`, `query_error`, or `parse_error`. A configured parser with no
+query uses limited generic grammar-field extraction. Query captures use
+`@definition.<kind>` and `@name`, with optional `@body`; unsupported query
+predicates or directives are diagnosed rather than silently ignored. Parser
+artifact, query, and adapter fingerprints govern compatibility with stored
+selectors. Historical evidence is retained when the local index changes.
 
 A thread returns `original`, `semantic`, `claims`, `replies`, `status`,
 `status_claims`, `resolution`, and (when available) `semantic_resolution`.

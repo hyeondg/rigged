@@ -18,7 +18,7 @@ The implementation supports both shared documents and the original captured-buff
 - Attach UTF-8 buffers and continuously synchronize acknowledged text edits.
 - Edit independent replicas while disconnected, then merge full-history sync packets.
 - Retain comments, replies, original quotations, native CRDT anchors, and concurrent binding claims.
-- Follow Rust, Python, and JavaScript declarations and fragments using Tree-sitter evidence.
+- Follow declarations and fragments using runtime-loaded Tree-sitter parsers and configurable queries.
 - Display positional threads with extmarks and distinguish inferred, ambiguous, deleted, and pending targets.
 - Start work through explicit assignments or a locally submitted `@rigged` mention.
 - Review proposals by default; explicitly grant document-scoped direct editing when desired.
@@ -35,7 +35,8 @@ broker. Source files are saved through the editor. There is no shell tool.
 
 - Neovim **0.10 or newer**.
 - Rust **1.97.1**, selected by `rust-toolchain.toml` (rustup installs it as needed).
-- A C compiler for bundled SQLite and Tree-sitter grammars.
+- A C compiler for bundled SQLite and the Tree-sitter runtime.
+- Installed native Tree-sitter parsers for the languages you want to index.
 - `OPENAI_API_KEY` for the OpenAI provider. Mock mode needs no key.
 
 SQLite is bundled. Python is used only for development tests.
@@ -76,6 +77,97 @@ packets rather than opening the same SQLite file concurrently.
 
 The plugin starts the sidecar when first needed. It inherits `OPENAI_API_KEY`
 from Neovim's environment; credentials are not plugin configuration fields.
+
+### Tree-sitter semantic indexing
+
+Rigged discovers native parsers from Neovim's `runtimepath`, including parsers
+installed by [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter).
+It follows Neovim's filetype-to-language mapping, including
+`vim.treesitter.language.register()`. The sidecar loads those grammars locally
+and parses the exact replicated document version used by the annotation or
+agent run. Adding a language does not require changing Rust code or rebuilding
+Rigged.
+
+Declaration extraction uses `queries/<language>/rigged.scm`, falling back to
+`queries/<language>/tags.scm` when available. Queries use Tree-sitter's tagging
+conventions: `@definition.<kind>` captures a declaration and `@name` captures
+its name; optional `@body` identifies its body. Without a query, a generic
+grammar-field adapter supplies limited coverage. It does not establish that
+every declaration in the language was indexed. Unavailable parsers, incompatible
+ABIs, query errors, and incomplete syntax are reported in index diagnostics;
+positional comments remain usable.
+
+The default setup enables discovery. Override an installed parser or supply a
+query through configuration:
+
+```lua
+require('rigged').setup({
+  treesitter = {
+    languages = {
+      {
+        name = 'c',
+        parser = '/absolute/path/to/parser/c.so',
+        extensions = { 'c', 'h' },
+        query = [[
+          (function_definition
+            declarator: (function_declarator
+              declarator: (identifier) @name)
+            body: (compound_statement) @body) @definition.function
+        ]],
+      },
+    },
+    -- Exact paths can select a language for extensionless or unusual files.
+    documents = { ['src/generated.inc'] = 'c' },
+  },
+})
+```
+
+Native parser paths are platform-specific (`.so`, `.dylib`, or `.dll`). They must
+name installed local grammar libraries. Query strings can instead be provided
+through `query_path`. In-memory `vim.treesitter.query.set()` overrides are not
+exported; use Rigged's `query` or `query_path` option for those overrides.
+Lua override paths resolve relative to the project root.
+Use `treesitter = false` to disable automatic configuration, or
+`treesitter = { config = '/absolute/treesitter.json' }` to supply a manifest.
+An explicit `cmd` remains entirely caller-controlled; include
+`--treesitter-config` there when needed. Restart the sidecar after installing or
+changing a parser or query.
+
+Standalone and ACP clients use the same local manifest:
+
+```json
+{
+  "schema_version": 1,
+  "languages": [
+    {
+      "name": "c",
+      "parser": "/absolute/path/to/parser/c.so",
+      "extensions": ["c", "h"],
+      "query_path": "queries/c.scm"
+    }
+  ],
+  "documents": { "src/generated.inc": "c" }
+}
+```
+
+```sh
+rigged serve --db /absolute/state.sqlite3 --root /absolute/project \
+  --treesitter-config /absolute/treesitter.json
+# The same --treesitter-config option is accepted by `rigged acp`.
+```
+
+Manifest-relative parser and query paths resolve against the manifest directory.
+The default exported symbol is `tree_sitter_<name>`; `symbol` overrides it.
+No grammars are embedded in the production executable. A standalone invocation
+without a manifest provides positional annotations without a semantic index.
+`:RiggedSemanticStatus` displays loaded grammars and diagnostics. At the protocol
+level, `semantic.status` exposes the same information, and
+`semantic.symbols` reports each document's extraction mode and coverage.
+Parser artifacts and query contents contribute to fingerprints: changing either
+keeps earlier annotations' evidence intact and makes incompatible semantic
+comparisons pending. This also applies to annotations created with the former
+embedded grammars. Their original quotes and CRDT anchors remain available;
+`:RiggedRebind` explicitly confirms a current source range.
 
 ## Use
 
@@ -275,15 +367,24 @@ cargo build --locked
 python3 tests/protocol.py
 python3 tests/workspace.py
 python3 tests/acp.py
+python3 tests/treesitter.py
 nvim --headless -u NONE -l tests/neovim.lua
 nvim --headless -u NONE -l tests/neovim_integration.lua
 RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_workspace.lua
+RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_treesitter.lua
 ```
 
 `RIGGED_BIN` selects an alternative sidecar for the protocol and integration
 tests. All integration tests use the explicit mock provider and require no
 model credentials. The CI workflow runs the same checks and tests the supported
 Neovim baseline and current stable release.
+
+Tree-sitter integration fixtures compile the pinned Rust grammar's generated
+C sources from the development dependency cache. The production dependency
+graph contains no language-specific grammar. Set `RIGGED_TEST_PARSER_ROOT` to
+an installed Neovim parser directory to require the additional-language process
+regression using its C parser; CI supplies the verified Neovim 0.13 parser path.
+The editor discovery and binding suite runs on both tested Neovim releases.
 
 ### Layout
 
@@ -292,7 +393,8 @@ Neovim baseline and current stable release.
 | `lua/rigged/` | Transport, buffer broker, review UI, session commands |
 | `plugin/rigged.lua` | Neovim command registration |
 | `src/workspace.rs` | Loro state, native anchors, replication, rope indexes, selective undo |
-| `src/semantic.rs` | Versioned Tree-sitter occurrences and conservative semantic resolution |
+| `src/semantic.rs` | Versioned selectors and conservative semantic resolution |
+| `src/semantic/registry.rs` | Native grammar registry, query extraction, and parser diagnostics |
 | `src/assignment.rs` | Local grants, executor receipts, and canonical commit journal |
 | `src/acp.rs` | Stable ACP v1 session/review adapter |
 | `src/agent.rs` | Rig tools, pinned context reads, durable result/request hooks |
@@ -307,9 +409,11 @@ Neovim baseline and current stable release.
 
 - Each document is limited to 1 MiB; JSON frames and full-history sync packets
   must fit 8 MiB. Large-history incremental/chunked transfer is not implemented.
-- Semantic indexing covers registered documents in Rust, Python, and JavaScript.
-  It uses full parses of immutable text, reports incomplete/error coverage, and
-  does not claim a complete disk-wide index. LSP enrichment is not implemented.
+- Semantic indexing covers registered documents for configured Tree-sitter
+  grammars. It uses full parses of immutable text, reports parser/query/coverage
+  diagnostics, and does not claim a complete disk-wide index. Grammar-field
+  fallback is partial; language-specific declaration coverage comes from queries.
+  LSP enrichment and injected-language indexing are not implemented.
 - Structural matches are inferred candidates. Copy, split, merge, and ambiguous
   fragment relocation need explicit binding decisions. Following a comment
   does not relocate concurrent code edits into a moved function.

@@ -10,6 +10,7 @@ import unittest
 import uuid
 import sqlite3
 from protocol import Client
+from parser_fixtures import rust_language, write_config
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -17,12 +18,13 @@ class WorkspaceTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="rigged-workspace-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.treesitter_config = write_config(self.root / "treesitter.json", [rust_language()])
         self.a = self.client("a")
 
     def client(self, name):
         root = self.root / name
         root.mkdir(exist_ok=True)
-        client = Client(root, self.root / (name + ".sqlite3"))
+        client = Client(root, self.root / (name + ".sqlite3"), treesitter_config=self.treesitter_config)
         self.addCleanup(client.close)
         client.request("hello")
         return client

@@ -90,7 +90,18 @@ function Workspace:_persist(entry)
   return true
 end
 
-function Workspace:_finish_waiters(entry, err)
+function Workspace:_finish_waiters(entry, err, bound)
+  if not err and #entry.waiters > 0 and self.opts.semantic and not bound then
+    self.opts.semantic:bind_all(function()
+      if not active(self, entry) then
+        self:_finish_waiters(entry, { code = 'detached', message = 'The source buffer was detached' })
+      elseif entry.blocked then
+        self:_finish_waiters(entry, { code = 'workspace_paused', message = entry.blocked })
+      elseif entry.inflight or entry.reading or entry.latest ~= entry.ack.text then self:_schedule(entry)
+      else self:_finish_waiters(entry, nil, true) end
+    end)
+    return
+  end
   local waiters = entry.waiters
   entry.waiters = {}
   for _, callback in ipairs(waiters) do callback(err, not err and entry or nil) end
@@ -318,8 +329,12 @@ function Workspace:flush(buf, callback)
   self:_flush(entry)
 end
 
-function Workspace:_annotations(entry)
+function Workspace:_annotations(entry, bound)
   if not active(self, entry) or not entry.ack or entry.blocked or entry.inflight or entry.latest ~= entry.ack.text then return end
+  if self.opts.semantic and not bound then
+    self.opts.semantic:bind_all(function() self:_annotations(entry, true) end)
+    return
+  end
   local epoch, seq, version = entry.epoch, entry.seq, entry.ack.version
   self.opts.request('annotation.list', { document_id = entry.document_id }, function(err, result)
     if not active(self, entry) or epoch ~= entry.epoch or seq ~= entry.seq or entry.blocked
@@ -379,6 +394,8 @@ function Workspace:comment(buf, body, range, callback)
   local start, finish = selected_range(buf, range)
   self:flush(buf, function(err, entry)
     if err then callback(err); return end
+    local function create()
+    if not active(self, entry) then callback({ code = 'detached', message = 'The source buffer was detached' }); return end
     if entry.latest ~= captured then callback({ code = 'selection_changed', message = 'The selected text changed before the comment was submitted; select it again' }); return end
     self.opts.request('annotation.create', { op_id = operation_id(), document_id = entry.document_id,
       version = entry.ack.version, start = start, ['end'] = finish, body = body, author = 'user' }, function(create_error, annotation)
@@ -389,12 +406,15 @@ function Workspace:comment(buf, body, range, callback)
       end
       callback(create_error, annotation)
     end)
+    end
+    if self.opts.semantic then self.opts.semantic:bind_all(create) else create() end
   end)
 end
 
 function Workspace:threads(buf)
   self:flush(buf, function(err, entry)
     if err then self:_error(error_text(err)); return end
+    local function list()
     self.opts.request('annotation.list', { document_id = entry.document_id }, function(list_error, result)
       if list_error then self:_error(error_text(list_error)); return end
       self.last_threads = result.annotations or {}
@@ -413,6 +433,8 @@ function Workspace:threads(buf)
       end
       self.opts.open()
     end)
+    end
+    if self.opts.semantic then self.opts.semantic:bind_all(list) else list() end
   end)
 end
 

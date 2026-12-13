@@ -32,12 +32,15 @@ def content_hash(lines: list[str]) -> str:
 class Client:
     """Pipe client with bounded reads and a queue shared with one reader thread."""
 
-    def __init__(self, root: Path, database: Path) -> None:
+    def __init__(self, root: Path, database: Path, treesitter_config: Path | None = None) -> None:
         environment = os.environ.copy()
         environment.pop("OPENAI_API_KEY", None)
         environment.pop("OPENAI_BASE_URL", None)
+        command = [str(BINARY), "serve", "--db", str(database), "--root", str(root)]
+        if treesitter_config is not None:
+            command.extend(["--treesitter-config", str(treesitter_config)])
         self.process = subprocess.Popen(
-            [str(BINARY), "serve", "--db", str(database), "--root", str(root)],
+            command,
             cwd=root,
             env=environment,
             stdin=subprocess.PIPE,

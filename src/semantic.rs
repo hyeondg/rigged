@@ -9,7 +9,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tree_sitter::{Node, Parser};
+mod registry;
+pub use registry::SemanticIndex;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ByteRange {
@@ -31,6 +32,8 @@ pub struct Occurrence {
     pub version: String,
     pub language: String,
     pub kind: String,
+    #[serde(default)]
+    pub syntax_kind: String,
     pub name: String,
     pub parent_name: Option<String>,
     pub range: ByteRange,
@@ -53,6 +56,14 @@ pub struct ParsedDocument {
     pub has_error: bool,
     pub missing_nodes: usize,
     pub occurrences: Vec<Occurrence>,
+    #[serde(default)]
+    pub index_status: String,
+    #[serde(default)]
+    pub diagnostic: Option<String>,
+    #[serde(default)]
+    pub extraction_mode: Option<String>,
+    #[serde(default)]
+    pub coverage: Value,
     #[serde(skip)]
     pub text: String,
 }
@@ -69,187 +80,6 @@ pub struct SemanticSelector {
     pub quote: String,
     pub syntax_kind: Option<String>,
     pub parser_fingerprint: String,
-}
-
-pub fn extract(document_id: &str, path: &str, version: &str, text: &str) -> Result<ParsedDocument> {
-    let extension = std::path::Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str());
-    let grammar = match extension {
-        Some("rs") => Some((
-            "rust",
-            tree_sitter_rust::LANGUAGE.into(),
-            "tree-sitter-rust@0.24.2",
-            tree_sitter_rust::NODE_TYPES,
-        )),
-        Some("py" | "pyi") => Some((
-            "python",
-            tree_sitter_python::LANGUAGE.into(),
-            "tree-sitter-python@0.25.0",
-            tree_sitter_python::NODE_TYPES,
-        )),
-        Some("js" | "jsx" | "mjs" | "cjs") => Some((
-            "javascript",
-            tree_sitter_javascript::LANGUAGE.into(),
-            "tree-sitter-javascript@0.25.0",
-            tree_sitter_javascript::NODE_TYPES,
-        )),
-        _ => None,
-    };
-    let mut result = ParsedDocument {
-        document_id: document_id.into(),
-        path: path.into(),
-        version: version.into(),
-        language: None,
-        parser_fingerprint: None,
-        content_hash: hash(text.as_bytes()),
-        has_error: false,
-        missing_nodes: 0,
-        occurrences: Vec::new(),
-        text: text.into(),
-    };
-    let Some((language, grammar, artifact, node_types)) = grammar else {
-        return Ok(result);
-    };
-    let mut parser = Parser::new();
-    parser.set_language(&grammar)?;
-    let tree = parser
-        .parse(text, None)
-        .ok_or_else(|| anyhow::anyhow!("parse_cancelled: parser returned no tree"))?;
-    result.language = Some(language.into());
-    result.parser_fingerprint = Some(hash(
-        format!("tree-sitter@0.27.2;rigged-symbols-v1;{artifact};{node_types}").as_bytes(),
-    ));
-    result.has_error = tree.root_node().has_error();
-    walk(tree.root_node(), None, language, &mut result);
-    Ok(result)
-}
-
-fn walk(node: Node<'_>, parent: Option<String>, language: &str, output: &mut ParsedDocument) {
-    if node.is_missing() {
-        output.missing_nodes += 1;
-    }
-    let mut child_parent = parent.clone();
-    if is_symbol(language, node.kind()) {
-        let name_node = node.child_by_field_name("name");
-        let name = name_node
-            .and_then(|n| output.text.get(n.byte_range()))
-            .unwrap_or("<anonymous>")
-            .to_owned();
-        let body = node.child_by_field_name("body");
-        let range = ByteRange {
-            start: node.start_byte(),
-            end: node.end_byte(),
-        };
-        let name_range = name_node.map(|n| ByteRange {
-            start: n.start_byte(),
-            end: n.end_byte(),
-        });
-        let signature_end = body.map(|n| n.start_byte()).unwrap_or(node.end_byte());
-        let mut signature = output.text[node.start_byte()..signature_end].to_owned();
-        // Exclude only the declaration's own name, preserving operators,
-        // literals, parameter names/types, and all other source evidence.
-        if let Some(name_range) = &name_range
-            && name_range.end <= signature_end
-        {
-            signature.replace_range(
-                name_range.start - range.start..name_range.end - range.start,
-                "$SELF",
-            );
-        }
-        let occurrence_id = hash(
-            format!(
-                "{}\0{}\0{}\0{}\0{}",
-                output.document_id,
-                output.version,
-                node.kind(),
-                range.start,
-                range.end
-            )
-            .as_bytes(),
-        );
-        output.occurrences.push(Occurrence {
-            occurrence_id,
-            document_id: output.document_id.clone(),
-            path: output.path.clone(),
-            version: output.version.clone(),
-            language: language.into(),
-            kind: node.kind().into(),
-            name: name.clone(),
-            parent_name: parent,
-            range,
-            name_range,
-            body_range: body.map(|n| ByteRange {
-                start: n.start_byte(),
-                end: n.end_byte(),
-            }),
-            signature_hash: hash(signature.as_bytes()),
-            body_hash: body.map(|n| token_hash(n, &output.text)),
-            tokens_hash: token_hash(node, &output.text),
-            parse_quality: if node.has_error() {
-                "provisional"
-            } else {
-                "complete"
-            }
-            .into(),
-        });
-        child_parent = Some(match child_parent {
-            Some(p) => format!("{p}::{name}"),
-            None => name,
-        });
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk(child, child_parent.clone(), language, output);
-    }
-}
-
-fn is_symbol(language: &str, kind: &str) -> bool {
-    match language {
-        "rust" => matches!(
-            kind,
-            "function_item"
-                | "struct_item"
-                | "enum_item"
-                | "trait_item"
-                | "mod_item"
-                | "type_item"
-                | "const_item"
-                | "static_item"
-        ),
-        "python" => matches!(kind, "function_definition" | "class_definition"),
-        "javascript" => matches!(
-            kind,
-            "function_declaration"
-                | "generator_function_declaration"
-                | "method_definition"
-                | "class_declaration"
-        ),
-        _ => false,
-    }
-}
-
-fn token_hash(node: Node<'_>, text: &str) -> String {
-    fn leaves(node: Node<'_>, text: &str, hasher: &mut Sha256) {
-        if node.kind().contains("comment") {
-            return;
-        }
-        if node.child_count() == 0 {
-            let token = &text[node.byte_range()];
-            hasher.update(node.kind().as_bytes());
-            hasher.update([0]);
-            hasher.update(token.len().to_le_bytes());
-            hasher.update(token.as_bytes());
-        } else {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                leaves(child, text, hasher);
-            }
-        }
-    }
-    let mut hasher = Sha256::new();
-    leaves(node, text, &mut hasher);
-    format!("{:x}", hasher.finalize())
 }
 
 pub fn selector(
@@ -312,8 +142,10 @@ pub fn resolve(
 ) -> Value {
     let coverage = json!({
         "scope": "registered_documents", "documents": documents.len(),
-        "parsed_documents": documents.iter().filter(|d| d.language.is_some()).count(),
+        "parsed_documents": documents.iter().filter(|d| matches!(d.index_status.as_str(),"ready"|"parse_error") && d.parser_fingerprint.is_some()).count(),
         "provisional_documents": documents.iter().filter(|d| d.has_error).count(),
+        "incomplete_documents":documents.iter().filter(|d|d.coverage["complete"].as_bool()!=Some(true)).count(),
+        "fingerprint_mismatches":documents.iter().filter(|d|d.language.as_deref()==Some(selector.owner.language.as_str()) && !compatible(selector,d)).count(),
         "workspace_scan": false,
     });
     let result =
@@ -323,6 +155,7 @@ pub fn resolve(
                 "symbol_id": selector.symbol_id, "targets": targets,
                 "evidence_status": evidence, "coverage": coverage,
                 "semantic_equivalence_proven": false,
+                "native_resolution":anchors,
             })
         };
     let original_doc = documents
@@ -334,7 +167,31 @@ pub fn resolve(
         .get("targets")
         .and_then(Value::as_array)
         .and_then(|v| if v.len() == 1 { v.first() } else { None });
+    if let Some(doc) = original_doc
+        && !compatible(selector, doc)
+    {
+        let targets = if matches!(
+            anchors["status"].as_str(),
+            Some("present_unchanged" | "present_modified" | "partially_deleted")
+        ) {
+            anchored.cloned().into_iter().collect()
+        } else {
+            vec![]
+        };
+        return result(
+            "pending",
+            if doc.parser_fingerprint.is_some() {
+                "parser_fingerprint_mismatch"
+            } else {
+                "index_unavailable"
+            },
+            "unavailable",
+            targets,
+            "unavailable",
+        );
+    }
     if let (Some(doc), Some(target)) = (original_doc, anchored)
+        && compatible(selector, doc)
         && !matches!(
             anchors["status"].as_str(),
             Some("deleted" | "ambiguous" | "unavailable_history")
@@ -396,6 +253,7 @@ pub fn resolve(
     // copied declaration the same identity merely because its body hashes match.
     let in_original = original_doc
         .into_iter()
+        .filter(|d| compatible(selector, d))
         .flat_map(|d| d.occurrences.iter().map(move |o| (d, o)))
         .filter(|(_, o)| {
             o.kind == selector.owner.kind
@@ -408,6 +266,7 @@ pub fn resolve(
     } else {
         documents
             .iter()
+            .filter(|d| compatible(selector, d))
             .flat_map(|d| d.occurrences.iter().map(move |o| (d, o)))
             .filter(|(_, o)| {
                 o.language == selector.owner.language
@@ -482,9 +341,10 @@ pub fn resolve(
     }
     if selector.intent == "fragment" && !selector.quote.is_empty() {
         let mut matches = Vec::new();
-        for doc in documents.iter().filter(|d| {
-            d.language.as_deref() == Some(selector.owner.language.as_str()) && !d.has_error
-        }) {
+        for doc in documents
+            .iter()
+            .filter(|d| compatible(selector, d) && !d.has_error)
+        {
             for range in quote_ranges(
                 &doc.text,
                 &ByteRange {
@@ -521,10 +381,9 @@ pub fn resolve(
             );
         }
     }
-    if documents
-        .iter()
-        .any(|d| d.has_error || d.language.is_none())
-    {
+    if documents.iter().any(|d| {
+        d.has_error || !compatible(selector, d) || d.coverage["complete"].as_bool() != Some(true)
+    }) {
         result(
             "pending",
             "incomplete_index",
@@ -533,14 +392,23 @@ pub fn resolve(
             "unavailable",
         )
     } else {
+        // A configured query can intentionally omit declarations (including
+        // names filtered by a predicate). Absence is not proof of deletion.
+        // Native text deletion evidence is still returned independently.
         result(
-            "deleted",
+            "pending",
             "no_candidate_in_registered_documents",
             "unavailable",
             vec![],
-            "changed",
+            "unavailable",
         )
     }
+}
+
+fn compatible(selector: &SemanticSelector, document: &ParsedDocument) -> bool {
+    !selector.parser_fingerprint.is_empty()
+        && document.language.as_deref() == Some(selector.owner.language.as_str())
+        && document.parser_fingerprint.as_deref() == Some(selector.parser_fingerprint.as_str())
 }
 
 fn part_range(owner: &Occurrence, part: &str) -> ByteRange {
@@ -588,8 +456,17 @@ fn hash(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const QUERY: &str =
+        "(function_item name: (identifier) @name body: (block) @body) @definition.function";
     fn parse(id: &str, path: &str, text: &str) -> ParsedDocument {
-        extract(id, path, "view-1", text).unwrap()
+        SemanticIndex::fixture(
+            "test_language",
+            tree_sitter_rust::LANGUAGE.into(),
+            Some(QUERY),
+        )
+        .unwrap()
+        .extract(id, path, "view-1", text)
+        .unwrap()
     }
     fn selected(text: &str, quote: &str, intent: &str) -> SemanticSelector {
         let doc = parse("old", "src/old.rs", text);
@@ -682,12 +559,187 @@ mod tests {
         );
     }
     #[test]
-    fn python_and_javascript_extract_named_symbols_with_byte_coordinates() {
-        let py = parse("py", "x.py", "def greet():\n    return '한글'\n");
-        let js = parse("js", "x.js", "function greet() { return '한글'; }");
-        for doc in [py, js] {
-            assert_eq!(doc.occurrences[0].name, "greet");
-            assert!(doc.text.is_char_boundary(doc.occurrences[0].range.end));
+    fn configured_query_controls_symbol_kind_and_applies_text_predicates() {
+        let query = "((function_item name: (identifier) @name body: (block) @body) @definition.public_api (#eq? @name \"exposed\"))";
+        let index =
+            SemanticIndex::fixture("custom", tree_sitter_rust::LANGUAGE.into(), Some(query))
+                .unwrap();
+        let doc = index
+            .extract(
+                "d",
+                "file.rs",
+                "view",
+                "fn hidden(){} fn exposed(){let s=\"한글\";}",
+            )
+            .unwrap();
+        assert_eq!(doc.index_status, "ready");
+        assert_eq!(doc.occurrences.len(), 1);
+        assert_eq!(doc.occurrences[0].name, "exposed");
+        assert_eq!(doc.occurrences[0].kind, "public_api");
+        assert_eq!(doc.occurrences[0].syntax_kind, "function_item");
+        assert!(doc.text.is_char_boundary(doc.occurrences[0].range.end));
+    }
+
+    #[test]
+    fn default_registry_has_no_built_in_language_or_extension_mapping() {
+        let doc = SemanticIndex::default()
+            .extract("d", "file.rs", "v", "fn f(){}")
+            .unwrap();
+        assert_eq!(doc.index_status, "unconfigured");
+        assert!(doc.language.is_none());
+        assert!(doc.occurrences.is_empty());
+    }
+
+    #[test]
+    fn generic_fields_are_incomplete_and_cannot_establish_deletion() {
+        let index =
+            SemanticIndex::fixture("custom", tree_sitter_rust::LANGUAGE.into(), None).unwrap();
+        let before = index
+            .extract("d", "file.rs", "v1", "fn f(){invoke();}")
+            .unwrap();
+        assert_eq!(before.extraction_mode.as_deref(), Some("generic_fields"));
+        assert_eq!(before.occurrences.len(), 1);
+        assert_eq!(before.occurrences[0].name, "f");
+        assert_eq!(before.coverage["complete"], false);
+        let selected = selector(
+            &before,
+            "intro",
+            0,
+            before.text.len(),
+            "symbol",
+            "declaration",
+        )
+        .unwrap()
+        .unwrap();
+        let after = index.extract("d", "file.rs", "v2", "").unwrap();
+        assert_eq!(
+            resolve(&selected, &[after], &json!({}))["status"],
+            "pending"
+        );
+    }
+
+    #[test]
+    fn changed_query_fingerprint_blocks_structural_comparison_but_keeps_native_evidence() {
+        let text = "fn f(){work();}";
+        let selected = selected(text, text, "symbol");
+        let changed = SemanticIndex::fixture(
+            "test_language",
+            tree_sitter_rust::LANGUAGE.into(),
+            Some(&format!("{QUERY}\n; adapter configuration changed")),
+        )
+        .unwrap();
+        let doc = changed.extract("old", "src/old.rs", "v2", text).unwrap();
+        let native = json!({"status":"present_unchanged","targets":[{"document_id":"old","start":0,"end":text.len(),"quote":text}]});
+        let resolution = resolve(&selected, &[doc], &native);
+        assert_eq!(resolution["status"], "pending");
+        assert_eq!(resolution["method"], "parser_fingerprint_mismatch");
+        assert_eq!(resolution["native_resolution"], native);
+        assert_eq!(resolution["targets"][0]["quote"], text);
+    }
+
+    #[test]
+    fn unsupported_query_directives_are_rejected_instead_of_ignored() {
+        for directive in [
+            "(#set! role \"declaration\")",
+            "(#is? local)",
+            "(#offset! @name 0 0 0 1)",
+        ] {
+            let source = format!("({QUERY} {directive})");
+            let error =
+                SemanticIndex::fixture("custom", tree_sitter_rust::LANGUAGE.into(), Some(&source))
+                    .err()
+                    .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unsupported query predicate/directive")
+            );
         }
+    }
+
+    #[test]
+    fn missing_parser_is_a_local_diagnostic_while_malformed_config_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("semantic.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({"schema_version":1,"languages":[{
+            "name":"missing","parser":"does-not-exist.so","extensions":["mine"]}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut index = SemanticIndex::from_config(Some(&path)).unwrap();
+        assert_eq!(
+            index
+                .extract("one", "a.mine", "v", "")
+                .unwrap()
+                .index_status,
+            "parser_unavailable"
+        );
+        assert_eq!(
+            index
+                .extract("two", "b.other", "v", "")
+                .unwrap()
+                .index_status,
+            "unconfigured"
+        );
+        index.bind_document("two", Some("missing")).unwrap();
+        assert_eq!(
+            index
+                .extract("two", "b.other", "v", "")
+                .unwrap()
+                .index_status,
+            "parser_unavailable"
+        );
+        index.bind_document("two", None).unwrap();
+        assert_eq!(
+            index
+                .extract("two", "b.other", "v", "")
+                .unwrap()
+                .index_status,
+            "unconfigured"
+        );
+        std::fs::write(&path, "{\"schema_version\":99,\"languages\":[]}").unwrap();
+        assert!(
+            SemanticIndex::from_config(Some(&path))
+                .err()
+                .unwrap()
+                .to_string()
+                .starts_with("semantic_config:")
+        );
+    }
+
+    #[test]
+    fn older_persisted_selectors_without_added_occurrence_fields_still_decode() {
+        let selected = selected("fn f(){}", "fn f(){}", "symbol");
+        let mut encoded = serde_json::to_value(selected).unwrap();
+        encoded["owner"]
+            .as_object_mut()
+            .unwrap()
+            .remove("syntax_kind");
+        let decoded: SemanticSelector = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.owner.syntax_kind.is_empty());
+    }
+
+    #[test]
+    fn query_filtered_absence_does_not_claim_a_live_target_was_deleted() {
+        let query = "((function_item name: (identifier) @name body: (block) @body) @definition.function (#eq? @name \"exposed\"))";
+        let index =
+            SemanticIndex::fixture("custom", tree_sitter_rust::LANGUAGE.into(), Some(query))
+                .unwrap();
+        let old = index
+            .extract("d", "file.rs", "old", "fn exposed(){}")
+            .unwrap();
+        let selected = selector(&old, "intro", 0, old.text.len(), "symbol", "declaration")
+            .unwrap()
+            .unwrap();
+        let current = index
+            .extract("d", "file.rs", "new", "fn hidden(){}")
+            .unwrap();
+        assert!(current.occurrences.is_empty());
+        let native = json!({"status":"partially_deleted","targets":[{"document_id":"d","start":0,"end":13,"quote":"fn hidden(){}"}]});
+        let result = resolve(&selected, &[current], &native);
+        assert_eq!(result["status"], "pending");
+        assert_eq!(result["native_resolution"], native);
     }
 }

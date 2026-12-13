@@ -12,7 +12,7 @@ use crate::{
     agent::{self, AgentEvent, AgentInput, AgentOutput, Draft},
     assignment::{Assignment, Assignments, string},
     protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, StartParams},
-    semantic::{self, ParsedDocument, SemanticSelector},
+    semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector},
     store::Store,
     workspace::Workspace,
 };
@@ -34,6 +34,7 @@ struct Service {
     store: Store,
     workspace: Workspace,
     assignments: Assignments,
+    semantics: SemanticIndex,
     root: PathBuf,
     tasks: HashMap<String, JoinHandle<()>>,
     runtime_tx: mpsc::Sender<RuntimeMessage>,
@@ -112,7 +113,7 @@ impl Service {
             "hello" => Ok(json!({
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["replicated_documents", "positional_annotations", "semantic_resolution", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["replicated_documents", "positional_annotations", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -207,6 +208,29 @@ impl Service {
             "task.list" => Ok(
                 json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
             ),
+            "semantic.status" => Ok(self.semantics.status()),
+            "semantic.bind" => {
+                let document_id = string(&request.params, "document_id")?;
+                let language = match &request.params["language"] {
+                    Value::String(language) => Some(language.as_str()),
+                    Value::Null => None,
+                    _ => bail!("invalid_params: language must be a parser name or null"),
+                };
+                ensure!(
+                    language.is_none_or(|name| !name.is_empty() && name.len() <= 128),
+                    "invalid_params: parser name must contain 1..128 bytes"
+                );
+                let document = self.workspace.document(document_id, None)?;
+                self.semantics.bind_document(document_id, language)?;
+                // A local parser selection changes an index projection only. It
+                // neither rewrites replicated text nor loads executable code.
+                Ok(serde_json::to_value(self.semantics.extract(
+                    &document.document_id,
+                    &document.path,
+                    &document.version,
+                    &document.text,
+                )?)?)
+            }
             "semantic.symbols" => {
                 let filter = request.params["document_id"].as_str();
                 let docs = self.parsed_documents()?;
@@ -384,7 +408,10 @@ impl Service {
         self.workspace
             .documents()?
             .into_iter()
-            .map(|d| semantic::extract(&d.document_id, &d.path, &d.version, &d.text))
+            .map(|d| {
+                self.semantics
+                    .extract(&d.document_id, &d.path, &d.version, &d.text)
+            })
             .collect()
     }
 
@@ -392,7 +419,10 @@ impl Service {
         self.workspace
             .documents_at_version(version)?
             .into_iter()
-            .map(|d| semantic::extract(&d.document_id, &d.path, &d.version, &d.text))
+            .map(|d| {
+                self.semantics
+                    .extract(&d.document_id, &d.path, &d.version, &d.text)
+            })
             .collect()
     }
 
@@ -401,7 +431,7 @@ impl Service {
             string(input, "document_id")?,
             Some(string(input, "version")?),
         )?;
-        let parsed = semantic::extract(
+        let parsed = self.semantics.extract(
             &document.document_id,
             &document.path,
             &document.version,
@@ -1067,6 +1097,7 @@ pub async fn serve(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
+    semantics: SemanticIndex,
 ) -> Result<()> {
     let (output_tx, mut output_rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
@@ -1088,6 +1119,7 @@ pub async fn serve(
         store,
         workspace,
         assignments,
+        semantics,
         root,
         tasks: HashMap::new(),
         runtime_tx,
@@ -1185,6 +1217,7 @@ mod tests {
             store,
             workspace,
             assignments,
+            semantics: SemanticIndex::default(),
             root: root.path().to_owned(),
             tasks: HashMap::new(),
             runtime_tx,
@@ -1232,6 +1265,7 @@ mod tests {
             store,
             workspace: Workspace::open(&root.path().join("state.sqlite3"), root.path()).unwrap(),
             assignments: Assignments::open(&root.path().join("state.sqlite3")).unwrap(),
+            semantics: SemanticIndex::default(),
             root: root.path().to_owned(),
             tasks: HashMap::new(),
             runtime_tx,

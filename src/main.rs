@@ -2,7 +2,10 @@ use std::{fs::OpenOptions, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rigged::{acp, assignment::Assignments, service, store::Store, workspace::Workspace};
+use rigged::{
+    acp, assignment::Assignments, semantic::SemanticIndex, service, store::Store,
+    workspace::Workspace,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -23,6 +26,9 @@ enum Command {
         provider: String,
         #[arg(long, default_value = "gpt-4.1-mini")]
         model: String,
+        /// Local Tree-sitter parser and query manifest shared with the owner process.
+        #[arg(long)]
+        treesitter_config: Option<PathBuf>,
     },
     /// Serve the versioned JSONL protocol on stdin/stdout.
     Serve {
@@ -32,6 +38,9 @@ enum Command {
         /// Root directory of the project this process owns.
         #[arg(long)]
         root: PathBuf,
+        /// Local Tree-sitter parser and query manifest. Without one, annotations stay positional.
+        #[arg(long)]
+        treesitter_config: Option<PathBuf>,
     },
 }
 
@@ -44,8 +53,14 @@ async fn main() -> Result<()> {
             root,
             provider,
             model,
-        } => acp::serve(db, root, provider, model).await?,
-        Command::Serve { db, root } => {
+            treesitter_config,
+        } => acp::serve(db, root, provider, model, treesitter_config).await?,
+        Command::Serve {
+            db,
+            root,
+            treesitter_config,
+        } => {
+            let semantics = SemanticIndex::from_config(treesitter_config.as_deref())?;
             let root = root.canonicalize().context("project root does not exist")?;
             anyhow::ensure!(root.is_dir(), "project root must be a directory");
             if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -75,7 +90,7 @@ async fn main() -> Result<()> {
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;
-            service::serve(store, workspace, assignments, root).await?;
+            service::serve(store, workspace, assignments, root, semantics).await?;
             drop(owner_lock);
         }
     }

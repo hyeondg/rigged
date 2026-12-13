@@ -29,6 +29,7 @@ SHARED DOCUMENTS                                            *rigged-workspace*
 :RiggedAttach               Attach the current source buffer to replicated text.
 :[range]RiggedComment [text] Add a positional comment; @rigged assigns work.
 :RiggedThreads              View original evidence and current thread targets.
+:RiggedSemanticStatus       Inspect configured parsers and index diagnostics.
 :RiggedReply [id] [text]     Append a reply without dispatching mentions.
 :RiggedResolve [id]         Record a discussion resolution.
 :[range]RiggedRebind [id]    Confirm a source target and supersede seen claims.
@@ -48,7 +49,7 @@ disconnected. Pending editor operations are retained under <db>.pending.
 
 Neovim extmarks display current attachment. Durable comments retain their
 original quotation, causal version, and CRDT insertion identities. Tree-sitter
-supports Rust, Python, and JavaScript semantic candidates. Inferred moves are
+uses installed parsers and configurable declaration queries. Inferred moves are
 labelled; ambiguous, pending, and deleted targets do not render as precise marks.
 Use RiggedRebind to confirm a candidate before authorizing direct edits.
 
@@ -57,6 +58,45 @@ Its stack lasts for the current sidecar session; resulting operations persist.
 Native undo remains an ordinary new edit and is not collaborative selective undo.
 Legacy RiggedAsk retains its editor-buffer undo workflow. Shared agent work uses
 annotation assignments.
+
+TREE-SITTER                                                 *rigged-treesitter*
+
+Rigged discovers native parser libraries from Neovim's runtimepath and uses the
+filetype-to-language mapping from vim.treesitter.language.get_lang(). Register
+custom associations with vim.treesitter.language.register(). There is no fixed
+list of languages in the sidecar and no embedded production grammar.
+
+Queries are discovered as queries/<language>/rigged.scm, then tags.scm. Capture
+the declaration with @definition.<kind>, its name with @name, and optionally
+its body with @body. A parser without a query uses generic grammar fields and
+reports partial coverage. Missing parsers and query errors retain positional
+comments and expose index diagnostics.
+
+setup({ treesitter = false }) disables automatic configuration. Override a
+parser or query with:
+>lua
+    require('rigged').setup({
+      treesitter = {
+        languages = {
+          { name = 'c', parser = '/absolute/parser/c.so',
+            extensions = { 'c', 'h' }, query_path = '/absolute/c.scm' },
+        },
+        documents = { ['src/generated.inc'] = 'c' },
+      },
+    })
+<
+Use treesitter = { config = '/absolute/treesitter.json' } for an explicit JSON
+manifest. Lua override paths resolve against root; manifest-relative paths
+resolve against the manifest directory. An explicit cmd is not modified; add
+--treesitter-config there yourself. Restart after parser or query changes.
+
+Standalone serve and acp accept --treesitter-config <manifest>. The manifest
+has schema_version=1, a languages array, and optional documents path mappings.
+Each language has name, parser, optional symbol, extensions, filenames, and
+either query (inline) or query_path. The symbol defaults to tree_sitter_<name>.
+Without a manifest, a standalone service provides positional annotations.
+Use semantic.status for parser diagnostics, semantic.symbols for occurrences,
+and semantic.bind to select a configured parser for a document in this process.
 
 EDITS                                                       *rigged-edits*
 

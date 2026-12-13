@@ -3,6 +3,7 @@ local Transport = require('rigged.transport')
 local buffers = require('rigged.buffers')
 local ui = require('rigged.ui')
 local Workspace = require('rigged.workspace')
+local Treesitter = require('rigged.treesitter')
 local uv = vim.uv or vim.loop
 local state = {
   opts = nil,
@@ -104,6 +105,7 @@ function M.setup(opts)
   if vim.fn.has('nvim-0.10') ~= 1 then
     error('Rigged requires Neovim 0.10 or newer')
   end
+  if state.treesitter then state.treesitter:close() end
   if state.workspace then state.workspace:close() end
   if state.client then
     state.shutting_down = true
@@ -127,10 +129,17 @@ function M.setup(opts)
   if provider ~= 'openai' and provider ~= 'mock' then
     error('Rigged provider must be openai or explicitly mock')
   end
+  state.treesitter = Treesitter.new({ config = opts.treesitter, root = root, db = db,
+    custom_command = opts.cmd ~= nil, message = ui.message,
+    request = function(method, params, callback) request(method, params, callback) end })
+  local cmd = opts.cmd or { opts.binary or 'rigged', 'serve', '--db', db, '--root', root }
+  if not opts.cmd and state.treesitter.config_path then
+    vim.list_extend(cmd, { '--treesitter-config', state.treesitter.config_path })
+  end
   state.opts = {
     root = root,
     db = db,
-    cmd = opts.cmd or { opts.binary or 'rigged', 'serve', '--db', db, '--root', root },
+    cmd = cmd,
     provider = provider,
     model = opts.model or 'gpt-4.1-mini',
     mock_replacement_lines = opts.mock_replacement_lines,
@@ -149,12 +158,25 @@ function M.setup(opts)
     request = function(method, params, callback) request(method, params, callback) end,
     message = ui.message, error = ui.error, open = function() M.open() end,
     review_text = ui.review_text,
+    semantic = state.treesitter,
   })
   local group = vim.api.nvim_create_augroup('RiggedLifecycle', { clear = true })
+  vim.api.nvim_create_autocmd('FileType', {
+    group = group,
+    callback = function(args)
+      if state.ready and vim.bo[args.buf].buftype == '' and vim.api.nvim_buf_get_name(args.buf) ~= '' then
+        state.treesitter:filetype_changed(args.buf)
+        state.treesitter:bind_all(function()
+          if state.workspace then state.workspace:on_event('workspace.changed') end
+        end)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd('VimLeavePre', {
     group = group,
     callback = function()
       state.shutting_down = true
+      if state.treesitter then state.treesitter:close() end
       if state.workspace then state.workspace:close() end
       if state.client then
         state.client:stop()
@@ -231,7 +253,9 @@ local function service(callback)
       return
     end
     state.ready = true
+    state.treesitter:connected()
     finish_connect(nil)
+    state.treesitter:bind_all()
   end)
 end
 
@@ -288,7 +312,7 @@ function M.ask(prompt)
     end
     ui.error(error_text(err))
   end
-  local function begin(session)
+  local function capture_begin(session)
     if start.cancelled then
       if state.starting == start then state.starting = nil end
       return
@@ -327,6 +351,9 @@ function M.ask(prompt)
         end
       end)
     end)
+  end
+  local function begin(session)
+    state.treesitter:bind_all(function() capture_begin(session) end)
   end
   if state.session then
     begin(state.session)
@@ -531,6 +558,16 @@ function M.threads()
   state.workspace:threads(buf)
 end
 
+function M.semantic_status()
+  request('semantic.status', {}, function(err, result)
+    if err then ui.error(error_text(err)); return end
+    ui.message('Tree-sitter indexing', vim.inspect(result))
+    ui.message('Editor document bindings', vim.inspect(state.treesitter:status().bindings))
+    for _, diagnostic in ipairs(state.treesitter.diagnostics) do ui.message('Query discovery', diagnostic) end
+    M.open()
+  end)
+end
+
 function M.reply(args)
   ensure_setup()
   local id, body = (args or ''):match('^(%S+)%s*(.*)$')
@@ -550,9 +587,13 @@ function M.resolve(id)
   state.workspace:resolve(id)
 end
 
-function M.assign(id, opts)
+function M.assign(id, opts, bound)
   ensure_setup()
   opts = opts or {}
+  if not bound then
+    state.treesitter:bind_all(function() M.assign(id, opts, true) end)
+    return
+  end
   local agent = opts.agent_id or 'rigged'
   if agent ~= 'rigged' then
     ui.message('Unknown agent', '@' .. agent .. ' is not configured. The comment remains saved; no task was started.')
@@ -700,6 +741,7 @@ end
 
 function M.stop()
   state.shutting_down = true
+  if state.treesitter then state.treesitter:close() end
   if state.workspace then state.workspace:close() end
   for id, _ in pairs(state.runs) do state.fences[id] = true end
   if state.client then state.client:stop() end
@@ -722,6 +764,7 @@ function M.status()
     last_assignment = vim.deepcopy(state.last_assignment),
     tasks = vim.deepcopy(state.tasks or {}),
     last_grant = state.last_grant,
+    treesitter = state.treesitter and state.treesitter:status(),
   }
 end
 

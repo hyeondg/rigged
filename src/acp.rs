@@ -146,7 +146,13 @@ struct Adapter<W> {
 
 /// Start the database-owning sidecar and expose the stable ACP v1 wire protocol.
 /// The child alone acquires the database ownership lock.
-pub async fn serve(db: PathBuf, root: PathBuf, provider: String, model: String) -> Result<()> {
+pub async fn serve(
+    db: PathBuf,
+    root: PathBuf,
+    provider: String,
+    model: String,
+    treesitter_config: Option<PathBuf>,
+) -> Result<()> {
     ensure!(
         matches!(provider.as_str(), "mock" | "openai"),
         "unsupported provider"
@@ -155,12 +161,17 @@ pub async fn serve(db: PathBuf, root: PathBuf, provider: String, model: String) 
         .canonicalize()
         .context("cannot resolve ACP project root")?;
     ensure!(root.is_dir(), "ACP project root must be a directory");
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .arg("serve")
         .arg("--db")
         .arg(db)
         .arg("--root")
-        .arg(&root)
+        .arg(&root);
+    if let Some(path) = treesitter_config {
+        command.arg("--treesitter-config").arg(path);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

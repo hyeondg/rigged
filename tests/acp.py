@@ -19,6 +19,8 @@ import time
 import unittest
 import uuid
 
+from parser_fixtures import rust_language, write_config
+
 
 BINARY = Path(os.environ.get("RIGGED_BIN", Path(__file__).resolve().parents[1] / "target/debug/rigged")).resolve()
 TIMEOUT = 12.0
@@ -60,12 +62,16 @@ def validate_envelope(message: dict) -> None:
 
 
 class Client:
-    def __init__(self, root: Path, db: Path, provider: str = "mock", cwd: Path | None = None) -> None:
+    def __init__(self, root: Path, db: Path, provider: str = "mock", cwd: Path | None = None,
+                 treesitter_config: Path | None = None) -> None:
         environment = os.environ.copy()
         environment.pop("OPENAI_API_KEY", None)
         environment.pop("OPENAI_BASE_URL", None)
+        command = [str(BINARY), "acp", "--db", str(db), "--root", str(root), "--provider", provider]
+        if treesitter_config is not None:
+            command.extend(["--treesitter-config", str(treesitter_config)])
         self.process = subprocess.Popen(
-            [str(BINARY), "acp", "--db", str(db), "--root", str(root), "--provider", provider],
+            command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", bufsize=1, env=environment, cwd=cwd,
         )
@@ -208,6 +214,20 @@ class AcpTests(unittest.TestCase):
                 self.assertIsInstance(session, str)
                 self.assertEqual(client.request("session/load", {"sessionId": session, "cwd": str(self.root), "mcpServers": []}), {})
                 client.close()
+
+    def test_treesitter_config_is_forwarded_to_the_owner(self) -> None:
+        self.client.close()
+        config = write_config(self.root / "treesitter.json", [rust_language()])
+        # A relative config path must keep its meaning in the spawned owner.
+        self.client = Client(Path("."), self.db, cwd=self.root, treesitter_config=Path(config.name))
+        self.addCleanup(self.client.close)
+        self.client.initialize()
+        document = self.document("fn configured() {}\n")
+        result = self.client.request("_rigged/semantic.symbols", {"document_id": document["document_id"]})
+        parsed = result["documents"][0]
+        self.assertEqual(parsed["index_status"], "ready")
+        self.assertEqual(parsed["language"], "rust")
+        self.assertEqual([item["name"] for item in parsed["occurrences"]], ["configured"])
 
     def test_review_permission_applies_only_to_canonical_document(self) -> None:
         self.client.initialize()

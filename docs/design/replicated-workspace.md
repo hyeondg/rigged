@@ -174,11 +174,32 @@ conflicting status decisions remain visible.
 
 ## Semantic attachment
 
-The Rust adapter embeds pinned Rust, Python, and JavaScript Tree-sitter grammars.
-It parses immutable text at an identified frontier and records the grammar and
-adapter fingerprint. Every parse produces declaration occurrences containing:
+The Rust adapter loads native Tree-sitter grammar libraries from a local startup
+manifest. Neovim builds that manifest from installed runtime parsers and resolves
+document languages using its filetype mappings. Standalone and ACP clients can
+provide the same manifest with exact-path, filename, and extension associations.
+There is no production table of languages or syntax-node kinds and no embedded
+language grammar. Only local startup configuration can load a native library;
+replicated records and agent tools cannot introduce executable parsers.
 
-- Document, path, version, language, syntax kind, name, and parent name.
+Definition queries use Tree-sitter's `@definition.<kind>` and `@name` tagging
+convention, with an optional `@body` capture. Neovim discovers `rigged.scm` or
+`tags.scm` queries for each parser, and users can override their contents or file
+paths. Without a query, the generic grammar-field adapter exposes limited
+coverage explicitly. Missing libraries, incompatible parser ABIs, invalid queries,
+and unsupported query predicates produce per-language diagnostics while native
+positional annotation operations continue. Malformed manifest structure fails
+startup rather than partially interpreting configuration.
+
+The index parses immutable text at an identified frontier and fingerprints the
+parser artifact, query, and adapter. A different fingerprint cannot silently
+reinterpret stored structural evidence; incompatible semantic comparisons remain
+pending. Historical quotations and native anchors remain available. Every parse
+produces declaration occurrences containing:
+
+- Document, path, version, language, capture kind, native syntax kind, name, and
+  parent name. Query mode takes `kind` from the `@definition.<kind>` suffix;
+  `syntax_kind` retains the grammar's node type.
 - Declaration, name, and body byte ranges.
 - Signature, body-token, and complete-token fingerprints.
 - Complete or provisional parse quality; missing nodes and parse errors remain visible.
@@ -199,8 +220,9 @@ Resolution proceeds conservatively:
 2. A surviving original owner is preferred over a newly copied declaration.
 3. Unique structural matches can suggest a renamed or moved owner across registered files.
 4. Fragment matching occurs within the owner; a unique fragment in an extracted helper may be suggested separately.
-5. Several candidates produce ambiguity. Parse errors and unsupported languages
-   produce pending coverage. No candidate is qualified by the recorded index scope.
+5. Several candidates produce ambiguity. Parse errors, missing parsers, and
+   incomplete extraction coverage produce pending results. Absence is qualified
+   by the recorded index scope.
 
 Results expose `status`, `method`, `confidence`, targets, evidence status, and
 coverage. `semantic_equivalence_proven` is always false. Structural relocation
