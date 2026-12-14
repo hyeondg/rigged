@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import * as path from "node:path";
+import { Sidebar } from "./sidebar";
 import { avatarUri } from "./avatar";
 import { startDevelopmentOwner } from "./development";
 import {
@@ -55,6 +56,7 @@ const config = () => v.workspace.getConfiguration("rigged");
 let controller: v.CommentController;
 let git: Git;
 let development: Awaited<ReturnType<typeof startDevelopmentOwner>>;
+let debugSidebar: Sidebar | undefined;
 const provider = () =>
   development ? "mock" : config().get<string>("provider");
 let storage: string;
@@ -246,6 +248,7 @@ class Root {
     this.show("Checkout changed · review required");
   }
   show(note: string) {
+    debugSidebar?.showOwnerStatus(note);
     status.text = "$(comment-discussion) Rigged · " + note;
     status.tooltip =
       this.dir +
@@ -664,95 +667,26 @@ export async function activate(context: v.ExtensionContext) {
   }
   const avatars = v.window.createTextEditorDecorationType({});
   context.subscriptions.push(avatars);
-  let remote: { server: string; wire: Wire; hello: Promise<any> } | undefined;
-  const disconnect = () => {
-    remote?.wire.close();
-    remote = undefined;
-  };
-  context.subscriptions.push({ dispose: disconnect });
-  command("disconnect", disconnect);
+  const sidebar = new Sidebar(context);
+  if (development) {
+    debugSidebar = sidebar;
+    sidebar.showOwnerStatus("Waiting for Git");
+  }
+  command("configure", () =>
+    v.commands.executeCommand("rigged.connection.focus"),
+  );
+  command("disconnect", () => sidebar.remote.disconnect());
   command("shared", async () => {
-    const configured = config().get<string>("server");
-    if (!configured && process.env.RIGGED_TOKEN)
-      throw Error("Configure rigged.server before using a legacy RIGGED_TOKEN");
-    const server =
-      configured ||
-      remote?.server ||
-      (
-        await v.window.showInputBox({
-          prompt: "Enter your trusted Rigged server URL",
-          placeHolder: "https://rigged.example.org",
-        })
-      )?.trim();
-    if (!server) return;
-    if (remote?.server !== server) {
-      disconnect();
-      let signingIn = !process.env.RIGGED_TOKEN;
-      const connection = new Wire(
-        { server },
-        () => {},
-        () => {
-          if (remote?.wire === connection) remote = undefined;
-        },
-        (event, data) => {
-          if (
-            !signingIn ||
-            event !== "auth.github" ||
-            !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(data?.user_code)
-          )
-            return;
-          signingIn = false;
-          const code = data.user_code;
-          void v.window
-            .showInformationMessage(
-              "Sign in to " + server + " with GitHub",
-              {
-                modal: true,
-                detail:
-                  "Enter " +
-                  code +
-                  " at github.com/login/device. Verify the app and its permissions before authorizing.",
-              },
-              "Open GitHub",
-            )
-            .then(async (choice) => {
-              if (remote?.wire !== connection) return;
-              if (!choice) {
-                disconnect();
-                return;
-              }
-              void v.window.showInformationMessage(
-                "GitHub device code for " + server + ": " + code,
-              );
-              await v.env.openExternal(
-                v.Uri.parse("https://github.com/login/device"),
-              );
-            });
-        },
-      );
-      remote = {
-        server,
-        wire: connection,
-        hello: connection
-          .request("hello", {
-            client_instance_id: randomUUID(),
-          })
-          .finally(() => {
-            signingIn = false;
-          }),
-      };
-    }
-    const { wire, hello: pending } = remote;
+    const session = await sidebar.forDiscussions();
+    if (!session) return;
+    const { wire, user } = session;
     try {
-      const hello = await pending;
-      if (!hello.capabilities?.includes("shared_discussions"))
-        throw Error("Incompatible server");
       type Item = { kind: string; id: string; title: string; reply?: boolean };
       const { items }: { items: Item[] } = await wire.request("shared.list");
       if (!items.length) {
         void v.window.showInformationMessage(
           "Signed in as " +
-            (hello.username || hello.principal_id) +
+            user +
             ". Ask the owner to grant access, then reopen Shared Discussions.",
         );
         return;
@@ -763,7 +697,7 @@ export async function activate(context: v.ExtensionContext) {
           description: item.kind + " · " + item.id,
           item,
         })),
-        { title: "Shared with " + (hello.username || hello.principal_id) },
+        { title: "Shared with " + user },
       );
       if (!choice) return;
       const { id, kind, reply } = choice.item;
@@ -819,7 +753,7 @@ export async function activate(context: v.ExtensionContext) {
         }
       }
     } catch (error) {
-      if (remote?.wire === wire) disconnect();
+      sidebar.remote.disconnect(wire);
       throw error;
     }
   });
@@ -1029,9 +963,15 @@ export async function activate(context: v.ExtensionContext) {
     }),
   );
   scan();
+  // Resolving the webview may itself wait for extension activation.
+  if (development)
+    void v.commands
+      .executeCommand("rigged.connection.focus")
+      .then(undefined, message);
   return { roots, threads, scan };
 }
 export async function deactivate() {
+  debugSidebar = undefined;
   for (const root of roots.values()) root.dispose();
   roots.clear();
   threads.clear();

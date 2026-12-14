@@ -6,16 +6,33 @@ on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS.
 
 Configure `rigged.socket` in user settings for a single repository,
 or use `rigged.roots` to map absolute worktree paths to server sockets.
-For [WebSocket access](https://github.com/hyeondg/rigged/blob/main/docs/shared-server.md#websocket-access),
-replace `rigged.socket` with `"rigged.server": "https://rigged.example.org"`.
-Install `rigged` on the workspace host. Run **Rigged: Shared Discussions**
-to sign in with GitHub and browse the sessions or threads the owner shares.
-You can also enter the server URL at the prompt. Verify the app and enter
-your code at github.com/login/device. Use **Rigged: Disconnect Shared
-Discussions** to end the connection. An existing legacy `RIGGED_TOKEN`
-takes precedence over GitHub sign-in. Only socket mode synchronizes files.
-Reload the window after changing settings. In socket mode the extension shares
+Only socket mode synchronizes files. Reload the window after changing
+socket settings. In socket mode the extension shares
 open tracked text files with that server, including dirty contents.
+
+## Connect to shared discussions
+
+1. Install `rigged` on the workspace host. Click **Rigged** in the Activity
+   Bar or run **Rigged: Configure Connection**.
+2. Enter the trusted server URL or choose **Use local**. Select **Save**
+   to store the settings without connecting. **Sign in with GitHub** saves
+   the settings and requests a device code.
+3. Select **Copy**, then **Open GitHub**. Enter the code at
+   github.com/login/device and verify the app before authorizing.
+4. Select **Open shared discussions** to browse items the owner has shared.
+   The sidebar and **Rigged: Shared Discussions** use the same connection.
+   Choose **Disconnect** to change servers or accounts.
+
+If the extension inherits a legacy `RIGGED_TOKEN`, the sidebar offers
+**Environment token** and **GitHub OAuth**. Choosing GitHub sets
+`rigged.authentication` to `github` and omits the token from the connection.
+
+Hosts can expand **Host a server**, enter a public GitHub Client ID and port,
+and copy a startup command to run in the Rigged checkout. See the
+[onboarding tutorial](https://github.com/hyeondg/rigged/blob/main/docs/guest-onboarding.md)
+for callback URLs and access grants.
+
+## Work on a private socket
 
 Select text and use **Rigged: Add Comment** in the editor context menu.
 Use Post in the native thread. Submitted comments and subsequent changes

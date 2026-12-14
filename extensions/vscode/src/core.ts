@@ -76,14 +76,15 @@ export async function tracked(root: string, file: string) {
     throw Error("Resolve the Git index or select a tracked file");
   return rows[0].split("\t")[0];
 }
-function openServer(endpoint: string): Duplex {
+function openServer(endpoint: string, github?: boolean): Duplex {
   if (!/^https?:\/\//.test(endpoint))
     throw Error("Expected an HTTP(S) server origin");
   const child = spawn("rigged", ["connect", "--server", endpoint], {
     stdio: ["pipe", "pipe", "inherit"],
+    env: github ? { ...process.env, RIGGED_TOKEN: undefined } : process.env,
   });
   const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
-  child.on("error", () => stream.destroy());
+  child.on("error", (error) => stream.destroy(error));
   child.on("close", () => stream.destroy());
   stream.on("close", () => child.kill());
   return stream;
@@ -97,7 +98,7 @@ export class Wire {
     { resolve: (value: any) => void; reject: (err: Error) => void }
   >();
   constructor(
-    endpoint: string | { server: string },
+    endpoint: string | { server: string; github?: boolean },
     available: () => void,
     closed: () => void,
     event?: (name: string, data: any) => void,
@@ -105,7 +106,7 @@ export class Wire {
     const s = (this.socket =
       typeof endpoint === "string"
         ? createConnection(endpoint)
-        : openServer(endpoint.server));
+        : openServer(endpoint.server, endpoint.github));
     let rest = "";
     let disconnected = "Disconnected";
     s.setEncoding("utf8");
@@ -134,7 +135,12 @@ export class Wire {
         s.destroy();
       }
     });
-    s.on("error", () => s.destroy());
+    s.on("error", (error: NodeJS.ErrnoException) => {
+      if (typeof endpoint !== "string" && error.code === "ENOENT")
+        disconnected =
+          "Install rigged on the workspace host and restart VS Code with rigged on PATH.";
+      s.destroy();
+    });
     s.on("close", () => {
       for (const p of this.pending.values()) p.reject(Error(disconnected));
       this.pending.clear();

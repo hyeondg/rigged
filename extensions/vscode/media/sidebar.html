@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src $source; script-src 'nonce-$nonce'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="$style" />
+    <title>Rigged connection</title>
+  </head>
+  <body>
+    <section id="owner" hidden>
+      <h2>Local debug server</h2>
+      <div id="ownerStatus" role="status"></div>
+      <p>Private socket · Mock provider</p>
+    </section>
+    <main>
+      <div class="row">
+        <h2>Shared discussions</h2>
+        <button
+          class="link"
+          id="settings"
+          aria-label="Rigged settings"
+          title="Rigged settings"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M1 4h3m4 0h7M1 12h7m4 0h3" />
+            <circle cx="6" cy="4" r="2" />
+            <circle cx="10" cy="12" r="2" />
+          </svg>
+        </button>
+      </div>
+      <div id="status" role="status">Disconnected</div>
+      <form id="guest">
+        <div class="row">
+          <label for="server">Server URL</label>
+          <button class="link" id="local" type="button">Use local</button>
+        </div>
+        <input
+          type="url"
+          id="server"
+          placeholder="https://rigged.example.org"
+          spellcheck="false"
+          required
+          autocomplete="off"
+        />
+        <fieldset id="method" hidden>
+          <legend>Authentication</legend>
+          <label
+            ><input type="radio" name="auth" id="github" checked /> GitHub
+            OAuth</label
+          >
+          <label
+            ><input type="radio" name="auth" id="token" /> Environment
+            token</label
+          >
+        </fieldset>
+        <p id="hint">
+          Use a trusted server. Sign in with a GitHub device code.
+        </p>
+        <div class="buttons">
+          <button type="submit" id="connect">Sign in with GitHub</button>
+          <button type="button" class="secondary" id="save">Save</button>
+        </div>
+      </form>
+      <section id="active" hidden>
+        <div id="origin"></div>
+        <div id="verify" hidden>
+          <label>GitHub device code</label>
+          <div class="row code">
+            <strong id="code"></strong>
+            <button class="link" id="copy">Copy</button>
+          </div>
+          <p>
+            Enter this code at github.com/login/device and verify the app before
+            approving.
+          </p>
+          <button id="device">Open GitHub</button>
+        </div>
+        <button id="discussions" hidden>Open shared discussions</button>
+        <button class="secondary" id="disconnect">Disconnect</button>
+      </section>
+      <p role="alert" id="error" hidden></p>
+      <p role="status" id="saved"></p>
+    </main>
+    <details id="host">
+      <summary>Host a server</summary>
+      <form id="setup">
+        <p>
+          Enable Device Flow in your GitHub app. Only enter its public Client ID
+          here.
+        </p>
+        <label for="clientId">GitHub OAuth Client ID</label>
+        <input
+          id="clientId"
+          required
+          maxlength="128"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Public client ID"
+        />
+        <label for="port">Local port</label>
+        <input
+          id="port"
+          type="number"
+          required
+          min="1"
+          max="65535"
+          value="8787"
+        />
+        <label for="callback">Local callback URL</label>
+        <input id="callback" readonly spellcheck="false" />
+        <p>Run the command in your Rigged checkout to start the server.</p>
+        <button type="submit" class="secondary">
+          Save &amp; copy start command
+        </button>
+        <p role="status" id="hostResult"></p>
+      </form>
+    </details>
+    <footer>
+      <button class="link" id="guide">
+        Setup &amp; troubleshooting <span aria-hidden="true">↗</span>
+      </button>
+    </footer>
+    <script nonce="$nonce" src="$script"></script>
+  </body>
+</html>

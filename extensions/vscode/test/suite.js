@@ -14,6 +14,7 @@ exports.run = async () => {
   const home = process.env.RIGGED_TEST_HOME,
     root = path.join(home, "repo");
   const api = await v.extensions.getExtension("rigged-local.rigged").activate();
+  await v.commands.executeCommand("rigged.configure");
   const doc = await v.workspace.openTextDocument(path.join(root, "demo.txt"));
   const editor = await v.window.showTextDocument(doc);
   await until(() => {

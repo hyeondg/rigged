@@ -378,6 +378,11 @@ Follow the [GitHub guest onboarding tutorial](docs/guest-onboarding.md) to
 register the app, connect either editor, share a first thread and
 [troubleshoot sign-in](docs/guest-onboarding.md#troubleshooting).
 
+In VS Code, click **Rigged** in the Activity Bar or run **Rigged: Configure
+Connection**. Enter the server URL and choose **Sign in with GitHub**.
+The sidebar shows the device code, connection status and signed-in account.
+Hosts can expand **Host a server** to prepare a `just serve` command.
+
 ### Host with GitHub sign-in
 
 Register a [GitHub OAuth App](https://github.com/settings/applications/new)
@@ -412,8 +417,8 @@ Shared Discussions** in VS Code and enter the server URL, or configure the
 URL below. Run `:RiggedShared` in Neovim. Choose **Open GitHub**, enter the
 displayed code and check the app before authorizing. Open the discussions
 again after the owner grants access. No member file or shared token is
-needed. Unset any legacy `RIGGED_TOKEN` before launching the editor to
-use GitHub sign-in.
+needed. If `RIGGED_TOKEN` is set, choose **GitHub OAuth** in the VS Code
+sidebar or unset the variable before starting the editor.
 
 In VS Code user settings, replace `rigged.socket` with
 
@@ -649,8 +654,11 @@ database and checks legacy receipts, reply identity and historical reads.
 Open the Rigged repository root in VS Code. With Rust, Node.js 24, npm and
 `just` on your PATH, press **F5** and choose **Debug Rigged Extension**.
 The first build installs missing extension dependencies. Trust the development
-workspace if prompted and wait for **Rigged · Connected**. Set breakpoints in
-`extensions/vscode/src` and open a tracked file in the new window.
+workspace if prompted. In the new Extension Development Host window, the
+Rigged sidebar opens automatically. Wait for **Local debug server** to show
+**Connected**. GitHub sign-in is only for separate shared discussions.
+Set breakpoints in `extensions/vscode/src` and open a tracked file in the
+new window. To reopen the sidebar, run **Rigged: Configure Connection**.
 
 The development host opens this checkout with a private Unix socket and the
 mock provider. It uses a temporary database and offline journal. **Stopping

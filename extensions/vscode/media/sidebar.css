@@ -1,0 +1,220 @@
+body {
+  padding: 0;
+  color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+  background: var(--vscode-sideBar-background);
+  font: var(--vscode-font-size) / 1.45 var(--vscode-font-family);
+  overflow-wrap: anywhere;
+}
+main,
+#owner,
+footer,
+#setup {
+  padding: 15px;
+}
+#owner {
+  border-bottom: 1px solid var(--vscode-panel-border);
+}
+#owner p {
+  margin: 0;
+}
+#ownerStatus {
+  margin-top: 5px;
+}
+h2 {
+  margin: 0;
+  font-size: 1.1em;
+  font-weight: 600;
+}
+.row,
+.buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.buttons {
+  flex-wrap: wrap;
+}
+.buttons button {
+  flex: 1 0 auto;
+  width: auto;
+}
+#connect {
+  flex-grow: 3;
+}
+#status,
+p,
+#origin {
+  color: var(--vscode-descriptionForeground);
+}
+#status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 4px 0 18px;
+}
+#status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--vscode-descriptionForeground);
+}
+#status[data-state="ready"]::before {
+  background: var(--vscode-testing-iconPassed, #57b881);
+}
+#status[data-state="pending"]::before {
+  background: var(--vscode-progressBar-background);
+}
+#origin {
+  margin: -10px 0 14px;
+}
+p {
+  margin: 8px 0 13px;
+}
+p:empty {
+  display: none;
+}
+label {
+  display: block;
+  font-weight: 500;
+}
+input:not([type="radio"]),
+button {
+  font: inherit;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  width: 100%;
+  border-radius: 3px;
+  border: 1px solid var(--vscode-input-border, transparent);
+  box-sizing: border-box;
+  padding: 4px 7px;
+}
+input:not([type="radio"]) {
+  margin: 5px 0 0;
+}
+fieldset,
+legend {
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+fieldset label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  cursor: pointer;
+  margin-top: 4px;
+}
+input[type="radio"] {
+  margin: 0;
+  accent-color: var(--vscode-focusBorder);
+}
+input::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+}
+#method,
+input + label,
+#disconnect {
+  margin-top: 10px;
+}
+button {
+  cursor: pointer;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border-color: var(--vscode-button-border, transparent);
+}
+button:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+.secondary {
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+.secondary:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+.link,
+.link:hover {
+  color: var(--vscode-textLink-foreground);
+  width: auto;
+  background: transparent;
+  padding: 0;
+  border: 0;
+}
+.link:hover {
+  color: var(--vscode-textLink-activeForeground);
+  text-decoration: underline;
+}
+#settings {
+  color: inherit;
+  padding: 3px;
+}
+svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+}
+:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+.code {
+  background: var(--vscode-textCodeBlock-background);
+  padding: 8px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+#code {
+  font-family: var(--vscode-editor-font-family);
+  font-size: 1.15em;
+  letter-spacing: 1px;
+}
+#error {
+  color: var(--vscode-errorForeground);
+}
+details {
+  border-block: 1px solid
+    var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+}
+summary {
+  padding: 9px 15px;
+  cursor: pointer;
+  font-weight: 600;
+  list-style: none;
+}
+summary::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 9px 1px 1px;
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+details[open] summary::before {
+  transform: rotate(135deg);
+  margin-bottom: 3px;
+}
+summary:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+#setup {
+  padding-top: 6px;
+}
+#setup p:first-child {
+  margin-top: 0;
+}
+#saved,
+#hostResult,
+#error {
+  margin-bottom: 0;
+}
+[hidden] {
+  display: none;
+}

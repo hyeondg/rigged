@@ -77,6 +77,13 @@ WebSocket origin: http://127.0.0.1:8787
 GitHub sign-in enabled. Run 'just access list' to review accounts.
 ```
 
+Alternatively, in VS Code run **Rigged: Configure Connection** and expand
+**Host a server**. Enter the public **Client ID** and local port. The
+sidebar shows the matching local callback URL. Choose **Save & copy start
+command** and run the copied command in a terminal in the Rigged checkout.
+This saves the public ID and port in VS Code's extension storage. It leaves
+any running server unchanged. Never enter a client secret or access token.
+
 The message confirms that the variable is set. GitHub checks the Client ID
 when someone connects. The owner needs outbound HTTPS access to `github.com`
 and `api.github.com`. Restart the owner after changing the environment.
@@ -148,8 +155,9 @@ older executable is still active, check `command -v rigged` and reinstall
 from the current checkout with `cargo install --path . --locked --force`.
 On macOS, add the PATH export to `~/.zshrc` if needed.
 
-A nonempty legacy `RIGGED_TOKEN` takes precedence over device sign-in.
-Start a fresh editor process from the shell where you unset it.
+A nonempty legacy `RIGGED_TOKEN` takes precedence by default.
+Start a fresh editor process from the shell where you unset it, or select
+**GitHub OAuth** in the VS Code sidebar to override that default.
 
 ## Join from VS Code
 
@@ -163,23 +171,30 @@ Start a fresh editor process from the shell where you unset it.
 
 2. Quit VS Code completely (Cmd+Q on macOS). Run `code .` in the prepared
    shell. Open a trusted folder with the built-in Git extension enabled.
-3. Open the Command Palette (Cmd+Shift+P on macOS or Ctrl+Shift+P on Linux)
-   and run **Rigged: Shared Discussions**. Enter the trusted server URL.
-   To save it, use **Preferences: Open User Settings (JSON)** on the workspace
-   host. For a guest-only setup, remove owner settings `rigged.socket` and
-   `rigged.roots` and add the server setting.
-
-   ```json
-   {
-     "rigged.server": "http://127.0.0.1:8787"
-   }
-   ```
-
-4. Note the code in the sign-in dialog and click **Open GitHub**.
+3. Click the **Rigged** Activity Bar icon or run **Rigged: Configure
+   Connection** from the Command Palette (Cmd+Shift+P on macOS or
+   Ctrl+Shift+P on Linux). Enter the trusted server URL or choose **Use
+   local** for a server on this machine or an SSH tunnel.
+4. If authentication options appear, select **GitHub OAuth**. Click
+   **Sign in with GitHub** to save the settings and connect. **Save** on
+   its own stores the settings without starting sign-in.
+5. When the device code appears, click **Copy**, then **Open GitHub**.
    [Complete authorization](#complete-authorization) in your browser.
+   Check the username in the sidebar and click **Open shared discussions**.
+   Choose **Cancel** while waiting or **Disconnect** after sign-in to start over.
 
-To switch accounts or request a fresh code, run **Rigged: Disconnect Shared
-Discussions**, then **Rigged: Shared Discussions** again.
+You can also run **Rigged: Shared Discussions** from the Command Palette.
+For manual configuration, use **Preferences: Open User Settings (JSON)**
+on the workspace host. In a guest-only setup, remove `rigged.socket` and
+`rigged.roots` to disable owner file synchronization. Guest sign-in leaves
+those settings untouched.
+
+```json
+{
+  "rigged.server": "http://127.0.0.1:8787",
+  "rigged.authentication": "github"
+}
+```
 
 ## Join from Neovim
 

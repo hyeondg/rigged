@@ -38,7 +38,7 @@
         "rigged.server": {
           "type": "string",
           "scope": "machine",
-          "description": "Rigged HTTPS origin (HTTP on 127.0.0.1 for testing). Requires rigged on PATH. Run Rigged: Shared Discussions and sign in with GitHub. A legacy RIGGED_TOKEN takes precedence."
+          "description": "Trusted HTTPS origin or loopback HTTP URL for shared discussions. Configure in the Rigged sidebar. Requires rigged on PATH."
         },
         "rigged.socket": {
           "type": "string",
@@ -59,10 +59,29 @@
           ],
           "scope": "machine",
           "default": "openai"
+        },
+        "rigged.authentication": {
+          "type": "string",
+          "scope": "machine",
+          "enum": [
+            "auto",
+            "github"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "Use RIGGED_TOKEN if present, otherwise GitHub device sign-in.",
+            "Always use GitHub device sign-in, even when RIGGED_TOKEN is set."
+          ],
+          "description": "Authentication method for shared discussions."
         }
       }
     },
     "commands": [
+      {
+        "command": "rigged.configure",
+        "title": "Configure Connection",
+        "category": "Rigged"
+      },
       {
         "command": "rigged.context",
         "title": "Show Selection Context",
@@ -206,6 +225,24 @@
           "command": "rigged.assign",
           "when": "false",
           "group": "navigation@4"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "rigged",
+          "title": "Rigged",
+          "icon": "media/rigged.svg"
+        }
+      ]
+    },
+    "views": {
+      "rigged": [
+        {
+          "id": "rigged.connection",
+          "name": "Connection",
+          "type": "webview"
         }
       ]
     }
