@@ -6181,6 +6181,7 @@ dependencies = [
  "rig",
  "ropey",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

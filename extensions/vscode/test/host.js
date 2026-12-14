@@ -4,7 +4,9 @@ const fs = require("node:fs"),
   os = require("node:os");
 const { spawn, execFileSync } = require("node:child_process");
 async function main() {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rig-"));
+  // Keep the Unix socket short and pass the same physical root to both editors.
+  const temp = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(temp, "rig-")));
   const root = path.join(home, "repo"),
     socket = path.join(home, "owner");
   fs.mkdirSync(root);

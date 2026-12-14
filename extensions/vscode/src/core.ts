@@ -47,9 +47,11 @@ export async function tracked(root: string, file: string) {
   const rel = path.relative(root, file);
   if (
     !rel ||
+    rel === ".." ||
     rel.startsWith("../") ||
     path.isAbsolute(rel) ||
-    fs.realpathSync(file) !== file
+    // macOS may alias the root through /var. Reject links below the root.
+    fs.realpathSync(file) !== path.join(fs.realpathSync(root), rel)
   )
     throw Error("Select a regular working-tree file");
   const { stdout } = await promisify(execFile)("git", [
@@ -200,9 +202,26 @@ export class Journal {
     this.lock = fs.openSync(file + ".lock", "a", 0o600);
     try {
       // flock on the inherited open file description survives helper exit.
-      execFileSync("/usr/bin/flock", ["-n", "3"], {
-        stdio: ["ignore", "ignore", "ignore", this.lock],
-      });
+      const stdio: ["ignore", "ignore", "ignore", number] = [
+        "ignore",
+        "ignore",
+        "ignore",
+        this.lock,
+      ];
+      if (process.platform === "darwin") {
+        execFileSync(
+          "/usr/bin/python3",
+          [
+            "-I",
+            "-S",
+            "-c",
+            "import fcntl; fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+          ],
+          { stdio },
+        );
+      } else {
+        execFileSync("/usr/bin/flock", ["-n", "3"], { stdio });
+      }
       this.state = fs.existsSync(file)
         ? JSON.parse(fs.readFileSync(file, "utf8"))
         : {

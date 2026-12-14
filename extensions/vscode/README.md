@@ -1,7 +1,10 @@
 # Rigged for VS Code
 
-Use a trusted Linux workspace with Git, util-linux flock and VS Code 1.96 or
-later. Configure `rigged.socket` in user settings for a single repository,
+Use a trusted Linux or macOS workspace with Git and VS Code 1.96 or later.
+For journal locking, the workspace host needs util-linux `/usr/bin/flock`
+on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS.
+
+Configure `rigged.socket` in user settings for a single repository,
 or use `rigged.roots` to map absolute worktree paths to server sockets.
 For [WebSocket access](https://github.com/hyeondg/rigged/blob/main/docs/shared-server.md#websocket-access),
 replace `rigged.socket` with `"rigged.server": "https://rigged.example.org"`.
