@@ -50,9 +50,9 @@ enum Command {
     /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
     Serve {
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
-        #[arg(long, requires_all = ["socket", "members"])]
+        #[arg(long, requires = "socket")]
         listen: Option<std::net::SocketAddr>,
-        /// JSON member file with token digests and specific session and thread IDs.
+        /// JSON member file with token digests and shared IDs. Omit to deny all WebSocket clients.
         #[arg(long, requires = "listen")]
         members: Option<PathBuf>,
         #[arg(long)]
@@ -110,8 +110,10 @@ async fn main() -> Result<()> {
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;
             if let Some(path) = socket {
-                let remote = match listen.zip(members) {
-                    Some((address, file)) => Some(service::shared::websocket::Endpoint::bind(address, &file).await?),
+                let remote = match listen {
+                    Some(address) => {
+                        Some(service::shared::websocket::Endpoint::bind(address, members.as_deref()).await?)
+                    }
                     None => None,
                 };
                 service::shared::listen(path, store, workspace, assignments, root, providers, remote).await?;

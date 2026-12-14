@@ -123,10 +123,15 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub async fn bind(address: SocketAddr, file: &Path) -> Result<Self> {
+    pub async fn bind(address: SocketAddr, file: Option<&Path>) -> Result<Self> {
         ensure!(address.ip().is_loopback(), "bind WebSocket to loopback behind a TLS proxy");
-        let entries: HashMap<String, Member> = serde_json::from_slice(&std::fs::read(file)?)?;
-        ensure!(!entries.is_empty(), "empty member list");
+        let entries = if let Some(file) = file {
+            let entries: HashMap<String, Member> = serde_json::from_slice(&std::fs::read(file)?)?;
+            ensure!(!entries.is_empty(), "empty member list");
+            entries
+        } else {
+            HashMap::new()
+        };
         let mut members = HashMap::new();
         for (name, mut member) in entries {
             let digest = std::mem::take(&mut member.token_sha256);
