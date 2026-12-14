@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator};
 
 use super::cache::{Lookup, SyntaxCache};
-use super::{ByteRange, Occurrence, ParsedDocument, hash};
+use super::index::SymbolIndex;
+use super::{ByteRange, Occurrence, ParsedDocument, Reference, hash};
 
 const ADAPTER: &str = "rigged-semantic-v2;tree-sitter-0.27.2";
 const MAX_NODES: usize = 200_000;
@@ -190,6 +191,29 @@ impl SemanticIndex {
 
     // The cache records the frontier at which a syntax tree was built. Only
     // extract() exports versioned occurrences, retagging all IDs on a hit.
+    pub(crate) fn for_selection(
+        &self,
+        id: &str,
+        path: &str,
+        version: &str,
+        text: &ropey::Rope,
+        content_hash: &str,
+    ) -> Result<Arc<ParsedDocument>> {
+        // The owner has already hashed this immutable Rope. Avoid flattening it
+        // again on a warm query. This shortcut never supplies discussion spans.
+        if let Ok(Some(language)) = self.selected_language(id, path)
+            && let Some(grammar) = self.entries.get(&language).and_then(|entry| entry.grammar.as_ref())
+            && let Some(parsed) = grammar
+                .cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?
+                .hit(id, path, content_hash)
+        {
+            return Ok(parsed);
+        }
+        self.indexed(id, path, version, &text.to_string())
+    }
+
     pub(super) fn indexed(
         &self,
         document_id: &str,
@@ -207,6 +231,8 @@ impl SemanticIndex {
             has_error: false,
             missing_nodes: 0,
             occurrences: Vec::new(),
+            references: Vec::new(),
+            symbols: Arc::default(),
             index_status: "unconfigured".into(),
             diagnostic: None,
             extraction_mode: None,
@@ -233,14 +259,15 @@ impl SemanticIndex {
                 ..blank()
             }));
         };
-        let previous = match grammar.cache.lock().map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?.lookup(
-            document_id,
-            path,
-            text,
-        ) {
+        let (previous, previous_symbols) = match grammar
+            .cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?
+            .lookup(document_id, path, text)
+        {
             Lookup::Hit(parsed) => return Ok(parsed),
-            Lookup::Edited(tree) => Some(tree),
-            Lookup::Miss => None,
+            Lookup::Edited(tree, symbols) => (Some(tree), Some(symbols)),
+            Lookup::Miss => (None, None),
         };
         let mut output = ParsedDocument {
             language: Some(language),
@@ -272,7 +299,7 @@ impl SemanticIndex {
         let (nodes, traversal_complete) = bounded_nodes(tree.root_node());
         output.missing_nodes = nodes.iter().filter(|node| node.is_missing()).count();
         let (candidates, extraction_complete, diagnostic) = if let Some(query) = &grammar.query {
-            query_candidates(query, tree.root_node(), text)
+            query_candidates(query, tree.root_node(), text, &mut output.references)
         } else {
             (
                 nodes
@@ -317,6 +344,11 @@ impl SemanticIndex {
                 output.occurrences.push(occurrence);
             }
         }
+        output
+            .references
+            .sort_by(|a, b| (a.range.start, a.range.end, &a.kind).cmp(&(b.range.start, b.range.end, &b.kind)));
+        output.references.dedup_by(|a, b| a.range == b.range && a.kind == b.kind);
+        output.symbols = Arc::new(SymbolIndex::build(&output, previous_symbols.as_deref()));
         let limited = !traversal_complete || !extraction_complete || hash_budget == 0;
         output.index_status = if output.has_error || output.missing_nodes > 0 { "parse_error" } else { "ready" }.into();
         output.diagnostic =
@@ -326,6 +358,7 @@ impl SemanticIndex {
         }
         output.coverage = json!({"complete":grammar.query.is_some() && !limited && !output.has_error && output.missing_nodes==0,
             "identity_grade":grammar.query.is_some(),"mode":grammar.mode,
+            "references_configured":grammar.query.as_ref().is_some_and(|query|query.capture_names().iter().any(|name|name.starts_with("reference.") && name.len()>10)),
             "scope":if grammar.query.is_some(){"configured_definition_captures"}else{"grammar_name_and_body_fields"},
             "exhaustive_language_coverage":false,
             "traversal_complete":traversal_complete,"query_complete":extraction_complete,
@@ -370,7 +403,7 @@ impl SemanticIndex {
     }
 
     #[cfg(test)]
-    pub(super) fn fixture(name: &str, language: Language, query: Option<&str>) -> Result<Self> {
+    pub(crate) fn fixture(name: &str, language: Language, query: Option<&str>) -> Result<Self> {
         let grammar = finish_grammar(language, None, "test-artifact", "test-symbol", query)
             .map_err(|(_, message)| anyhow::anyhow!(message))?;
         let config = LanguageConfig {
@@ -540,6 +573,7 @@ fn query_candidates<'tree>(
     query: &Query,
     root: Node<'tree>,
     text: &str,
+    references: &mut Vec<Reference>,
 ) -> (Vec<Candidate<'tree>>, bool, Option<String>) {
     let mut cursor = QueryCursor::new();
     cursor.set_match_limit(MAX_MATCHES as u32);
@@ -569,6 +603,30 @@ fn query_candidates<'tree>(
             if count > MAX_MATCHES {
                 incomplete = true;
                 break;
+            }
+            for capture in found.captures() {
+                let Some(kind) = query.capture_names()[capture.index as usize].strip_prefix("reference.") else {
+                    continue;
+                };
+                if references.len() >= MAX_MATCHES {
+                    incomplete = true;
+                    break;
+                }
+                let mut names = found.captures().iter().filter(|other| {
+                    query.capture_names()[other.index as usize] == "name" && contains(capture.node, other.node)
+                });
+                let node = names.next().map_or(capture.node, |name| name.node);
+                if names.next().is_some()
+                    || kind.is_empty()
+                    || node.has_error()
+                    || node.is_missing()
+                    || node.start_byte() >= node.end_byte()
+                    || node.end_byte() - node.start_byte() > 1024
+                {
+                    skipped += 1;
+                    continue;
+                }
+                references.push(Reference { kind: kind.into(), range: bytes(node) });
             }
             for definition in found
                 .captures()
@@ -609,7 +667,7 @@ fn query_candidates<'tree>(
     }
     let complete = !incomplete && !cancelled && !cursor.did_exceed_match_limit() && skipped == 0;
     let diagnostic = if skipped > 0 {
-        Some(format!("Skipped {skipped} definition matches with missing/ambiguous name or body captures"))
+        Some(format!("Skipped {skipped} invalid or ambiguous definition/reference captures"))
     } else if !complete {
         Some("Query exceeded its match/time budget".into())
     } else {

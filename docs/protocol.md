@@ -214,6 +214,27 @@ workspace mismatch, invalid UTF-8 boundaries, overlapping splices, or conflictin
 immutable records fail before a durable effect. The service never publishes
 `workspace.record` as a caller mutation method.
 
+### Selection context
+
+The local owner advertises `native_selection_context` and `local_symbol_context`.
+These calls are read-only and are unavailable to shared WebSocket members.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `context.selection` | `{version,document_id,start,end,max_depth?}` or `{version,annotation_id,max_depth?}` | Pinned source, first direct discussion page and optional local syntax context |
+| `context.page` | The previous page's `next` object | Next discussions at the same frontier |
+| `context.read` | `{context,annotation_id}` | Full thread and evidence for a member of that selection |
+
+Use UTF-8 byte ranges and the desired workspace frontier. Depth 0 requests
+native discussions only. The default depth of 1 adds Tree-sitter declarations
+and captures from `@reference.<kind>` patterns in the trusted query. Other
+depths are rejected. `semantic.references[].targets` and `semantic.enclosing`
+index `semantic.regions`. Name matches are local candidates and have no edit
+authority. Each region supplies a depth-zero `seed` for `context.selection`
+and, within budget, a `preview` with source and its own context handle,
+threads and continuation. See [selection context](design/selection-context.md)
+for limits, fallback behavior and examples.
+
 ### Annotation methods
 
 | Method | Params | Result/behavior |

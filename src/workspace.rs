@@ -344,7 +344,7 @@ impl Workspace {
             bail!("invalid_params: params must be an object");
         }
         match method {
-            "context.selection" | "context.page" | "context.read" => return self.context(method, &input),
+            "context.selection" | "context.page" | "context.read" => return self.context(method, &input, None),
             "workspace.status" => return self.status(),
             "workspace.subscribe" => return self.cursor(),
             "workspace.changes" => return self.changes(&input),

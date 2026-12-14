@@ -134,7 +134,7 @@ impl Actor {
                 Ok(json!({
                     "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"connection_id":*call.connection,
-                    "capabilities":["automatic_sync","edit_local","normalized_lf_v1","native_selection_context"],"undo":"session_only"
+                    "capabilities":["automatic_sync","edit_local","normalized_lf_v1","native_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {

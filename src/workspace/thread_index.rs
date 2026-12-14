@@ -49,6 +49,7 @@ impl Item for ThreadSpan {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ThreadIndex(SumTree<ThreadSpan>);
 
 impl ThreadIndex {
@@ -57,7 +58,7 @@ impl ThreadIndex {
         Self(SumTree::from_iter(spans, ()))
     }
 
-    fn intersecting(&self, start: usize, end: usize) -> Vec<ThreadSpan> {
+    pub(super) fn intersecting(&self, start: usize, end: usize) -> Vec<ThreadSpan> {
         let end = search_end(start, end);
         self.0
             .filter::<_, ()>((), |bounds| bounds.min_start < end && bounds.max_end > start)
@@ -120,30 +121,27 @@ impl Workspace {
         let doc = self.at_version(version)?;
         let document = self.projected(&doc, document_id)?;
         document.text_in(start, end)?;
-        self.thread_matches(&doc, document_id, &document, start, end)
+        if document.retired {
+            return Ok(Vec::new());
+        }
+        Ok(self.thread_index(&doc, document_id, &document)?.intersecting(start, end))
     }
 
-    pub(super) fn thread_matches(
+    pub(super) fn thread_index(
         &mut self,
         doc: &LoroDoc,
         document_id: &str,
         document: &DocumentSnapshot,
-        start: usize,
-        end: usize,
-    ) -> Result<Vec<ThreadSpan>> {
-        if document.retired {
-            return Ok(Vec::new());
-        }
+    ) -> Result<ThreadIndex> {
         let current = super::version_of(&self.workspace_id, doc) == self.snapshot.version;
         if current && let Some(index) = self.thread_indexes.get(document_id) {
-            return Ok(index.intersecting(start, end));
+            return Ok(index.clone());
         }
         let index = self.build_thread_index(doc, document_id, document)?;
-        let matches = index.intersecting(start, end);
         if current {
-            self.thread_indexes.insert(document_id.to_owned(), index);
+            self.thread_indexes.insert(document_id.to_owned(), index.clone());
         }
-        Ok(matches)
+        Ok(index)
     }
 
     pub(super) fn invalidate_threads(&mut self, method: &str, document_id: Option<&str>) {

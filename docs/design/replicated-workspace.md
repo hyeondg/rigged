@@ -206,8 +206,12 @@ produces declaration occurrences containing:
 - Signature, body-token, and complete-token fingerprints.
 - Complete or provisional parse quality; missing nodes and parse errors remain visible.
 
-Full parsing is deliberate in this iteration. Incremental parsing requires the
-exact ordered edit history for the previous tree and is a later optimization.
+A bounded cache reuses syntax within a loaded grammar. The engine derives
+one exact replacement from the old and new text and incrementally parses
+the edited tree. It runs capture queries over the changed document and
+splices changed symbol spans into a SumTree. See the
+[selection context design](selection-context.md) for query examples,
+coverage and range semantics.
 Literal and operator tokens remain in evidence fingerprints. Equal fingerprints
 are candidate evidence, not a semantic equivalence proof.
 

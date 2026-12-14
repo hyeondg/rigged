@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 mod cache;
+mod index;
 mod registry;
 pub use registry::SemanticIndex;
 
@@ -46,6 +47,12 @@ pub struct Occurrence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reference {
+    pub kind: String,
+    pub range: ByteRange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedDocument {
     pub document_id: String,
     pub path: String,
@@ -56,6 +63,10 @@ pub struct ParsedDocument {
     pub has_error: bool,
     pub missing_nodes: usize,
     pub occurrences: Vec<Occurrence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<Reference>,
+    #[serde(skip)]
+    symbols: std::sync::Arc<index::SymbolIndex>,
     #[serde(default)]
     pub index_status: String,
     #[serde(default)]

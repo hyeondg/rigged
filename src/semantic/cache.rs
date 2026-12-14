@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tree_sitter::{InputEdit, Point, Tree};
 
 use super::ParsedDocument;
+use super::index::SymbolIndex;
 
 const MAX_DOCUMENTS: usize = 16;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -19,11 +20,22 @@ pub(super) struct SyntaxCache {
 
 pub(super) enum Lookup {
     Hit(Arc<ParsedDocument>),
-    Edited(Tree),
+    Edited(Tree, Arc<SymbolIndex>),
     Miss,
 }
 
 impl SyntaxCache {
+    pub fn hit(&mut self, id: &str, path: &str, content_hash: &str) -> Option<Arc<ParsedDocument>> {
+        let position = self
+            .entries
+            .iter()
+            .position(|(doc, _)| doc.document_id == id && doc.path == path && doc.content_hash == content_hash)?;
+        let entry = self.entries.remove(position)?;
+        let parsed = Arc::clone(&entry.0);
+        self.entries.push_front(entry);
+        Some(parsed)
+    }
+
     pub fn lookup(&mut self, id: &str, path: &str, text: &str) -> Lookup {
         let Some(position) = self.entries.iter().position(|(doc, _)| doc.document_id == id && doc.path == path) else {
             return Lookup::Miss;
@@ -37,7 +49,7 @@ impl SyntaxCache {
             // Edit a copy. A cancelled parse must leave the cached tree usable.
             let mut edited = tree.clone();
             edited.edit(&replacement(&doc.text, text));
-            Lookup::Edited(edited)
+            Lookup::Edited(edited, Arc::clone(&doc.symbols))
         };
         self.entries.push_front((doc, tree));
         result
@@ -54,7 +66,7 @@ impl SyntaxCache {
             .iter()
             .take_while(|(doc, _)| {
                 bytes += doc.text.len();
-                occurrences += doc.occurrences.len();
+                occurrences += doc.occurrences.len() + doc.references.len();
                 bytes <= MAX_TEXT_BYTES && occurrences <= MAX_OCCURRENCES
             })
             .count();

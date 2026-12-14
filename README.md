@@ -421,7 +421,13 @@ For example, `queries/c.scm` can identify a simple C function declaration.
   declarator: (function_declarator
     declarator: (identifier) @name)
   body: (compound_statement) @body) @definition.function
+
+(call_expression function: (identifier) @name) @reference.call
 ```
+
+The optional call capture lets `context.selection` find same-file declaration
+candidates, their source and their discussions. See the
+[selection context API](docs/protocol.md#selection-context) for details.
 
 Parser and query paths resolve relative to the manifest. An inline `query`
 can replace `query_path`. The default exported symbol is `tree_sitter_<name>`.

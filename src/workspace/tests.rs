@@ -595,3 +595,103 @@ fn thread_context_is_focal_first_and_rejects_mixed_seeds() -> Result<()> {
     assert!(instance.workspace.request("context.selection", invalid).is_err());
     Ok(())
 }
+
+fn symbol_provider() -> Result<crate::semantic::SemanticIndex> {
+    crate::semantic::SemanticIndex::fixture(
+        "rust",
+        tree_sitter_rust::LANGUAGE.into(),
+        Some(
+            "(function_item name: (identifier) @name body: (block) @body) @definition.function
+              (call_expression function: (identifier) @name) @reference.call",
+        ),
+    )
+}
+
+#[test]
+fn local_symbol_context_pairs_each_target_with_its_own_pinned_discussion() -> Result<()> {
+    let provider = symbol_provider()?;
+    let mut instance = TestWorkspace::new();
+    let code = "// 한🙂\nfn retry() { work(); }\nfn caller() { retry(); unrelated(); }\nfn unrelated() {}";
+    let doc = instance.create("source.rs", code);
+    let id = string(&doc, "document_id")?;
+    let call = code.rfind("retry").context("missing call")?;
+    let body = code.find("work").context("missing body")?;
+    let mut notes = Vec::new();
+    for (pos, label) in [(call, "selected"), (body, "implementation")] {
+        let note = instance.request(
+            "annotation.create",
+            json!({
+                "document_id":id,"version":doc["version"],"start":pos,"end":pos+4,"body":label
+            }),
+        );
+        notes.push(note["annotation_id"].clone());
+    }
+    let version = instance.workspace.version();
+    let seed = json!({"annotation_id":notes[0],"version":version});
+    let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+    assert_eq!(result["root"]["text"], "retr");
+    assert_eq!(result["total"], 1);
+    let semantic = &result["semantic"];
+    assert_eq!(semantic["status"], "ready");
+    assert_eq!(semantic["coverage"]["references_configured"], true);
+    assert_eq!(semantic["regions"][0]["name"], "caller");
+    assert_eq!(semantic["enclosing"], 0);
+    assert_eq!(semantic["references"].as_array().map(Vec::len), Some(1));
+    assert_eq!(semantic["references"][0]["name"], "retry");
+    assert_eq!(semantic["references"][0]["confidence"], "inferred");
+    assert_eq!(semantic["references"][0]["targets"], json!([1]));
+    let target = &semantic["regions"][1];
+    let preview = &target["preview"];
+    assert_eq!(preview["text"], "fn retry() { work(); }");
+    assert_eq!(preview["total"], 1);
+    assert_eq!(preview["threads"][0]["annotation_id"], notes[1]);
+    assert_eq!(preview["threads"][0]["original"]["quote"], "work");
+    let direct = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+    assert_eq!(direct["context"], preview["context"]);
+    assert_eq!(direct["threads"], preview["threads"]);
+    assert!(direct.get("semantic").is_none());
+    instance.request("annotation.reply", json!({"annotation_id":notes[1],"body":"later"}));
+    instance.edit(id, 0, 0, "fn retry() {}\n");
+    let current = instance
+        .workspace
+        .selection_context(json!({"version":instance.workspace.version(),"annotation_id":notes[0]}), &provider)?;
+    assert_eq!(current["semantic"]["references"][0]["confidence"], "ambiguous");
+    assert_eq!(current["semantic"]["references"][0]["targets"].as_array().map(Vec::len), Some(2));
+    let read =
+        instance.workspace.request("context.read", json!({"context":preview["context"],"annotation_id":notes[1]}))?;
+    assert_eq!(read["replies"], json!([]));
+    assert_eq!(instance.workspace.selection_context(seed.clone(), &provider)?, result);
+    instance.restart();
+    assert_eq!(instance.workspace.selection_context(seed, &symbol_provider()?)?, result);
+    Ok(())
+}
+
+#[test]
+fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -> Result<()> {
+    let provider = symbol_provider()?;
+    let mut instance = TestWorkspace::new();
+    let code = format!("fn big() {{ /*{}*/ }}\nfn caller() {{ big(); }}", "x".repeat(140_000));
+    let doc = instance.create("large.rs", &code);
+    let start = code.rfind("big").context("missing call")?;
+    let note = instance.request(
+        "annotation.create",
+        json!({"document_id":doc["document_id"],"version":doc["version"],
+        "start":start,"end":start+3,"body":"why?"}),
+    );
+    let mut seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":start,"end":start});
+    let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+    let target = &result["semantic"]["regions"][1];
+    assert_eq!(target["name"], "big");
+    assert!(target.get("preview").is_none());
+    assert_eq!(result["semantic"]["truncated"], true);
+    let retrieved = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+    assert!(string(&retrieved["root"], "text")?.len() > 140_000);
+    assert_eq!(retrieved["total"], 0);
+    let native = instance.workspace.selection_context(seed.clone(), &crate::semantic::SemanticIndex::default())?;
+    assert_eq!(native["coverage"]["semantic"], "unconfigured");
+    assert_eq!(native["total"], 1);
+    assert_eq!(native["threads"], result["threads"]);
+    seed["max_depth"] = 2.into();
+    assert!(instance.workspace.selection_context(seed, &provider).is_err());
+    Ok(())
+}

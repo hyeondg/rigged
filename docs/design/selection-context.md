@@ -1,8 +1,8 @@
 # Selection context for Rigged threads
 
-Stages 1–3 implement versioned Rope projections, the native thread SumTree
-and local selection context. Stages 4–7 describe planned work. Semantic
-expansion and agent run integration are still pending.
+Stages 1–4 implement versioned Rope projections, native discussion lookup,
+and same-document Tree-sitter context. Stages 5–7 cover language servers,
+agent and editor integration, and further hardening.
 
 A Rigged thread pairs a discussion with code in a replicated workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
@@ -116,14 +116,40 @@ loses enclosing discussions. Measure dense overlap separately.
 
 ### Syntax and language intelligence
 
-Extend the trusted grammar manifest with optional reference captures beside
-the existing definition, name and body captures. Maintain a Tree-sitter tree
-and a SumTree of occurrences per document and parser fingerprint. Apply
-InputEdit only when old and new byte positions and row/column deltas are
-known. Reparse changed scopes, including shifted ranges. Fall back to a full
-parse after uncertain merges or configuration changes. Track incomplete
-query coverage and parse errors. Structural similarity alone cannot establish
-symbol identity.
+Each loaded grammar owns its syntax cache. It retains at most 16 documents,
+4 MiB of source and 50,000 indexed definitions and references. Trees drop
+before their native grammar library unloads. A matching document ID, path
+and text can reuse syntax at a new frontier. Public occurrences receive
+version-specific IDs. Attachments always come from the requested Loro view.
+
+For changed text, Rigged finds a common prefix and suffix at Unicode character
+boundaries. The single replacement between those boundaries supplies exact
+old and new byte and row/byte-column positions for Tree-sitter's `InputEdit`.
+This also works when several edits have merged or a request goes backwards
+through retained history. A cache miss uses a full parse. Parser cancellation
+leaves the previous tree intact.
+
+The grammar's queries run again on changed text because text predicates and
+sibling conditions can change matches outside the edited nodes. The symbol
+SumTree retains identical prefixes and suffixes of sorted range/index pairs,
+splices the changed middle, and rebuilds the name lookup from current captures.
+
+Add optional reference captures to an existing trusted query. For Rust, a
+query that finds simple calls and functions can use:
+
+```scheme
+(function_item name: (identifier) @name body: (block) @body) @definition.function
+(call_expression function: (identifier) @name) @reference.call
+```
+
+The shorter `(call_expression function: (identifier) @reference.call)` also
+works. A reference with a nested `@name` uses that name's range. Otherwise
+the capture itself should mark the identifier. Definition-only queries can
+identify an enclosing declaration but cannot supply call edges. Adding
+captures changes the query fingerprint, which affects compatibility with
+older semantic selectors. Their native positions and quotations remain usable.
+
+### Planned language servers
 
 Use opt-in, owner-managed language servers per trusted project and language.
 Maintain didOpen/didChange mirrors and observe server capabilities. Support
@@ -148,8 +174,8 @@ arbitrary file or follow an untrusted URI returned by a provider.
 
 ## Protocol and consumers
 
-The local owner advertises `native_selection_context` over stdio and its
-Unix socket. The public discussion WebSocket does not expose these methods.
+The local owner advertises `native_selection_context` and `local_symbol_context`
+over stdio and its Unix socket. The public discussion WebSocket does not expose these methods.
 Send this request with the normal protocol version and request ID. Use the
 frontier after the discussions you want to include, even when the text
 has not changed.
@@ -176,7 +202,26 @@ The initial response contains the following fields.
 | `focus` | Focal annotation ID and native resolution status for a thread seed. |
 | `threads` | Unique discussions with author, body, original quotation and matching ranges. Each match carries a claim ID when rebound and an ambiguity flag. |
 | `total`, `next` | Total unique discussions and continuation parameters or null. |
-| `coverage` | Native and explicit bindings only. No inferred targets, syntax or server lookups yet. |
+| `coverage` | Native and explicit discussion bindings plus the local parser status. |
+| `semantic` | Local parser provenance, references and declaration regions for a live selection. |
+
+The default `max_depth` is 1. Use 0 to request only the native selection.
+The local index follows references intersecting the selection and includes
+selected definition names and the smallest enclosing declaration. A reference
+links to zero-based positions in `semantic.regions` through `targets`.
+The `enclosing` field is a region index or null. Same-document name matching
+can be `inferred`, `ambiguous` or `unresolved`. These links do not prove scope,
+resolve dispatch, rebind discussions or authorize edits.
+
+Each region carries a declaration range and an independent `seed`. Its
+`preview` includes the Rope slice and a first page of intersecting threads,
+even if that page is empty. Use the preview's own handle for detail reads.
+Top-level thread counts refer only to the direct selection. Follow at most
+24 reference captures and include up to 48 unique regions. Previews share
+a 128 KiB budget. If `semantic.truncated` is true, narrow the selection or
+pass a deferred region's `seed` to `context.selection` for its source and
+threads. If the combined result exceeds the frame budget, the native page
+takes priority and semantic coverage reports `frame_limit`.
 
 Pass the entire `next` object as the parameters of `context.page`. Pages
 contain up to 64 discussions and target 128 KiB of encoded thread data.
@@ -194,11 +239,10 @@ Imports and rebindings invalidate all positional indexes conservatively.
 Historical reads rebuild from retained history. Existing `annotation.list`
 and agent runs retain their previous behavior.
 
-### Planned semantic expansion and consumers
+### Planned consumers
 
-Extend the response with regions, edges and provider provenance. Add a
-`max_depth` option when expansion is supported. Preserve the protocol frame
-limit and 2 MiB run limit. Never silently discard direct matches.
+Preserve the protocol frame limit and 2 MiB run limit. Never silently discard
+direct matches.
 
 Freeze the selection before either editor awaits synchronization. Carry its
 document version or the focal assignment ID into StartParams before recording
