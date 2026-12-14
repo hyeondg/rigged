@@ -201,6 +201,25 @@ impl Store {
     }
 
     pub fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
+        self.capture_bound(input, None)
+    }
+
+    pub fn source(&self, id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT document_id,version FROM snapshot_sources WHERE snapshot_id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn capture_bound(
+        &mut self,
+        input: CaptureParams,
+        source: Option<(&str, &str)>,
+    ) -> Result<Snapshot> {
         validate_path(&self.root, &input.path)?;
         validate_lines(&input.lines)?;
         validate_lease(&input.lease)?;
@@ -254,6 +273,12 @@ impl Store {
                 now()
             ],
         )?;
+        if let Some((id, version)) = source {
+            tx.execute(
+                "INSERT INTO snapshot_sources VALUES (?,?,?)",
+                params![snapshot.id, id, version],
+            )?;
+        }
         tx.commit()?;
         Ok(snapshot)
     }

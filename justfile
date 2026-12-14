@@ -21,3 +21,13 @@ test: build
     nvim --headless -u NONE -l tests/neovim_integration.lua
     RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_treesitter.lua
     RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_workspace.lua
+
+extension:
+    cd extensions/vscode && npm ci && npm run typecheck && npm test && npm run package
+
+shared: build
+    python3 tests/shared.py
+    RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_offline.lua
+
+host: build extension
+    cd extensions/vscode && npm run host

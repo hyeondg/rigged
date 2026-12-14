@@ -1,4 +1,90 @@
-# Rigged local protocol v1
+# Rigged protocol v1
+
+## Shared owner
+
+Start `rigged serve --socket PATH --db FILE --root DIR`. VS Code, Neovim
+and `rigged acp --socket PATH --root DIR` connect to this one owner. See
+[deployment and recovery](shared-server.md). All use UTF-8 JSONL, with the
+same v1 envelope and 8 MiB limit as the compatibility transport below.
+
+The listener requires a private owner directory and a matching Linux peer
+UID. This account is the sole workspace principal. Every authenticated
+connection has the principal's session, review, cancellation, assignment
+and permission rights. The server supplies author and origin. Native
+import, export, service records and executable configuration are unavailable
+on the endpoint. SSH stream-local forwarding preserves the wire protocol.
+
+Send a fresh request ID per connection. The first frame is
+
+```json
+{"v":1,"id":"1","method":"hello","params":{"client_instance_id":"stable-journal-uuid"}}
+```
+
+The response includes `workspace_id`, `stream_id`, `principal_id`,
+`connection_id` and the capabilities `automatic_sync`, `edit_local` and
+`normalized_lf_v1`. A new hello fences the previous connection for the same
+journal. A client ID is a routing identity, never a credential. Mutations
+use stable external `op_id` values. The actor qualifies IDs with UID and
+client identity before SQL, Loro, claim, assignment and commit admission.
+Use returned opaque claim IDs unchanged in `supersedes`. Retry the exact
+request under a fresh transport ID after losing an acknowledgement.
+Ephemeral connection and attachment metadata do not enter a fingerprint.
+An annotation retry checks public inputs before consulting the parser.
+The first receipt retains its derived evidence. Reads can report a different
+current semantic projection.
+
+### Subscriptions
+
+The connection subscribes to bounded invalidation notices before hello.
+`workspace.subscribe {}` returns a pinned snapshot token
+`{workspace_id,stream_id,sequence,version}`. Read its contents with
+`workspace.page {version,kind,offset}` where kind is `documents` or
+`annotations`. Start at zero and advance by the number of IDs returned
+until a page has fewer than 128. Read each ID with the same version.
+`annotation.list` optionally accepts a pinned version for smaller views.
+
+`workspace.available` carries a newer head. Fetch
+`workspace.changes {stream_id,after}` for up to 64 ordered events after
+the last contiguous received sequence. Each event carries its sequence,
+method and native version. Workspace events can include the originating
+client, external op, document and annotation IDs. A subject identifies
+a session, task, grant or proposal for other domain invalidations.
+The enclosing sequence is the head, which may exceed the last event
+on the page. Resume from the last received event. On a gap or
+`resnapshot` reacquire a pinned view. Check workspace and stream identity
+before resuming the journal. Slow readers can be disconnected after
+falling behind the 64-event broadcast ring or a 15-second write timeout.
+The publication log remains available across reconnects.
+
+An operation receipt only acknowledges that operation. Clients persist
+receive progress independently and refresh affected views, including
+after restart. Projection can lag while an edit or capture is pending.
+The native version is opaque and never compared numerically.
+
+### Shared mutations and source references
+
+| Request | Shared behavior |
+| --- | --- |
+| `document.open {op_id,path,text}` | Explicit logical path and UTF-8 seed. Serial registration returns a document, `created`, `path_incarnation` and `seed_conflict`. The ID also identifies this incarnation. |
+| `document.retire {op_id,document_id,base_version}` | Requires an unambiguous current head. Retains old reads and releases the path for a fresh registration. |
+| `document.edit_local` | Requires `op_id,document_id,sequence,before_hash,after_hash,edits` and exactly one of `base_version` or `previous_op`. Sequence starts at one per client and document. The preceding external operation must have been admitted for that chain. |
+| `document.undo`, `document.redo` | Transform the inverse of this client's recorded text interval over intervening operations. The ledger is bounded and session-local. |
+| `annotation.create`, `annotation.rebind` | Pin the authored document version. Optional `source_hash` and `quote` are checked. Creation can include client-observed `index` and `git_head` as provenance. |
+| `annotation.set_status`, `annotation.rebind`, `document.rename` | Require `observed_version`. Predecessors and observed replies come from that retained view. Rebinding uses a separate `version` for the selected target. |
+| `semantic.bind` | A language hint returns the effective server profile, `binding_revision` and `hint_accepted`. Server manifest path and filename rules determine the interpretation. |
+| `document.capture {session_id,document_id,version}` | Capture a retained canonical source and persist the explicit association with the resulting snapshot. |
+
+New canonical text uses LF, preserves the final newline and applies no Unicode
+normalization. Hash the exact canonical UTF-8 bytes with SHA-256, lowercase
+hex. Edits use disjoint half-open byte ranges at scalar boundaries and address
+one captured preimage. A local edit returns the merged document at `version`
+and a separate `authored_version` for reading the exact authored prefix.
+The owner uses Loro detached editing with a fresh peer on historical checkout
+and rejoins the latest frontier before writing operation metadata. Strict
+edits and proposal application still check intervening operations, including
+an edit followed by undo.
+
+## Standalone stdio compatibility
 
 The sidecar command is `rigged serve --db <absolute SQLite file> --root <project root>`.
 Pass `--treesitter-config <local manifest>` to load native Tree-sitter grammars

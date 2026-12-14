@@ -1,0 +1,732 @@
+import { readFileSync } from "node:fs";
+import * as v from "vscode";
+import * as path from "node:path";
+import {
+  Capture,
+  Journal,
+  Wire,
+  hash,
+  normalize,
+  span,
+  tracked,
+  patch,
+} from "./core";
+
+type Repo = {
+  rootUri: v.Uri;
+  state: {
+    HEAD?: { name?: string; commit?: string };
+    onDidChange: v.Event<void>;
+  };
+};
+type Git = {
+  getRepository(uri: v.Uri): Repo | undefined;
+  onDidOpenRepository: v.Event<Repo>;
+  onDidCloseRepository: v.Event<Repo>;
+};
+type Doc = v.TextDocument;
+type Binding = {
+  doc: Doc;
+  key: string;
+  epoch: number;
+  version: number;
+  expected?: {
+    before: number;
+    text: string;
+    seen: boolean;
+    raw: string;
+    view: any;
+  };
+};
+type Thread = {
+  root: Root;
+  key: string;
+  capture?: Capture;
+  id?: string;
+  annotation?: any;
+  op?: string;
+};
+const threads = new Map<v.CommentThread, Thread>();
+const roots = new Map<string, Root>();
+const config = () => v.workspace.getConfiguration("rigged");
+let controller: v.CommentController;
+let git: Git;
+let storage: string;
+let status: v.StatusBarItem;
+const message = (e: unknown) =>
+  v.window.showErrorMessage("Rigged · " + String(e));
+function projects(
+  raw: string,
+  changes: readonly v.TextDocumentContentChangeEvent[],
+  target: string,
+) {
+  // VS Code can simplify a replace to smaller changes. Replay the actual
+  // disjoint ranges against the captured preimage before suppressing them.
+  let result = raw;
+  for (const c of [...changes].sort((a, b) => b.rangeOffset - a.rangeOffset)) {
+    result =
+      result.slice(0, c.rangeOffset) +
+      c.text +
+      result.slice(c.rangeOffset + c.rangeLength);
+  }
+  return normalize(result) === target;
+}
+function point(text: string, offset: number) {
+  const lines = Buffer.from(text).subarray(0, offset).toString().split("\n");
+  return new v.Position(lines.length - 1, lines.at(-1)!.length);
+}
+function comment(body: string, name: string): v.Comment {
+  return { body, author: { name }, mode: v.CommentMode.Preview };
+}
+function route(doc: Doc) {
+  if (doc.uri.scheme !== "file" || doc.isClosed)
+    throw Error("Use a working-tree file");
+  const repo = git.getRepository(doc.uri);
+  if (!repo) throw Error("Open the owning Git repository");
+  const dir = repo.rootUri.fsPath;
+  const socket =
+    config().get<Record<string, string>>("roots")?.[dir] ||
+    (v.workspace.workspaceFolders?.length === 1 &&
+      v.workspace.workspaceFolders[0].uri.fsPath === dir &&
+      config().get<string>("socket"));
+  if (!socket) throw Error("Configure rigged.roots for " + dir);
+  let root = roots.get(dir);
+  if (!root) {
+    root = new Root(repo, dir, socket);
+    roots.set(dir, root);
+  }
+  if (root.socket !== socket || root.fenced)
+    throw Error("Checkout changed. Review the journal before reconnecting.");
+  return root;
+}
+function freeze(uri?: v.Uri) {
+  const editor = v.window.activeTextEditor;
+  if (
+    !editor ||
+    editor.selections.length !== 1 ||
+    (uri && uri.toString() !== editor.document.uri.toString())
+  )
+    throw Error("Select one range in the active editor");
+  const doc = editor.document,
+    selection = editor.selection,
+    version = doc.version;
+  const raw = doc.getText(),
+    source = span(
+      raw,
+      doc.offsetAt(selection.start),
+      doc.offsetAt(selection.end),
+    );
+  const root = route(doc),
+    key = path.relative(root.dir, doc.uri.fsPath);
+  const binding = root.bindings.get(doc);
+  const existing = binding && root.j.state.docs[key];
+  if (existing && existing.text !== source.text)
+    throw Error("Wait for pending source recovery");
+  if (binding?.expected) throw Error("Shared edit in progress");
+  return {
+    root,
+    key,
+    editor,
+    doc,
+    selection,
+    version,
+    source,
+    binding,
+    sequence: existing?.sequence ?? 0,
+    ref: existing && { ...existing.source },
+    epoch: root.epoch,
+  };
+}
+async function capture(uri?: v.Uri) {
+  const f = freeze(uri);
+  const { root, key, source, doc, version } = f;
+  const index = await tracked(root.dir, doc.uri.fsPath);
+  if (doc.isClosed || root.epoch !== f.epoch || root.fenced)
+    throw Error("Attachment changed");
+  if (!f.ref && version !== doc.version)
+    throw Error("Changed during initial registration. Select again.");
+  const d = root.attach(doc);
+  if (!d || d.blocked || (d.text !== source.text && !f.ref))
+    throw Error(d?.blocked || "Invalid binding");
+  const capture: Capture = {
+    ...source,
+    ...(f.ref || d.source),
+    index,
+    path: key,
+    head: root.repo.state.HEAD?.commit,
+    editorVersion: version,
+    epoch: f.epoch,
+    sequence: f.sequence,
+  };
+  return { ...f, capture };
+}
+
+class Root {
+  j: Journal;
+  wire?: Wire;
+  ready = false;
+  stopped = false;
+  fenced = false;
+  busy = false;
+  dirty = false;
+  epoch = 0;
+  delay = 250;
+  bindings = new Map<Doc, Binding>();
+  watcher: v.Disposable;
+  timer?: NodeJS.Timeout;
+  constructor(
+    readonly repo: Repo,
+    readonly dir: string,
+    readonly socket: string,
+  ) {
+    this.j = new Journal(
+      path.join(storage, hash(dir + "\0" + socket) + ".json"),
+    );
+    const check = () => {
+      const head = repo.state.HEAD;
+      if (!head) return;
+      const branch = JSON.stringify([head.name, head.commit]);
+      if (this.j.state.branch && this.j.state.branch !== branch) this.fence();
+      else {
+        this.j.state.branch = branch;
+        this.j.save();
+      }
+    };
+    this.watcher = repo.state.onDidChange(check);
+    check();
+    if (!this.fenced) this.connect();
+  }
+  fence() {
+    this.epoch++;
+    this.fenced = true;
+    this.wire?.close();
+    this.show("Checkout changed · review required");
+  }
+  show(note: string) {
+    status.text = "$(comment-discussion) Rigged · " + note;
+    status.tooltip =
+      this.dir +
+      " · " +
+      this.j.state.queue.length +
+      " queued · selective undo resets on server restart";
+    status.show();
+  }
+  dispose() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.watcher.dispose();
+    this.wire?.close();
+    this.j.failed = true;
+    this.j.close();
+  }
+  connect() {
+    if (this.stopped || this.fenced) return;
+    this.show("Connecting");
+    const w = (this.wire = new Wire(
+      this.socket,
+      () => this.refresh(),
+      () => {
+        if (this.stopped || this.fenced) return;
+        this.ready = false;
+        this.show("Offline");
+        this.timer = setTimeout(() => this.connect(), this.delay);
+        this.delay = Math.min(15000, this.delay * 2);
+      },
+    ));
+    const s = this.j.state;
+    w.request("hello", { client_instance_id: s.client })
+      .then((h) => {
+        if (this.stopped || this.fenced || w !== this.wire) return;
+        if (
+          !h.capabilities?.includes("edit_local") ||
+          !h.capabilities.includes("automatic_sync") ||
+          (s.workspace && s.workspace !== h.workspace_id) ||
+          (s.stream && s.stream !== h.stream_id)
+        ) {
+          this.fence();
+          throw Error("Wrong workspace or incompatible service");
+        }
+        s.workspace = h.workspace_id;
+        s.stream = h.stream_id;
+        this.j.save();
+        this.ready = true;
+        this.delay = 250;
+        this.refresh();
+      })
+      .catch((e) => {
+        if (e.message !== "Disconnected") message(e);
+        w.close();
+      });
+  }
+  attach(doc: Doc) {
+    const key = path.relative(this.dir, doc.uri.fsPath),
+      text = normalize(doc.getText());
+    if (this.fenced || doc.isClosed) return;
+    const old = Object.hasOwn(this.j.state.docs, key)
+      ? this.j.state.docs[key]
+      : undefined;
+    if (!this.bindings.has(doc)) {
+      if (old && old.text !== text && doc.isDirty) {
+        old.blocked = "Dirty reopen differs from journal";
+        this.j.save();
+      }
+      this.bindings.set(doc, {
+        doc,
+        key,
+        epoch: this.epoch,
+        version: doc.version,
+      });
+    }
+    const d = old || this.j.observe(key, text);
+    this.refresh();
+    return d;
+  }
+  changed(e: v.TextDocumentChangeEvent) {
+    const b = this.bindings.get(e.document);
+    if (!b || !e.contentChanges.length || this.fenced) return;
+    const text = normalize(b.doc.getText()),
+      expected = b.expected;
+    b.version = b.doc.version;
+    if (
+      expected &&
+      !expected.seen &&
+      expected.before + 1 === b.version &&
+      expected.text === text &&
+      projects(expected.raw, e.contentChanges, text)
+    ) {
+      expected.seen = true;
+      return;
+    }
+    // A keystroke after the projection event belongs to the projected source,
+    // even if applyEdit's promise has not settled yet.
+    if (expected?.seen && expected.before + 2 === b.version) {
+      const d = this.j.state.docs[b.key];
+      d.text = expected.text;
+      d.base = expected.view;
+      d.source = { version: expected.view.version };
+    }
+    if (expected && !expected.seen && text === expected.text) {
+      const d = this.j.state.docs[b.key];
+      d.blocked = "Uncertain projection event. Review before resuming.";
+      this.j.save();
+      this.show("Reconciliation needed");
+      return;
+    }
+    if (
+      !b.doc.isDirty &&
+      normalize(readFileSync(b.doc.uri.fsPath, "utf8")) === text &&
+      !e.reason
+    ) {
+      this.fence();
+      return;
+    }
+    const base = this.j.state.docs[b.key];
+    if (
+      !projects(base.text, e.contentChanges, text) &&
+      !projects(base.text.replace(/\n/g, "\r\n"), e.contentChanges, text)
+    ) {
+      base.blocked = "Edit preimage differs from the journal";
+      this.j.save();
+      this.show("Reconciliation needed");
+      return;
+    }
+    this.j.observe(b.key, text);
+    this.refresh();
+  }
+  refresh() {
+    this.dirty = true;
+    if (this.busy || !this.ready || this.stopped || this.fenced) return;
+    this.busy = true;
+    this.sync(this.wire!)
+      .catch((e) => {
+        this.show(String(e.message).slice(0, 70));
+        if (e.message !== "Disconnected") message(e);
+      })
+      .finally(() => {
+        this.busy = false;
+        if (this.dirty && !this.j.failed) this.refresh();
+      });
+  }
+  async sync(w: Wire) {
+    this.dirty = false;
+    const s = this.j.state;
+    await this.j.drain(w, (op, r) => {
+      if (r.rejected) {
+        message(r.rejected);
+        return;
+      }
+      for (const [t, a] of threads)
+        if (a.op === op) {
+          a.id = r.annotation_id;
+          a.capture = undefined;
+          t.contextValue = "admitted";
+          t.canReply = true;
+        }
+    });
+    const head = await w.request("workspace.subscribe");
+    if (this.stopped || this.fenced || w !== this.wire) return;
+    // Persist invalidations independently of projecting any open buffer.
+    if (s.cursor !== undefined && s.cursor <= head.sequence) {
+      while (s.cursor < head.sequence) {
+        const page = await w.request("workspace.changes", {
+          stream_id: s.stream,
+          after: s.cursor,
+        });
+        if (this.stopped || this.fenced || w !== this.wire) return;
+        if (
+          !page.events.length ||
+          page.events.some(
+            (e: any, i: number) => e.sequence !== s.cursor! + i + 1,
+          )
+        )
+          break;
+        s.cursor = Math.min(head.sequence, page.events.at(-1).sequence);
+        this.j.save();
+      }
+    }
+    s.cursor = head.sequence;
+    this.j.save();
+    for (const b of this.bindings.values()) {
+      const d = s.docs[b.key];
+      if (!d.id || d.blocked || s.queue.length) continue;
+      const view = await w.request("document.read", {
+        document_id: d.id,
+        version: head.version,
+      });
+      if (!this.valid(b) || s.queue.length) continue;
+      if (
+        view.retired ||
+        view.path !== b.key ||
+        view.path_candidates.length !== 1
+      ) {
+        d.blocked = "Path moved or ambiguous";
+        this.j.save();
+        continue;
+      }
+      await this.project(b, view);
+    }
+    if (this.stopped || this.fenced || s.queue.length) return;
+    const list = await w
+      .request("annotation.list", { version: head.version })
+      .catch(async (err) => {
+        if (!/frame|result_too_large/i.test(err.message)) throw err;
+        const annotations = [];
+        for (let offset = 0; ; offset += 128) {
+          const { ids } = await w.request("workspace.page", {
+            version: head.version,
+            kind: "annotations",
+            offset,
+          });
+          for (const annotation_id of ids)
+            annotations.push(
+              await w.request("annotation.read", {
+                annotation_id,
+                version: head.version,
+              }),
+            );
+          if (ids.length < 128) break;
+        }
+        return { annotations };
+      });
+    if (this.stopped || this.fenced || s.queue.length) return;
+    for (const a of list.annotations) this.render(a);
+    s.projected = head.sequence;
+    this.j.save();
+    this.show(
+      Object.values(s.docs).some((d) => d.blocked)
+        ? "Reconciliation needed"
+        : "Connected",
+    );
+  }
+  valid(b: Binding) {
+    return (
+      !this.stopped &&
+      !this.fenced &&
+      this.bindings.get(b.doc) === b &&
+      !b.doc.isClosed &&
+      b.epoch === this.epoch
+    );
+  }
+  async project(b: Binding, view: any) {
+    const { doc, key } = b,
+      d = this.j.state.docs[key],
+      raw = doc.getText();
+    if (
+      !this.valid(b) ||
+      doc.version !== b.version ||
+      this.j.state.queue.length
+    )
+      return;
+    if (normalize(raw) !== d.text && doc.isDirty)
+      throw Error("Projection preimage changed");
+    if (normalize(raw) !== view.text) {
+      const edit = new v.WorkspaceEdit();
+      const before = normalize(raw),
+        delta = patch(before, view.text);
+      edit.replace(
+        doc.uri,
+        new v.Range(point(before, delta.start), point(before, delta.end)),
+        delta.text,
+      );
+      const pending = {
+        before: b.version,
+        text: view.text,
+        seen: false,
+        raw,
+        view,
+      };
+      b.expected = pending;
+      let ok = false;
+      try {
+        ok = await v.workspace.applyEdit(edit);
+      } finally {
+        b.expected = undefined;
+      }
+      if (!this.valid(b)) return;
+      if (!ok || !pending.seen) {
+        if (pending.seen) {
+          d.blocked = "Uncertain projection";
+          this.j.save();
+        }
+        throw Error("Projection failed");
+      }
+      if (
+        doc.version !== pending.before + 1 ||
+        normalize(doc.getText()) !== view.text
+      )
+        return;
+    }
+    d.text = view.text;
+    d.source = { version: view.version };
+    d.base = view;
+    this.j.save();
+  }
+  render(a: any) {
+    const resolution = a.semantic_resolution || a.resolution;
+    const live =
+      resolution.targets?.length === 1 &&
+      !["deleted", "ambiguous", "pending", "unavailable_history"].includes(
+        resolution.status,
+      ) &&
+      typeof resolution.targets[0].start === "number";
+    const target = live ? resolution.targets[0] : a.original;
+    const b = [...this.bindings.values()].find(
+      (x) => this.j.state.docs[x.key]?.id === target.document_id,
+    );
+    if (!b || !this.valid(b) || this.j.state.docs[b.key].blocked) {
+      for (const [t, m] of threads)
+        if (m.root === this && m.id === a.annotation_id) {
+          t.range = undefined as unknown as v.Range;
+          t.label = "Attachment unavailable · " + a.original.quote.slice(0, 80);
+          m.annotation = a;
+        }
+      return;
+    }
+    const text = this.j.state.docs[b.key].text;
+    const range = live
+      ? new v.Range(point(text, target.start), point(text, target.end))
+      : undefined;
+    let thread: v.CommentThread | undefined;
+    for (const [t, m] of threads)
+      if (m.root === this && m.id === a.annotation_id) {
+        if (m.key === b.key) thread = t;
+        else
+          t.label = "Moved to " + b.key + " · existing replies still post here";
+      }
+    // VS Code supports file comments with an undefined range at runtime.
+    if (!thread)
+      thread = controller.createCommentThread(b.doc.uri, range as v.Range, []);
+    threads.set(thread, {
+      root: this,
+      key: b.key,
+      id: a.annotation_id,
+      annotation: a,
+    });
+    thread.range = range as v.Range;
+    thread.contextValue = "admitted";
+    thread.label = [a.status, resolution.status, resolution.confidence]
+      .filter(Boolean)
+      .join(" · ");
+    thread.state =
+      a.status === "resolved"
+        ? v.CommentThreadState.Resolved
+        : v.CommentThreadState.Unresolved;
+    thread.comments = [
+      comment(
+        a.body + (live ? "" : "\nOriginal selection: " + a.original.quote),
+        a.author,
+      ),
+      ...a.replies.map((r: any) => comment(r.body, r.author)),
+    ];
+  }
+}
+export async function activate(context: v.ExtensionContext) {
+  storage = context.globalStorageUri.fsPath;
+  controller = v.comments.createCommentController("rigged", "Rigged");
+  status = v.window.createStatusBarItem(v.StatusBarAlignment.Left);
+  status.command = "rigged.status";
+  context.subscriptions.push(controller, status);
+  const extension = v.extensions.getExtension("vscode.git")!;
+  git = (await extension.activate()).getAPI(1);
+  function command(id: string, fn: (...args: any[]) => any) {
+    context.subscriptions.push(
+      v.commands.registerCommand("rigged." + id, async (...args) => {
+        try {
+          return await fn(...args);
+        } catch (e) {
+          message(e);
+          throw e;
+        }
+      }),
+    );
+  }
+  command("add", async (uri?: v.Uri) => {
+    const f = await capture(uri),
+      t = controller.createCommentThread(f.doc.uri, f.selection, []);
+    t.collapsibleState = v.CommentThreadCollapsibleState.Expanded;
+    t.label = "New comment · " + f.source.quote.slice(0, 48);
+    threads.set(t, { root: f.root, key: f.key, capture: f.capture });
+    return t;
+  });
+  command("post", async ({ thread: t, text }: v.CommentReply) => {
+    const m = threads.get(t)!;
+    if (!text.trim() || m.root.fenced || (!m.id && m.op))
+      throw Error("Cannot submit this comment");
+    if (m.capture) await tracked(m.root.dir, t.uri.fsPath);
+    if (m.root.fenced || m.root.stopped || (!m.id && m.op))
+      throw Error("Checkout changed or already posted");
+    const op = m.root.j.submit(
+      m.key,
+      m.id ? "annotation.reply" : "annotation.create",
+      { annotation_id: m.id, body: text },
+      m.capture,
+      config().get("provider"),
+    );
+    if (!m.id) {
+      m.op = op;
+      t.canReply = false;
+    }
+    t.comments = [...t.comments, comment(text, "Queued")];
+    t.label = "Queued";
+    m.root.refresh();
+  });
+  for (const action of ["resolve", "reopen", "assign", "rebind"])
+    command(action, async (t: v.CommentThread) => {
+      const m = threads.get(t)!,
+        a = m.annotation;
+      if (!a || m.root.fenced) throw Error("Wait for synchronization");
+      const params: any = { annotation_id: m.id, observed_version: a.version };
+      let key = m.key,
+        source: Capture | undefined;
+      if (action === "rebind") {
+        const f = await capture();
+        if (f.root !== m.root) throw Error("Different workspace");
+        key = f.key;
+        source = f.capture;
+        params.supersedes = a.resolution.claim_ids;
+      } else if (action === "assign") {
+        params.provider = config().get("provider");
+        params.mode = "review";
+      } else params.status = action === "resolve" ? "resolved" : "open";
+      m.root.j.submit(
+        key,
+        "annotation." +
+          (["resolve", "reopen"].includes(action) ? "set_status" : action),
+        params,
+        source,
+      );
+      m.root.refresh();
+    });
+  for (const action of ["undo", "redo"])
+    command(action, () => {
+      const doc = v.window.activeTextEditor!.document,
+        r = route(doc),
+        b = r.bindings.get(doc);
+      if (!b) throw Error("No shared document");
+      r.j.submit(b.key, "document." + action, {});
+      r.refresh();
+    });
+  command("status", () =>
+    v.window.showInformationMessage(
+      [...roots.values()]
+        .map(
+          (r) =>
+            r.dir +
+            " · " +
+            (r.ready ? "connected" : "offline") +
+            " · " +
+            r.j.state.queue.length +
+            " queued · " +
+            r.j.file,
+        )
+        .join("\n") || "No configured repository",
+    ),
+  );
+  command("reconcile", async () => {
+    const doc = v.window.activeTextEditor!.document,
+      r = route(doc),
+      b = r.bindings.get(doc)!;
+    const s = r.j.state,
+      d = s.docs[b.key];
+    if (
+      !d.blocked ||
+      !d.id ||
+      s.queue.some((i) => i.path === b.key && i.method !== "document.open")
+    )
+      throw Error("Preserve and review pending work first");
+    if (
+      (await v.window.showWarningMessage(
+        "Replace this buffer with shared text?",
+        { modal: true },
+        "Accept",
+      )) !== "Accept"
+    )
+      return;
+    s.queue = s.queue.filter((i) => i.path !== b.key);
+    d.blocked = undefined;
+    d.text = normalize(doc.getText());
+    r.j.save();
+    r.refresh();
+  });
+  async function open(doc: Doc) {
+    let r: Root;
+    try {
+      r = route(doc);
+    } catch {
+      return;
+    }
+    const key = path.relative(r.dir, doc.uri.fsPath);
+    if (!Object.hasOwn(r.j.state.docs, key)) {
+      try {
+        await tracked(r.dir, doc.uri.fsPath);
+      } catch {
+        return;
+      }
+    }
+    if (!r.stopped && !r.fenced && !doc.isClosed) r.attach(doc);
+  }
+  const scan = () =>
+    v.workspace.textDocuments.forEach((d) => void open(d).catch(message));
+  context.subscriptions.push(
+    git.onDidOpenRepository(scan),
+    git.onDidCloseRepository((repo) => roots.get(repo.rootUri.fsPath)?.fence()),
+    v.workspace.onDidOpenTextDocument((doc) => void open(doc).catch(message)),
+    v.workspace.onDidCloseTextDocument((doc) => {
+      for (const r of roots.values()) r.bindings.delete(doc);
+    }),
+    v.workspace.onDidChangeTextDocument((e) => {
+      try {
+        for (const r of roots.values()) r.changed(e);
+      } catch (err) {
+        message(err);
+      }
+    }),
+  );
+  scan();
+  return { roots, threads, scan };
+}
+export function deactivate() {
+  for (const root of roots.values()) root.dispose();
+  roots.clear();
+  threads.clear();
+}

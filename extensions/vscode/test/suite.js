@@ -1,0 +1,122 @@
+const v = require("vscode"),
+  assert = require("node:assert/strict"),
+  path = require("node:path"),
+  fs = require("node:fs");
+const { spawn } = require("node:child_process");
+async function until(f, note) {
+  for (let i = 0; i < 300; i++) {
+    if (f()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw Error("Timed out: " + note);
+}
+exports.run = async () => {
+  const home = process.env.RIGGED_TEST_HOME,
+    root = path.join(home, "repo");
+  const api = await v.extensions.getExtension("rigged-local.rigged").activate();
+  const doc = await v.workspace.openTextDocument(path.join(root, "demo.txt"));
+  const editor = await v.window.showTextDocument(doc);
+  await until(() => {
+    api.scan();
+    return api.roots.get(root)?.j.state.docs["demo.txt"]?.id;
+  }, "registered");
+  const r = api.roots.get(root);
+  const nv = spawn(
+    process.env.RIGGED_NVIM,
+    ["--headless", "-u", "NONE", "-l", "tests/cross.lua", home],
+    { cwd: path.resolve(__dirname, "../../.."), stdio: "inherit" },
+  );
+  try {
+    await until(
+      () => fs.existsSync(path.join(home, "attached")),
+      "Neovim attachment",
+    );
+    editor.selection = new v.Selection(0, 1, 0, 4);
+    const t = await v.commands.executeCommand("rigged.add");
+    assert.ok(t);
+    await editor.edit((e) => e.insert(new v.Position(0, 0), "!"));
+    const other = await v.window.showTextDocument(doc, v.ViewColumn.Beside);
+    other.selection = new v.Selection(0, 0, 0, 1);
+    await v.commands.executeCommand("rigged.post", {
+      thread: t,
+      text: "frozen",
+    });
+    await until(() => api.threads.get(t)?.annotation, "comment");
+    const a = api.threads.get(t).annotation;
+    assert.equal(a.original.quote, "한😀");
+    await until(() => t.comments.some((c) => c.body === "from nvim"), "reply");
+    await until(() => doc.getText().includes("NV"), "nvim edit");
+    await v.commands.executeCommand("rigged.resolve", t);
+    await until(
+      () =>
+        api.threads.get(t).annotation.status === "open" &&
+        api.threads.get(t).annotation.status_claims.length > 0,
+      "reopen",
+    );
+    await v.window.showTextDocument(doc, v.ViewColumn.One);
+    r.delay = 2500;
+    r.wire.close();
+    await until(() => !r.ready, "offline");
+    await editor.edit((e) => e.insert(new v.Position(0, 0), "VS"));
+    editor.selection = new v.Selection(0, 0, 0, 2);
+    const offline = await v.commands.executeCommand("rigged.add");
+    await editor.edit((e) => e.insert(new v.Position(0, 0), "++"));
+    await v.commands.executeCommand("rigged.post", {
+      thread: offline,
+      text: "offline",
+    });
+    fs.writeFileSync(path.join(home, "go"), "");
+    await until(() => api.threads.get(offline)?.annotation, "offline replay");
+    assert.equal(api.threads.get(offline).annotation.original.quote, "VS");
+    await until(
+      () => fs.existsSync(path.join(home, "done")),
+      "Neovim convergence",
+    );
+    assert.equal(
+      doc.getText(),
+      fs.readFileSync(path.join(home, "done"), "utf8"),
+    );
+    assert.equal(doc.getText().split("NV").length, 2);
+    assert.equal(doc.getText().split("VS").length, 2);
+    assert.equal(doc.getText().split("peer").length, 2);
+    assert.equal(
+      (await r.wire.request("annotation.list")).annotations.length,
+      3,
+    );
+    assert.equal(fs.readFileSync(doc.uri.fsPath, "utf8"), "A한😀éZ\n");
+    console.log("Cross-editor convergence verified", doc.getText());
+    const target = await v.workspace.openTextDocument(
+      path.join(root, "target.txt"),
+    );
+    const next = await v.window.showTextDocument(target);
+    await until(() => r.j.state.docs["target.txt"]?.id, "second document");
+    next.selection = new v.Selection(0, 0, 0, 3);
+    t.collapsibleState = v.CommentThreadCollapsibleState.Expanded;
+    await v.commands.executeCommand("rigged.rebind", t);
+    const moved = () =>
+      [...api.threads].find(
+        ([candidate, meta]) =>
+          candidate.uri.fsPath === target.uri.fsPath &&
+          meta.id === a.annotation_id,
+      )?.[0];
+    await until(moved, "cross-file relocation");
+    assert.ok(api.threads.has(t));
+    await v.commands.executeCommand("rigged.post", {
+      thread: t,
+      text: "reply through original composer",
+    });
+    await until(
+      () =>
+        moved().comments.some(
+          (c) => c.body === "reply through original composer",
+        ),
+      "preserved composer",
+    );
+    await v.commands.executeCommand("rigged.assign", moved());
+    await until(() => !r.j.state.queue.length, "explicit assignment");
+    assert.equal((await r.wire.request("task.list")).tasks.length, 1);
+    console.log("Relocation, reply and single mock assignment verified");
+  } finally {
+    nv.kill();
+  }
+};

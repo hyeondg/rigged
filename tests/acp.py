@@ -63,11 +63,13 @@ def validate_envelope(message: dict) -> None:
 
 class Client:
     def __init__(self, root: Path, db: Path, provider: str = "mock", cwd: Path | None = None,
-                 treesitter_config: Path | None = None) -> None:
+                 treesitter_config: Path | None = None, socket_path: Path | None = None) -> None:
         environment = os.environ.copy()
         environment.pop("OPENAI_API_KEY", None)
         environment.pop("OPENAI_BASE_URL", None)
         command = [str(BINARY), "acp", "--db", str(db), "--root", str(root), "--provider", provider]
+        if socket_path is not None:
+            command[2:4] = ["--socket", str(socket_path)]
         if treesitter_config is not None:
             command.extend(["--treesitter-config", str(treesitter_config)])
         self.process = subprocess.Popen(

@@ -51,8 +51,33 @@ jobs:
             "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_integration.lua
             RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_treesitter.lua
             RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_workspace.lua
+            RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_offline.lua
           done
       - name: Dynamic Tree-sitter configuration and provenance
         env:
           RIGGED_TEST_PARSER_ROOT: ${{ runner.temp }}/nvim-v0.13.0/nvim-linux-x86_64/lib/nvim/parser
         run: python3 tests/treesitter.py
+      - name: Shared server and recovery
+        run: python3 tests/shared.py
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: extensions/vscode/.nvmrc
+          cache: npm
+          cache-dependency-path: extensions/vscode/package-lock.json
+      - name: Build, test and package the workspace extension
+        working-directory: extensions/vscode
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run package
+      - name: Cross-editor integration on baseline and stable
+        working-directory: extensions/vscode
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in "1.96.0 v0.10.4" "stable v0.13.0"; do
+            read -r version nvim <<< "$pair"
+            export PATH="$RUNNER_TEMP/nvim-$nvim/nvim-linux-x86_64/bin:$PATH"
+            VSCODE_VERSION="$version" xvfb-run -a npm run host
+          done

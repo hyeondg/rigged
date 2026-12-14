@@ -22,6 +22,7 @@ local function resolution(annotation)
 end
 
 local function selected_range(buf, range)
+  if range and range.start then return range.start, range["end"] end
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, true)
   local first = math.max(1, range and range.line1 or vim.api.nvim_win_get_cursor(0)[1])
   local last = math.min(#lines, range and range.line2 or first)
@@ -143,6 +144,7 @@ function Workspace:_observe(entry)
   entry.latest = observed
   entry.tick = vim.api.nvim_buf_get_changedtick(entry.buf)
   self:_clear(entry)
+  if self.shared and not entry.blocked then self:record(entry) end
   self:_schedule(entry)
 end
 
@@ -289,6 +291,7 @@ function Workspace:attach(buf, callback)
       if self.closed or self.entries[buf] ~= entry or not entry.active then return true end
       entry.epoch = entry.epoch + 1
       entry.seq = entry.seq + 1
+      if self.shared then entry.blocked = "External reload requires review"; self:fence(entry) end
       entry.latest = text.from_buffer(buf)
       vim.schedule(function() if active(self, entry) then self:_block(entry, 'The buffer was reloaded; review the shared version before reconciling') end end)
     end,
@@ -299,6 +302,7 @@ function Workspace:attach(buf, callback)
     end,
   })
   if not attached then entry.active = false; callback({ code = 'attach_failed', message = 'Cannot observe the source buffer' }); return end
+  if self.shared then self:register(entry); return end
   self.opts.request('document.open', { op_id = operation_id(), path = capture.path, text = initial }, function(open_error, snapshot)
     if not active(self, entry) then return end
     if open_error then self:_block(entry, error_text(open_error)); return end
@@ -468,8 +472,8 @@ function Workspace:reply(id, body)
   end)
 end
 
-function Workspace:resolve(id)
-  self.opts.request('annotation.set_status', { op_id = operation_id(), annotation_id = id, status = 'resolved' }, function(err, annotation)
+function Workspace:resolve(id, status)
+  self.opts.request('annotation.set_status', { op_id = operation_id(), annotation_id = id, status = status or 'resolved' }, function(err, annotation)
     if err then self:_error(error_text(err)); return end
     self:_message('Thread ' .. (annotation.status or 'updated'), id)
     self:on_event('workspace.changed')
@@ -607,6 +611,8 @@ function Workspace:close()
   pcall(vim.api.nvim_del_augroup_by_id, self.group)
 end
 
+Workspace.selected_range = selected_range
+Workspace.active = active
 Workspace.operation_id = operation_id
 Workspace.resolution = resolution
 return Workspace

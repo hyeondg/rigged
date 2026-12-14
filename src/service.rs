@@ -1,3 +1,4 @@
+pub mod shared;
 use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,6 +17,11 @@ use crate::{
     store::Store,
     workspace::Workspace,
 };
+
+enum Output {
+    Single(mpsc::Sender<Value>),
+    Shared(tokio::sync::broadcast::Sender<Value>),
+}
 
 enum RuntimeMessage {
     Notice {
@@ -38,7 +44,7 @@ struct Service {
     root: PathBuf,
     tasks: HashMap<String, JoinHandle<()>>,
     runtime_tx: mpsc::Sender<RuntimeMessage>,
-    output: mpsc::Sender<Value>,
+    output: Output,
 }
 
 #[derive(Deserialize)]
@@ -94,10 +100,16 @@ impl Service {
                 "message": "Tool payload exceeds the live view limit; the full event remains in SQLite."
             });
         }
-        self.output
-            .send(notification)
-            .await
-            .context("output connection closed")
+        match &self.output {
+            Output::Single(tx) => tx
+                .send(notification)
+                .await
+                .context("output connection closed"),
+            Output::Shared(tx) => {
+                let _ = tx.send(notification);
+                Ok(())
+            }
+        }
     }
 
     async fn request(&mut self, request: &Request) -> Result<Value> {
@@ -134,6 +146,17 @@ impl Service {
                     .as_bool()
                     .unwrap_or(false),
             ),
+            "document.capture" => {
+                let doc = self.workspace.document(
+                    string(&request.params, "document_id")?,
+                    Some(string(&request.params, "version")?),
+                )?;
+                let snapshot =
+                    self.capture_document(string(&request.params, "session_id")?.into(), &doc)?;
+                Ok(
+                    json!({"id":snapshot.id,"document_id":doc.document_id,"version":doc.version,"content_hash":doc.content_hash}),
+                )
+            }
             "buffer.capture" => {
                 let p: CaptureParams = params(&request.params)?;
                 validate_source_path(&self.root, &p.path)?;
@@ -195,6 +218,12 @@ impl Service {
                 .assignments
                 .revoke(string(&request.params, "grant_id")?),
             "annotation.assign" => {
+                if let Some(saved) = self
+                    .assignments
+                    .previous(string(&request.params, "op_id")?, &request.params)?
+                {
+                    return Ok(serde_json::to_value(saved)?);
+                }
                 let result = self.assign(&request.params)?;
                 if let Some(id) = result.run_id.as_deref() {
                     self.emit("run.started", self.store.get_run(id)?).await?;
@@ -221,15 +250,29 @@ impl Service {
                     "invalid_params: parser name must contain 1..128 bytes"
                 );
                 let document = self.workspace.document(document_id, None)?;
-                self.semantics.bind_document(document_id, language)?;
+                if matches!(self.output, Output::Single(_)) {
+                    self.semantics.bind_document(document_id, language)?;
+                }
                 // A local parser selection changes an index projection only. It
                 // neither rewrites replicated text nor loads executable code.
-                Ok(serde_json::to_value(self.semantics.extract(
+                let mut profile = serde_json::to_value(self.semantics.extract(
                     &document.document_id,
                     &document.path,
                     &document.version,
                     &document.text,
-                )?)?)
+                )?)?;
+                profile["binding_revision"] = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&json!([
+                        document_id,
+                        profile["language"],
+                        profile["parser_fingerprint"],
+                        profile["index_status"]
+                    ]))?)
+                )
+                .into();
+                profile["hint_accepted"] = (language == profile["language"].as_str()).into();
+                Ok(profile)
             }
             "semantic.symbols" => {
                 let filter = request.params["document_id"].as_str();
@@ -248,10 +291,19 @@ impl Service {
                     "permission_denied: service records are not a public mutation method"
                 );
                 let mut input = request.params.clone();
-                if matches!(method, "document.open" | "document.rename") {
+                if matches!(self.output, Output::Single(_))
+                    && matches!(method, "document.open" | "document.rename")
+                {
                     validate_source_path(&self.root, string(&input, "path")?)?;
                 }
                 if method == "annotation.create" {
+                    input
+                        .as_object_mut()
+                        .context("invalid_params: object expected")?
+                        .remove("semantic");
+                    if let Some(saved) = self.workspace.retry_annotation(&input)? {
+                        return Ok(saved);
+                    }
                     self.attach_semantic_selector(&mut input)?;
                 }
                 let annotation_document_filter = if method == "annotation.list" {
@@ -264,11 +316,26 @@ impl Service {
                 {
                     object.remove("document_id");
                 }
-                let mut result = self.workspace.request(method, input)?;
+                let pinned = input["version"].as_str().map(str::to_owned);
+                let mut result = if method == "annotation.create" {
+                    let mut documents = if input["semantic"].is_null() {
+                        Vec::new()
+                    } else {
+                        self.parsed_documents()?
+                    };
+                    self.workspace
+                        .request_with_receipt(method, input, |value| {
+                            for d in &mut documents {
+                                d.version = string(value, "version")?.to_owned();
+                            }
+                            Self::enrich_with_documents(value, &documents)
+                        })?
+                } else {
+                    self.workspace.request(method, input)?
+                };
                 if matches!(
                     method,
-                    "annotation.create"
-                        | "annotation.read"
+                    "annotation.read"
                         | "annotation.resolve"
                         | "annotation.reply"
                         | "annotation.rebind"
@@ -278,7 +345,11 @@ impl Service {
                 } else if method == "annotation.list"
                     && let Some(items) = result["annotations"].as_array_mut()
                 {
-                    let documents = self.parsed_documents()?;
+                    let documents = if let Some(v) = pinned {
+                        self.parsed_documents_at(&v)?
+                    } else {
+                        self.parsed_documents()?
+                    };
                     for item in items.iter_mut() {
                         Self::enrich_with_documents(item, &documents)?;
                     }
@@ -298,6 +369,7 @@ impl Service {
                 if matches!(
                     method,
                     "document.open"
+                        | "document.edit_local"
                         | "document.edit"
                         | "document.replace"
                         | "document.rename"
@@ -487,6 +559,29 @@ impl Service {
         Ok(())
     }
 
+    fn capture_document(
+        &mut self,
+        session_id: String,
+        document: &crate::workspace::DocumentView,
+    ) -> Result<protocol::Snapshot> {
+        self.store.capture_bound(
+            CaptureParams {
+                path: document.path.clone(),
+                lines: document.text.split('\n').map(str::to_owned).collect(),
+                endofline: false,
+                fileformat: "unix".into(),
+                lease: protocol::BufferLease {
+                    editor_id: format!("workspace:{}", self.workspace.replica_id()),
+                    bufnr: 1,
+                    generation: "1".into(),
+                    changedtick: "1".into(),
+                },
+                session_id,
+            },
+            Some((&document.document_id, &document.version)),
+        )
+    }
+
     fn pinned_context(&mut self, snapshot: &protocol::Snapshot) -> Result<Value> {
         let status = self.workspace.request("workspace.status", json!({}))?;
         let joined = snapshot.lines.join("\n");
@@ -495,22 +590,35 @@ impl Service {
         } else {
             joined.clone()
         };
-        let matched = self
-            .workspace
-            .documents()?
-            .into_iter()
-            .find(|d| d.path == snapshot.path && d.text == materialized);
+        let (matched, version) = if let Some((id, version)) = self.store.source(&snapshot.id)? {
+            let doc = self.workspace.document(&id, Some(&version))?;
+            ensure!(
+                doc.path == snapshot.path && doc.text == materialized,
+                "source_mismatch: snapshot does not match retained document"
+            );
+            (Some(doc), version)
+        } else {
+            (
+                self.workspace
+                    .documents()?
+                    .into_iter()
+                    .find(|d| !d.retired && d.path == snapshot.path && d.text == materialized),
+                string(&status, "version")?.to_owned(),
+            )
+        };
         if matched.is_none() {
             return Ok(
                 json!({"available":false,"version":status["version"],"scope":"captured_buffer_only",
                 "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}),
             );
         }
-        let mut annotations = self.workspace.request("annotation.list", json!({}))?["annotations"]
+        let mut annotations = self
+            .workspace
+            .request("annotation.list", json!({"version":version}))?["annotations"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let documents = self.parsed_documents()?;
+        let documents = self.parsed_documents_at(&version)?;
         for annotation in &mut annotations {
             Self::enrich_with_documents(annotation, &documents)?;
         }
@@ -518,7 +626,7 @@ impl Service {
             .into_iter()
             .flat_map(|d| d.occurrences)
             .collect::<Vec<_>>();
-        let value = json!({"available":true,"version":status["version"],"scope":"registered_documents",
+        let value = json!({"available":true,"version":version,"scope":"registered_documents",
             "document_id":matched.unwrap().document_id,"annotations":annotations,"symbols":symbols,
             "text_snapshot_id":snapshot.id,"text_hash":snapshot.content_hash});
         ensure!(
@@ -600,6 +708,10 @@ impl Service {
         let document = self
             .workspace
             .document(string(&targets[0], "document_id")?, None)?;
+        ensure!(
+            !document.retired && document.path_candidates.len() == 1,
+            "unresolved_target: retired or ambiguous document"
+        );
         let grant_id = input["grant_id"].as_str().map(str::to_owned);
         if mode == "direct" {
             self.assignments.authorize(
@@ -647,19 +759,7 @@ impl Service {
             let session = self
                 .store
                 .create_session(&format!("Assignment {}", &task.id[..8]))?;
-            let snapshot = self.store.capture(CaptureParams {
-                session_id: session.id.clone(),
-                path: document.path.clone(),
-                lines: document.text.split('\n').map(str::to_owned).collect(),
-                endofline: false,
-                fileformat: "unix".into(),
-                lease: protocol::BufferLease {
-                    editor_id: format!("workspace:{}", self.workspace.replica_id()),
-                    bufnr: 1,
-                    generation: "1".into(),
-                    changedtick: "1".into(),
-                },
-            })?;
+            let snapshot = self.capture_document(session.id.clone(), &document)?;
             let prompt = format!(
                 "Explicit assignment from a positional discussion.\nInstruction:\n{instruction}\n\nOriginal code evidence:\n{}\n\nCurrent attachment evidence:\n{}\n\nRead query_threads/read_thread for further discussion. Prepare an edit for the captured document.",
                 annotation["original"]["quote"].as_str().unwrap_or(""),
@@ -1123,7 +1223,7 @@ pub async fn serve(
         root,
         tasks: HashMap::new(),
         runtime_tx,
-        output: output_tx.clone(),
+        output: Output::Single(output_tx.clone()),
     };
     let mut input = FramedRead::new(
         tokio::io::stdin(),
@@ -1221,7 +1321,7 @@ mod tests {
             root: root.path().to_owned(),
             tasks: HashMap::new(),
             runtime_tx,
-            output,
+            output: Output::Single(output),
         };
         let document = service
             .workspace
@@ -1269,7 +1369,7 @@ mod tests {
             root: root.path().to_owned(),
             tasks: HashMap::new(),
             runtime_tx,
-            output,
+            output: Output::Single(output),
         };
         for (event, field) in [("tool.called", "arguments"), ("tool.result", "result")] {
             let mut data = json!({"run_id": "run", "session_id": "session", "name": "read_buffer"});

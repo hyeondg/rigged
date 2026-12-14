@@ -142,10 +142,11 @@ class TreeSitterTests(unittest.TestCase):
         client = self.connect(config)
         code = "fn calculate(x: i32) -> i32 { x + 1 }"
         document = self.open(client, "source.rs", code)
-        annotation = client.request("annotation.create", {
+        creation = {
             "op_id": str(uuid.uuid4()), "document_id": document["document_id"], "version": document["version"],
             "start": 0, "end": len(code.encode()), "body": "Explain this function.", "author": "human:test", "intent": "symbol",
-        })
+        }
+        annotation = client.request("annotation.create", creation)
         evidence = annotation["semantic"]
         original_version = annotation["version"]
         client.request("document.edit", {"op_id": str(uuid.uuid4()), "document_id": document["document_id"],
@@ -177,6 +178,7 @@ class TreeSitterTests(unittest.TestCase):
         parsed = self.parsed(client, document)
         self.assertEqual(parsed["index_status"], "ready")
         self.assertNotEqual(parsed["parser_fingerprint"], evidence["parser_fingerprint"])
+        self.assertEqual(client.request("annotation.create", creation), annotation)
         stale = client.request("annotation.read", {"annotation_id": annotation["annotation_id"]})
         self.assertEqual(stale["semantic"], evidence)
         self.assertEqual(stale["semantic_resolution"]["status"], "pending")

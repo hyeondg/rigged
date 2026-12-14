@@ -39,6 +39,7 @@ const MAPS: &[&str] = &[
     "bindings",
     "statuses",
     "renames",
+    "retired",
     "operations",
     "assignments",
     "task_events",
@@ -54,6 +55,8 @@ pub struct DocumentView {
     pub byte_length: usize,
     pub line_count: usize,
     pub path_candidates: Vec<String>,
+    #[serde(default)]
+    pub retired: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +96,10 @@ struct AnnotationRecord {
     author: String,
     original: OriginalRange,
     semantic: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_index: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_head: Option<String>,
     created_at: String,
 }
 
@@ -103,7 +110,14 @@ struct Edit {
     text: String,
 }
 
+#[derive(Default)]
+struct Ledger {
+    undo: Vec<(Frontiers, Frontiers)>,
+    redo: Vec<(Frontiers, Frontiers)>,
+}
+
 pub struct Workspace {
+    ledgers: BTreeMap<(String, String), Ledger>,
     connection: Connection,
     root: PathBuf,
     workspace_id: String,
@@ -131,6 +145,7 @@ impl Workspace {
         }
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("../migrations/002_workspace.sql"))?;
+        tx.execute_batch(include_str!("../migrations/003_shared.sql"))?;
         let schema: String = tx.query_row(
             "SELECT value FROM workspace_meta WHERE key='schema_version'",
             [],
@@ -192,6 +207,7 @@ impl Workspace {
             doc,
             indexes: BTreeMap::new(),
             undo: BTreeMap::new(),
+            ledgers: BTreeMap::new(),
         };
         this.validate_project()?;
         this.refresh_indexes()?;
@@ -282,13 +298,111 @@ impl Workspace {
         Ok(read_map(&self.doc, namespace)?.into_values().collect())
     }
 
+    pub fn cursor(&self) -> Result<Value> {
+        let sequence: i64 = self.connection.query_row(
+            "SELECT coalesce(max(sequence),0) FROM publications",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(
+            json!({"stream_id":self.replica_id,"workspace_id":self.workspace_id,"sequence":sequence,"version":self.version()}),
+        )
+    }
+    fn changes(&self, input: &Value) -> Result<Value> {
+        let mut head = self.cursor()?;
+        let after = integer(input, "after")? as i64;
+        if input["stream_id"] != head["stream_id"]
+            || after < 0
+            || after > head["sequence"].as_i64().unwrap()
+        {
+            bail!("resnapshot: invalid stream or cursor")
+        }
+        let mut sql = self.connection.prepare(
+            "SELECT sequence,method,after_version,client,coalesce(external_id,c.op_id),
+                    document_id,annotation_id,subject
+             FROM publications c LEFT JOIN shared_operations USING(op_id)
+             WHERE sequence>? ORDER BY sequence LIMIT 64",
+        )?;
+        let rows=sql.query_map([after],|r|{
+            Ok(json!({
+                "sequence":r.get::<_,i64>(0)?, "method":r.get::<_,String>(1)?,
+                "version":r.get::<_,String>(2)?, "client_instance_id":r.get::<_,Option<String>>(3)?,
+                "op_id":r.get::<_,Option<String>>(4)?, "document_id":r.get::<_,Option<String>>(5)?,
+                "annotation_id":r.get::<_,Option<String>>(6)?, "subject":r.get::<_,Option<String>>(7)?
+            }))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        head["events"] = rows.into();
+        checked(head)
+    }
+
+    pub fn retry_annotation(&self, input: &Value) -> Result<Option<Value>> {
+        let saved = self
+            .connection
+            .query_row(
+                "SELECT fingerprint,request_hash,result_json FROM workspace_receipts
+             LEFT JOIN annotation_inputs USING(op_id) WHERE op_id=?",
+                [string(input, "op_id")?],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((public, old, encoded)) = saved else {
+            return Ok(None);
+        };
+        let result: Value = serde_json::from_str(&encoded)?;
+        let matches = if let Some(public) = public {
+            public == hash(&serde_json::to_vec(input)?)
+        } else {
+            // Legacy receipts hashed host-derived evidence. Reconstruct the
+            // legacy input from that receipt without consulting today's parser.
+            let mut legacy = input.clone();
+            legacy["semantic"] = result["semantic"].clone();
+            let candidate = json!({"method":"annotation.create","params":legacy});
+            old == hash(&serde_json::to_vec(&candidate)?)
+        };
+        if !matches {
+            bail!("idempotency_conflict: annotation parameters changed")
+        }
+        Ok(Some(result))
+    }
+
     pub fn request(&mut self, method: &str, input: Value) -> Result<Value> {
+        self.request_with_receipt(method, input, |_| Ok(()))
+    }
+
+    pub(crate) fn request_with_receipt(
+        &mut self,
+        method: &str,
+        input: Value,
+        enrich: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input };
         if !input.is_object() {
             bail!("invalid_params: params must be an object");
         }
         match method {
             "workspace.status" => return self.status(),
+            "workspace.subscribe" => return self.cursor(),
+            "workspace.changes" => return self.changes(&input),
+            "workspace.page" => {
+                let v = string(&input, "version")?;
+                let doc = self.at_version(v)?;
+                let key = string(&input, "kind")?;
+                if !matches!(key, "documents" | "annotations") {
+                    bail!("invalid_params: unknown page")
+                }
+                let ids: Vec<_> = read_map(&doc, key)?
+                    .into_keys()
+                    .skip(integer(&input, "offset")?)
+                    .take(128)
+                    .collect();
+                return checked(json!({"version":v,"ids":ids}));
+            }
             "document.read" => {
                 return checked(serde_json::to_value(self.document(
                     string(&input, "document_id")?,
@@ -310,8 +424,9 @@ impl Workspace {
             "annotation.list" => {
                 let filter = optional_string(&input, "document_id")?;
                 let mut annotations = Vec::new();
-                for (id, record) in read_map(&self.doc, "annotations")? {
-                    let annotation = self.annotation(&id, None)?;
+                let doc = self.observed_version(optional_string(&input, "version")?)?;
+                for (id, record) in read_map(&doc, "annotations")? {
+                    let annotation = annotation_view(&self.workspace_id, &doc, &id)?;
                     let live_match =
                         annotation["resolution"]["targets"]
                             .as_array()
@@ -327,13 +442,17 @@ impl Workspace {
                         annotations.push(annotation);
                     }
                 }
-                return checked(json!({"annotations": annotations, "version": self.version()}));
+                return checked(
+                    json!({"annotations": annotations, "version":version_of(&self.workspace_id,&doc)}),
+                );
             }
             _ => {}
         }
         if !matches!(
             method,
             "document.open"
+                | "document.retire"
+                | "document.edit_local"
                 | "document.edit"
                 | "document.replace"
                 | "document.rename"
@@ -350,8 +469,12 @@ impl Workspace {
         }
         let op_id = string(&input, "op_id")?.to_owned();
         check_identifier(&op_id, "op_id")?;
+        let mut public = input.clone();
+        if method == "annotation.create" {
+            public.as_object_mut().unwrap().remove("semantic");
+        }
         let request_hash = hash(&serde_json::to_vec(
-            &json!({"method":method,"params":input}),
+            &json!({"method":method,"params":public}),
         )?);
         if let Some((previous, result)) = self
             .connection
@@ -403,6 +526,7 @@ impl Workspace {
             if let Some(object) = result.as_object_mut() {
                 object.insert("version".into(), self.version().into());
             }
+            enrich(&mut result)?;
             let result = checked(result)?;
             self.validate_project()?;
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
@@ -425,6 +549,36 @@ impl Workspace {
             )?;
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at) VALUES (?,?,?,?,?,?)",
                 params![op_id,method,before_version,after_version,update,now()])?;
+            if method == "annotation.create" {
+                tx.execute(
+                    "INSERT INTO annotation_inputs VALUES (?,?)",
+                    params![op_id, hash(&serde_json::to_vec(&public)?)],
+                )?;
+            }
+            if let Some(client) = input["_client"].as_str() {
+                tx.execute(
+                    "INSERT INTO shared_operations VALUES (?,?,?,?,?,?,?)",
+                    params![
+                        op_id,
+                        client,
+                        string(&input, "_external")?,
+                        input["document_id"]
+                            .as_str()
+                            .or(result["document_id"].as_str()),
+                        input["annotation_id"]
+                            .as_str()
+                            .or(result["annotation_id"].as_str()),
+                        result["authored_version"].as_str(),
+                        input["sequence"].as_i64()
+                    ],
+                )?;
+            }
+            if let Some(v) = result["authored_version"].as_str() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO workspace_views VALUES (?,?)",
+                    params![v, now()],
+                )?;
+            }
             tx.commit()?;
             Ok(result)
         })();
@@ -434,7 +588,15 @@ impl Workspace {
                 Ok(value)
             }
             Err(error) => {
-                if self.version() != before_version || self.workspace_id != before_workspace {
+                if self.doc.is_detached() && self.doc.oplog_vv() == before_vv {
+                    self.doc.try_checkout_to_latest()?;
+                }
+                if self.version() != before_version
+                    || self.workspace_id != before_workspace
+                    || self.doc.is_detached()
+                    || self.doc.oplog_vv() != before_vv
+                {
+                    self.ledgers.clear();
                     let restored = LoroDoc::new();
                     restored
                         .import(&before)
@@ -450,8 +612,29 @@ impl Workspace {
     }
 
     fn mutate(&mut self, method: &str, input: &Value) -> Result<Value> {
+        if method.starts_with("document.") && method != "document.open" {
+            let id = string(input, "document_id")?;
+            if read_record(&self.doc, "retired", id)?.is_some() {
+                bail!("retired: document incarnation has ended")
+            }
+        }
         match method {
+            "document.retire" => {
+                let id = string(input, "document_id")?;
+                let v = document_view(&self.workspace_id, &self.doc, id)?;
+                if v.version != string(input, "base_version")? || v.path_candidates.len() != 1 {
+                    bail!("stale_version: refresh before retiring")
+                }
+                insert_record(
+                    &self.doc,
+                    "retired",
+                    id,
+                    &json!({"op_id":string(input,"op_id")?}),
+                )?;
+                Ok(json!({"document_id":id,"retired":true}))
+            }
             "document.open" => self.open_document(input),
+            "document.edit_local" => self.local_edit(input),
             "document.edit" => self.edit_document(input),
             "document.replace" => self.replace_document(input),
             "document.rename" => self.rename_document(input),
@@ -485,6 +668,11 @@ impl Workspace {
     }
 
     fn at_version(&self, version: &str) -> Result<LoroDoc> {
+        // The owner serializes reads. A reference clone is sufficient when
+        // reading the latest snapshot, including normal editor refreshes.
+        if version == self.version() {
+            return Ok(self.doc.clone());
+        }
         let (workspace, encoded) = version
             .split_once(':')
             .context("invalid_params: invalid version token")?;
@@ -511,7 +699,7 @@ impl Workspace {
 
     fn document_metadata(&self) -> Result<Vec<Value>> {
         Ok(self.documents()?.into_iter().map(|d|json!({
-            "document_id":d.document_id,"path":d.path,"path_candidates":d.path_candidates,
+            "document_id":d.document_id,"path":d.path,"path_candidates":d.path_candidates,"retired":d.retired,
             "content_hash":d.content_hash,"byte_length":d.byte_length,"line_count":d.line_count,
         })).collect())
     }
@@ -542,7 +730,7 @@ impl Workspace {
         let found: Vec<_> = self
             .documents()?
             .into_iter()
-            .filter(|d| d.path_candidates.iter().any(|p| p == path))
+            .filter(|d| !d.retired && d.path_candidates.iter().any(|p| p == path))
             .collect();
         if found.len() > 1 {
             bail!("ambiguous_path: multiple document identities use this path");
@@ -550,6 +738,11 @@ impl Workspace {
         if let Some(document) = found.into_iter().next() {
             let mut value = serde_json::to_value(document)?;
             value["created"] = false.into();
+            value["seed_conflict"] = input["text"]
+                .as_str()
+                .is_some_and(|t| t.replace("\r\n", "\n") != value["text"])
+                .into();
+            value["path_incarnation"] = value["document_id"].clone();
             return Ok(value);
         }
         let text = match optional_string(input, "text")? {
@@ -564,6 +757,7 @@ impl Workspace {
                     .context("invalid_params: initial document must be UTF-8")?
             }
         };
+        let text = text.replace("\r\n", "\n");
         validate_text(&text, MAX_BUFFER_BYTES, "document text")?;
         let id = uuid();
         let record = DocumentRecord {
@@ -577,13 +771,85 @@ impl Workspace {
             .commit_with(CommitOptions::new().origin("rigged/meta"));
         let mut value = serde_json::to_value(document_view(&self.workspace_id, &self.doc, &id)?)?;
         value["created"] = true.into();
+        value["path_incarnation"] = id.into();
+        value["seed_conflict"] = false.into();
         Ok(value)
+    }
+
+    fn local_edit(&mut self, input: &Value) -> Result<Value> {
+        let client = string(input, "_client")?;
+        let id = string(input, "document_id")?;
+        let seq = integer(input, "sequence")?;
+        let previous:i64=self.connection.query_row("SELECT coalesce(max(chain_sequence),0) FROM shared_operations WHERE client=? AND document_id=? AND authored_version IS NOT NULL",params![client,id],|r|r.get(0))?;
+        if seq != previous as usize + 1 {
+            bail!("dependency: expected sequence {}", previous + 1)
+        }
+        let base = if let Some(dep) = optional_string(input, "previous_op")? {
+            self.connection.query_row("SELECT authored_version FROM shared_operations WHERE client=? AND document_id=? AND external_id=? AND chain_sequence=?",params![client,id,dep,previous],|r|r.get::<_,String>(0)).context("dependency: missing preceding authored edit")?
+        } else {
+            string(input, "base_version")?.to_owned()
+        };
+        let retained: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
+            [&base],
+            |r| r.get(0),
+        )?;
+        if !retained {
+            bail!("unavailable_history: unknown retained view")
+        }
+        if input.get("previous_op").is_some() && input.get("base_version").is_some() {
+            bail!("dependency: supply exactly one source")
+        }
+        let owned:bool=self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=?)
+              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=?)",
+            params![base,base,client,id],|r|r.get(0))?;
+        if !owned {
+            bail!("dependency: private authored source belongs to another chain")
+        }
+        let before = self.doc.state_frontiers();
+        // Checkout changes the native peer when detached editing is enabled.
+        // Only the text delta is authored there. Metadata is committed at head.
+        if base != self.version() {
+            let encoded = base
+                .strip_prefix(&format!("{}:", self.workspace_id))
+                .context("workspace_mismatch: wrong base")?;
+            self.doc.set_detached_editing(true);
+            self.doc
+                .checkout(&Frontiers::decode(&BASE64.decode(encoded)?)?)?;
+        }
+        let current = document_view(&self.workspace_id, &self.doc, id)?;
+        if current.content_hash != string(input, "before_hash")? {
+            bail!("preimage: wrong source hash")
+        }
+        self.apply_edits(input, current, true)?;
+        let authored = self.version();
+        self.doc.try_checkout_to_latest()?;
+        let after = self.doc.state_frontiers();
+        let key = (client.to_owned(), id.to_owned());
+        if self.ledgers.len() >= 128 && !self.ledgers.contains_key(&key) {
+            self.ledgers.pop_first();
+        }
+        let ledger = self.ledgers.entry(key).or_default();
+        ledger.redo.clear();
+        if ledger.undo.len() >= 100 {
+            ledger.undo.remove(0);
+        }
+        ledger.undo.push((before, after));
+        let mut view = serde_json::to_value(document_view(&self.workspace_id, &self.doc, id)?)?;
+        view["authored_version"] = authored.into();
+        Ok(view)
     }
 
     fn edit_document(&mut self, input: &Value) -> Result<Value> {
         let id = string(input, "document_id")?.to_owned();
         let current = document_view(&self.workspace_id, &self.doc, &id)?;
         self.validate_base(&id, &current.text, string(input, "base_version")?)?;
+        self.apply_edits(input, current, false)
+    }
+
+    fn apply_edits(&mut self, input: &Value, current: DocumentView, local: bool) -> Result<Value> {
+        let id = current.document_id.clone();
         let mut edits: Vec<Edit> = serde_json::from_value(
             input
                 .get("edits")
@@ -623,10 +889,15 @@ impl Workspace {
         predicted.text = index.to_string();
         predicted.byte_length = index.len_bytes();
         predicted.line_count = index.len_lines();
+        if predicted.text.contains("\r\n")
+            || (local && hash(predicted.text.as_bytes()) != string(input, "after_hash")?)
+        {
+            bail!("postimage: invalid normalized result")
+        }
         checked(serde_json::to_value(predicted)?)?;
         let is_agent =
             optional_string(input, "origin")?.is_some_and(|origin| origin.starts_with("agent"));
-        if is_agent {
+        if is_agent || local {
             self.pause_undo();
         } else {
             self.enable_text_undo(&id);
@@ -659,7 +930,8 @@ impl Workspace {
         let id = string(input, "document_id")?.to_owned();
         let current = document_view(&self.workspace_id, &self.doc, &id)?;
         self.validate_base(&id, &current.text, string(input, "base_version")?)?;
-        let replacement = string(input, "text")?;
+        let normalized = string(input, "text")?.replace("\r\n", "\n");
+        let replacement = normalized.as_str();
         validate_text(replacement, MAX_BUFFER_BYTES, "replacement text")?;
         let mut predicted = current;
         predicted.text = replacement.into();
@@ -713,7 +985,8 @@ impl Workspace {
                         && matches!(
                             record["method"].as_str(),
                             Some(
-                                "document.edit"
+                                "document.edit_local"
+                                    | "document.edit"
                                     | "document.replace"
                                     | "document.undo"
                                     | "document.redo"
@@ -733,14 +1006,14 @@ impl Workspace {
         document_view(&self.workspace_id, &self.doc, id)?;
         let path = string(input, "path")?;
         validate_path(path)?;
-        if self
-            .documents()?
-            .iter()
-            .any(|d| d.document_id != id && d.path_candidates.iter().any(|p| p == path))
-        {
+        if self.documents()?.iter().any(|d| {
+            !d.retired && d.document_id != id && d.path_candidates.iter().any(|p| p == path)
+        }) {
             bail!("path_conflict: another document uses the destination path");
         }
-        let existing = read_map(&self.doc, "renames")?;
+        let observed = self.observed(input)?;
+        document_view(&self.workspace_id, &observed, id)?;
+        let existing = read_map(&observed, "renames")?;
         let supersedes: Vec<_> = existing
             .iter()
             .filter(|(_, v)| v["document_id"].as_str() == Some(id))
@@ -785,6 +1058,32 @@ impl Workspace {
         let id = string(input, "document_id")?.to_owned();
         document_view(&self.workspace_id, &self.doc, &id)?;
         self.pause_undo();
+        if let Some(client) = input["_client"].as_str() {
+            let ledger = self
+                .ledgers
+                .get_mut(&(client.into(), id.clone()))
+                .context("undo_unavailable: history resets on server restart")?;
+            let (from, to) = if redo {
+                (&mut ledger.redo, &mut ledger.undo)
+            } else {
+                (&mut ledger.undo, &mut ledger.redo)
+            };
+            let (a, b) = from.last().context("undo_unavailable: empty stack")?;
+            let head = self.doc.state_frontiers();
+            // The recorded interval contains only the merged text effect, never metadata.
+            let mut inverse = self.doc.inner().diff(b, a)?;
+            inverse.transform(&self.doc.inner().diff(b, &head)?, true);
+            self.doc.inner().apply_diff(inverse)?;
+            self.doc
+                .commit_with(CommitOptions::new().origin("rigged/text"));
+            from.pop();
+            to.push((head, self.doc.state_frontiers()));
+            return Ok(serde_json::to_value(document_view(
+                &self.workspace_id,
+                &self.doc,
+                &id,
+            )?)?);
+        }
         let manager = self
             .undo
             .get_mut(&id)
@@ -905,6 +1204,21 @@ impl Workspace {
         )
     }
 
+    fn validate_capture(&self, input: &Value, doc: &LoroDoc, range: &OriginalRange) -> Result<()> {
+        if input.get("_client").is_some() && range.start == range.end {
+            bail!("invalid_params: empty selection")
+        }
+        if let Some(expected) = optional_string(input, "source_hash")?
+            && document_view(&self.workspace_id, doc, &range.document_id)?.content_hash != expected
+        {
+            bail!("source_mismatch: captured text differs")
+        }
+        if optional_string(input, "quote")?.is_some_and(|q| q != range.quote) {
+            bail!("source_mismatch: selected quotation differs")
+        }
+        Ok(())
+    }
+
     fn create_annotation(&mut self, input: &Value) -> Result<Value> {
         let body = string(input, "body")?;
         validate_text(body, MAX_BODY, "annotation body")?;
@@ -920,12 +1234,15 @@ impl Workspace {
             integer(input, "start")?,
             integer(input, "end")?,
         )?;
+        self.validate_capture(input, &historical, &original)?;
         let id = uuid();
         let annotation = AnnotationRecord {
             annotation_id: id.clone(),
             body: body.into(),
             author: author(input)?,
             original,
+            git_head: optional_string(input, "git_head")?.map(str::to_owned),
+            git_index: optional_string(input, "index")?.map(str::to_owned),
             semantic: input.get("semantic").cloned().unwrap_or(Value::Null),
             created_at: now(),
         };
@@ -963,11 +1280,22 @@ impl Workspace {
         annotation_view(&self.workspace_id, &self.doc, id)
     }
 
+    fn observed(&self, input: &Value) -> Result<LoroDoc> {
+        self.observed_version(optional_string(input, "observed_version")?)
+    }
+    fn observed_version(&self, version: Option<&str>) -> Result<LoroDoc> {
+        match version {
+            Some(v) => self.at_version(v),
+            None => Ok(self.doc.clone()),
+        }
+    }
     fn rebind(&mut self, input: &Value) -> Result<Value> {
         let id = string(input, "annotation_id")?;
         require_record(&self.doc, "annotations", id)?;
         let supersedes = claim_ids(input, "supersedes")?;
-        validate_supersedes(&self.doc, "bindings", id, &supersedes)?;
+        let observed = self.observed(input)?;
+        require_record(&observed, "annotations", id)?;
+        validate_supersedes(&observed, "bindings", id, &supersedes)?;
         let historical = self.at_version(string(input, "version")?)?;
         let target = capture_range(
             &self.workspace_id,
@@ -976,6 +1304,7 @@ impl Workspace {
             integer(input, "start")?,
             integer(input, "end")?,
         )?;
+        self.validate_capture(input, &historical, &target)?;
         insert_record(
             &self.doc,
             "bindings",
@@ -998,16 +1327,18 @@ impl Workspace {
         if !matches!(status, "open" | "resolved") {
             bail!("invalid_params: status must be open or resolved");
         }
+        let observed = self.observed(input)?;
+        require_record(&observed, "annotations", id)?;
         let supersedes = if input.get("supersedes").is_some() {
             claim_ids(input, "supersedes")?
         } else {
-            active_claims(&self.doc, "statuses", id)?
+            active_claims(&observed, "statuses", id)?
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect()
         };
-        validate_supersedes(&self.doc, "statuses", id, &supersedes)?;
-        let observed_reply_ids: Vec<String> = read_map(&self.doc, "replies")?
+        validate_supersedes(&observed, "statuses", id, &supersedes)?;
+        let observed_reply_ids: Vec<String> = read_map(&observed, "replies")?
             .into_iter()
             .filter(|(_, reply)| reply["annotation_id"].as_str() == Some(id))
             .map(|(id, _)| id)
@@ -1157,7 +1488,7 @@ fn validate_path(path: &str) -> Result<()> {
         || path.len() > 4096
         || path.contains('\\')
         || path.contains('\0')
-        || path.contains('\n')
+        || path.split('/').any(|part| part.is_empty() || part == ".")
         || Path::new(path)
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -1330,6 +1661,7 @@ fn document_view(workspace: &str, doc: &LoroDoc, id: &str) -> Result<DocumentVie
         document_id: id.into(),
         path: paths[0].clone(),
         path_candidates: paths,
+        retired: read_record(doc, "retired", id)?.is_some(),
         version: version_of(workspace, doc),
         content_hash: hash(text.as_bytes()),
         byte_length: index.len_bytes(),

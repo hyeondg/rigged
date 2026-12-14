@@ -1,0 +1,191 @@
+# Running a shared Rigged workspace
+
+## Build and start
+
+Use Linux with a local filesystem that supports advisory locks, Git and a
+C compiler. Rustup reads the pinned 1.97.1 toolchain. Build the VSIX with
+Node 24 and npm 11. The extension runs in the workspace extension host
+and uses Git and util-linux `/usr/bin/flock` there. Neovim uses LuaJIT,
+libuv and Linux flock. Start in the Rigged source checkout.
+
+```sh
+cargo build --locked
+(cd extensions/vscode && npm ci && npm run typecheck && npm test && npm run package)
+code --install-extension extensions/vscode/rigged-0.1.0.vsix
+
+export RIGGED_STATE="$HOME/.local/state/rigged/demo"
+install -d -m 700 "$RIGGED_STATE"
+target/debug/rigged serve --root /absolute/server/checkout \
+  --db "$RIGGED_STATE/state.sqlite3" --socket "$RIGGED_STATE/owner.sock"
+```
+
+The last command stays in the foreground. Stop the owner with Ctrl-C or
+SIGTERM. Each owner handles one workspace. Start it once, independently
+of either editor. The database lock rejects a competing owner. Restart with
+the same database, root and endpoint. Keep the socket path short enough for
+Linux Unix-domain sockets. Use a separate private directory for every owner.
+
+All processes authenticated as the owner's Linux UID have full access to
+that workspace, including private sessions, agent actions, grants and review.
+The server checks the kernel peer credential. Treat the endpoint like access
+to that account. For separate trust domains use different accounts and
+databases. The editor client ID only selects the retry and undo scope.
+The socket API denies native packet import/export and service record writes.
+Only an operator on the host can select parser libraries and queries at startup.
+Use `--treesitter-config /absolute/server/manifest.json` on **serve**. See
+[the manifest examples](../README.md#tree-sitter-semantic-indexing).
+Without a manifest, comments remain positional.
+
+For remote access forward a private socket with OpenSSH using the server
+owner account. On the client host choose a private directory and run
+
+```sh
+install -d -m 700 "$HOME/.local/state/rigged/forward"
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
+  -L "$HOME/.local/state/rigged/forward/demo.sock:/home/me/.local/state/rigged/demo/owner.sock" me@server
+```
+
+Verify the SSH host key and restrict access to both sockets. The SSH server
+must allow stream-local forwarding. Point the editor at the local forwarded
+socket. SSH supplies authentication and encryption. There is no TCP listener
+or TLS library in either plugin. Keep SSH running or restart the tunnel at
+the same path. A stale forwarding socket may require cleanup after checking
+that the old SSH process has stopped.
+
+## Connect editors
+
+Configure VS Code **user settings**, then reload the window. Open a trusted
+Git root. For a single repository opened as the workspace folder, set
+
+```json
+{"rigged.socket": "/home/me/.local/state/rigged/demo/owner.sock"}
+```
+
+For multiple repositories or linked worktrees use the owning root as the
+key. Map each root deliberately. Open tracked text documents, including
+unsaved contents, are automatically shared with the mapped server.
+
+```json
+{
+  "rigged.roots": {
+    "/work/app": "/home/me/.local/state/rigged/demo/owner.sock",
+    "/work/lib": "/home/me/.local/state/rigged/lib/owner.sock"
+  },
+  "rigged.provider": "mock"
+}
+```
+
+For Neovim 0.10.4 or newer, put this checkout on the runtime path with
+your plugin manager or add it before setup. Use a separate outbox directory
+per concurrently open Neovim instance. Reuse that directory for recovery.
+
+```lua
+vim.opt.runtimepath:prepend('/absolute/path/to/rigged')
+require('rigged').setup({
+  socket = '/home/me/.local/state/rigged/demo/owner.sock',
+  root = '/work/app',
+  outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo-nvim',
+  provider = 'mock',
+})
+```
+
+Open the file in Neovim and run `:RiggedAttach`. Each attached buffer
+subscribes automatically. A matching first seed avoids a registration
+conflict. The root on each client may differ from the server root. The
+first successful connection pins the workspace and stream in the journal.
+Neovim also accepts `workspace_id` for first enrollment. Branch names, paths
+and Git remotes do not identify the collaboration workspace.
+
+1. Select a nonempty substring of a tracked working file in VS Code. Use
+   **Rigged: Add Comment** and Post in the inline thread. You may continue
+   editing while composing. The selected evidence stays frozen. Submission
+   starts durable delivery. Native draft keystrokes are outside the journal.
+2. Check the Neovim marker and `:RiggedThreads`. Use
+   `:RiggedReply <annotation-id> message`, `:RiggedResolve <annotation-id>`
+   and `:RiggedReopen <annotation-id>`. Use `:RiggedCommentSelection` after
+   a characterwise visual selection or `:RiggedComment` for lines. Explicit
+   rebinding is available in both clients.
+3. Disconnect one endpoint, edit and submit comments, then restore it.
+   **Rigged: Sync Status** and `:lua print(vim.inspect(require('rigged').status()))`
+   show delivery state. Use Rigged Undo and Redo for selective history.
+   Native editor undo can publish a new local edit.
+4. A submitted `@rigged` or an explicit assignment queues a review task.
+   Ordinary commenting requires no model key. To use OpenAI configure
+   `OPENAI_API_KEY` in the owner's environment and select the OpenAI
+   provider on the client. Use the Neovim review commands or ACP for review.
+   Direct application requires a live scoped grant, rechecked at application.
+
+For an ACP client use the same endpoint and local project root
+
+```sh
+target/debug/rigged acp --root /work/app --socket /home/me/.local/state/rigged/demo/owner.sock --provider mock
+```
+
+Closing an adapter leaves the owner and admitted tasks running. Interrupting
+the owner itself can leave uncertain tasks. Review the stored session and
+task outcome before explicitly assigning new work. Restart never repeats a
+model invocation by scanning comments.
+
+## Storage and recovery
+
+Back up a stopped database before upgrading, including any SQLite WAL files.
+Startup runs additive migrations 003 and 004 after creating their source
+tables. They preserve native history, legacy operation IDs and receipts.
+The publication log backfills existing workspace changes. Session, permission,
+task and proposal triggers publish subsequent changes in the writer's own
+transaction. Legacy Neovim pending JSON files remain available to the old
+recovery flow in their original outbox. Shared mode uses a separate
+`shared-v2.journal`. VS Code uses an endpoint/root-specific JSON journal in
+the extension's global storage. Journals contain source and discussion text.
+Protect them like the checkout. A held lock excludes another writer and
+releases on process exit.
+
+* If disconnected, keep the journal and reconnect with the same endpoint
+  and identity. Requests with unknown outcomes replay unchanged. A different
+  workspace or stream blocks delivery. Do not copy an active journal to a
+  second client.
+* A conflicting registration pauses delivery. In Neovim inspect with
+  `:RiggedRecover` and use `:RiggedReconcile` to submit the reviewed buffer.
+  In VS Code **Rigged: Accept Shared File** explicitly chooses the server
+  copy when no dependent requests would be lost. Back up local content first.
+* A missing ancestor, ambiguous path, changed checkout or conflict with
+  dependent submissions can require manual recovery. Stop both writers,
+  preserve the journal and dirty files, restore the original checkout or
+  database and reopen. The adapters do not automatically translate queued
+  ranges onto different text. A blocked head request can hold up that
+  journal's later work. Hard storage failures require repairing storage and
+  reopening the client. Check the visible buffer for edits after a failure.
+* Use `document.retire` explicitly before recreating a path. File deletion,
+  branch changes and external reloads do not automatically retire identities.
+  Checkout detection uses Git notifications and editor reload signals, which
+  can arrive late. Pause editing and drain pending work before switching.
+* Only editor buffers are projected. The service does not save, stage or
+  commit files. Autosave follows editor policy. Prefer separate checkouts
+  when more than one user can save. Agent filesystem access is rooted at the
+  configured server materialization. It may differ from an editor buffer.
+
+## Validation and limits
+
+Run `just shared`, `just extension` and `just host` after installing the
+development dependencies. The host test needs a display, or use
+`xvfb-run -a npm run host` in `extensions/vscode` after building. Set
+`VSCODE_VERSION=1.96.0` for the minimum host or leave it unset for stable.
+`CODE_BIN` selects an already installed executable. The test invokes native
+extension commands in VS Code and starts real headless Neovim against the
+same mock-enabled owner. It verifies a frozen selection, switching editor
+views, reply, Resolve/Reopen, disconnect, overlapping changes, offline
+evidence, convergence, unchanged disk bytes, cross-file rebinding and
+one explicit mock assignment. To verify database compatibility, build the
+audited revision in another checkout and run
+`python3 tests/upgrade.py /path/to/audited/target/debug/rigged` from this
+checkout. The test uses a fresh temporary database.
+
+Initial limits are 1 MiB per document, 64 KiB per body or quotation, and
+8 MiB per protocol frame. The owner retains full history and checkpoints
+the project on mutations. Large projects and long offline queues can be
+expensive. Journal rewrites are synchronous. Individual annotation responses
+must fit a frame. VS Code falls back to pinned ID pages for large lists.
+Neovim still needs its filtered thread list to fit a frame. Undo keeps up to
+100 steps per scope for up to 128 scopes and resets on restart or rollback
+recovery. There is no background service installer, multi-account permission
+model or coordination of physical file writes.

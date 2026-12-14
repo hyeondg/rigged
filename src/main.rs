@@ -18,8 +18,10 @@ struct Cli {
 enum Command {
     /// Expose the supported Agent Client Protocol v1 session/review interface.
     Acp {
+        #[arg(long, required_unless_present = "socket", conflicts_with = "socket")]
+        db: Option<PathBuf>,
         #[arg(long)]
-        db: PathBuf,
+        socket: Option<PathBuf>,
         #[arg(long)]
         root: PathBuf,
         #[arg(long, default_value = "openai")]
@@ -27,11 +29,13 @@ enum Command {
         #[arg(long, default_value = "gpt-4.1-mini")]
         model: String,
         /// Local Tree-sitter parser and query manifest shared with the owner process.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "socket")]
         treesitter_config: Option<PathBuf>,
     },
-    /// Serve the versioned JSONL protocol on stdin/stdout.
+    /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
     Serve {
+        #[arg(long)]
+        socket: Option<PathBuf>,
         /// SQLite state file. Keep this outside the source repository.
         #[arg(long)]
         db: PathBuf,
@@ -49,13 +53,15 @@ async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
         Command::Acp {
+            socket,
             db,
             root,
             provider,
             model,
             treesitter_config,
-        } => acp::serve(db, root, provider, model, treesitter_config).await?,
+        } => acp::serve(socket, db, root, provider, model, treesitter_config).await?,
         Command::Serve {
+            socket,
             db,
             root,
             treesitter_config,
@@ -90,7 +96,12 @@ async fn main() -> Result<()> {
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;
-            service::serve(store, workspace, assignments, root, semantics).await?;
+            if let Some(path) = socket {
+                service::shared::listen(path, store, workspace, assignments, root, semantics)
+                    .await?;
+            } else {
+                service::serve(store, workspace, assignments, root, semantics).await?;
+            }
             drop(owner_lock);
         }
     }

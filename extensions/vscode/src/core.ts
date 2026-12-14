@@ -1,0 +1,371 @@
+import { createHash, randomUUID } from "node:crypto";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createConnection } from "node:net";
+
+export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+export function normalize(text: string) {
+  if (/[\uD800-\uDFFF]/u.test(text) || text.includes("\0"))
+    throw Error("Invalid Unicode or NUL");
+  return text.replace(/\r\n/g, "\n");
+}
+export function span(raw: string, a: number, b: number) {
+  const text = normalize(raw),
+    start = Buffer.byteLength(normalize(raw.slice(0, a))),
+    end = Buffer.byteLength(normalize(raw.slice(0, b)));
+  if (a < 0 || b > raw.length || end <= start)
+    throw Error("Select one nonempty range");
+  return {
+    text,
+    start,
+    end,
+    quote: normalize(raw.slice(a, b)),
+    source_hash: hash(text),
+  };
+}
+export function patch(before: string, after: string) {
+  const a = Array.from(before),
+    b = Array.from(after);
+  let l = 0,
+    r = 0;
+  while (l < a.length && a[l] === b[l]) l++;
+  while (
+    r < Math.min(a.length, b.length) - l &&
+    a[a.length - 1 - r] === b[b.length - 1 - r]
+  )
+    r++;
+  return {
+    start: Buffer.byteLength(a.slice(0, l).join("")),
+    end: Buffer.byteLength(a.slice(0, a.length - r).join("")),
+    text: b.slice(l, b.length - r).join(""),
+  };
+}
+export async function tracked(root: string, file: string) {
+  const rel = path.relative(root, file);
+  if (
+    !rel ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel) ||
+    fs.realpathSync(file) !== file
+  )
+    throw Error("Select a regular working-tree file");
+  const { stdout } = await promisify(execFile)("git", [
+    "--literal-pathspecs",
+    "-C",
+    root,
+    "ls-files",
+    "--cached",
+    "--stage",
+    "--full-name",
+    "--error-unmatch",
+    "-z",
+    "--",
+    rel,
+  ]);
+  const rows = stdout.split("\0").filter(Boolean);
+  if (
+    rows.length !== 1 ||
+    rows[0].slice(rows[0].indexOf("\t") + 1) !== rel ||
+    !/^100(644|755) [a-f0-9]+ 0\t/.test(rows[0])
+  )
+    throw Error("Resolve the Git index or select a tracked file");
+  return rows[0].split("\t")[0];
+}
+export class Wire {
+  private socket;
+  private seq = 0;
+  private pending = new Map<
+    string,
+    { resolve: (value: any) => void; reject: (err: Error) => void }
+  >();
+  constructor(endpoint: string, available: () => void, closed: () => void) {
+    const s = (this.socket = createConnection(endpoint));
+    let rest = "";
+    s.setEncoding("utf8");
+    s.on("data", (part) => {
+      const lines = (rest + part).split("\n");
+      rest = lines.pop()!;
+      if (Buffer.byteLength(rest) > 8388608) {
+        s.destroy();
+        return;
+      }
+      try {
+        for (const line of lines) {
+          if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
+          const msg = JSON.parse(line);
+          if (msg.event === "workspace.available") available();
+          const listener = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) listener?.reject(Error(msg.error.message));
+          else listener?.resolve(msg.result);
+        }
+      } catch {
+        s.destroy();
+      }
+    });
+    s.on("error", () => s.destroy());
+    s.on("close", () => {
+      for (const p of this.pending.values()) p.reject(Error("Disconnected"));
+      this.pending.clear();
+      closed();
+    });
+  }
+  request(method: string, params: object = {}): Promise<any> {
+    return new Promise((resolve, reject) => {
+      if (this.socket.destroyed) throw Error("Disconnected");
+      const id = String(++this.seq);
+      const line = JSON.stringify({ v: 1, id, method, params });
+      if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
+      this.pending.set(id, { resolve, reject });
+      this.socket.write(line + "\n");
+    });
+  }
+  close() {
+    this.socket.destroy();
+  }
+}
+
+type Params = Record<string, any>;
+type Source = { version?: string; dependency?: string };
+export type Capture = ReturnType<typeof span> &
+  Source & {
+    path: string;
+    index?: string;
+    head?: string;
+    editorVersion: number;
+    epoch: number;
+    sequence: number;
+  };
+type Intent = {
+  method: string;
+  path: string;
+  params: Params;
+  capture?: Capture;
+  depends?: string;
+  request?: Params;
+};
+type Mirror = {
+  id?: string;
+  source: Source;
+  text: string;
+  sequence: number;
+  blocked?: string;
+  base?: Params;
+};
+type State = {
+  format: 2;
+  client: string;
+  workspace?: string;
+  stream?: string;
+  cursor?: number;
+  projected?: number;
+  branch?: string;
+  docs: Record<string, Mirror>;
+  queue: Intent[];
+  receipts: Record<string, Params>;
+};
+export class Journal {
+  state: State;
+  failed = false;
+  private lock: number;
+  constructor(readonly file: string) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.lock = fs.openSync(file + ".lock", "a", 0o600);
+    try {
+      // flock on the inherited open file description survives helper exit.
+      execFileSync("/usr/bin/flock", ["-n", "3"], {
+        stdio: ["ignore", "ignore", "ignore", this.lock],
+      });
+      this.state = fs.existsSync(file)
+        ? JSON.parse(fs.readFileSync(file, "utf8"))
+        : {
+            format: 2,
+            client: randomUUID(),
+            docs: {},
+            queue: [],
+            receipts: {},
+          };
+      if (this.state.format !== 2) throw Error("Unknown journal version");
+      this.save();
+    } catch (e) {
+      this.close();
+      throw e;
+    }
+  }
+  close() {
+    fs.closeSync(this.lock);
+  }
+  save() {
+    try {
+      const fd = fs.openSync(this.file + ".tmp", "w", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(this.state));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(this.file + ".tmp", this.file);
+      const dir = fs.openSync(path.dirname(this.file), "r");
+      try {
+        fs.fsyncSync(dir);
+      } finally {
+        fs.closeSync(dir);
+      }
+    } catch (e) {
+      this.failed = true;
+      throw e;
+    }
+  }
+  observe(path: string, text: string) {
+    const docs = this.state.docs;
+    let d = Object.hasOwn(docs, path) ? docs[path] : undefined;
+    if (d?.blocked) throw Error(d.blocked);
+    const op_id = randomUUID();
+    if (!d) {
+      d = { text, sequence: 0, source: { dependency: op_id } };
+      Object.defineProperty(docs, path, {
+        value: d,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      this.state.queue.push({
+        method: "document.open",
+        path,
+        params: { path, text, op_id },
+      });
+    } else if (d.text !== text) {
+      const params: Params = {
+        op_id,
+        sequence: ++d.sequence,
+        before_hash: hash(d.text),
+        after_hash: hash(text),
+        edits: [patch(d.text, text)],
+        base_version: d.source.version,
+      };
+      this.state.queue.push({
+        method: "document.edit_local",
+        path,
+        params,
+        depends: d.source.dependency,
+      });
+      d.text = text;
+      d.source = { dependency: op_id };
+    } else return d;
+    this.save();
+    return d;
+  }
+  submit(
+    path: string,
+    method: string,
+    params: Params,
+    capture?: Capture,
+    provider = "openai",
+  ) {
+    const op_id = randomUUID();
+    this.state.queue.push({
+      path,
+      method,
+      params: { ...params, op_id },
+      capture,
+    });
+    if (
+      typeof params.body === "string" &&
+      /(^|[^\w@])@rigged(?![\w-])/.test(params.body)
+    ) {
+      this.state.queue.push({
+        path,
+        method: "annotation.assign",
+        params: { op_id: randomUUID(), provider, mode: "review" },
+        depends: op_id,
+      });
+    }
+    this.save();
+    return op_id;
+  }
+  async drain(w: Wire, admitted: (op: string, r: Params) => void) {
+    const { queue, docs, receipts } = this.state;
+    while (queue.length && !this.failed) {
+      const item = queue[0],
+        d = docs[item.path],
+        { method, params, capture, depends } = item;
+      if (d?.blocked) throw Error(d.blocked);
+      if (!item.request) {
+        const p = { ...params };
+        if (method.startsWith("document.") && method !== "document.open")
+          p.document_id = d.id;
+        if (depends) {
+          const receipt = receipts[depends];
+          if (method === "annotation.assign")
+            p.annotation_id = receipt.annotation_id;
+          else if (receipt.authored_version) p.previous_op = depends;
+          else p.base_version = receipt.version;
+        }
+        if (capture) {
+          const r = capture.dependency && receipts[capture.dependency];
+          Object.assign(p, {
+            document_id: d.id,
+            version: r ? r.authored_version || r.version : capture.version,
+            start: capture.start,
+            end: capture.end,
+            quote: capture.quote,
+            source_hash: capture.source_hash,
+            index: capture.index,
+            git_head: capture.head,
+          });
+        }
+        item.request = p;
+        this.save();
+      }
+      let result;
+      try {
+        result = await w.request(method, item.request);
+      } catch (e) {
+        const error = String(e);
+        if (
+          !error.includes("undo_unavailable:") &&
+          !(
+            method === "annotation.assign" &&
+            /(provider_configuration|unresolved_target|permission_denied):/.test(
+              error,
+            )
+          )
+        )
+          throw e;
+        receipts[params.op_id] = { rejected: error, request: item.request };
+        queue.shift();
+        this.save();
+        admitted(params.op_id, receipts[params.op_id]);
+        continue;
+      }
+      if (this.failed) return;
+      if (method === "document.open") {
+        d.id = result.document_id;
+        d.base = result;
+        if (
+          result.retired ||
+          result.text !== params.text ||
+          result.path_candidates.length !== 1
+        ) {
+          d.blocked =
+            "Registration differs from local seed. Reconcile " + item.path;
+          this.save();
+          throw Error(d.blocked);
+        }
+      }
+      receipts[params.op_id] = {
+        version: result.version,
+        authored_version: result.authored_version,
+        annotation_id: result.annotation_id,
+        id: result.id,
+      };
+      if (d.source.dependency === params.op_id)
+        d.source = { version: result.authored_version || result.version };
+      queue.shift();
+      this.save();
+      admitted(params.op_id, result);
+    }
+  }
+}

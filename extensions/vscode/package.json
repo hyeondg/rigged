@@ -1,0 +1,187 @@
+{
+  "name": "rigged",
+  "publisher": "rigged-local",
+  "version": "0.1.0",
+  "displayName": "Rigged",
+  "description": "Shared code discussions and collaborative document editing",
+  "repository": "https://github.com/hyeondg/rigged",
+  "engines": {
+    "vscode": "^1.96.0",
+    "node": ">=20"
+  },
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.js",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository",
+    "host": "npm run build && node test/host.js"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Rigged",
+      "properties": {
+        "rigged.socket": {
+          "type": "string",
+          "scope": "machine",
+          "description": "Private Unix socket. Leave empty to disable."
+        },
+        "rigged.roots": {
+          "type": "object",
+          "scope": "machine",
+          "default": {},
+          "description": "Map absolute Git worktree roots to sockets. Overrides the single-root socket."
+        },
+        "rigged.provider": {
+          "type": "string",
+          "enum": [
+            "openai",
+            "mock"
+          ],
+          "scope": "machine",
+          "default": "openai"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "rigged.add",
+        "title": "Add Comment",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.post",
+        "title": "Post",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.resolve",
+        "title": "Resolve",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.reopen",
+        "title": "Reopen",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.rebind",
+        "title": "Rebind to Selection",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.assign",
+        "title": "Assign to Rigged",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.undo",
+        "title": "Undo",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.redo",
+        "title": "Redo",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.status",
+        "title": "Sync Status",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.reconcile",
+        "title": "Accept Shared File",
+        "category": "Rigged"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "rigged.add",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "navigation@0"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "rigged.post",
+          "when": "commentController == rigged",
+          "group": "navigation@0"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "rigged.resolve",
+          "when": "commentController == rigged && commentThread == admitted",
+          "group": "navigation@0"
+        },
+        {
+          "command": "rigged.reopen",
+          "when": "commentController == rigged && commentThread == admitted",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rigged.rebind",
+          "when": "commentController == rigged && commentThread == admitted",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rigged.assign",
+          "when": "commentController == rigged && commentThread == admitted",
+          "group": "navigation@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "rigged.post",
+          "when": "false",
+          "group": "navigation@0"
+        },
+        {
+          "command": "rigged.resolve",
+          "when": "false",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rigged.reopen",
+          "when": "false",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rigged.rebind",
+          "when": "false",
+          "group": "navigation@3"
+        },
+        {
+          "command": "rigged.assign",
+          "when": "false",
+          "group": "navigation@4"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/vscode": "1.96.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3"
+  },
+  "packageManager": "npm@11.19.1"
+}

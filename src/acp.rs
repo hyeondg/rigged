@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    process::{ChildStdin, Command},
+    process::Command,
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
@@ -123,7 +123,7 @@ impl ReplayTools {
 
 struct Adapter<W> {
     output: W,
-    child: ChildStdin,
+    child: Box<dyn AsyncWrite + Unpin + Send>,
     root: PathBuf,
     provider: String,
     model: String,
@@ -144,10 +144,10 @@ struct Adapter<W> {
     replay_counter: u64,
 }
 
-/// Start the database-owning sidecar and expose the stable ACP v1 wire protocol.
-/// The child alone acquires the database ownership lock.
+/// Connect to a shared owner or use the legacy standalone --db option.
 pub async fn serve(
-    db: PathBuf,
+    socket: Option<PathBuf>,
+    db: Option<PathBuf>,
     root: PathBuf,
     provider: String,
     model: String,
@@ -161,25 +161,37 @@ pub async fn serve(
         .canonicalize()
         .context("cannot resolve ACP project root")?;
     ensure!(root.is_dir(), "ACP project root must be a directory");
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg("serve")
-        .arg("--db")
-        .arg(db)
-        .arg("--root")
-        .arg(&root);
-    if let Some(path) = treesitter_config {
-        command.arg("--treesitter-config").arg(path);
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .context("cannot start Rigged owner process")?;
-    let child_stdin = child.stdin.take().context("missing sidecar stdin")?;
-    let child_stdout = child.stdout.take().context("missing sidecar stdout")?;
+    let mut legacy = None;
+    let (child_stdin, child_stdout): (
+        Box<dyn AsyncWrite + Unpin + Send>,
+        Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    ) = if let Some(socket) = socket {
+        let (read, mut write) = tokio::net::UnixStream::connect(socket).await?.into_split();
+        write_frame(&mut write,&json!({"v":1,"method":"hello","id":"enroll","params":{"client_instance_id":format!("acp-{}",uuid::Uuid::new_v4())}})).await?;
+        (Box::new(write), Box::new(read))
+    } else {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("serve")
+            .arg("--db")
+            .arg(db.context("missing database")?)
+            .arg("--root")
+            .arg(&root);
+        if let Some(path) = treesitter_config {
+            command.arg("--treesitter-config").arg(path);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .context("cannot start Rigged owner process")?;
+        let child_stdin = child.stdin.take().context("missing sidecar stdin")?;
+        let child_stdout = child.stdout.take().context("missing sidecar stdout")?;
+        legacy = Some(child);
+        (Box::new(child_stdin), Box::new(child_stdout))
+    };
     let mut adapter = Adapter {
         output: tokio::io::stdout(),
         child: child_stdin,
@@ -235,9 +247,10 @@ pub async fn serve(
     }.await;
     // Closing the pipe lets the owner durably fence and abort its active runs.
     drop(adapter);
-    if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-        .await
-        .is_err()
+    if let Some(mut child) = legacy
+        && tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
     {
         let _ = child.kill().await;
     }
@@ -533,13 +546,20 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         text: &str,
         canonical: bool,
     ) -> Result<()> {
-        let (lines, endofline, fileformat) = if canonical {
-            (
-                text.split('\n').map(str::to_owned).collect::<Vec<_>>(),
-                false,
-                "unix",
-            )
-        } else {
+        if canonical {
+            let turn = self.turns.get_mut(session).context("missing turn")?;
+            turn.stage = Stage::Capturing;
+            let binding = turn.binding.as_ref().context("missing document binding")?;
+            let params = json!({"session_id":session,"document_id":binding.document_id,"version":binding.version});
+            return self
+                .request_owner(
+                    "document.capture",
+                    params,
+                    Pending::Capture(session.to_owned()),
+                )
+                .await;
+        }
+        let (lines, endofline, fileformat) = {
             match split_text(text) {
                 Ok(parts) => parts,
                 Err(error) => return self.turn_error(session, -32602, &error.to_string()).await,

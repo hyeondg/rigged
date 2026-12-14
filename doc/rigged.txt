@@ -2,12 +2,30 @@
 
 SETUP                                                       *rigged-setup*
 
+For shared Linux workspaces, start the server once as described in
+docs/shared-server.md. Connect from each Neovim checkout with
+>lua
+    require('rigged').setup({
+      root = '/absolute/client/checkout',
+      socket = '/absolute/private/owner.sock',
+      outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo',
+    })
+<
+Run :RiggedAttach for each buffer. Clients under the same trusted account
+receive automatic updates. Use a separate outbox for each active client and
+reuse it for recovery. Submitted comments and edits are journaled offline.
+Use :lua print(vim.inspect(require('rigged').status().workspace)) for queue
+and error details. Parser settings and model credentials belong on the owner.
+The same endpoint accepts rigged acp --socket PATH --root DIR.
+
+STANDALONE MODE                                            *rigged-standalone*
+
 Build the Rust sidecar with `cargo install --path . --locked` from the plugin
 directory, then configure:
 >lua
     require('rigged').setup({ provider = 'openai', model = 'gpt-4.1-mini' })
 <
-Requires Neovim 0.10+ and OPENAI_API_KEY in Neovim's environment. The `binary`
+Requires Neovim 0.10+. OpenAI runs need OPENAI_API_KEY. The `binary`
 option can name an absolute sidecar path. `root` and `db` override the project
 root and local SQLite state file. Use `provider = 'mock'` explicitly for offline
 fixtures; missing credentials never select mock mode automatically.
@@ -28,9 +46,11 @@ SHARED DOCUMENTS                                            *rigged-workspace*
 
 :RiggedAttach               Attach the current source buffer to replicated text.
 :[range]RiggedComment [text] Add a positional comment; @rigged assigns work.
+:RiggedCommentSelection     Comment on a characterwise visual selection.
 :RiggedThreads              View original evidence and current thread targets.
 :RiggedSemanticStatus       Inspect configured parsers and index diagnostics.
-:RiggedReply [id] [text]     Append a reply without dispatching mentions.
+:RiggedReply [id] [text]     Reply. In socket mode @rigged assigns work.
+:RiggedReopen [id]          Reopen a discussion.
 :RiggedResolve [id]         Record a discussion resolution.
 :[range]RiggedRebind [id]    Confirm a source target and supersede seen claims.
 :RiggedAssign [id]          Explicitly assign a reviewed task.
@@ -42,7 +62,7 @@ SHARED DOCUMENTS                                            *rigged-workspace*
 :RiggedRecover             Review preserved local and shared text.
 :RiggedReconcile           Submit the explicitly reconciled source buffer.
 
-Each replica requires a distinct db path. Bootstrap another replica by importing
+In standalone mode each replica requires a distinct db path. Bootstrap another replica by importing
 a packet before attaching its buffers. Packet exchange is explicit; there is no
 automatic network relay. Accepted text edits persist in the local sidecar while
 disconnected. Pending editor operations are retained under <db>.pending.

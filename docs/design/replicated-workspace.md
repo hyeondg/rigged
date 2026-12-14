@@ -3,12 +3,13 @@
 This document describes the code in this repository. The earlier architecture
 and reference SQL files describe broader research directions; they are not the
 runtime schema. Runtime tables are created by `migrations/001_initial.sql`,
-`migrations/002_workspace.sql`, and the local execution coordinator.
+`migrations/002_workspace.sql`, the local execution coordinator, `003_shared.sql` and `004_execution_publications.sql`.
 
 ## Ownership and communication
 
 ```mermaid
 flowchart TD
+    V[VS Code client] --> O
     N[Neovim client] --> O[Workspace owner]
     A[ACP client] --> B[ACP adapter]
     B --> O
@@ -33,8 +34,9 @@ they do not borrow SQLite connections or mutate text directly. A durable tool
 result or prepared model request includes a one-shot acknowledgement. The
 producer waits until the owner has committed its event.
 
-The ACP adapter owns a separate JSON-RPC stdio connection and launches the same
-workspace owner as a child process. ACP is the editor/agent session boundary.
+The ACP adapter owns a separate JSON-RPC stdio connection. With `--socket`
+it connects to the persistent owner. The standalone `--db` option retains
+the child transport for compatibility. ACP is the editor/agent session boundary.
 Replicated text and annotations remain Rigged extension operations.
 
 ## Identities and versions
@@ -289,7 +291,18 @@ the stored intent. A native receipt proves whether the effect was already
 committed, so retry does not duplicate an edit. Failure to insert the intent
 rolls back proposal preparation in the same transaction.
 
-## Neovim projection and undo
+## Centralized clients
+
+The [shared protocol](../protocol.md) uses one serialized actor. Both
+clients journal ordered edits, frozen source dependencies and immutable
+requests. The owner checks out a retained native frontier for stale
+collaborative edits and rejoins head before committing metadata. It records
+the merged text interval for selective undo, transforms its inverse over
+later changes and records the inverse interval for redo. The publication
+log spans SQLite connections via triggers and can be resumed separately
+from projection. The compatibility behavior below applies to stdio.
+
+## Standalone Neovim projection and undo
 
 The frontend captures callback text immediately, maintains an acknowledged
 mirror and local observation sequence, and sends one edit at a time. Remote

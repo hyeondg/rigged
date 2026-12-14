@@ -1,12 +1,13 @@
 # VS Code client and automatic workspace synchronization
 
-Status: proposed implementation plan, 2026-12-14. Baseline inspected:
-`2203067e9e5c789199caefa114ac0d46964dfe88`.
-
-This document specifies new work. It does not describe an already implemented
-VS Code extension or automatic synchronization service. See
-[the implemented workspace](replicated-workspace.md) and
-[the local protocol](../protocol.md) for the existing runtime contracts.
+The central architecture below is the accepted release plan. The shared
+Linux endpoint, Node workspace extension, Neovim journal and ACP socket
+adapter are implemented. See [the operational guide](../shared-server.md)
+for tested workflows and remaining limits, and [protocol v1](../protocol.md)
+for the shipped request fields. The following design describes target
+behavior, including acceptance cases beyond current verification. The
+implementation uses SSH socket forwarding, full retained history and
+transformed text inverses on the owner's Loro document.
 
 Architecture decision: retain one authoritative Rust server binary, with VS Code
 and Neovim as clients. The server owns canonical workspace state and persistence.

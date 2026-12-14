@@ -50,6 +50,10 @@ impl Assignments {
                 op_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL UNIQUE,
                 fingerprint TEXT NOT NULL, intent TEXT NOT NULL, result TEXT);",
         )?;
+        if connection.table_exists(None, "publications")? {
+            connection
+                .execute_batch(include_str!("../migrations/004_execution_publications.sql"))?;
+        }
         let mut value = Self { connection };
         // Starting may have crossed a network boundary before a crash. Never
         // automatically replay it merely because a local receipt is incomplete.

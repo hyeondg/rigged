@@ -1,0 +1,69 @@
+const { runTests } = require("@vscode/test-electron");
+const fs = require("node:fs"),
+  path = require("node:path"),
+  os = require("node:os");
+const { spawn, execFileSync } = require("node:child_process");
+async function main() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rig-"));
+  const root = path.join(home, "repo"),
+    socket = path.join(home, "owner");
+  fs.mkdirSync(root);
+  execFileSync("git", ["init", "-q", root]);
+  fs.writeFileSync(path.join(root, "demo.txt"), "A한😀éZ\n");
+  fs.writeFileSync(path.join(root, "target.txt"), "new home\n");
+  execFileSync("git", ["-C", root, "add", "demo.txt", "target.txt"]);
+  const user = path.join(home, "data");
+  fs.mkdirSync(path.join(user, "User"), { recursive: true });
+  fs.writeFileSync(
+    path.join(user, "User/settings.json"),
+    JSON.stringify({
+      "rigged.socket": socket,
+      "rigged.provider": "mock",
+      "git.openRepositoryInParentFolders": "always",
+      "workbench.startupEditor": "none",
+      "security.workspace.trust.enabled": false,
+    }),
+  );
+  const server = spawn(
+    path.resolve("../../target/debug/rigged"),
+    [
+      "serve",
+      "--socket",
+      socket,
+      "--root",
+      root,
+      "--db",
+      path.join(home, "db"),
+    ],
+    { stdio: "inherit" },
+  );
+  try {
+    await runTests({
+      version: process.env.VSCODE_VERSION || "stable",
+      vscodeExecutablePath: process.env.CODE_BIN,
+      extensionDevelopmentPath: path.resolve("."),
+      extensionTestsPath: path.resolve("test/suite.js"),
+      extensionTestsEnv: {
+        RIGGED_TEST_HOME: home,
+        RIGGED_NVIM: execFileSync("which", ["nvim"], {
+          encoding: "utf8",
+        }).trim(),
+      },
+      launchArgs: [
+        root,
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-workspace-trust",
+        "--user-data-dir=" + user,
+        "--extensions-dir=" + path.join(home, "ext"),
+      ],
+    });
+  } finally {
+    server.kill();
+  }
+}
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

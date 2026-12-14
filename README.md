@@ -1,139 +1,333 @@
 # Rigged
 
-A Neovim workspace for collaborative agent programming: replicated text,
-positional discussions, semantic attachment, and reviewed agent edits. A Rust
-sidecar combines [Loro](https://loro.dev/) CRDTs, a summarized rope index,
-Tree-sitter, [Rig](https://rig.rs/), and SQLite. Neovim is a client of the shared
-document model. A separate command exposes an
-[Agent Client Protocol](https://agentclientprotocol.com/) v1 session/review adapter.
+Rigged lets you discuss and edit the same source file in VS Code and Neovim.
+Select a few characters in VS Code, post a comment, and reply from Neovim.
+The thread retains the original quotation and source version even if someone
+edits the file while you write. Both editors can queue edits and submitted
+comments offline.
 
-The storage model is inspired by [DeltaDB](https://delta.dev/deltadb): retain
-the relationship between a conversation, the code it examined, a proposed
-change, and the outcome actually observed.
+One Rust server owns the workspace, history, and agent tasks. **Editing and
+commenting need no model credentials.** When you want an agent to act, assign
+a thread or submit a comment containing `@rigged`. The default is a proposal
+you can review.
 
-## Current implementation
+[Quick start](#quick-start) · [Editor commands](#editor-commands) ·
+[Agent review](#agent-review) · [Offline recovery](#offline-recovery) ·
+[Remote access](#remote-access) · [Development](#development)
 
-The implementation supports both shared documents and the original captured-buffer workflow:
+> [!IMPORTANT]
+> Shared mode targets **Linux and one trusted OS account**. Anyone who can
+> connect as that account can read sessions and manage tasks and edit grants.
+> VS Code automatically shares open tracked text files in configured worktrees,
+> including unsaved changes. Use a private socket and configure only repositories
+> you intend to share.
 
-- Attach UTF-8 buffers and continuously synchronize acknowledged text edits.
-- Edit independent replicas while disconnected, then merge full-history sync packets.
-- Retain comments, replies, original quotations, native CRDT anchors, and concurrent binding claims.
-- Follow declarations and fragments using runtime-loaded Tree-sitter parsers and configurable queries.
-- Display positional threads with extmarks and distinguish inferred, ambiguous, deleted, and pending targets.
-- Start work through explicit assignments or a locally submitted `@rigged` mention.
-- Review proposals by default; explicitly grant document-scoped direct editing when desired.
-- Preserve other replicas' and canonical agent edits during selective local undo.
-- Query pinned discussions and symbol occurrences through Rig tools, with durable tool receipts and prepared-request records.
-- Reopen sessions, search local event history, and fence cancelled or interrupted runs.
-- Use ACP sessions, attachment reads, tool updates, review permissions, and replay.
+## Quick start
 
-Each agent run still proposes changes to one captured document. Shared proposals
-are admitted by the canonical CRDT broker; legacy proposals use the editor lease
-broker. Source files are saved through the editor. There is no shell tool.
+This example uses the Rigged checkout itself as a test project. To work on
+another repository, use its Git root for the server and both editors. Give
+each project its own state directory. Keep the Rigged checkout for the plugin
+and build artifacts.
 
-## Requirements
+### 1. Check prerequisites
 
-- Neovim **0.10 or newer**.
-- Rust **1.97.1**, selected by `rust-toolchain.toml` (rustup installs it as needed).
-- A C compiler for bundled SQLite and the Tree-sitter runtime.
-- Installed native Tree-sitter parsers for the languages you want to index.
-- `OPENAI_API_KEY` for the OpenAI provider. Mock mode needs no key.
+| Component | Requirements |
+| --- | --- |
+| Server build | Git, rustup, Rust 1.97.1 from `rust-toolchain.toml`, and a C build toolchain. SQLite is bundled. |
+| VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and `/usr/bin/flock` from util-linux on the workspace host |
+| VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
+| Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
+| Optional features | Native Tree-sitter grammars on the server for semantic indexing. `OPENAI_API_KEY` on the server for OpenAI runs. |
 
-SQLite is bundled. Python is used only for development tests.
+You can use either editor individually. The walkthrough uses both.
 
-## Install
+### 2. Build and start the owner
 
-Install with your Neovim plugin manager, then build the sidecar from the plugin
-directory:
-
-```sh
-cargo install --path . --locked
-```
-
-For an installation using Neovim's built-in packages:
+Run these commands from a directory where you want to keep the source checkout.
 
 ```sh
-git clone https://github.com/hyeondg/rigged.git \
-  ~/.local/share/nvim/site/pack/rigged/start/rigged
-cd ~/.local/share/nvim/site/pack/rigged/start/rigged
-cargo install --path . --locked
+git clone https://github.com/hyeondg/rigged.git
+cd rigged
+cargo build --locked
+(cd extensions/vscode && npm ci && npm run package)
+code --install-extension extensions/vscode/rigged-0.1.0.vsix
+
+export RIGGED_STATE="$HOME/.local/state/rigged/demo"
+install -d -m 700 "$RIGGED_STATE"
+printf 'Project and plugin directory: %s\nSocket: %s\n' "$PWD" "$RIGGED_STATE/owner.sock"
+./target/debug/rigged serve --root "$PWD" \
+  --db "$RIGGED_STATE/state.sqlite3" \
+  --socket "$RIGGED_STATE/owner.sock"
 ```
 
-Add to `init.lua`:
+Keep this terminal running. Copy the two absolute paths it prints into the
+editor configurations below. For an installed executable, run
+`cargo install --path . --locked` and use `rigged` in place of
+`./target/debug/rigged`.
+
+The server holds an exclusive database lock. Closing an editor or ACP adapter
+leaves the server and admitted tasks running. Stop the owner with Ctrl-C or
+SIGTERM. To resume, start it with the same root, database, and socket.
+
+### 3. Connect VS Code
+
+Open **Preferences: Open User Settings (JSON)** on the workspace host.
+Replace the example path with the absolute socket path from step 2.
+
+```json
+{
+  "rigged.socket": "/home/me/.local/state/rigged/demo/owner.sock",
+  "rigged.provider": "mock"
+}
+```
+
+Open the cloned Git root as a trusted folder and run **Developer: Reload Window**.
+Open `README.md` and check **Rigged: Sync Status**. The setting applies to a
+single workspace folder whose path is the repository root. For nested repositories,
+linked worktrees, or a multi-root window, see [Worktree mapping](#worktree-mapping).
+
+### 4. Connect Neovim
+
+Load the checkout with your plugin manager or add it to `runtimepath` in
+`init.lua`. For the demo, the plugin and project directories are the same.
 
 ```lua
+local rigged = '/absolute/path/to/rigged'
+vim.opt.runtimepath:prepend(rigged)
 require('rigged').setup({
-  provider = 'openai',
-  model = 'gpt-4.1-mini', -- choose a model available to your account
-  -- binary = '/absolute/path/to/rigged', -- if it is not on Neovim's PATH
+  root = rigged,
+  socket = vim.fn.expand('~/.local/state/rigged/demo/owner.sock'),
+  outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo-nvim',
+  provider = 'mock',
 })
 ```
 
-The project root is the nearest Git root at setup time, falling back to the
-current working directory. Set `root = '/absolute/project/path'` explicitly when
-needed. Run setup again to switch projects. Each replica must use its own `db`
-path. One process owns a database; several replicas communicate through sync
-packets rather than opening the same SQLite file concurrently.
+Restart Neovim, open the same `README.md` and run `:RiggedAttach`. Attach
+each additional source buffer you want to share. Give concurrently running
+Neovim instances distinct outbox directories. Reuse the original outbox
+when recovering a previous instance.
 
-The plugin starts the sidecar when first needed. It inherits `OPENAI_API_KEY`
-from Neovim's environment; credentials are not plugin configuration fields.
+### 5. Verify the round trip
 
-### Tree-sitter semantic indexing
+1. In VS Code, select a word inside a line. Right-click and choose
+   **Rigged: Add Comment**. Enter a question in the inline composer and
+   choose **Post**. Opening the composer alone creates no server thread.
+2. Look for the marker in Neovim. Run `:RiggedThreads`, copy the annotation
+   ID, then run `:RiggedReply <id> I can reproduce this.` The reply appears
+   in the original VS Code thread.
+3. Resolve the thread in VS Code. Run `:RiggedReopen <id>` in Neovim.
+   Edit the surrounding text in either editor and check the other buffer.
+4. To test recovery without a running agent, stop the server. Edit a line
+   and submit another comment. Restart the same owner and wait for the
+   queued work to appear in both editors.
 
-Rigged discovers native parsers from Neovim's `runtimepath`, including parsers
-installed by [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter).
-It follows Neovim's filetype-to-language mapping, including
-`vim.treesitter.language.register()`. The sidecar loads those grammars locally
-and parses the exact replicated document version used by the annotation or
-agent run. Adding a language does not require changing Rust code or rebuilding
-Rigged.
+**Saving remains an editor action.** Synchronization changes editor buffers.
+Rigged does not save, stage, or commit source files. Editor autosave can
+still write them. Use separate checkouts if both editors may save at once.
 
-Declaration extraction uses `queries/<language>/rigged.scm`, falling back to
-`queries/<language>/tags.scm` when available. Queries use Tree-sitter's tagging
-conventions: `@definition.<kind>` captures a declaration and `@name` captures
-its name; optional `@body` identifies its body. Without a query, a generic
-grammar-field adapter supplies limited coverage. It does not establish that
-every declaration in the language was indexed. Unavailable parsers, incompatible
-ABIs, query errors, and incomplete syntax are reported in index diagnostics;
-positional comments remain usable.
+## Editor commands
 
-The default setup enables discovery. Override an installed parser or supply a
-query through configuration:
+### VS Code
 
-```lua
-require('rigged').setup({
-  treesitter = {
-    languages = {
-      {
-        name = 'c',
-        parser = '/absolute/path/to/parser/c.so',
-        extensions = { 'c', 'h' },
-        query = [[
-          (function_definition
-            declarator: (function_declarator
-              declarator: (identifier) @name)
-            body: (compound_statement) @body) @definition.function
-        ]],
-      },
-    },
-    -- Exact paths can select a language for extensionless or unusual files.
-    documents = { ['src/generated.inc'] = 'c' },
-  },
-})
+| Action | How to use it |
+| --- | --- |
+| Add Comment | Select one nonempty contiguous range in a tracked working-tree file and use the editor context menu. |
+| Post | Submit the frozen selection and body, or reply to an existing thread. Draft keystrokes stay in VS Code until submission. |
+| Resolve / Reopen | Change the discussion state. A reply the resolver had not seen can reopen the thread. |
+| Rebind to Selection | Select the current target and confirm it from the thread. The original quote remains available. |
+| Assign to Rigged | Request a reviewed task for the thread. |
+| Rigged: Undo / Redo | Undo or redo this client's collaborative text edits in the active document. |
+| Rigged: Sync Status | Inspect connection state, queue length, and the journal location. |
+| Rigged: Accept Shared File | After reviewing a registration conflict, explicitly replace the buffer with the shared copy when no dependent requests would be lost. |
+
+Git eligibility comes from the owning worktree's index. Clean tracked files,
+dirty tracked files and staged additions qualify, including tracked files
+that now match an ignore rule. Untracked files, unmerged entries, submodule
+links, symlinks and historical or virtual views cannot start a new thread.
+Open a submodule as its own repository to work on files inside it.
+
+The selection comes from the **active editor's text**, including unsaved
+changes. Rigged converts UTF-16 positions to half-open UTF-8 byte offsets
+against the captured text. Shared text uses LF line endings, preserves the
+final newline, and leaves Unicode normalization unchanged. Git metadata
+records provenance. Switching editors after opening a composer does not
+retarget the comment.
+
+### Neovim
+
+| Command | Purpose |
+| --- | --- |
+| `:RiggedAttach` | Connect the current named source buffer. |
+| `:RiggedCommentSelection [text]` | Use the last characterwise visual selection. Omit the text to open the prompt. |
+| `:10,15RiggedComment [text]` | Comment on lines 10 through 15. Without a range, use the current line. |
+| `:RiggedThreads` | Read discussions, replies, IDs, and attachment status. |
+| `:RiggedReply <id> [text]` | Reply to a thread. |
+| `:RiggedResolve <id>` / `:RiggedReopen <id>` | Record a workflow decision. |
+| `:10,15RiggedRebind <id>` | Confirm the selected lines as the current target. |
+| `:RiggedUndo` / `:RiggedRedo` | Apply selective collaborative undo or redo. |
+| `:RiggedSemanticStatus` | Inspect parser configuration and diagnostics. |
+| `:RiggedRecover` / `:RiggedReconcile` | Inspect preserved versions, then submit an explicitly reviewed buffer when safe. |
+| `:Rigged` | Open the activity pane. |
+
+For connection and queue diagnostics, run
+
+```vim
+:lua print(vim.inspect(require('rigged').status().workspace))
 ```
 
-Native parser paths are platform-specific (`.so`, `.dylib`, or `.dll`). They must
-name installed local grammar libraries. Query strings can instead be provided
-through `query_path`. In-memory `vim.treesitter.query.set()` overrides are not
-exported; use Rigged's `query` or `query_path` option for those overrides.
-Lua override paths resolve relative to the project root.
-Use `treesitter = false` to disable automatic configuration, or
-`treesitter = { config = '/absolute/treesitter.json' }` to supply a manifest.
-An explicit `cmd` remains entirely caller-controlled; include
-`--treesitter-config` there when needed. Restart the sidecar after installing or
-changing a parser or query.
+Use the dedicated Rigged undo commands to preserve other clients' and agents'
+edits. Ordinary editor undo publishes a new local change and can include
+projected remote text. Selective history is bounded to 100 steps per
+client/document scope and 128 scopes. A server restart or rollback recovery
+can clear those stacks. Committed text history remains durable.
 
-Standalone and ACP clients use the same local manifest:
+## Worktree mapping
+
+Each server owns one workspace. Clients can use different absolute roots
+and send logical paths relative to their own checkout. The server assigns
+document identities and serializes first registration. If two initial
+copies differ, review the conflict before continuing. Branch names, commit
+hashes and remote URLs do not establish workspace identity.
+
+For VS Code, use `rigged.roots` in user settings to give each absolute Git
+root an explicit socket. Entries take precedence over `rigged.socket`.
+
+```json
+{
+  "rigged.roots": {
+    "/work/app": "/home/me/.local/state/rigged/app/owner.sock",
+    "/work/lib": "/home/me/.local/state/rigged/lib/owner.sock"
+  }
+}
+```
+
+For Neovim, set `root` to the client checkout. Run setup again to change
+projects. The first successful connection records the workspace and stream
+identities. You can also set `workspace_id` in Neovim to pin initial enrollment.
+
+## Agent review
+
+The quick start selects `mock` explicitly. To use OpenAI, supply
+`OPENAI_API_KEY` in the **server process environment**, restart the owner
+and set the submitting client's provider to `openai`. In VS Code use
+`rigged.provider`. In Neovim use `provider = 'openai'` and optionally set
+`model`. A missing key produces an error. Prompts, source and relevant
+context can be sent to the configured model provider.
+
+Submit `@rigged` in a new shared comment or reply, or assign an existing
+thread. Each assignment requests one task. Rendering or replaying a thread
+does not scan it for new work. For proposals, use Neovim or an ACP client
+to review the change.
+
+```vim
+:RiggedAssign <annotation-id>
+:RiggedReview
+:RiggedApply
+```
+
+Wait for the proposal before reviewing. Use `:RiggedReject` to decline.
+Review, apply and reject also accept a proposal ID. Shared application
+checks the document identity, version and preimage. Intervening text edits
+can invalidate the proposal even if undo restored the same bytes.
+
+| Command | Scope |
+| --- | --- |
+| `:RiggedAssignDirect <id>` | Grant direct editing for the target document and agent, then assign work. |
+| `:RiggedRevoke <grant-id>` | Revoke a grant. The server checks authorization again at application. |
+| `:RiggedCancel` | Cancel the active run and fence delayed results. |
+| `:RiggedSessions` / `:RiggedResume <session-id>` | Browse sessions or restore a recorded session for another turn. |
+| `:RiggedSearch <query>` | Search stored project events. |
+| `:RiggedAsk [prompt]` | Capture the current buffer for a separate, lease-checked proposal workflow. |
+
+Direct grants expire after one hour by default. Confirm an inferred attachment
+with a rebind before granting direct edits. Proposals affect one document.
+Agent filesystem tools use the configured server checkout, which may differ
+from a dirty client buffer.
+
+### ACP sessions
+
+Configure an [Agent Client Protocol](https://agentclientprotocol.com/) client
+to launch the adapter with the shared endpoint and its local project root.
+
+```sh
+./target/debug/rigged acp --root "$PWD" \
+  --socket "$HOME/.local/state/rigged/demo/owner.sock" --provider mock
+```
+
+The ACP v1 subset includes initialization, session creation and loading,
+paginated history replay, prompts, cancellation, tool updates, attachment
+reads and review permissions. A prompt can specify a registered target
+with `"_meta":{"rigged.document_id":"<document-id>"}`. An approved
+document-bound proposal goes through the shared version checks. External
+attachments retain a proposal for explicit application. The adapter does
+not issue an unversioned file write. Terminal execution, nonempty MCP server
+lists and ACP v2 are unsupported.
+
+## Offline recovery
+
+Both shared clients journal ordered edits and submitted requests locally.
+A comment records the exact text, selected bytes, quote and the edit prefix
+that produced it. On reconnect, the server reconstructs that authored
+version and merges concurrent edits. The merged view can differ from the
+text the commenter saw. Retrying the same operation recovers its receipt
+without repeating the effect.
+
+| Symptom | What to do |
+| --- | --- |
+| Offline or connection refused | Check the owner, absolute socket path, private parent directory and any SSH tunnel. Reconnect with the same journal. |
+| Journal locked | Close the other writer. Use a separate outbox for another active Neovim instance. |
+| Registration conflict | Preserve the local copy. Compare versions with `:RiggedRecover` before `:RiggedReconcile`, or use **Rigged: Accept Shared File** to choose the server copy. |
+| Wrong workspace, changed checkout or unavailable history | Stop editing, preserve dirty buffers and journals, and restore the original checkout or database. A blocked request can hold up later work. |
+| Ambiguous or deleted target | Inspect the original quote and explicitly rebind the intended span. Workflow status and attachment status are independent. |
+| Storage failure | Preserve visible edits, repair storage and reopen the client. Check the queue before resubmitting anything. |
+| Interrupted run or unknown proposal outcome | Review the stored session and receipts. An owner restart does not automatically repeat a model call or apply an uncertain proposal. |
+
+Before switching branches, let queues drain and preserve any dirty text.
+Git and reload notifications can arrive late. Renames and ambiguous external
+reloads can pause a binding. File deletion does not automatically retire
+a document. See `document.retire` in the [protocol](docs/protocol.md).
+
+### Data and upgrades
+
+- The owner stores full Loro history, annotations, captured source, prompts,
+  task records, proposal receipts and search data in SQLite. Protect the
+  database and editor journals as you would the source repository.
+- VS Code keeps a root- and endpoint-specific journal in extension global
+  storage. Neovim uses `shared-v2.journal` in its outbox. Preserve old
+  pending JSON files for standalone recovery.
+- Before upgrading, stop the owner and back up the database and any SQLite
+  WAL files. Startup applies additive migrations
+  [003](migrations/003_shared.sql) and [004](migrations/004_execution_publications.sql).
+  They retain historical receipts and add client operation metadata,
+  source associations and durable publications.
+
+## Remote access
+
+Use OpenSSH stream-local forwarding to reach the same private socket on a
+remote Linux host. Verify the host key and keep both socket directories
+private. Replace the host and server path with your own.
+
+```sh
+install -d -m 700 "$HOME/.local/state/rigged/forward"
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
+  -L "$HOME/.local/state/rigged/forward/demo.sock:/home/me/.local/state/rigged/demo/owner.sock" \
+  me@server
+```
+
+Configure the client with the absolute path of the local `forward/demo.sock`.
+Keep the tunnel running. SSH provides encryption and authenticates the
+server account. Rigged checks Linux peer credentials on its socket. All
+connections under that account have the same workspace permissions,
+including grants and cancellation. Use separate accounts and databases
+for separate trust domains. See the [operations guide](docs/shared-server.md).
+
+## Tree-sitter semantic indexing
+
+Positional comments work without any parser. To follow declarations and
+fragments, install trusted native grammars on the **server host**. Pass
+`--treesitter-config /absolute/path/treesitter.json` to `rigged serve`
+when starting the owner. The server chooses the effective interpretation.
+Client language hints cannot overwrite the shared binding.
 
 ```json
 {
@@ -150,284 +344,150 @@ Standalone and ACP clients use the same local manifest:
 }
 ```
 
+For example, `queries/c.scm` can identify a simple C function declaration.
+
+```scheme
+(function_definition
+  declarator: (function_declarator
+    declarator: (identifier) @name)
+  body: (compound_statement) @body) @definition.function
+```
+
+Parser and query paths resolve relative to the manifest. An inline `query`
+can replace `query_path`. The default exported symbol is `tree_sitter_<name>`.
+Use `symbol` to override it. Restart after changing a parser or query.
+Fingerprints preserve the interpretation used for earlier evidence.
+Incompatible comparisons may remain pending. Use `:RiggedSemanticStatus`
+to inspect diagnostics and `:RiggedRebind` to confirm a target.
+
+## How synchronization works
+
+```mermaid
+flowchart LR
+    V[VS Code and journal] <--> S[Rust workspace owner]
+    N[Neovim and journal] <--> S
+    A[ACP client] <--> B[ACP adapter]
+    B <--> S
+    S <--> D[(SQLite)]
+    S --> P[Tree-sitter]
+    S --> R[Rig agent tasks]
+```
+
+The owner serializes mutations to one project-wide [Loro](https://loro.dev/)
+document. Ropey indexes support byte-oriented source operations. Clients keep
+editor mirrors and send changes against retained versions. Only the Rust
+server performs native CRDT operations.
+
+SQLite transactions record workspace changes and receipts before publishing
+them. Triggers include task, permission, proposal and session changes from
+other SQLite connections. A subscription gives the client a snapshot
+version and event cursor. Each client tracks received events separately
+from changes already projected into its editor. Slow clients can reconnect
+and catch up without blocking other writers.
+
+The initial limits are **1 MiB per document**, **64 KiB per quotation or
+body**, **2 MiB of pinned annotation context** and **8 MiB per JSONL frame**.
+Full-history checkpoints and synchronous journal writes can be expensive
+for large projects or long offline queues. Neovim's filtered thread list
+must fit a frame. VS Code can page through annotation IDs. See the
+[protocol reference](docs/protocol.md) for request fields and retry rules.
+
+## Standalone compatibility
+
+For a private Neovim sidecar, install the executable and omit `socket`.
+
 ```sh
-rigged serve --db /absolute/state.sqlite3 --root /absolute/project \
-  --treesitter-config /absolute/treesitter.json
-# The same --treesitter-config option is accepted by `rigged acp`.
+cargo install --path . --locked
 ```
-
-Manifest-relative parser and query paths resolve against the manifest directory.
-The default exported symbol is `tree_sitter_<name>`; `symbol` overrides it.
-No grammars are embedded in the production executable. A standalone invocation
-without a manifest provides positional annotations without a semantic index.
-`:RiggedSemanticStatus` displays loaded grammars and diagnostics. At the protocol
-level, `semantic.status` exposes the same information, and
-`semantic.symbols` reports each document's extraction mode and coverage.
-Parser artifacts and query contents contribute to fingerprints: changing either
-keeps earlier annotations' evidence intact and makes incompatible semantic
-comparisons pending. This also applies to annotations created with the former
-embedded grammars. Their original quotes and CRDT anchors remain available;
-`:RiggedRebind` explicitly confirms a current source range.
-
-## Use
-
-### Shared documents and positional discussions
-
-Open a source file and attach it. A line range becomes the annotation's original
-UTF-8 span; its original quote and version remain available after later edits.
-
-```vim
-:RiggedAttach
-:10,15RiggedComment Explain the ownership invariant in this block.
-:RiggedThreads
-:10,15RiggedComment @rigged Simplify this block while preserving its behavior.
-:RiggedReview
-:RiggedApply
-```
-
-A normal comment stores context. The local comment command interprets a submitted
-mention as an explicit assignment. Importing, rendering, replying to, or replaying
-a comment does not execute its mentions. The configured agent identity is
-currently `rigged`.
-
-| Command | Shared-workspace action |
-| --- | --- |
-| `:RiggedAttach` | Attach the current named buffer and synchronize edits |
-| `:[range]RiggedComment [text]` | Create a positional discussion; `@rigged` assigns it |
-| `:RiggedThreads` | Inspect discussions, original evidence, and current attachment |
-| `:RiggedReply [annotation-id] [text]` | Append a reply |
-| `:RiggedResolve [annotation-id]` | Record a resolution decision |
-| `:[range]RiggedRebind annotation-id` | Confirm a current target and acknowledge observed binding claims |
-| `:RiggedAssign [annotation-id]` | Start a new reviewed assignment |
-| `:RiggedAssignDirect [annotation-id]` | Explicitly grant direct edits for this document and assign work |
-| `:RiggedRevoke [grant-id]` | Revoke an explicit direct-edit grant |
-| `:RiggedUndo` / `:RiggedRedo` | Selective local text undo/redo in this service session |
-| `:RiggedSyncExport [path]` | Save a native full-history replication packet |
-| `:RiggedSyncImport [path]` | Merge a packet and refresh attached buffers |
-| `:RiggedRecover` / `:RiggedReconcile` | Inspect preserved local changes and submit an explicitly reconciled buffer |
-
-Direct grants last one hour by default, are scoped to one document and agent,
-and are checked again when a proposal is applied. A revoked grant or changed
-preimage leaves the proposal for review. An inferred semantic move must first
-be confirmed with a rebind before direct editing is authorized.
-
-Use `RiggedUndo` for collaborative text. Native Neovim undo remains an ordinary
-new buffer edit and can include projected remote content. Selective undo stacks
-last for the current sidecar session; the resulting text operations are durable.
-Shared agent work should use assignments, whose canonical edits are excluded
-from user undo. The legacy `RiggedAsk` buffer workflow retains ordinary editor
-undo semantics.
-
-### Offline synchronization
-
-Initialize the first replica with `RiggedAttach`, then export a packet. On a
-second checkout, configure a different database and import that packet **before
-attaching files**. This establishes the same workspace and document identities.
-Both replicas can then edit independently and exchange packets in either order.
-Duplicate updates are idempotent.
-
-```vim
-:RiggedSyncExport /tmp/rigged-a.json
-:RiggedSyncImport /tmp/rigged-b.json
-```
-
-Packet exchange is explicit; this release has no network relay or automatic peer
-discovery. Text edits are durable after sidecar acknowledgement. If an editor
-loses an acknowledgement, its outbox retains the exact pending mutation and
-local text. Disjoint local changes can be reconciled automatically; overlapping
-changes are preserved for explicit review. Neither side is silently overwritten.
-
-### Captured-buffer workflow
-
-Open an existing regular source file, then run:
-
-```vim
-:RiggedAsk Add an early return for an empty input and explain the change
-:RiggedReview
-:RiggedApply
-```
-
-Review opens the captured base and proposed replacement in a separate diff tab.
-Apply updates the original buffer and leaves it modified. Use normal Neovim
-save and undo commands afterward when using the captured-buffer workflow.
-
-| Command | Action |
-| --- | --- |
-| `:Rigged` | Open the session/activity pane |
-| `:RiggedAsk [prompt]` | Run a task against the current source buffer |
-| `:RiggedReview [proposal-id]` | Review the latest or specified proposal |
-| `:RiggedApply [proposal-id]` | Validate and apply a prepared proposal |
-| `:RiggedReject [proposal-id]` | Reject an unprepared proposal |
-| `:RiggedCancel` | Cancel the active run and fence delayed work |
-| `:RiggedSessions` | Select an existing session or create a new one |
-| `:RiggedResume session-id` | Restore the recorded session view |
-| `:RiggedSearch [query]` | Search recorded project events |
-
-A stale proposal is retained with its failure outcome. Start a fresh request
-from the changed buffer to produce another proposal. Proposals from a different
-editor incarnation cannot be applied using their old leases.
-
-### Offline demonstration
-
-Mock mode is explicit and never selected as a fallback for a missing API key:
 
 ```lua
 require('rigged').setup({
   provider = 'mock',
-  mock_replacement_lines = {
-    'fn main() {',
-    '    println!("Hello from Rigged");',
-    '}',
-  },
+  mock_replacement_lines = { 'print("hello")' },
 })
 ```
 
-Open an existing file and use `:RiggedAsk Prepare the offline example`, followed
-by `:RiggedReview` and `:RiggedApply`. The mock produces exactly those lines
-without calling a model. When `mock_replacement_lines` is absent, the prompt
-itself is split into replacement lines. `mock_delay_ms` is available for testing
-cancellation in mock mode.
+With the plugin on `runtimepath`, try `:RiggedAsk Prepare an example` in
+a scratch project with an existing named file, then `:RiggedReview`.
+Applying this mock proposal replaces the captured buffer with the supplied
+lines. Save through Neovim when ready.
 
-## Persistence and recovery
+Standalone Neovim starts its child on demand. The default database is
+`stdpath('state')/rigged/<project-root-hash>.sqlite3`. Override `root`,
+`db` or `binary` as needed. Local Tree-sitter discovery reads Neovim's
+runtime parsers and `rigged.scm` or `tags.scm` queries. Set
+`treesitter = false` to disable discovery or supply
+`treesitter = { config = '/absolute/treesitter.json' }`.
 
-The default database is
-`stdpath('state')/rigged/<project-root-hash>.sqlite3`; it is outside the source
-repository. Override it with the `db` setup option. Captured code, prompts,
-tool results, shared text history, annotations, and completed structured model messages are retained locally.
-Online model requests use the configured provider.
-
-The database contains immutable content blobs, captures, events, causal parent
-edges, run input manifests, proposal intent, application receipts, and a
-rebuildable lexical index. Request manifests record the selected snapshot,
-prompt, provider/model, and prior successful message history. Each live Rig
-completion dispatch additionally records its prepared completion request before
-the provider handler runs. Tool results await their SQLite receipt before being
-returned to Rig. These records distinguish observed context, included request
-content, and handler outcomes; they do not assert model attention or reproduce
-HTTP credentials and headers.
-
-Loro snapshots retain complete operation history and serialized cursors.
-Document paths are catalog data rather than identity. Rope indexes and syntax
-trees are derived projections. Concurrent rebindings and resolution decisions
-remain separate records. A reply not observed by a resolution decision reopens
-the discussion without deleting that earlier decision.
-
-After a crash:
-
-- Unfinished model runs become `interrupted`; they are not rerun automatically.
-- A proposal prepared without a receipt becomes `unknown`; it is not reapplied.
-- An identical receipt can be acknowledged again without duplicating history.
-- A conflicting receipt is rejected.
-- Shared proposals have a durable commit journal and native operation receipt.
-  An explicit identical retry can finish recording an already committed effect;
-  startup does not automatically replay it.
-- Imported assignments remain data. Only the recorded local executor can start
-  a locally admitted assignment, and interrupted tasks require a new assignment.
-
-Session resume restores history for a new turn. This version does not restore a
-provider call in the middle of execution. The recent UI view is bounded and
-indicates truncation; full records remain in SQLite.
-
-## ACP adapter
-
-Configure an ACP-capable client to launch:
-
-```sh
-rigged acp --db /absolute/state/rigged.sqlite3 --root /absolute/project \
-  --provider openai --model gpt-4.1-mini
-```
-
-The adapter implements stable v1 JSON-RPC initialization, new/load session,
-prompts, cancellation, tool and text updates, paginated history replay, and
-review permission requests. It reads attached files through the client when
-that capability is available, so unsaved content can be supplied. A coding
-prompt needs one text resource, resource link, or registered document target.
-
-Rigged extension methods such as `_rigged/document.open`,
-`_rigged/annotation.read`, and `_rigged/proposal.commit` forward to the workspace
-owner. A prompt can select a registered document with
-`"_meta":{"rigged.document_id":"<document-id>"}`. An approved document-bound
-proposal uses the version-checked canonical broker. For ordinary external
-buffer attachments, approval retains the proposal for explicit checked
-application; the adapter does not issue an unversioned client filesystem write.
-
-This is a documented **ACP session/review subset**, not complete ACP conformance.
-Nonempty `mcpServers` lists are rejected; terminal execution, MCP server support,
-ACP v2, and all optional session methods are outside this adapter. The Neovim
-plugin continues using the local workspace protocol for continuous replication
-and comments. ACP itself does not define peer replication or annotation storage.
+Standalone replicas can exchange full-history packets with
+`:RiggedSyncExport` and `:RiggedSyncImport`. Bootstrap a new replica by
+importing before attaching buffers and give each replica a separate database.
+These commands are disabled on the shared socket. For standalone ACP use
+`rigged acp --db /absolute/state.sqlite3 --root /absolute/project`.
+Never start a second owner on a running server's database.
 
 ## Development
+
+Run the Rust and process checks from the repository root. Tests use explicit
+mock providers. Set `RIGGED_TEST_PARSER_ROOT` to a directory containing
+`c.so` to require the additional C-parser regression.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
+export RIGGED_BIN="$PWD/target/debug/rigged"
 python3 tests/protocol.py
 python3 tests/workspace.py
 python3 tests/acp.py
 python3 tests/treesitter.py
+python3 tests/shared.py
 nvim --headless -u NONE -l tests/neovim.lua
 nvim --headless -u NONE -l tests/neovim_integration.lua
-RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_workspace.lua
-RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_treesitter.lua
+nvim --headless -u NONE -l tests/neovim_workspace.lua
+nvim --headless -u NONE -l tests/neovim_treesitter.lua
+nvim --headless -u NONE -l tests/neovim_offline.lua
 ```
 
-`RIGGED_BIN` selects an alternative sidecar for the protocol and integration
-tests. All integration tests use the explicit mock provider and require no
-model credentials. The CI workflow runs the same checks and tests the supported
-Neovim baseline and current stable release.
+To check an upgrade, build the earlier revision separately and run
+`python3 tests/upgrade.py /path/to/old/rigged`. The test creates a temporary
+database and checks legacy receipts, reply identity and historical reads.
 
-Tree-sitter integration fixtures compile the pinned Rust grammar's generated
-C sources from the development dependency cache. The production dependency
-graph contains no language-specific grammar. Set `RIGGED_TEST_PARSER_ROOT` to
-an installed Neovim parser directory to require the additional-language process
-regression using its C parser; CI supplies the verified Neovim 0.13 parser path.
-The editor discovery and binding suite runs on both tested Neovim releases.
+### Extension and cross-editor tests
 
-### Layout
+```sh
+cd extensions/vscode
+npm ci
+npm run typecheck
+npm test
+npm run package
+VSCODE_VERSION=1.96.0 xvfb-run -a npm run host
+VSCODE_VERSION=stable xvfb-run -a npm run host
+```
+
+With a graphical display, omit `xvfb-run -a`. Set `CODE_BIN` to use an
+installed VS Code executable. The host suite launches a real extension host,
+headless Neovim and one server. It exercises composition across editor views,
+offline replay, concurrent edits, replies, status changes, relocation and a
+mock assignment. The [CI workflow](.github/workflows/ci.yml) pairs the
+minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
+0.13.0.
+
+### Repository guide
 
 | Path | Responsibility |
 | --- | --- |
-| `lua/rigged/` | Transport, buffer broker, review UI, session commands |
-| `plugin/rigged.lua` | Neovim command registration |
-| `src/workspace.rs` | Loro state, native anchors, replication, rope indexes, selective undo |
-| `src/semantic.rs` | Versioned selectors and conservative semantic resolution |
-| `src/semantic/registry.rs` | Native grammar registry, query extraction, and parser diagnostics |
-| `src/assignment.rs` | Local grants, executor receipts, and canonical commit journal |
-| `src/acp.rs` | Stable ACP v1 session/review adapter |
-| `src/agent.rs` | Rig tools, pinned context reads, durable result/request hooks |
-| `src/service.rs` | Workspace owner, assignment dispatch, proposal admission, cancellation |
-| `src/store.rs` | Transactions, provenance, history, proposal receipts |
-| `src/protocol.rs` | Shared application records and protocol envelopes |
-| `migrations/` | Session and replicated-workspace storage schemas |
-| `docs/protocol.md` | Versioned local protocol |
-| `docs/design/` | Broader architecture and reference schema |
+| [Server](src/service/shared.rs) and [service](src/service.rs) | Connections, actor, request routing and supervised tasks |
+| [Workspace](src/workspace.rs) | Documents, retained history, edits, annotation anchors and undo |
+| [Store](src/store.rs) and [migrations](migrations/) | SQLite transactions, session history, receipts and publications |
+| [Semantic index](src/semantic.rs) and [registry](src/semantic/registry.rs) | Dynamic grammars, queries and attachment evidence |
+| [Agent](src/agent.rs) and [assignments](src/assignment.rs) | Model tools, task records, permissions and proposal recovery |
+| [ACP](src/acp.rs) | JSON-RPC session and review adapter |
+| [VS Code](extensions/vscode/) | Node workspace extension, Git checks, comments and journal |
+| [Neovim](lua/rigged/) and [help](doc/rigged.txt) | Buffer integration, commands, activity and recovery |
+| [Tests](tests/) | Process, migration and editor integration fixtures |
 
-## Current boundaries
-
-- Each document is limited to 1 MiB; JSON frames and full-history sync packets
-  must fit 8 MiB. Large-history incremental/chunked transfer is not implemented.
-- Semantic indexing covers registered documents for configured Tree-sitter
-  grammars. It uses full parses of immutable text, reports parser/query/coverage
-  diagnostics, and does not claim a complete disk-wide index. Grammar-field
-  fallback is partial; language-specific declaration coverage comes from queries.
-  LSP enrichment and injected-language indexing are not implemented.
-- Structural matches are inferred candidates. Copy, split, merge, and ambiguous
-  fragment relocation need explicit binding decisions. Following a comment
-  does not relocate concurrent code edits into a moved function.
-- Proposals change one document. Multi-file refactor transactions, agent shells,
-  automatic peer networking, additional model providers, vector search, streamed
-  answer deltas, and durable mid-loop `AgentRun` resumption remain future work.
-- No DeltaDB SDK or CLI is required. DeltaDB and Zed inform the design; the
-  implementation uses Loro and Ropey without copying Zed's text implementation.
-
-See [the implemented data model](docs/design/replicated-workspace.md) and
-[the protocol reference](docs/protocol.md) for structures, admission rules, and
-the distinction between historical evidence and a current semantic projection.
-
-The [VS Code client implementation plan](docs/design/vscode-client.md) specifies
-one centralized Rust server with VS Code and Neovim clients, exact-selection
-comments, automatic synchronization, and durable offline client journals. It
-includes the required backend changes and release gates.
+For further reading, see the [workspace design](docs/design/replicated-workspace.md),
+[editor implementation plan](docs/design/vscode-client.md) and
+[operational guide](docs/shared-server.md).

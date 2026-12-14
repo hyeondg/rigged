@@ -54,6 +54,7 @@ local cancel_run
 local request
 
 local function notification(event, data)
+  if event == "workspace.available" and state.opts.socket then state.workspace:available(data); return end
   if state.workspace then state.workspace:on_event(event, data) end
   if event == 'run.started' then
     remember_run(data)
@@ -129,7 +130,9 @@ function M.setup(opts)
   if provider ~= 'openai' and provider ~= 'mock' then
     error('Rigged provider must be openai or explicitly mock')
   end
-  state.treesitter = Treesitter.new({ config = opts.treesitter, root = root, db = db,
+  local semantic_config = opts.treesitter
+  if opts.socket then semantic_config = false end
+  state.treesitter = Treesitter.new({ config = semantic_config, root = root, db = db,
     custom_command = opts.cmd ~= nil, message = ui.message,
     request = function(method, params, callback) request(method, params, callback) end })
   local cmd = opts.cmd or { opts.binary or 'rigged', 'serve', '--db', db, '--root', root }
@@ -137,6 +140,7 @@ function M.setup(opts)
     vim.list_extend(cmd, { '--treesitter-config', state.treesitter.config_path })
   end
   state.opts = {
+    socket = opts.socket,
     root = root,
     db = db,
     cmd = cmd,
@@ -153,14 +157,20 @@ function M.setup(opts)
   state.commit_ids, state.last_assignment = {}, nil
   state.tasks = {}
   state.last_grant = nil
+  local endpoint_dir = opts.socket and (db .. ".pending/" .. vim.fn.sha256(opts.socket):sub(1,16))
   state.workspace = Workspace.new({
-    root = root, outbox_dir = opts.outbox_dir or (db .. '.pending'),
+    root = root, outbox_dir = opts.outbox_dir or endpoint_dir or (db .. '.pending'),
     request = function(method, params, callback) request(method, params, callback) end,
     message = ui.message, error = ui.error, open = function() M.open() end,
     review_text = ui.review_text,
     semantic = state.treesitter,
   })
-  local group = vim.api.nvim_create_augroup('RiggedLifecycle', { clear = true })
+  if opts.socket then
+    require('rigged.shared').install(state.workspace, opts, db)
+    local ws = state.workspace
+    vim.schedule(function() if not ws.closed then M.request('workspace.subscribe', {}, function() end) end end)
+  end
+  local group = vim.api.nvim_create_augroup('RiggedLifecycle' , { clear = true })
   vim.api.nvim_create_autocmd('FileType', {
     group = group,
     callback = function(args)
@@ -214,7 +224,7 @@ local function service(callback)
   state.connecting = true
   local client
   client = Transport.new({
-    cmd = state.opts.cmd,
+    cmd = state.opts.cmd, socket = state.opts.socket,
     on_event = notification,
     on_error = function(message)
       ui.message('Sidecar diagnostic', message)
@@ -229,7 +239,13 @@ local function service(callback)
       end
       state.active_run = nil
       if state.workspace then state.workspace:disconnected(message) end
-      if not state.shutting_down then
+      if not state.shutting_down and state.opts.socket then
+        local opts = state.opts
+        opts.delay = math.min((opts.delay or 125) * 2, 10000)
+        vim.defer_fn(function()
+          if state.opts == opts and not state.shutting_down and not state.ready then service(function() end) end
+        end, opts.delay)
+      elseif not state.shutting_down then
         ui.message('Sidecar connection closed', message .. '\nSaved sessions can be reopened with :RiggedSessions.')
       end
       if state.connecting then
@@ -242,17 +258,19 @@ local function service(callback)
   if not started then
     return
   end
-  client:request('hello', {}, function(err, hello)
+  client:request('hello', state.opts.socket and { client_instance_id = state.workspace.shared.client } or {}, function(err, hello)
     if err then
       finish_connect(err)
       return
     end
-    if hello.protocol_version ~= 1 or vim.fs.normalize(hello.root) ~= state.opts.root then
+    if hello.protocol_version ~= 1 or (state.opts.socket and not state.workspace:enroll(hello)) or (not state.opts.socket and vim.fs.normalize(hello.root) ~= state.opts.root) then
       finish_connect({ code = 'wrong_service', message = 'Sidecar protocol or project root does not match this editor' })
       client:stop()
       return
     end
     state.ready = true
+    state.opts.delay = nil
+    if state.opts.socket then state.workspace:connected(client) end
     state.treesitter:connected()
     finish_connect(nil)
     state.treesitter:bind_all()
@@ -534,21 +552,40 @@ function M.comment(body, range)
   ensure_setup()
   local buf = source_buffer()
   if not buf then ui.error('Select a named file buffer before commenting'); return end
-  if type(body) ~= 'string' or body:match('^%s*$') then
-    vim.ui.input({ prompt = 'Comment (use @rigged to assign): ' }, function(value)
-      if value and not value:match('^%s*$') then M.comment(value, range) end
-    end)
+  if state.opts.socket then
+    local workspace = state.workspace
+    local capture = workspace:freeze(buf, range)
+    if not capture then return end
+    local function submit(value)
+      if value and not value:match('^%s*$') then workspace:post(capture, value) end
+    end
+    if not body or body:match('^%s*$') then vim.ui.input({ prompt = 'Comment: ' }, submit)
+    else submit(body) end
     return
   end
-  state.workspace:comment(buf, body, range, function(err, annotation)
-    if err then ui.error(error_text(err)); return end
-    ui.message('Comment created', annotation.annotation_id)
-    local agents = {}
-    for position, agent in body:gmatch('()@([%w_%-]+)') do
-      if position == 1 or not body:sub(position - 1, position - 1):match('[%w_@]') then agents[agent] = true end
+  local workspace = state.workspace
+  local start, finish = Workspace.selected_range(buf, range)
+  local frozen = require('rigged.text').from_buffer(buf)
+  local function submit(body)
+    if workspace.closed or not vim.api.nvim_buf_is_loaded(buf) or require('rigged.text').from_buffer(buf) ~= frozen then
+      ui.error('Source changed while composing. Select again or use shared endpoint mode.')
+      return
     end
-    for agent in pairs(agents) do M.assign(annotation.annotation_id, { agent_id = agent }) end
-  end)
+    workspace:comment(buf, body, { start=start, ['end']=finish }, function(err, annotation)
+      if err then ui.error(error_text(err)); return end
+      ui.message('Comment created', annotation.annotation_id)
+      local agents = {}
+      for position, agent in body:gmatch('()@([%w_%-]+)') do
+        if position == 1 or not body:sub(position - 1, position - 1):match('[%w_@]') then agents[agent] = true end
+      end
+      for agent in pairs(agents) do M.assign(annotation.annotation_id, { agent_id = agent }) end
+    end)
+  end
+  if type(body) ~= 'string' or body:match('^%s*$') then
+    vim.ui.input({ prompt = 'Comment (use @rigged to assign): ' }, function(value)
+      if value and not value:match('^%s*$') then submit(value) end
+    end)
+  else submit(body) end
 end
 
 function M.threads()
@@ -580,6 +617,11 @@ function M.reply(args)
   else state.workspace:reply(id, body) end
 end
 
+function M.reopen(id)
+  ensure_setup()
+  state.workspace:resolve(id ~= '' and id or state.workspace.last_annotation, 'open')
+end
+
 function M.resolve(id)
   ensure_setup()
   id = id and id ~= '' and id or state.workspace.last_annotation
@@ -608,7 +650,8 @@ function M.assign(id, opts, bound)
       params.mock_replacement_lines = state.opts.mock_replacement_lines
       params.mock_delay_ms = state.opts.mock_delay_ms
     end
-    request('annotation.assign', params, function(err, task)
+    local send = state.opts.socket and function(_, p, cb) state.workspace:queue('annotation.assign', p, nil, cb) end or request
+    send('annotation.assign', params, function(err, task)
       if err then ui.error(error_text(err)); return end
       state.last_assignment = task
       ui.message('Annotation assigned', id .. '\nTask: ' .. task.id .. '\nMode: ' .. (task.mode or params.mode))

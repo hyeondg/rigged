@@ -1,0 +1,120 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { mkdtempSync, writeFileSync, readFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { execFileSync } = require("node:child_process");
+const { span, patch, tracked, Journal } = require("../dist/core");
+const temp = () => mkdtempSync(join(tmpdir(), "rigged-test-"));
+test("frozen UTF-16 selection, CRLF, combining mark, supplementary scalar and final LF", () => {
+  const s = span("X\r\n한😀é\r\n", 3, 8);
+  assert.deepEqual(
+    [s.text, s.start, s.end, s.quote],
+    ["X\n한😀é\n", 2, 12, "한😀é"],
+  );
+  assert.throws(() => span("😀", 0, 1));
+  assert.throws(() => span("abc", 1, 1));
+  assert.deepEqual(patch("한😀x", "한🦊x"), { start: 3, end: 7, text: "🦊" });
+  assert.equal(span("a", 0, 1).text, "a");
+});
+test("literal clean, ignored, untracked and staged index membership", async () => {
+  const dir = temp(),
+    file = join(dir, "--[x]*\t 한\n");
+  const git = (...args) => execFileSync("git", ["-C", dir, ...args]);
+  git("init", "-q");
+  writeFileSync(file, "x");
+  await assert.rejects(tracked(dir, file));
+  git("add", ".");
+  const first = await tracked(dir, file);
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "-qm",
+    "seed",
+  );
+  assert.equal(await tracked(dir, file), first);
+  writeFileSync(join(dir, ".gitignore"), "*\n");
+  writeFileSync(file, "y");
+  assert.equal(await tracked(dir, file), first);
+});
+test("exclusive journal replays an unknown outcome unchanged and retains a capture prefix", async () => {
+  const file = join(temp(), "queue"),
+    j = new Journal(file);
+  assert.throws(() => new Journal(file));
+  j.observe("a", "one");
+  const d = j.observe("a", "two");
+  const source = { ...span("two", 0, 2), ...d.source, path: "a" };
+  j.observe("a", "three");
+  j.submit(
+    "a",
+    "annotation.create",
+    { body: "@rigged review" },
+    source,
+    "mock",
+  );
+  let lost;
+  await assert.rejects(
+    j.drain(
+      {
+        request: async (m, p) => {
+          lost = JSON.stringify(p);
+          throw Error("lost");
+        },
+      },
+      () => {},
+    ),
+  );
+  j.close();
+  const next = new Journal(file);
+  assert.equal(next.state.client, j.state.client);
+  assert.equal(JSON.stringify(next.state.queue[0].request), lost);
+  const sent = [];
+  await next.drain(
+    {
+      request: async (m, p) => {
+        sent.push(p);
+        if (m === "document.open")
+          return {
+            document_id: "d",
+            version: "v",
+            text: "one",
+            path_candidates: ["a"],
+          };
+        if (m === "document.edit_local")
+          return { authored_version: "prefix" + p.sequence, version: "merged" };
+        return { annotation_id: "server-id" };
+      },
+    },
+    () => {},
+  );
+  assert.equal(sent[2].previous_op, sent[1].op_id);
+  assert.equal(sent[3].version, "prefix1");
+  assert.equal(sent[3].quote, "tw");
+  assert.equal(sent[4].annotation_id, "server-id");
+  assert.equal(JSON.parse(readFileSync(file)).queue.length, 0);
+  next.close();
+});
+test("conflicting seed is retained without publishing dependent edits", async () => {
+  const j = new Journal(join(temp(), "queue"));
+  j.observe("x", "local");
+  j.observe("x", "pending");
+  await assert.rejects(
+    j.drain(
+      {
+        request: async () => ({
+          document_id: "d",
+          text: "other",
+          version: "v",
+        }),
+      },
+      () => {},
+    ),
+    /Registration/,
+  );
+  assert.equal(j.state.docs.x.text, "pending");
+  assert.equal(j.state.queue.length, 2);
+  j.close();
+});
