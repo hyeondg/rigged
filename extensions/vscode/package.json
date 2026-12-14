@@ -64,6 +64,16 @@
     },
     "commands": [
       {
+        "command": "rigged.context",
+        "title": "Show Selection Context",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.askSelection",
+        "title": "Ask About Selection",
+        "category": "Rigged"
+      },
+      {
         "command": "rigged.shared",
         "title": "Shared Discussions",
         "category": "Rigged"
@@ -121,6 +131,16 @@
     ],
     "menus": {
       "editor/context": [
+        {
+          "command": "rigged.context",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rigged.askSelection",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "navigation@2"
+        },
         {
           "command": "rigged.add",
           "when": "editorHasSelection && resourceScheme == file",

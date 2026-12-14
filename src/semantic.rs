@@ -1,14 +1,15 @@
 //! Tree-sitter evidence for durable annotations. Parser node IDs and content
 //! hashes are deliberately never used as logical symbol identities.
 //!
-//! Every parse is tied to immutable text and a workspace frontier. Full parsing
-//! is intentional in this first adapter: an old tree without its exact splice
-//! history is not a valid incremental parse input.
+//! Trees are reusable across frontiers only with the same trusted grammar.
+//! Occurrence identities always describe the requested workspace version.
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+mod cache;
+mod index;
 mod registry;
 pub use registry::SemanticIndex;
 
@@ -46,6 +47,12 @@ pub struct Occurrence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reference {
+    pub kind: String,
+    pub range: ByteRange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedDocument {
     pub document_id: String,
     pub path: String,
@@ -56,6 +63,10 @@ pub struct ParsedDocument {
     pub has_error: bool,
     pub missing_nodes: usize,
     pub occurrences: Vec<Occurrence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<Reference>,
+    #[serde(skip)]
+    symbols: std::sync::Arc<index::SymbolIndex>,
     #[serde(default)]
     pub index_status: String,
     #[serde(default)]
@@ -362,6 +373,33 @@ fn hash(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     const QUERY: &str = "(function_item name: (identifier) @name body: (block) @body) @definition.function";
+    #[test]
+    fn incremental_and_cold_evidence_agree_across_edits_and_history() -> Result<()> {
+        let index = SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(QUERY))?;
+        let source = "fn café() { work(); }\nfn keep() {}";
+        let initial = index.indexed("d", "file.rs", "v0", source)?;
+        let reused = index.indexed("d", "file.rs", "metadata", source)?;
+        assert!(std::sync::Arc::ptr_eq(&initial, &reused));
+        for (version, text) in [
+            ("metadata", source),
+            ("v1", "// 🙂\nfn café() { work(); }\nfn keep() {}"),
+            ("v2", "// 🙂\nfn cafê() {\n other();\n}\nfn renamed() {}"),
+            ("broken", "fn unfinished( {"),
+            ("empty", ""),
+            ("v0", source),
+        ] {
+            let warm = index.extract("d", "file.rs", version, text)?;
+            let cold = SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(QUERY))?
+                .extract("d", "file.rs", version, text)?;
+            assert_eq!(serde_json::to_value(&warm)?, serde_json::to_value(&cold)?, "{version}");
+            assert!(warm.occurrences.iter().all(|symbol| symbol.version == version));
+        }
+        assert_eq!(initial.version, "v0");
+        assert_eq!(initial.text, source);
+        assert_eq!(index.extract("d", "file.txt", "v0", source)?.index_status, "unconfigured");
+        Ok(())
+    }
+
     fn parse(id: &str, path: &str, text: &str) -> ParsedDocument {
         SemanticIndex::fixture("test_language", tree_sitter_rust::LANGUAGE.into(), Some(QUERY))
             .unwrap()

@@ -1,9 +1,13 @@
+mod lsp;
+mod selection;
+use selection::Preparation;
 pub mod shared;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,6 +22,23 @@ use crate::protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Re
 use crate::semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector};
 use crate::store::Store;
 use crate::workspace::Workspace;
+
+pub struct Providers {
+    semantics: SemanticIndex,
+    languages: lsp::Manager,
+}
+
+impl Providers {
+    pub fn new(semantics: SemanticIndex, path: Option<&std::path::Path>) -> Result<Self> {
+        Ok(Self { semantics, languages: lsp::Manager::load(path)? })
+    }
+}
+
+impl From<SemanticIndex> for Providers {
+    fn from(semantics: SemanticIndex) -> Self {
+        Self { semantics, languages: lsp::Manager::default() }
+    }
+}
 
 enum Output {
     Single(mpsc::Sender<Value>),
@@ -74,6 +95,22 @@ fn params<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T> {
     serde_json::from_value(value.clone()).context("invalid_params: malformed method parameters")
 }
 
+fn response(request: &Request, result: Result<Value>, languages: &lsp::Manager) -> Value {
+    match result {
+        Ok(mut value) => {
+            if request.method == "hello" {
+                languages.advertise(&mut value);
+            }
+            protocol::response(&request.id, value)
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            let code = message.split(':').next().filter(|code| !code.contains(' ')).unwrap_or("internal_error");
+            protocol::error(&request.id, code, &message)
+        }
+    }
+}
+
 impl Service {
     async fn emit(&self, event: &str, data: impl serde::Serialize) -> Result<()> {
         let mut notification = protocol::notification(event, data);
@@ -97,7 +134,7 @@ impl Service {
         }
     }
 
-    async fn request(&mut self, request: &Request) -> Result<Value> {
+    async fn request(&mut self, request: &Request, page: Option<Value>) -> Result<Value> {
         ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
         ensure!(
             !request.id.is_empty() && request.id.len() <= 128,
@@ -107,7 +144,7 @@ impl Service {
             "hello" => Ok(json!({
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["replicated_documents", "positional_annotations", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -138,7 +175,8 @@ impl Service {
                 validate_source_path(&self.root, &p.path)?;
                 Ok(serde_json::to_value(self.store.capture(p)?)?)
             }
-            "run.start" => self.start_run(params(&request.params)?),
+            "run.start" => self.start_run(params(&request.params)?, page),
+            "run.context" => self.store.run_context(string(&request.params, "run_id")?),
             "run.cancel" => {
                 let p: RunRef = params(&request.params)?;
                 let run = self.store.cancel_run(&p.run_id)?;
@@ -190,7 +228,7 @@ impl Service {
                 if let Some(saved) = self.assignments.previous(string(&request.params, "op_id")?, &request.params)? {
                     return Ok(serde_json::to_value(saved)?);
                 }
-                let result = self.assign(&request.params)?;
+                let result = self.assign(&request.params, page)?;
                 if let Some(id) = result.run_id.as_deref() {
                     self.emit("run.started", self.store.get_run(id)?).await?;
                 }
@@ -201,6 +239,8 @@ impl Service {
             "task.list" => Ok(
                 json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
             ),
+            "context.selection" => page.context("missing prepared selection"),
+            "context.page" | "context.read" => self.workspace.request(&request.method, request.params.clone()),
             "semantic.status" => Ok(self.semantics.status()),
             "semantic.bind" => {
                 let document_id = string(&request.params, "document_id")?;
@@ -335,7 +375,7 @@ impl Service {
         }
     }
 
-    fn start_run(&mut self, p: StartParams) -> Result<Value> {
+    fn start_run(&mut self, p: StartParams, page: Option<Value>) -> Result<Value> {
         ensure!(
             matches!(p.provider.as_str(), "openai" | "mock"),
             "invalid_params: supported providers are openai and mock"
@@ -356,9 +396,8 @@ impl Service {
         let snapshot = self.store.snapshot(&p.snapshot_id)?;
         ensure!(snapshot.session_id == p.session_id, "invalid_params: snapshot belongs to another session");
         let history = self.store.history(&p.session_id)?;
-        let workspace_context = self.pinned_context(&snapshot)?;
-        let run = self.store.start_run(&p)?;
-        self.store.record_tool_event(&run.id, &run.generation, "run.context_pinned", &workspace_context)?;
+        let workspace_context = self.pinned_context(&snapshot, page)?;
+        let run = self.store.start_with_context(&p, &workspace_context)?;
         let run_id = run.id.clone();
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
@@ -479,49 +518,6 @@ impl Service {
         )
     }
 
-    fn pinned_context(&mut self, snapshot: &protocol::Snapshot) -> Result<Value> {
-        let status = self.workspace.request("workspace.status", json!({}))?;
-        let joined = snapshot.lines.join("\n");
-        let materialized = if snapshot.endofline { format!("{joined}\n") } else { joined.clone() };
-        let (matched, version) = if let Some((id, version)) = self.store.source(&snapshot.id)? {
-            let doc = self.workspace.document(&id, Some(&version))?;
-            ensure!(
-                doc.path == snapshot.path && doc.text == materialized,
-                "source_mismatch: snapshot does not match retained document"
-            );
-            (Some(doc), version)
-        } else {
-            (
-                self.workspace
-                    .documents()?
-                    .into_iter()
-                    .find(|d| !d.retired && d.path == snapshot.path && d.text == materialized),
-                string(&status, "version")?.to_owned(),
-            )
-        };
-        if matched.is_none() {
-            return Ok(json!({"available":false,"version":status["version"],"scope":"captured_buffer_only",
-                "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}));
-        }
-        let mut annotations = self.workspace.request("annotation.list", json!({"version":version}))?["annotations"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let documents = self.parsed_documents_at(&version)?;
-        for annotation in &mut annotations {
-            Self::enrich_with_documents(annotation, &documents)?;
-        }
-        let symbols = documents.into_iter().flat_map(|d| d.occurrences).collect::<Vec<_>>();
-        let value = json!({"available":true,"version":version,"scope":"registered_documents",
-            "document_id":matched.unwrap().document_id,"annotations":annotations,"symbols":symbols,
-            "text_snapshot_id":snapshot.id,"text_hash":snapshot.content_hash});
-        ensure!(
-            serde_json::to_vec(&value)?.len() <= 2 * 1024 * 1024,
-            "context_too_large: pinned annotation context exceeds 2 MiB; narrow the workspace"
-        );
-        Ok(value)
-    }
-
     async fn workspace_changed(&mut self) -> Result<()> {
         let status = self.workspace.request("workspace.status", json!({}))?;
         self.emit("workspace.changed", json!({"version":status["version"]})).await
@@ -538,7 +534,7 @@ impl Service {
         Ok(value)
     }
 
-    fn assign(&mut self, input: &Value) -> Result<Assignment> {
+    fn assign(&mut self, input: &Value, page: Option<Value>) -> Result<Assignment> {
         let op_id = string(input, "op_id")?;
         if let Some(task) = self.assignments.previous(op_id, input)? {
             return Ok(task);
@@ -575,6 +571,16 @@ impl Service {
             !document.retired && document.path_candidates.len() == 1,
             "unresolved_target: retired or ambiguous document"
         );
+        let page = match page {
+            Some(page) => {
+                ensure!(
+                    page["version"] == document.version,
+                    "unresolved_target: workspace changed during assignment, review the thread and retry"
+                );
+                page
+            }
+            None => self.thread_page(input)?,
+        };
         let grant_id = input["grant_id"].as_str().map(str::to_owned);
         if mode == "direct" {
             self.assignments.authorize(
@@ -620,7 +626,7 @@ impl Service {
             let p: StartParams = params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":prompt,
                 "provider":provider,"model":input["model"].as_str().unwrap_or("gpt-4.1-mini"),
                 "mock_replacement_lines":input["mock_replacement_lines"],"mock_delay_ms":input["mock_delay_ms"].as_u64().unwrap_or(0)}))?;
-            self.start_run(p)
+            self.start_run(p, Some(page))
         })();
         match outcome {
             Ok(run) => {
@@ -715,6 +721,12 @@ impl Service {
         match message {
             RuntimeMessage::Notice { run_id, generation, event } => {
                 let (kind, payload) = match event {
+                    AgentEvent::Lookup { query, reply } => {
+                        let result = self.lookup(&run_id, &generation, query).map_err(|error| format!("{error:#}"));
+                        // The receiver can disappear when the user cancels the run.
+                        drop(reply.send(result));
+                        return Ok(());
+                    }
                     AgentEvent::ToolCalled { name, arguments } => {
                         ("tool.called", json!({"name": name, "arguments": arguments}))
                     }
@@ -989,8 +1001,9 @@ pub async fn serve(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    semantics: SemanticIndex,
+    providers: impl Into<Providers>,
 ) -> Result<()> {
+    let Providers { semantics, languages } = providers.into();
     let (output_tx, mut output_rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -1020,11 +1033,18 @@ pub async fn serve(
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut cached: HashMap<String, Value> = HashMap::new();
     let mut cache_bytes = 0usize;
+    let pending = FuturesUnordered::new();
+    tokio::pin!(pending);
+    let mut waiting = HashMap::<String, usize>::new();
+    let mut eof = false;
     let loop_result: Result<()> = async {
-        loop {
-            tokio::select! {
-                frame = input.next() => {
-                    let Some(frame) = frame else { break; };
+        while !eof || !pending.is_empty() {
+            let (id, answer, started, repeats) = tokio::select! {
+                frame = input.next(), if !eof => {
+                    let Some(frame) = frame else {
+                        eof = true;
+                        continue;
+                    };
                     let frame = frame.context("invalid or oversized input frame")?;
                     let request: Request = match serde_json::from_str(&frame) {
                         Ok(request) => request,
@@ -1041,6 +1061,10 @@ pub async fn serve(
                     if let Some(previous) = seen.get(&request.id) {
                         let answer = if previous != &fingerprint {
                             protocol::error(&request.id, "request_id_reused", "request id already belongs to different content")
+                        } else if let Some(count) = waiting.get_mut(&request.id) {
+                            ensure!(*count < 64, "too many repeated pending requests");
+                            *count += 1;
+                            continue;
                         } else {
                             cached.get(&request.id).cloned().unwrap_or_else(|| protocol::error(&request.id, "response_expired", "request was already handled; resume session without repeating the mutation"))
                         };
@@ -1048,33 +1072,49 @@ pub async fn serve(
                         continue;
                     }
                     ensure!(seen.len() < 100_000, "connection request limit reached; reconnect and resume");
-                    let answer = match service.request(&request).await {
-                        Ok(result) => protocol::response(&request.id, result),
-                        Err(error) => {
-                            let message = format!("{error:#}");
-                            let code = message.split(':').next().filter(|code| !code.contains(' ')).unwrap_or("internal_error");
-                            protocol::error(&request.id, code, &message)
-                        }
-                    };
-                    let size = serde_json::to_vec(&answer)?.len();
-                    let answer = if size > MAX_FRAME_BYTES {
-                        protocol::error(&request.id, "result_too_large", "result exceeds the protocol frame limit")
-                    } else { answer };
-                    if cache_bytes + size > 16 * 1024 * 1024 || cached.len() >= 1024 {
-                        cached.clear(); cache_bytes = 0;
-                    }
-                    cache_bytes += size;
                     seen.insert(request.id.clone(), fingerprint);
-                    cached.insert(request.id.clone(), answer.clone());
-                    output_tx.send(answer.clone()).await?;
-                    if request.method == "run.start"
-                        && let Some(run) = answer.get("result")
-                    {
-                        output_tx.send(protocol::notification("run.started", run)).await?;
-                    }
+                    let result = match service.prepare(&request, &languages) {
+                        Ok(Preparation::Waiting(job, page)) => {
+                            waiting.insert(request.id.clone(), 1);
+                            pending.push(async move { (request, job.run(page).await) });
+                            continue;
+                        }
+                        Ok(Preparation::Ready(page)) => service.request(&request, page).await,
+                        Err(error) => Err(error),
+                    };
+                    let answer = response(&request, result, &languages);
+                    (request.id, answer, request.method == "run.start", 1)
                 }
-                Some(message) = runtime_rx.recv() => service.runtime_message(message).await?,
+                Some((request, done)) = pending.next(), if !pending.is_empty() => {
+                    let page = done.finish(&mut service);
+                    let result = service.request(&request, Some(page)).await;
+                    let answer = response(&request, result, &languages);
+                    let repeats = waiting.remove(&request.id).context("missing context request")?;
+                    (request.id, answer, request.method == "run.start", repeats)
+                }
+                Some(message) = runtime_rx.recv() => {
+                    service.runtime_message(message).await?;
+                    continue;
+                },
                 _ = tokio::signal::ctrl_c() => break,
+            };
+            let size = serde_json::to_vec(&answer)?.len();
+            let answer = if size > MAX_FRAME_BYTES {
+                protocol::error(&id, "result_too_large", "result exceeds the protocol frame limit")
+            } else {
+                answer
+            };
+            if cache_bytes + size > 16 * 1024 * 1024 || cached.len() >= 1024 {
+                cached.clear();
+                cache_bytes = 0;
+            }
+            cache_bytes += size;
+            cached.insert(id, answer.clone());
+            for _ in 0..repeats {
+                output_tx.send(answer.clone()).await?;
+            }
+            if started && let Some(run) = answer.get("result") {
+                output_tx.send(protocol::notification("run.started", run)).await?;
             }
         }
         Ok(())
@@ -1114,7 +1154,7 @@ mod tests {
             .request("document.open", json!({"op_id":"open","path":"main.rs","text":"fn main() {}"}))
             .unwrap();
         let annotation=service.workspace.request("annotation.create",json!({"op_id":"comment","document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
-        let task=service.assign(&json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"provider":"mock","mock_delay_ms":30_000})).unwrap();
+        let task=service.assign(&json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"provider":"mock","mock_delay_ms":30_000}),None).unwrap();
         let run_id = task.run_id.as_deref().unwrap();
         let generation = service.store.get_run(run_id).unwrap().generation;
         service.store.cancel_run(run_id).unwrap();

@@ -45,7 +45,7 @@ and build artifacts.
 | VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and `/usr/bin/flock` from util-linux on the workspace host |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
-| Optional features | Native Tree-sitter grammars on the server for semantic indexing. `OPENAI_API_KEY` on the server for OpenAI runs. |
+| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. `OPENAI_API_KEY` on the server for OpenAI runs. |
 
 You can use either editor individually. The walkthrough uses both.
 
@@ -140,6 +140,8 @@ still write them. Use separate checkouts if both editors may save at once.
 
 | Action | How to use it |
 | --- | --- |
+| Show Selection Context | Inspect the selected code, intersecting discussions and linked symbol regions in a JSON editor beside the source. |
+| Ask About Selection | Enter a prompt for the captured range. The response opens beside the source and includes the session and run IDs. |
 | Add Comment | Select one nonempty contiguous range in a tracked working-tree file and use the editor context menu. |
 | Post | Submit the frozen selection and body, or reply to an existing thread. Draft keystrokes stay in VS Code until submission. |
 | Resolve / Reopen | Change the discussion state. A reply the resolver had not seen can reopen the thread. |
@@ -167,6 +169,8 @@ retarget the comment.
 | Command | Purpose |
 | --- | --- |
 | `:RiggedAttach` | Connect the current named source buffer. |
+| `:RiggedContextSelection` / `:10,15RiggedContext` | Inspect the last characterwise visual selection or a line range. |
+| `:RiggedAskSelection [prompt]` / `:10,15RiggedAsk [prompt]` | Ask about the selected code and discussions. |
 | `:RiggedCommentSelection [text]` | Use the last characterwise visual selection. Omit the text to open the prompt. |
 | `:10,15RiggedComment [text]` | Comment on lines 10 through 15. Without a range, use the current line. |
 | `:RiggedThreads` | Read discussions, replies, IDs, and attachment status. |
@@ -230,8 +234,15 @@ project. With Python 3.9+ you can also inspect the same JSON directly.
 ```sh
 export RIGGED_SOCKET="$HOME/.local/state/rigged/demo/owner.sock"
 python3 .agents/skills/rigged-context/scripts/context.py --path src/workspace.rs
-python3 .agents/skills/rigged-context/scripts/context.py --thread '<id-from-list>'
+python3 .agents/skills/rigged-context/scripts/context.py --focus '<id-from-list>'
+python3 .agents/skills/rigged-context/scripts/context.py --selection '<document-id>' 12 24
+python3 .agents/skills/rigged-context/scripts/context.py --run '<run-id>'
 ```
+
+Selections use UTF-8 byte offsets with an exclusive end. Pass `--version` to
+inspect the same version as an earlier result. Follow `selection.next` with
+`--page` and read a thread with `--thread ID --handle` followed by its page's
+JSON `context`. Use `--run` to retrieve the evidence saved when a run started.
 
 The helper only reads shared state. It needs no provider key or assignment.
 Threads may include unsaved code and private comments. Only supply them to
@@ -421,7 +432,13 @@ For example, `queries/c.scm` can identify a simple C function declaration.
   declarator: (function_declarator
     declarator: (identifier) @name)
   body: (compound_statement) @body) @definition.function
+
+(call_expression function: (identifier) @name) @reference.call
 ```
+
+The optional call capture lets `context.selection` find same-file declaration
+candidates, their source and their discussions. See the
+[selection context API](docs/protocol.md#selection-context) for details.
 
 Parser and query paths resolve relative to the manifest. An inline `query`
 can replace `query_path`. The default exported symbol is `tree_sitter_<name>`.
@@ -429,6 +446,49 @@ Use `symbol` to override it. Restart after changing a parser or query.
 Fingerprints preserve the interpretation used for earlier evidence.
 Incompatible comparisons may remain pending. Use `:RiggedSemanticStatus`
 to inspect diagnostics and `:RiggedRebind` to confirm a target.
+
+## Cross-file selection context
+
+When you select a call, Rigged can ask a language server for its definition
+and return the code and discussions at that location. Register both documents
+with the workspace first. Both editors, ACP, the skill and agent runs use
+the private owner's `context.selection` API. A selection pins discussion
+and symbol context. The model can still read the complete captured buffer
+and explicitly search registered documents at that version. The original
+proposal review and direct grant rules still apply.
+
+To opt in, save a local manifest such as `$RIGGED_STATE/lsp.json`. Replace
+the example command with the absolute path to your language server.
+
+```json
+{
+  "schema_version": 1,
+  "servers": [
+    {
+      "language_id": "rust",
+      "extensions": ["rs"],
+      "command": "/usr/local/bin/rust-analyzer",
+      "args": [],
+      "timeout_ms": 5000,
+      "references": false
+    }
+  ]
+}
+```
+
+Add `--lsp-config "$RIGGED_STATE/lsp.json"` to the owner's `rigged serve`
+command and restart it. An ACP adapter that starts its own owner with
+`acp --db` also accepts this flag. Use a trusted executable and project.
+The server runs with the owner's permissions in the project directory,
+receives matching registered source buffers and may load project code.
+RPC clients cannot supply commands.
+
+The first depth-one lookup starts the server. Each extension belongs to
+one server. Arguments default to an empty list, the timeout defaults to
+1,500 ms and references are off by default. Tree-sitter captures can supply
+multiple lookup positions. Without captures, Rigged uses the selection start.
+See [selection context](docs/protocol.md#selection-context) for result fields,
+limits and fallback behavior.
 
 ## How synchronization works
 
@@ -456,7 +516,7 @@ from changes already projected into its editor. Slow clients can reconnect
 and catch up without blocking other writers.
 
 The initial limits are **1 MiB per document**, **64 KiB per quotation or
-body**, **2 MiB of pinned annotation context** and **8 MiB per JSONL frame**.
+body**, **2 MiB of pinned run context** and **8 MiB per JSONL frame**.
 Full-history checkpoints and synchronous journal writes can be expensive
 for large projects or long offline queues. Neovim's filtered thread list
 must fit a frame. VS Code can page through annotation IDs. See the
@@ -559,5 +619,6 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
 For further reading, see the [workspace design](docs/design/replicated-workspace.md),
+[selection context design and API](docs/design/selection-context.md),
 [editor implementation plan](docs/design/vscode-client.md) and
 [operational guide](docs/shared-server.md).

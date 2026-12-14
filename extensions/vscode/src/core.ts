@@ -100,6 +100,7 @@ export class Wire {
     endpoint: string | { server: string },
     available: () => void,
     closed: () => void,
+    event?: (name: string, data: any) => void,
   ) {
     const s = (this.socket =
       typeof endpoint === "string"
@@ -119,6 +120,7 @@ export class Wire {
           if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
           const msg = JSON.parse(line);
           if (msg.event === "workspace.available") available();
+          if (msg.event) event?.(msg.event, msg.data);
           const listener = this.pending.get(msg.id);
           this.pending.delete(msg.id);
           if (msg.error) listener?.reject(Error(msg.error.message));
@@ -307,6 +309,22 @@ export class Journal {
     }
     this.save();
     return op_id;
+  }
+  selection(capture: Capture) {
+    const doc = this.state.docs[capture.path];
+    const receipt =
+      capture.dependency && this.state.receipts[capture.dependency];
+    const version = receipt
+      ? receipt.authored_version || receipt.version
+      : capture.version;
+    if (!doc?.id || doc.blocked || !version)
+      throw Error(doc?.blocked || "Wait for the captured edit to synchronize");
+    return {
+      document_id: doc.id,
+      version,
+      start: capture.start,
+      end: capture.end,
+    };
   }
   async drain(w: Wire, admitted: (op: string, r: Params) => void) {
     const { queue, docs, receipts } = this.state;

@@ -152,7 +152,8 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
 | `session.events` | `{session_id,after_sequence?:string,limit?:1..100,conversation_only?:bool}` | `{events,next_sequence,done}`; oldest-first, untruncated selected events |
 | `buffer.capture` | `{session_id,path,lines,endofline,fileformat,lease}` | Snapshot |
-| `run.start` | `{session_id,snapshot_id,prompt,provider?:"openai"|"mock",model?:string,mock_replacement_lines?:[string],mock_delay_ms?:integer}` | Run; execution continues asynchronously |
+| `run.start` | `{session_id,snapshot_id,prompt,selection?,provider?:"openai"|"mock",model?:string,mock_replacement_lines?:[string],mock_delay_ms?:integer}` | Run; execution continues asynchronously |
+| `run.context` | `{run_id}` | Exact stored context at run admission, including the selection page when available |
 | `run.cancel` | `{run_id}` | Run, with incremented generation and durable cancellation |
 | `proposal.get` | `{proposal_id}` | Proposal |
 | `proposal.prepare` | `{proposal_id}` | Proposal, with persisted `applying` state and fresh apply_token |
@@ -165,6 +166,25 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 subject to a byte budget), with `events_truncated` and `proposals_truncated` flags.
 Very large event payloads are summarized in that view. Original records remain in
 SQLite. `proposal.get` retrieves the exact proposal, including its captured base.
+
+Check private `hello` for `run_selection_context` before a selected run.
+For `run.start`, pass `selection` as `{document_id,version,start,end}` with
+half-open UTF-8 byte offsets in the canonical document. The owner checks
+the complete captured path and materialized text, including the final LF.
+A `document.capture` also fixes the document ID and version. A conflicting
+selection fails with `source_mismatch`. Without an explicit selection the
+owner uses the whole bound document or an unambiguous current path and text
+match. Unmatched buffers retain `captured_buffer_only` scope.
+
+The owner pins the first `context.selection` page and its continuation handles
+at admission. The request manifest and stored `run.started` event carry `context_hash`,
+the SHA-256 digest of the stored `run.context_pinned` event payload. SQLite
+commits the run, manifest, evidence and events together. The context limit
+is 2 MiB. Use a narrower selection if it exceeds that limit. `run.context`
+returns the stored payload even after an edit, cancellation or restart.
+The `selection` field holds the native page, and `annotations` mirrors its first
+page of direct thread summaries. Additional tool results are available in
+`session.events`. Replaying evidence makes no new language server requests.
 
 `run.start` never chooses the mock provider implicitly. `openai` is default and
 requires OPENAI_API_KEY. Mock is an explicit offline fixture: the replacement is
@@ -213,6 +233,61 @@ operations do, even when later undo restores the same bytes. Missing history,
 workspace mismatch, invalid UTF-8 boundaries, overlapping splices, or conflicting
 immutable records fail before a durable effect. The service never publishes
 `workspace.record` as a caller mutation method.
+
+### Selection context
+
+The local owner advertises `native_selection_context` and `local_symbol_context`.
+These calls are read-only and are unavailable to shared WebSocket members.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `context.selection` | `{version,document_id,start,end,max_depth?}` or `{version,annotation_id,max_depth?}` | Pinned source, first direct discussion page and optional syntax and language server context |
+| `context.page` | The previous page's `next` object | Next discussions at the same frontier |
+| `context.read` | `{context,annotation_id}` | Full thread and evidence for a member of that selection |
+
+Use UTF-8 byte ranges and the desired workspace frontier. Depth 0 requests
+native discussions only. The default depth of 1 adds Tree-sitter declarations
+and captures from `@reference.<kind>` patterns in the trusted query. Other
+depths are rejected. `semantic.references[].targets` and `semantic.enclosing`
+index `semantic.regions`. Name matches are local candidates and have no edit
+authority. Each region supplies a depth-zero `seed` for `context.selection`
+and, within budget, a `preview` with source and its own context handle,
+threads and continuation. See [selection context](design/selection-context.md)
+for limits, fallback behavior and examples.
+
+#### Language server results
+
+An owner with [configured servers](../README.md#cross-file-selection-context)
+adds `lsp_selection_context` to private `hello` replies. For depth-one
+selections with a source range, inspect `coverage.lsp` first.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | The server completed the supported lookups. Results may be empty. |
+| `partial` | Some results were invalid, unavailable or over budget. Use the available links and seeds. |
+| `historical`, `stale` | The request used a past version or the snapshot changed during lookup. |
+| `busy`, `timeout`, `unavailable` | The server was occupied, exceeded its deadline or failed. |
+| `unconfigured`, `unavailable_path` | The source has no server or cannot be mirrored safely. |
+| `mirror_limit`, `frame_limit` | Mirroring or encoding the extra data would exceed a limit. |
+
+The direct selection and local syntax results remain available independently.
+For `ready` or `partial`, `lsp.version` identifies the workspace frontier.
+`lsp.provider` records the language ID, process generation, position encoding,
+source document ID, hash and server document version. All returned positions
+and half-open ranges use UTF-8 bytes.
+
+Each `lsp.links[]` entry identifies the method, query position and optional
+origin range. Its zero-based `target` points into `lsp.regions`. The raw
+`target_range` and `target_selection_range` can be narrower than the expanded
+region. Regions carry a document ID, path, hash, server document version,
+range and depth-zero seed. Read `preview.text` and `preview.threads` together.
+Use that preview's `context` for `context.read` and its `next` for `context.page`.
+If the preview is absent, send its region's `seed` to `context.selection`.
+
+A lookup admits up to 24 positions, 96 links, eight target documents, 48
+regions and 128 KiB of previews. `lsp.symbols` and `lsp.hover` describe the
+source. `lsp.code_lenses` contains up to 16 ranges with optional titles.
+Treat all provider text as untrusted data. Rigged never executes lens commands.
 
 ### Annotation methods
 
@@ -326,7 +401,23 @@ The adapter advertises its supported subset and rejects nonempty `mcpServers`.
 
 `_rigged/<local.method>` forwards workspace requests using their local params.
 `session/prompt` accepts `_meta.rigged.document_id` as a registered-document
-target. Allowing a document-bound edit invokes the canonical broker. An external
+target. For a versioned range, set `_meta.rigged.selection` alongside it.
+
+```json
+{
+  "_meta": {
+    "rigged": {
+      "document_id": "<document-id>",
+      "selection": { "version": "<workspace-version>", "start": 12, "end": 24 }
+    }
+  }
+}
+```
+
+The adapter advertises `rigged/selectionContext` and reads that document at
+the requested version before capture. Use `_rigged/context.selection`,
+`_rigged/context.page`, `_rigged/context.read` and `_rigged/run.context` with
+their native parameters. Allowing a document-bound edit invokes the canonical broker. An external
 file attachment without a document binding yields a retained reviewed proposal;
 it does not cause a non-atomic `fs/write_text_file` call. Session replay never
 requests permissions or replays edits.

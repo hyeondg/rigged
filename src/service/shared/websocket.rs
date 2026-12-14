@@ -108,7 +108,8 @@ impl Member {
                     method: "annotation.reply".into(),
                     params: json!({"annotation_id":id,"op_id":super::string(&req.params,"op_id")?,"body":req.params["body"].as_str().context("invalid_params: body is required")?}),
                 };
-                super::dispatch(service, client, uid, &format!("member:{}", self.name), &mut reply).await?;
+                super::normalize(service, client, uid, &format!("member:{}", self.name), &mut reply)?;
+                service.request(&reply, None).await?;
                 Ok(json!({"posted":true}))
             }
             _ => anyhow::bail!("permission_denied: item or action not shared"),

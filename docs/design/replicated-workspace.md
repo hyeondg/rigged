@@ -206,8 +206,12 @@ produces declaration occurrences containing:
 - Signature, body-token, and complete-token fingerprints.
 - Complete or provisional parse quality; missing nodes and parse errors remain visible.
 
-Full parsing is deliberate in this iteration. Incremental parsing requires the
-exact ordered edit history for the previous tree and is a later optimization.
+A bounded cache reuses syntax within a loaded grammar. The engine derives
+one exact replacement from the old and new text and incrementally parses
+the edited tree. It runs capture queries over the changed document and
+splices changed symbol spans into a SumTree. See the
+[selection context design](selection-context.md) for query examples,
+coverage and range semantics.
 Literal and operator tokens remain in evidence fingerprints. Equal fingerprints
 are candidate evidence, not a semantic equivalence proof.
 
@@ -234,20 +238,25 @@ confirmed attachment. Historical reads resolve against the requested historical
 project view, not a mixture of historical text and today's index.
 
 The index covers registered documents, not an automatic scan of all disk files.
-LSP enrichment and instrumentation of language-server refactors are future work.
+A private owner can use [language servers](selection-context.md#language-servers)
+to include definitions and related discussions in selection context.
+Tracking language-server refactors remains future work.
 Moving a comment does not automatically transport concurrent text operations
 across a delete-and-insert code move.
 
 ## Agent context and execution
 
-A run captures one text snapshot and a pinned workspace context containing
-annotation and symbol projections. If the editor snapshot does not match a
-registered document, the run explicitly reports captured-buffer-only context.
-The tool set is:
+A run captures one text snapshot and a [selection page](selection-context.md)
+at a single workspace version. Assignments capture the focal thread before
+writing task metadata. Explicit searches use that version on demand. An
+unmatched buffer has captured-buffer-only scope.
 
 | Tool | Data and authority |
 | --- | --- |
 | `read_buffer` | Exact immutable captured text and representation metadata |
+| `selection_context` | Saved initial page, paired code, coverage, direct discussions and related regions |
+| `read_context_region` | Page discussions with `offset` and optional `provider` and `index` from the initial page |
+| `expand_symbol` | Read source and discussions for an index in `semantic.regions` or `lsp.regions` |
 | `query_threads` | Filtered, paginated discussion records with view and scope |
 | `read_thread` | Original evidence, resolution, claims, and replies for one annotation |
 | `find_symbols` | Versioned Tree-sitter occurrences in the pinned registered documents |

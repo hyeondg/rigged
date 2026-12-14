@@ -91,6 +91,12 @@ test("exclusive journal replays an unknown outcome unchanged and retains a captu
     () => {},
   );
   assert.equal(sent[2].previous_op, sent[1].op_id);
+  assert.deepEqual(next.selection(source), {
+    document_id: "d",
+    version: "prefix1",
+    start: 0,
+    end: 2,
+  });
   assert.equal(sent[3].version, "prefix1");
   assert.equal(sent[3].quote, "tw");
   assert.equal(sent[4].annotation_id, "server-id");

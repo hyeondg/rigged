@@ -48,11 +48,41 @@ def context(stream, args):
     if hello["protocol_version"] != 1:
         raise ValueError("unsupported owner protocol")
     result = {"workspace_id": hello["workspace_id"]}
+    if args.run:
+        return dict(result, run_context=request(stream, "run.context", run_id=args.run))
+    if args.page:
+        return dict(
+            result, selection=request(stream, "context.page", **json.loads(args.page))
+        )
+    if args.seed:
+        return dict(
+            result,
+            selection=request(stream, "context.selection", **json.loads(args.seed)),
+        )
     if args.thread:
-        note = request(stream, "annotation.read", annotation_id=args.thread)
+        params = {"annotation_id": args.thread}
+        if args.version:
+            params["version"] = args.version
+        if args.handle:
+            note = request(
+                stream,
+                "context.read",
+                annotation_id=args.thread,
+                context=json.loads(args.handle),
+            )
+        else:
+            note = request(stream, "annotation.read", **params)
         return dict(result, thread=discussion(note))
 
     version = args.version or request(stream, "workspace.subscribe")["version"]
+    if args.selection or args.focus:
+        seed = {"version": version, "max_depth": args.depth}
+        if args.selection:
+            document, start, end = args.selection
+            seed.update(document_id=document, start=int(start), end=int(end))
+        else:
+            seed["annotation_id"] = args.focus
+        return dict(result, selection=request(stream, "context.selection", **seed))
     threads = []
     offset = args.offset
     while len(threads) < args.limit:
@@ -96,9 +126,23 @@ def main():
         "--path", help="exact workspace-relative original or current path"
     )
     selection.add_argument("--thread", help="read one complete thread by ID")
+    selection.add_argument(
+        "--selection",
+        nargs=3,
+        metavar=("DOCUMENT_ID", "START", "END"),
+        help="half-open UTF-8 byte range",
+    )
+    selection.add_argument("--focus", help="selection around a thread ID")
+    selection.add_argument("--seed", help="JSON region seed from a selection")
+    selection.add_argument("--page", help="JSON next object from a selection")
+    selection.add_argument("--run", help="read the recorded context for a run ID")
+    parser.add_argument("--handle", help="JSON context handle for --thread")
+    parser.add_argument("--depth", type=int, choices=(0, 1), default=1)
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--offset", type=int, default=0)
-    parser.add_argument("--version", help="workspace version for continuing a list")
+    parser.add_argument(
+        "--version", help="workspace version for a selection, thread or continued list"
+    )
     args = parser.parse_args()
     if not args.socket:
         parser.error("set RIGGED_SOCKET or pass --socket")
@@ -106,11 +150,15 @@ def main():
         parser.error("limit must be 1–100 and offset must be nonnegative")
     if args.offset and not args.version:
         parser.error("continuing a list requires --version")
-    if args.thread and args.version:
-        parser.error("--thread reads the latest discussion")
+    if args.handle and not args.thread:
+        parser.error("--handle requires --thread")
+    if args.version and (args.handle or args.seed or args.page or args.run):
+        parser.error("this handle, seed, page or run already pins its version")
+    if args.offset and (args.selection or args.focus or args.thread):
+        parser.error("use --page with a selection continuation")
     try:
         with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(10)
+            client.settimeout(35)
             client.connect(args.socket)
             with client.makefile("rwb") as stream:
                 print(json.dumps(context(stream, args), ensure_ascii=False))

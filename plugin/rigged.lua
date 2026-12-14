@@ -10,7 +10,12 @@ local function action(name, fn, opts)
 end
 
 action('Rigged', 'open')
-action('RiggedAsk', 'ask', { nargs = '*' })
+vim.api.nvim_create_user_command('RiggedAsk', function(args)
+  require('rigged').ask(args.args, args.range > 0 and { line1 = args.line1, line2 = args.line2 } or nil)
+end, { nargs = '*', range = true })
+vim.api.nvim_create_user_command('RiggedContext', function(args)
+  require('rigged').context({ line1 = args.line1, line2 = args.line2 })
+end, { range = true })
 action('RiggedShared', 'shared')
 action('RiggedSessions', 'sessions')
 action('RiggedResume', 'resume', { nargs = 1 })
@@ -44,7 +49,7 @@ vim.api.nvim_create_user_command('RiggedRebind', function(args)
 end, { nargs = '?', range = true })
 
 -- Invoke after leaving characterwise visual mode. Marks are byte columns.
-vim.api.nvim_create_user_command('RiggedCommentSelection', function(args)
+local function visual_range()
   if vim.fn.visualmode() ~= 'v' then
     error('Use a characterwise visual selection')
   end
@@ -57,8 +62,18 @@ vim.api.nvim_create_user_command('RiggedCommentSelection', function(args)
   if vim.o.selection ~= 'exclusive' then
     last = last + #vim.fn.strcharpart(line:sub(last + 1), 0, 1)
   end
-  require('rigged').comment(args.args, {
+  return {
     start = vim.api.nvim_buf_get_offset(0, a[1] - 1) + a[2],
     ['end'] = vim.api.nvim_buf_get_offset(0, b[1] - 1) + last,
-  })
+  }
+end
+
+vim.api.nvim_create_user_command('RiggedCommentSelection', function(args)
+  require('rigged').comment(args.args, visual_range())
+end, { nargs = '*', range = true })
+vim.api.nvim_create_user_command('RiggedContextSelection', function()
+  require('rigged').context(visual_range())
+end, { range = true })
+vim.api.nvim_create_user_command('RiggedAskSelection', function(args)
+  require('rigged').ask(args.args, visual_range())
 end, { nargs = '*', range = true })

@@ -22,7 +22,7 @@ pub async fn listen(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    semantics: SemanticIndex,
+    providers: impl Into<Providers>,
     remote: Option<websocket::Endpoint>,
 ) -> Result<()> {
     let directory = path.parent().context("socket needs a private parent directory")?;
@@ -44,6 +44,7 @@ pub async fn listen(
     let (events, _) = broadcast::channel(64);
     let (runtime_tx, mut runtime) = mpsc::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
+    let Providers { semantics, languages } = providers.into();
     let service = Service {
         store,
         workspace,
@@ -77,7 +78,7 @@ pub async fn listen(
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut actor = Actor { service, uid, connections: HashMap::new() };
+    let mut actor = Actor { service, uid, languages, pending: FuturesUnordered::new(), connections: HashMap::new() };
     let result = tokio::select! {
         result=accept=>result,
         result=network=>result,
@@ -93,6 +94,8 @@ pub async fn listen(
 // No transport reads or writes run on the owner. A replacement hello is
 // ordered with every mutation, including any still queued by the old socket.
 struct Actor {
+    languages: lsp::Manager,
+    pending: FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>,
     service: Service,
     uid: u32,
     connections: HashMap<String, std::sync::Weak<String>>,
@@ -107,8 +110,18 @@ impl Actor {
         let mut head = self.service.workspace.cursor()?;
         loop {
             tokio::select! {
-                Some(message)=runtime.recv()=>self.service.runtime_message(message).await?,
-                Some(call)=calls.recv()=>self.handle(call,&head).await?,
+                Some(message) = runtime.recv() => self.service.runtime_message(message).await?,
+                Some(call) = calls.recv() => self.handle(call, &head).await?,
+                Some((call, done)) = self.pending.next(), if !self.pending.is_empty() => {
+                    let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
+                    let result = if active.as_deref() == Some(&call.connection) {
+                        let page = done.finish(&mut self.service);
+                        self.service.request(&call.request,Some(page)).await
+                    } else {
+                        Err(anyhow::anyhow!("fenced: reconnect with hello"))
+                    };
+                    self.reply(call,result).await?;
+                }
             }
             let next = self.service.workspace.cursor()?;
             if next != head {
@@ -134,7 +147,7 @@ impl Actor {
                 Ok(json!({
                     "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"connection_id":*call.connection,
-                    "capabilities":["automatic_sync","edit_local","normalized_lf_v1"],"undo":"session_only"
+                    "capabilities":["automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {
@@ -142,15 +155,32 @@ impl Actor {
         } else if let Some(member) = &call.member {
             member.request(&mut self.service, &call.client, self.uid, req).await
         } else {
-            dispatch(&mut self.service, &call.client, self.uid, &principal, req).await
-        };
-        let answer = match result {
-            Ok(value) => protocol::response(&req.id, value),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                let code = msg.split(':').next().filter(|c| !c.contains(' ')).unwrap_or("internal_error");
-                protocol::error(&req.id, code, &msg)
+            match normalize(&self.service, &call.client, self.uid, &principal, req)
+                .and_then(|()| self.service.prepare(req, &self.languages))
+            {
+                Ok(Preparation::Waiting(job, page)) => {
+                    self.pending.push(Box::pin(async move { (call, job.run(page).await) }));
+                    return Ok(());
+                }
+                Ok(Preparation::Ready(page)) => self.service.request(req, page).await,
+                Err(error) => Err(error),
             }
+        };
+        self.reply(call, result).await
+    }
+
+    async fn reply(&self, call: Call, mut result: Result<Value>) -> Result<()> {
+        let req = &call.request;
+        if req.method == "workspace.status"
+            && let Ok(status) = &mut result
+        {
+            status["sync"] = "automatic".into();
+            status["undo_scope"] = "client-document-current-service-session".into();
+        }
+        let answer = if call.member.is_some() {
+            response(req, result, &lsp::Manager::default())
+        } else {
+            response(req, result, &self.languages)
         };
         if req.method == "run.start"
             && let Some(run) = answer.get("result")
@@ -162,7 +192,7 @@ impl Actor {
     }
 }
 
-async fn dispatch(service: &mut Service, client: &str, uid: u32, principal: &str, req: &mut Request) -> Result<Value> {
+fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &mut Request) -> Result<()> {
     let p = &mut req.params;
     if p.is_null() {
         *p = json!({});
@@ -173,12 +203,6 @@ async fn dispatch(service: &mut Service, client: &str, uid: u32, principal: &str
         !matches!(method, "workspace.import" | "workspace.export" | "workspace.record"),
         "permission_denied: use offline administration"
     );
-    if method == "workspace.status" {
-        let mut status = service.request(req).await?;
-        status["sync"] = "automatic".into();
-        status["undo_scope"] = "client-document-current-service-session".into();
-        return Ok(status);
-    }
     if method == "document.open" {
         ensure!(p["text"].is_string(), "invalid_params: explicit seed required");
     }
@@ -212,7 +236,7 @@ async fn dispatch(service: &mut Service, client: &str, uid: u32, principal: &str
         p["author"] = principal.into();
         p["origin"] = format!("editor/{client}").into();
     }
-    service.request(req).await
+    Ok(())
 }
 
 async fn connection(

@@ -170,7 +170,7 @@ fn idempotent_retry_is_exact_and_mismatched_retry_is_rejected() {
 }
 
 #[test]
-fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
+fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() -> Result<()> {
     let mut a = TestWorkspace::new();
     let doc = a.create("a.rs", "one two three");
     let id = doc["document_id"].as_str().unwrap();
@@ -192,10 +192,21 @@ fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
         json!({"op_id":"claim-B","annotation_id":annotation_id,
         "document_id":id,"version":b.read(id).version,"start":8,"end":13,"supersedes":[]}),
     );
+    let before = a.workspace.threads_in(id, &a.workspace.version(), 0, 13).unwrap();
+    assert!(matches!(before.as_slice(), [ThreadSpan { ambiguous: false, .. }]));
     let ea = a.export();
     let eb = b.export();
     a.import(eb);
     b.import(ea);
+    let candidates = a.workspace.threads_in(id, &a.workspace.version(), 0, 13).unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|span| span.ambiguous));
+    assert_eq!(candidates, b.workspace.threads_in(id, &b.workspace.version(), 0, 13).unwrap());
+    let page = a
+        .workspace
+        .request("context.selection", json!({"document_id":id,"version":a.workspace.version(),"start":0,"end":13}))?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["threads"][0]["matches"], json!(candidates));
     let merged = a.workspace.annotation(annotation_id, None).unwrap();
     assert_eq!(merged["resolution"]["status"], "ambiguous");
     assert_eq!(merged["resolution"]["claim_ids"], json!(["claim-A", "claim-B"]));
@@ -208,6 +219,7 @@ fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
     assert_eq!(resolved["resolution"]["status"], "present_unchanged");
     assert_eq!(resolved["claims"].as_array().unwrap().len(), 3);
     assert_eq!(resolved["original"]["quote"], "one");
+    Ok(())
 }
 
 #[test]
@@ -390,3 +402,305 @@ fn root_binding_immutable_records_and_replicated_assignments() {
     assert!(connection.execute("DELETE FROM workspace_receipts", []).is_err());
     assert!(connection.execute("UPDATE workspace_changes SET method='tampered'", []).is_err());
 }
+
+#[test]
+fn projections_share_unchanged_documents_and_keep_historical_unicode_ranges() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let first = instance.create("first.rs", "a한🙂\r\n");
+    let second = instance.create("second.rs", "b");
+    let id = string(&first, "document_id")?;
+    let other = string(&second, "document_id")?;
+    let version = instance.workspace.snapshot.version.clone();
+    let original = instance.workspace.projected(&instance.workspace.doc, id)?;
+    let unrelated = instance.workspace.projected(&instance.workspace.doc, other)?;
+
+    assert_eq!(original.text_in(1, 8)?, "한🙂");
+    assert!(original.text_in(2, 8).is_err());
+    assert!(original.text_in(0, 10).is_err());
+    assert_eq!(instance.read(id).line_count, 2);
+    let thread = instance.request(
+        "annotation.create",
+        json!({
+            "document_id":id,"version":version,"start":1,"end":8,"body":"unicode"
+        }),
+    );
+    instance.request("annotation.reply", json!({"annotation_id":thread["annotation_id"],"body":"reply"}));
+    assert!(Arc::ptr_eq(&original, &instance.workspace.projected(&instance.workspace.doc, id)?));
+    instance.edit(id, 1, 8, "c");
+    assert!(Arc::ptr_eq(&unrelated, &instance.workspace.projected(&instance.workspace.doc, other)?));
+    assert_eq!(instance.read(id).text, "ac\n");
+    assert_eq!(original.text_in(1, 8)?, "한🙂");
+    assert_eq!(instance.workspace.capture_range(id, &version, 1, 8)?["quote"], "한🙂");
+    instance.restart();
+    assert_eq!(instance.workspace.document(id, Some(&version))?.text, "a한🙂\n");
+    assert_eq!(instance.read(id).text, "ac\n");
+    Ok(())
+}
+
+#[test]
+fn failed_checkpoint_keeps_the_published_projection() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let document = instance.create("rollback.rs", "before");
+    let id = string(&document, "document_id")?;
+    let before = instance.workspace.projected(&instance.workspace.doc, id)?;
+    instance.workspace.connection.execute_batch(
+        "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON workspace_receipts
+         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+    )?;
+    let error = instance
+        .workspace
+        .request(
+            "document.edit",
+            json!({
+                "op_id":"failed-edit", "document_id":id, "base_version":document["version"],
+                "edits":[{"start":0,"end":6,"text":"after"}]
+            }),
+        )
+        .expect_err("receipt should fail");
+    assert!(error.to_string().contains("injected receipt failure"));
+    assert_eq!(instance.workspace.snapshot.version, document["version"]);
+    assert_eq!(instance.workspace.version(), instance.workspace.snapshot.version);
+    assert!(Arc::ptr_eq(&before, &instance.workspace.projected(&instance.workspace.doc, id)?));
+    assert_eq!(instance.read(id).text, "before");
+    instance.restart();
+    assert_eq!(instance.read(id).text, "before");
+    Ok(())
+}
+
+#[test]
+fn native_thread_index_tracks_origins_and_historical_bindings() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let first = instance.create("one.rs", "abcde");
+    let second = instance.create("two.rs", "한🙂");
+    let id = string(&first, "document_id")?;
+    let other = string(&second, "document_id")?;
+    let note = instance.request(
+        "annotation.create",
+        json!({
+            "document_id":id,"version":first["version"],"start":1,"end":4,"body":"check"
+        }),
+    );
+    let thread_id = string(&note, "annotation_id")?;
+    let version = instance.workspace.version();
+    let original = instance.workspace.threads_in(id, &version, 2, 3)?;
+    assert_eq!(original.len(), 1);
+    assert!(instance.workspace.threads_in(id, &version, 4, 4)?.is_empty());
+    assert!(instance.workspace.threads_in(other, &version, 1, 2).is_err());
+    instance.request("annotation.reply", json!({"annotation_id":thread_id,"body":"reply"}));
+    assert!(instance.workspace.thread_indexes.contains_key(id));
+    instance.edit(id, 0, 0, "한");
+    let shifted = instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?;
+    assert!(matches!(shifted.as_slice(), [ThreadSpan { start: 4, end: 7, .. }]));
+    instance.request("document.undo", json!({"document_id":id}));
+    assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 2, 3)?, original);
+    instance.request("document.redo", json!({"document_id":id}));
+    assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?, shifted);
+    instance.edit(id, 4, 7, "bcd");
+    assert_eq!(instance.read(id).text, "한abcde");
+    assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 0, 8)?.is_empty());
+    assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
+    instance.request("document.undo", json!({"document_id":id}));
+    // Undo restores the bytes using new insertion IDs, not the deleted origins.
+    assert_eq!(instance.read(id).text, "한abcde");
+    assert_eq!(instance.workspace.annotation(thread_id, None)?["resolution"]["status"], "deleted");
+    assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?.is_empty());
+    let before = instance.workspace.version();
+    assert!(instance.workspace.threads_in(other, &before, 0, 7)?.is_empty());
+    instance.request(
+        "annotation.rebind",
+        json!({
+            "op_id":"move","annotation_id":thread_id,"version":before,"document_id":other,
+            "start":3,"end":7,"supersedes":[]
+        }),
+    );
+    let after = instance.workspace.version();
+    assert!(instance.workspace.threads_in(id, &after, 0, 8)?.is_empty());
+    let rebound = instance.workspace.threads_in(other, &after, 3, 3)?;
+    assert!(matches!(rebound.as_slice(), [ThreadSpan{claim_id:Some(claim),ambiguous:false,..}] if claim=="move"));
+    instance.restart();
+    assert_eq!(instance.workspace.threads_in(other, &after, 3, 7)?, rebound);
+    assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
+    Ok(())
+}
+
+#[test]
+fn context_pages_and_detail_reads_survive_edits_and_restart() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let document = instance.create("example.rs", "abc한def");
+    let id = string(&document, "document_id")?;
+    let mut ids = Vec::new();
+    for (start, end) in [(0, 9), (2, 6), (3, 7), (6, 9)] {
+        let note = instance.request(
+            "annotation.create",
+            json!({
+                "document_id":id,"version":document["version"],"start":start,"end":end,
+                "body":"x".repeat(50_000)
+            }),
+        );
+        ids.push(note["annotation_id"].clone());
+    }
+    let version = instance.workspace.version();
+    let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
+    let first = instance.workspace.request("context.selection", seed.clone())?;
+    assert_eq!(first["root"]["text"], "한");
+    assert_eq!(first["total"], 3);
+    assert_eq!(first["threads"][0]["annotation_id"], ids[0]);
+    assert_eq!(first["threads"][1]["annotation_id"], ids[1]);
+    assert_eq!(first["next"]["offset"], 2);
+    instance.request("annotation.reply", json!({"annotation_id":ids[0],"body":"later"}));
+    instance.edit(id, 0, 9, "new");
+    instance.restart();
+    let page = instance.workspace.request("context.page", first["next"].clone())?;
+    assert_eq!(page["threads"][0]["annotation_id"], ids[2]);
+    assert!(page["next"].is_null());
+    assert_eq!(page["context"], first["context"]);
+    assert_eq!(instance.workspace.request("context.selection", seed)?, first);
+    let read = |id: &Value| json!({"context":first["context"],"annotation_id":id});
+    let detail = instance.workspace.request("context.read", read(&ids[0]))?;
+    assert_eq!(detail["version"], version);
+    assert_eq!(detail["replies"], json!([]));
+    assert!(instance.workspace.request("context.read", read(&ids[3])).is_err());
+    let mut bad = first["next"].clone();
+    bad["context"]["seed"]["end"] = 9.into();
+    assert!(instance.workspace.request("context.page", bad).is_err());
+    let focal = instance.workspace.request(
+        "context.selection",
+        json!({
+            "version":instance.workspace.version(),"annotation_id":ids[0]
+        }),
+    )?;
+    assert_eq!(focal["total"], 1);
+    assert_eq!(focal["focus"]["status"], "deleted");
+    assert!(focal["root"].is_null());
+    assert_eq!(focal["threads"][0]["original"]["quote"], "abc한def");
+    Ok(())
+}
+
+#[test]
+fn thread_context_is_focal_first_and_rejects_mixed_seeds() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let doc = instance.create("main.rs", "abc");
+    let id = string(&doc, "document_id")?;
+    let mut thread = Value::Null;
+    for (start, end) in [(0, 3), (1, 2)] {
+        thread = instance.request(
+            "annotation.create",
+            json!({
+                "version":doc["version"],"document_id":id,"start":start,"end":end,"body":"hello"
+            }),
+        );
+    }
+    let seed = json!({"version":thread["version"],"annotation_id":thread["annotation_id"]});
+    let result = instance.workspace.request("context.selection", seed.clone())?;
+    assert_eq!(result["total"], 2);
+    assert_eq!(result["root"]["text"], "b");
+    assert_eq!(result["threads"][0]["annotation_id"], thread["annotation_id"]);
+    assert_eq!(result["threads"][0]["matches"][0]["start"], 1);
+    let mut invalid = seed;
+    invalid["document_id"] = id.into();
+    assert!(instance.workspace.request("context.selection", invalid).is_err());
+    Ok(())
+}
+
+fn symbol_provider() -> Result<crate::semantic::SemanticIndex> {
+    crate::semantic::SemanticIndex::fixture(
+        "rust",
+        tree_sitter_rust::LANGUAGE.into(),
+        Some(
+            "(function_item name: (identifier) @name body: (block) @body) @definition.function
+              (call_expression function: (identifier) @name) @reference.call",
+        ),
+    )
+}
+
+#[test]
+fn local_symbol_context_pairs_each_target_with_its_own_pinned_discussion() -> Result<()> {
+    let provider = symbol_provider()?;
+    let mut instance = TestWorkspace::new();
+    let code = "// 한🙂\nfn retry() { work(); }\nfn caller() { retry(); unrelated(); }\nfn unrelated() {}";
+    let doc = instance.create("source.rs", code);
+    let id = string(&doc, "document_id")?;
+    let call = code.rfind("retry").context("missing call")?;
+    let body = code.find("work").context("missing body")?;
+    let mut notes = Vec::new();
+    for (pos, label) in [(call, "selected"), (body, "implementation")] {
+        let note = instance.request(
+            "annotation.create",
+            json!({
+                "document_id":id,"version":doc["version"],"start":pos,"end":pos+4,"body":label
+            }),
+        );
+        notes.push(note["annotation_id"].clone());
+    }
+    let version = instance.workspace.version();
+    let seed = json!({"annotation_id":notes[0],"version":version});
+    let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+    assert_eq!(result["root"]["text"], "retr");
+    assert_eq!(result["total"], 1);
+    let semantic = &result["semantic"];
+    assert_eq!(semantic["status"], "ready");
+    assert_eq!(semantic["coverage"]["references_configured"], true);
+    assert_eq!(semantic["regions"][0]["name"], "caller");
+    assert_eq!(semantic["enclosing"], 0);
+    assert_eq!(semantic["references"].as_array().map(Vec::len), Some(1));
+    assert_eq!(semantic["references"][0]["name"], "retry");
+    assert_eq!(semantic["references"][0]["confidence"], "inferred");
+    assert_eq!(semantic["references"][0]["targets"], json!([1]));
+    let target = &semantic["regions"][1];
+    let preview = &target["preview"];
+    assert_eq!(preview["text"], "fn retry() { work(); }");
+    assert_eq!(preview["total"], 1);
+    assert_eq!(preview["threads"][0]["annotation_id"], notes[1]);
+    assert_eq!(preview["threads"][0]["original"]["quote"], "work");
+    let direct = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+    assert_eq!(direct["context"], preview["context"]);
+    assert_eq!(direct["threads"], preview["threads"]);
+    assert!(direct.get("semantic").is_none());
+    instance.request("annotation.reply", json!({"annotation_id":notes[1],"body":"later"}));
+    instance.edit(id, 0, 0, "fn retry() {}\n");
+    let current = instance
+        .workspace
+        .selection_context(json!({"version":instance.workspace.version(),"annotation_id":notes[0]}), &provider)?;
+    assert_eq!(current["semantic"]["references"][0]["confidence"], "ambiguous");
+    assert_eq!(current["semantic"]["references"][0]["targets"].as_array().map(Vec::len), Some(2));
+    let read =
+        instance.workspace.request("context.read", json!({"context":preview["context"],"annotation_id":notes[1]}))?;
+    assert_eq!(read["replies"], json!([]));
+    assert_eq!(instance.workspace.selection_context(seed.clone(), &provider)?, result);
+    instance.restart();
+    assert_eq!(instance.workspace.selection_context(seed, &symbol_provider()?)?, result);
+    Ok(())
+}
+
+#[test]
+fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -> Result<()> {
+    let provider = symbol_provider()?;
+    let mut instance = TestWorkspace::new();
+    let code = format!("fn big() {{ /*{}*/ }}\nfn caller() {{ big(); }}", "x".repeat(140_000));
+    let doc = instance.create("large.rs", &code);
+    let start = code.rfind("big").context("missing call")?;
+    let note = instance.request(
+        "annotation.create",
+        json!({"document_id":doc["document_id"],"version":doc["version"],
+        "start":start,"end":start+3,"body":"why?"}),
+    );
+    let mut seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":start,"end":start});
+    let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+    let target = &result["semantic"]["regions"][1];
+    assert_eq!(target["name"], "big");
+    assert!(target.get("preview").is_none());
+    assert_eq!(result["semantic"]["truncated"], true);
+    let retrieved = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+    assert!(string(&retrieved["root"], "text")?.len() > 140_000);
+    assert_eq!(retrieved["total"], 0);
+    let native = instance.workspace.selection_context(seed.clone(), &crate::semantic::SemanticIndex::default())?;
+    assert_eq!(native["coverage"]["semantic"], "unconfigured");
+    assert_eq!(native["total"], 1);
+    assert_eq!(native["threads"], result["threads"]);
+    seed["max_depth"] = 2.into();
+    assert!(instance.workspace.selection_context(seed, &provider).is_err());
+    Ok(())
+}
+
+mod benchmark;
+mod hardening;
