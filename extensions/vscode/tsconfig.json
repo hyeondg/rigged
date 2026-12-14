@@ -3,6 +3,7 @@
     "strict": true,
     "target": "ES2022",
     "module": "commonjs",
+    "sourceMap": true,
     "outDir": "dist",
     "rootDir": "src",
     "types": ["node", "vscode"]
