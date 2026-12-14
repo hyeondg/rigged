@@ -41,7 +41,7 @@ and build artifacts.
 
 | Component | Requirements |
 | --- | --- |
-| Server build | Git, rustup, Rust 1.97.1 from `rust-toolchain.toml`, and a C build toolchain. SQLite is bundled. |
+| Server build | Git, rustup, the Rust toolchain pinned in `rust-toolchain.toml`, and a C build toolchain. SQLite is bundled. |
 | VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and either util-linux `/usr/bin/flock` on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
@@ -74,7 +74,7 @@ persistent owner. It prints the private socket path and listens on
 `http://127.0.0.1:8787`. Use `just serve 9000` to choose another port.
 The database and socket live in `$RIGGED_STATE`, which defaults to
 `~/.local/state/rigged/demo`. You can use the socket immediately. To accept
-remote users, [enable GitHub sign-in](docs/shared-server.md#github-sign-in)
+remote users, [enable GitHub sign-in](docs/guest-onboarding.md#register-the-app)
 on the owner.
 
 For a fresh checkout and manual socket-only startup, run these commands
@@ -374,11 +374,18 @@ a document. See `document.retire` in the [protocol](docs/protocol.md).
 
 ## Remote access
 
+Follow the [GitHub guest onboarding tutorial](docs/guest-onboarding.md) to
+register the app, connect either editor, share a first thread and
+[troubleshoot sign-in](docs/guest-onboarding.md#troubleshooting).
+
 ### Host with GitHub sign-in
 
 Register a [GitHub OAuth App](https://github.com/settings/applications/new)
-once for the server and enable **Device Flow**. Start the owner with the
-public client ID. Rigged requests no repository scopes.
+once for the server. For **Authorization callback URL**, enter
+`http://127.0.0.1:8787/` locally or your HTTPS origin, such as
+`https://rigged.example.org/`. Check **Enable Device Flow**. Rigged polls
+GitHub and needs no callback handler or client secret. Start the owner
+with the public **Client ID**.
 
 ```sh
 export RIGGED_GITHUB_CLIENT_ID="YOUR_CLIENT_ID"

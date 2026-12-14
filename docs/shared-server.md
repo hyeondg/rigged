@@ -3,7 +3,7 @@
 ## Build and start
 
 Use Linux or macOS with a local filesystem that supports advisory locks, Git and a
-C compiler. Rustup reads the pinned 1.97.1 toolchain. Build the VSIX with
+C compiler. Rustup reads the pinned toolchain from `rust-toolchain.toml`. Build the VSIX with
 Node 24 and npm 11. The extension runs in the workspace extension host
 and uses Git there. The journal lock uses util-linux `/usr/bin/flock` on
 Linux and `/usr/bin/python3` from the Xcode Command Line Tools on macOS.
@@ -49,9 +49,12 @@ cannot open documents, change source code, run agents or manage grants.
 
 ### GitHub sign-in
 
+For a complete walkthrough, see [GitHub guest onboarding](guest-onboarding.md).
+
 1. The host registers a dedicated [GitHub OAuth App](https://github.com/settings/applications/new).
-   Give it a recognizable name. Use the service's URL for the homepage and
-   the required callback URL. Enable **Device Flow** in the app settings.
+   For **Homepage URL** and **Authorization callback URL**, use
+   `http://127.0.0.1:8787/` locally or your public HTTPS origin, such as
+   `https://rigged.example.org/`. Check **Enable Device Flow**.
    The device flow uses neither a callback handler nor a client secret.
 2. Set `RIGGED_GITHUB_CLIENT_ID` to the app's public client ID in the owner
    environment and run `just serve`. For a different checkout use the
