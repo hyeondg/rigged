@@ -1,8 +1,8 @@
 # Selection context for Rigged threads
 
-Stages 1–4 implement versioned Rope projections, native discussion lookup,
-and same-document Tree-sitter context. Stages 5–7 cover language servers,
-agent and editor integration, and further hardening.
+Stages 1–5 implement versioned Rope projections, native discussion lookup,
+same-document Tree-sitter context and opt-in language server lookups.
+Stages 6–7 cover agent and editor integration and further hardening.
 
 A Rigged thread pairs a discussion with code in a replicated workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
@@ -149,33 +149,47 @@ identify an enclosing declaration but cannot supply call edges. Adding
 captures changes the query fingerprint, which affects compatibility with
 older semantic selectors. Their native positions and quotations remain usable.
 
-### Planned language servers
+### Language servers
 
-Use opt-in, owner-managed language servers per trusted project and language.
-Maintain didOpen/didChange mirrors and observe server capabilities. Support
-definition, declaration, typeDefinition, implementation, documentSymbol,
-hover and optional references. Accept Location, LocationLink, multiple results
-and null. Keep targetSelectionRange distinct from targetRange. Resolve
-CodeLens metadata when supported. Never execute lens commands or interpret
-opaque command arguments as authoritative navigation targets.
+The [owner configuration](../../README.md#cross-file-selection-context)
+maps extensions to trusted stdio language servers. Each server starts lazily
+and has a unique generation. A selection captures immutable Rope snapshots
+for up to 256 registered documents and 16 MiB of source for its server.
+Retired documents, conflicting path claims and symlinks are excluded.
+The owner sends didOpen, versioned didChange and didClose notifications
+before querying. Incremental servers receive a replacement of the previous
+full range. An unchanged hash needs no update.
 
-Convert between Loro character positions, Ropey byte/character offsets,
-Tree-sitter byte columns and negotiated LSP UTF-8/16/32 positions (default
-UTF-16). Reject split code points and surrogate pairs. Account for normalized
-line endings and the editor snapshot's final newline.
+The owner polls provider work alongside incoming requests. Only one lookup
+can use a server at a time. A competing lookup returns local context with
+`busy` coverage. The timeout includes startup, synchronization and lookup.
+After a timeout or transport error, the next query starts a new generation.
+Each response belongs to a specific process and request ID. Rigged checks
+the workspace version and paths again before attaching any evidence.
+A workspace change discards the whole observation, even for a change to an
+unrelated document. Historical selections use local evidence.
 
-Run provider work outside the owner lock. Track source and target identities,
-server generation, document versions, text hashes and request frontier.
-Validate results against pinned registered documents. A server response is an
-observation, not a historical snapshot guarantee. Discard stale answers.
-Historical queries use verified cached evidence or local syntax. Report
-missing coverage instead of substituting current results. Never read an
-arbitrary file or follow an untrusted URI returned by a provider.
+Query up to 24 selected references or definition names, falling back to
+the selection start. Use advertised definition, declaration, type definition,
+implementation, document symbol and hover capabilities. References require
+explicit opt-in. Keep LocationLink selection and full target ranges separate.
+For a name-only target, try an enclosing document symbol or a Tree-sitter
+declaration. A verified target gets a Rope slice and its own native thread
+lookup. Treat the server's symbol choice as an observation with no edit
+authority. A server can consult its own disk index independently of the mirrors.
+
+Convert negotiated UTF-8, UTF-16 or UTF-32 positions to UTF-8 byte ranges
+using the exact mirrored text. Reject split code points, surrogate pairs and
+invalid lines. Match provider URIs against existing mirrors only. Rigged
+never opens a returned URI. Resolve relevant CodeLens titles when supported
+and discard command identifiers, arguments and opaque data. The owner denies
+server requests to apply edits.
 
 ## Protocol and consumers
 
 The local owner advertises `native_selection_context` and `local_symbol_context`
-over stdio and its Unix socket. The public discussion WebSocket does not expose these methods.
+over stdio and its Unix socket. With a configured server it also advertises
+`lsp_selection_context`. The public discussion WebSocket excludes these methods.
 Send this request with the normal protocol version and request ID. Use the
 frontier after the discussions you want to include, even when the text
 has not changed.

@@ -6191,6 +6191,7 @@ dependencies = [
  "tokio-util",
  "tree-sitter",
  "tree-sitter-rust",
+ "url",
  "uuid",
 ]
 

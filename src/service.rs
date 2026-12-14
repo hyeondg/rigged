@@ -1,9 +1,11 @@
+mod lsp;
 pub mod shared;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,6 +20,23 @@ use crate::protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Re
 use crate::semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector};
 use crate::store::Store;
 use crate::workspace::Workspace;
+
+pub struct Providers {
+    semantics: SemanticIndex,
+    languages: lsp::Manager,
+}
+
+impl Providers {
+    pub fn new(semantics: SemanticIndex, path: Option<&std::path::Path>) -> Result<Self> {
+        Ok(Self { semantics, languages: lsp::Manager::load(path)? })
+    }
+}
+
+impl From<SemanticIndex> for Providers {
+    fn from(semantics: SemanticIndex) -> Self {
+        Self { semantics, languages: lsp::Manager::default() }
+    }
+}
 
 enum Output {
     Single(mpsc::Sender<Value>),
@@ -991,8 +1010,9 @@ pub async fn serve(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    semantics: SemanticIndex,
+    providers: impl Into<Providers>,
 ) -> Result<()> {
+    let Providers { semantics, languages } = providers.into();
     let (output_tx, mut output_rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -1022,11 +1042,18 @@ pub async fn serve(
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut cached: HashMap<String, Value> = HashMap::new();
     let mut cache_bytes = 0usize;
+    let pending = FuturesUnordered::new();
+    tokio::pin!(pending);
+    let mut waiting = HashMap::<String, usize>::new();
+    let mut eof = false;
     let loop_result: Result<()> = async {
-        loop {
-            tokio::select! {
-                frame = input.next() => {
-                    let Some(frame) = frame else { break; };
+        while !eof || !pending.is_empty() {
+            let (id, answer, started, repeats) = tokio::select! {
+                frame = input.next(), if !eof => {
+                    let Some(frame) = frame else {
+                        eof = true;
+                        continue;
+                    };
                     let frame = frame.context("invalid or oversized input frame")?;
                     let request: Request = match serde_json::from_str(&frame) {
                         Ok(request) => request,
@@ -1043,6 +1070,10 @@ pub async fn serve(
                     if let Some(previous) = seen.get(&request.id) {
                         let answer = if previous != &fingerprint {
                             protocol::error(&request.id, "request_id_reused", "request id already belongs to different content")
+                        } else if let Some(count) = waiting.get_mut(&request.id) {
+                            ensure!(*count < 64, "too many repeated pending requests");
+                            *count += 1;
+                            continue;
                         } else {
                             cached.get(&request.id).cloned().unwrap_or_else(|| protocol::error(&request.id, "response_expired", "request was already handled; resume session without repeating the mutation"))
                         };
@@ -1050,7 +1081,7 @@ pub async fn serve(
                         continue;
                     }
                     ensure!(seen.len() < 100_000, "connection request limit reached; reconnect and resume");
-                    let answer = match service.request(&request).await {
+                    let mut answer = match service.request(&request).await {
                         Ok(result) => protocol::response(&request.id, result),
                         Err(error) => {
                             let message = format!("{error:#}");
@@ -1058,25 +1089,43 @@ pub async fn serve(
                             protocol::error(&request.id, code, &message)
                         }
                     };
-                    let size = serde_json::to_vec(&answer)?.len();
-                    let answer = if size > MAX_FRAME_BYTES {
-                        protocol::error(&request.id, "result_too_large", "result exceeds the protocol frame limit")
-                    } else { answer };
-                    if cache_bytes + size > 16 * 1024 * 1024 || cached.len() >= 1024 {
-                        cached.clear(); cache_bytes = 0;
-                    }
-                    cache_bytes += size;
                     seen.insert(request.id.clone(), fingerprint);
-                    cached.insert(request.id.clone(), answer.clone());
-                    output_tx.send(answer.clone()).await?;
-                    if request.method == "run.start"
-                        && let Some(run) = answer.get("result")
-                    {
-                        output_tx.send(protocol::notification("run.started", run)).await?;
+                    if let Some(job) = languages.prepare(&service, &request, &mut answer) {
+                        waiting.insert(request.id, 1);
+                        pending.push(job.run(answer));
+                        continue;
                     }
+                    (request.id, answer, request.method == "run.start", 1)
                 }
-                Some(message) = runtime_rx.recv() => service.runtime_message(message).await?,
+                Some(done) = pending.next(), if !pending.is_empty() => {
+                    let answer = done.finish(&mut service);
+                    let id = answer["id"].as_str().context("missing context request ID")?.to_owned();
+                    let repeats = waiting.remove(&id).context("missing context request")?;
+                    (id, answer, false, repeats)
+                }
+                Some(message) = runtime_rx.recv() => {
+                    service.runtime_message(message).await?;
+                    continue;
+                },
                 _ = tokio::signal::ctrl_c() => break,
+            };
+            let size = serde_json::to_vec(&answer)?.len();
+            let answer = if size > MAX_FRAME_BYTES {
+                protocol::error(&id, "result_too_large", "result exceeds the protocol frame limit")
+            } else {
+                answer
+            };
+            if cache_bytes + size > 16 * 1024 * 1024 || cached.len() >= 1024 {
+                cached.clear();
+                cache_bytes = 0;
+            }
+            cache_bytes += size;
+            cached.insert(id, answer.clone());
+            for _ in 0..repeats {
+                output_tx.send(answer.clone()).await?;
+            }
+            if started && let Some(run) = answer.get("result") {
+                output_tx.send(protocol::notification("run.started", run)).await?;
             }
         }
         Ok(())

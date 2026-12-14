@@ -238,7 +238,9 @@ confirmed attachment. Historical reads resolve against the requested historical
 project view, not a mixture of historical text and today's index.
 
 The index covers registered documents, not an automatic scan of all disk files.
-LSP enrichment and instrumentation of language-server refactors are future work.
+A private owner can use [language servers](selection-context.md#language-servers)
+to include definitions and related discussions in selection context.
+Tracking language-server refactors remains future work.
 Moving a comment does not automatically transport concurrent text operations
 across a delete-and-insert code move.
 

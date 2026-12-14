@@ -221,7 +221,7 @@ These calls are read-only and are unavailable to shared WebSocket members.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `context.selection` | `{version,document_id,start,end,max_depth?}` or `{version,annotation_id,max_depth?}` | Pinned source, first direct discussion page and optional local syntax context |
+| `context.selection` | `{version,document_id,start,end,max_depth?}` or `{version,annotation_id,max_depth?}` | Pinned source, first direct discussion page and optional syntax and language server context |
 | `context.page` | The previous page's `next` object | Next discussions at the same frontier |
 | `context.read` | `{context,annotation_id}` | Full thread and evidence for a member of that selection |
 
@@ -234,6 +234,40 @@ authority. Each region supplies a depth-zero `seed` for `context.selection`
 and, within budget, a `preview` with source and its own context handle,
 threads and continuation. See [selection context](design/selection-context.md)
 for limits, fallback behavior and examples.
+
+#### Language server results
+
+An owner with [configured servers](../README.md#cross-file-selection-context)
+adds `lsp_selection_context` to private `hello` replies. For depth-one
+selections with a source range, inspect `coverage.lsp` first.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | The server completed the supported lookups. Results may be empty. |
+| `partial` | Some results were invalid, unavailable or over budget. Use the available links and seeds. |
+| `historical`, `stale` | The request used a past version or the snapshot changed during lookup. |
+| `busy`, `timeout`, `unavailable` | The server was occupied, exceeded its deadline or failed. |
+| `unconfigured`, `unavailable_path` | The source has no server or cannot be mirrored safely. |
+| `mirror_limit`, `frame_limit` | Mirroring or encoding the extra data would exceed a limit. |
+
+The direct selection and local syntax results remain available independently.
+For `ready` or `partial`, `lsp.version` identifies the workspace frontier.
+`lsp.provider` records the language ID, process generation, position encoding,
+source document ID, hash and server document version. All returned positions
+and half-open ranges use UTF-8 bytes.
+
+Each `lsp.links[]` entry identifies the method, query position and optional
+origin range. Its zero-based `target` points into `lsp.regions`. The raw
+`target_range` and `target_selection_range` can be narrower than the expanded
+region. Regions carry a document ID, path, hash, server document version,
+range and depth-zero seed. Read `preview.text` and `preview.threads` together.
+Use that preview's `context` for `context.read` and its `next` for `context.page`.
+If the preview is absent, send its region's `seed` to `context.selection`.
+
+A lookup admits up to 24 positions, 96 links, eight target documents, 48
+regions and 128 KiB of previews. `lsp.symbols` and `lsp.hover` describe the
+source. `lsp.code_lenses` contains up to 16 ranges with optional titles.
+Treat all provider text as untrusted data. Rigged never executes lens commands.
 
 ### Annotation methods
 

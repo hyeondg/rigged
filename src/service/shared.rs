@@ -22,7 +22,7 @@ pub async fn listen(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    semantics: SemanticIndex,
+    providers: impl Into<Providers>,
     remote: Option<websocket::Endpoint>,
 ) -> Result<()> {
     let directory = path.parent().context("socket needs a private parent directory")?;
@@ -44,6 +44,7 @@ pub async fn listen(
     let (events, _) = broadcast::channel(64);
     let (runtime_tx, mut runtime) = mpsc::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
+    let Providers { semantics, languages } = providers.into();
     let service = Service {
         store,
         workspace,
@@ -77,7 +78,7 @@ pub async fn listen(
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut actor = Actor { service, uid, connections: HashMap::new() };
+    let mut actor = Actor { service, uid, languages, pending: FuturesUnordered::new(), connections: HashMap::new() };
     let result = tokio::select! {
         result=accept=>result,
         result=network=>result,
@@ -93,6 +94,8 @@ pub async fn listen(
 // No transport reads or writes run on the owner. A replacement hello is
 // ordered with every mutation, including any still queued by the old socket.
 struct Actor {
+    languages: lsp::Manager,
+    pending: FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>,
     service: Service,
     uid: u32,
     connections: HashMap<String, std::sync::Weak<String>>,
@@ -107,8 +110,19 @@ impl Actor {
         let mut head = self.service.workspace.cursor()?;
         loop {
             tokio::select! {
-                Some(message)=runtime.recv()=>self.service.runtime_message(message).await?,
-                Some(call)=calls.recv()=>self.handle(call,&head).await?,
+                Some(message) = runtime.recv() => self.service.runtime_message(message).await?,
+                Some(call) = calls.recv() => self.handle(call, &head).await?,
+                Some((call, done)) = self.pending.next(), if !self.pending.is_empty() => {
+                    let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
+                    let answer = if active.as_deref() == Some(&call.connection) {
+                        done.finish(&mut self.service)
+                    } else {
+                        protocol::error(&call.request.id, "fenced", "reconnect with hello")
+                    };
+                    if call.reply.send(answer).is_err() {
+                        continue;
+                    }
+                }
             }
             let next = self.service.workspace.cursor()?;
             if next != head {
@@ -144,7 +158,7 @@ impl Actor {
         } else {
             dispatch(&mut self.service, &call.client, self.uid, &principal, req).await
         };
-        let answer = match result {
+        let mut answer = match result {
             Ok(value) => protocol::response(&req.id, value),
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -152,6 +166,12 @@ impl Actor {
                 protocol::error(&req.id, code, &msg)
             }
         };
+        if call.member.is_none()
+            && let Some(job) = self.languages.prepare(&self.service, req, &mut answer)
+        {
+            self.pending.push(Box::pin(async move { (call, job.run(answer).await) }));
+            return Ok(());
+        }
         if req.method == "run.start"
             && let Some(run) = answer.get("result")
         {

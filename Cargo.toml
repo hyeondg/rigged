@@ -27,6 +27,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-std
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 tree-sitter = "=0.27.2"
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

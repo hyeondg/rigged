@@ -149,6 +149,7 @@ pub async fn serve(
     provider: String,
     model: String,
     treesitter_config: Option<PathBuf>,
+    lsp_config: Option<PathBuf>,
 ) -> Result<()> {
     ensure!(matches!(provider.as_str(), "mock" | "openai"), "unsupported provider");
     let root = root.canonicalize().context("cannot resolve ACP project root")?;
@@ -166,6 +167,9 @@ pub async fn serve(
         command.arg("serve").arg("--db").arg(db.context("missing database")?).arg("--root").arg(&root);
         if let Some(path) = treesitter_config {
             command.arg("--treesitter-config").arg(path);
+        }
+        if let Some(path) = lsp_config {
+            command.arg("--lsp-config").arg(path);
         }
         let mut child = command
             .stdin(Stdio::piped())

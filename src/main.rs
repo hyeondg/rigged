@@ -38,6 +38,9 @@ enum Command {
         /// Local Tree-sitter parser and query manifest shared with the owner process.
         #[arg(long, conflicts_with = "socket")]
         treesitter_config: Option<PathBuf>,
+        /// Trusted language server commands for selection context.
+        #[arg(long, conflicts_with = "socket")]
+        lsp_config: Option<PathBuf>,
     },
     /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
     Serve {
@@ -58,6 +61,9 @@ enum Command {
         /// Local Tree-sitter parser and query manifest. Without one, annotations stay positional.
         #[arg(long)]
         treesitter_config: Option<PathBuf>,
+        /// Trusted language server commands for selection context.
+        #[arg(long)]
+        lsp_config: Option<PathBuf>,
     },
 }
 
@@ -66,11 +72,14 @@ async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
         Command::Connect { server } => service::shared::websocket::connect(&server).await?,
-        Command::Acp { socket, db, root, provider, model, treesitter_config } => {
-            acp::serve(socket, db, root, provider, model, treesitter_config).await?
+        Command::Acp { socket, db, root, provider, model, treesitter_config, lsp_config } => {
+            acp::serve(socket, db, root, provider, model, treesitter_config, lsp_config).await?
         }
-        Command::Serve { listen, members, socket, db, root, treesitter_config } => {
-            let semantics = SemanticIndex::from_config(treesitter_config.as_deref())?;
+        Command::Serve { listen, members, socket, db, root, treesitter_config, lsp_config } => {
+            let providers = service::Providers::new(
+                SemanticIndex::from_config(treesitter_config.as_deref())?,
+                lsp_config.as_deref(),
+            )?;
             let root = root.canonicalize().context("project root does not exist")?;
             anyhow::ensure!(root.is_dir(), "project root must be a directory");
             if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -99,9 +108,9 @@ async fn main() -> Result<()> {
                     Some((address, file)) => Some(service::shared::websocket::Endpoint::bind(address, &file).await?),
                     None => None,
                 };
-                service::shared::listen(path, store, workspace, assignments, root, semantics, remote).await?;
+                service::shared::listen(path, store, workspace, assignments, root, providers, remote).await?;
             } else {
-                service::serve(store, workspace, assignments, root, semantics).await?;
+                service::serve(store, workspace, assignments, root, providers).await?;
             }
             drop(owner_lock);
         }

@@ -149,6 +149,17 @@ impl SymbolIndex {
 }
 
 impl ParsedDocument {
+    pub(crate) fn declaration_at(&self, range: &ByteRange) -> Option<ByteRange> {
+        self.selection(range)
+            .regions
+            .into_iter()
+            .filter(|symbol| {
+                symbol.name_range.as_ref().is_some_and(|name| name.contains(range) && range.start < name.end)
+            })
+            .min_by_key(|symbol| symbol.range.end - symbol.range.start)
+            .map(|symbol| symbol.range.clone())
+    }
+
     pub(crate) fn selection(&self, range: &ByteRange) -> Selection<'_> {
         let start = range.start;
         let end = range.end.max(start.saturating_add(1));

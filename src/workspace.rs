@@ -217,6 +217,30 @@ impl Workspace {
         self.validate_base(document_id, &current.text, base_version)
     }
 
+    pub(crate) fn head_version(&self) -> &str {
+        &self.snapshot.version
+    }
+
+    pub(crate) fn language_documents(&self) -> impl Iterator<Item = (&str, &str, &str, &ropey::Rope)> {
+        let mut claimed = BTreeSet::new();
+        let mut conflicts = BTreeSet::new();
+        for document in self.snapshot.documents.values().filter(|doc| !doc.retired) {
+            for path in &document.path_candidates {
+                if !claimed.insert(path) {
+                    conflicts.insert(path);
+                }
+            }
+        }
+        self.snapshot.documents.iter().filter_map(move |(id, doc)| {
+            (!doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)).then_some((
+                id.as_str(),
+                doc.path.as_str(),
+                doc.content_hash.as_str(),
+                &doc.text,
+            ))
+        })
+    }
+
     pub fn documents(&self) -> Result<Vec<DocumentView>> {
         self.documents_at(&self.doc)
     }

@@ -20,7 +20,7 @@ pub(super) struct WorkspaceSnapshot {
 pub(super) struct DocumentSnapshot {
     pub text: Rope,
     pub path: String,
-    path_candidates: Vec<String>,
+    pub path_candidates: Vec<String>,
     pub retired: bool,
     pub content_hash: String,
 }

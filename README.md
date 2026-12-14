@@ -45,7 +45,7 @@ and build artifacts.
 | VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and `/usr/bin/flock` from util-linux on the workspace host |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
-| Optional features | Native Tree-sitter grammars on the server for semantic indexing. `OPENAI_API_KEY` on the server for OpenAI runs. |
+| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. `OPENAI_API_KEY` on the server for OpenAI runs. |
 
 You can use either editor individually. The walkthrough uses both.
 
@@ -435,6 +435,46 @@ Use `symbol` to override it. Restart after changing a parser or query.
 Fingerprints preserve the interpretation used for earlier evidence.
 Incompatible comparisons may remain pending. Use `:RiggedSemanticStatus`
 to inspect diagnostics and `:RiggedRebind` to confirm a target.
+
+## Cross-file selection context
+
+When you select a call, Rigged can ask a language server for its definition
+and return the code and discussions at that location. Register both documents
+with the workspace first. The private owner's `context.selection` API supports
+this lookup. Editor commands and agent runs still use their existing context.
+
+To opt in, save a local manifest such as `$RIGGED_STATE/lsp.json`. Replace
+the example command with the absolute path to your language server.
+
+```json
+{
+  "schema_version": 1,
+  "servers": [
+    {
+      "language_id": "rust",
+      "extensions": ["rs"],
+      "command": "/usr/local/bin/rust-analyzer",
+      "args": [],
+      "timeout_ms": 5000,
+      "references": false
+    }
+  ]
+}
+```
+
+Add `--lsp-config "$RIGGED_STATE/lsp.json"` to the owner's `rigged serve`
+command and restart it. An ACP adapter that starts its own owner with
+`acp --db` also accepts this flag. Use a trusted executable and project.
+The server runs with the owner's permissions in the project directory,
+receives matching registered source buffers and may load project code.
+RPC clients cannot supply commands.
+
+The first depth-one lookup starts the server. Each extension belongs to
+one server. Arguments default to an empty list, the timeout defaults to
+1,500 ms and references are off by default. Tree-sitter captures can supply
+multiple lookup positions. Without captures, Rigged uses the selection start.
+See [selection context](docs/protocol.md#selection-context) for result fields,
+limits and fallback behavior.
 
 ## How synchronization works
 
