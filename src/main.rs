@@ -1,8 +1,13 @@
-use std::{fs::OpenOptions, path::PathBuf};
+use std::fs::OpenOptions;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rigged::{acp, assignment::Assignments, semantic::SemanticIndex, service, store::Store, workspace::Workspace};
+use rigged::assignment::Assignments;
+use rigged::semantic::SemanticIndex;
+use rigged::store::Store;
+use rigged::workspace::Workspace;
+use rigged::{acp, service};
 
 #[derive(Parser)]
 #[command(version, about)]

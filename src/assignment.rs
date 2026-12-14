@@ -1,15 +1,14 @@
 //! Local execution authority is deliberately separate from replicated comments.
 //! Importing a task record cannot obtain a grant or start another model run.
 
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,25 +130,23 @@ impl Assignments {
     }
 
     pub fn insert(&mut self, assignment: &Assignment, input: &Value) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO task_assignments VALUES (?,?,?,?,?)",
-            params![
-                assignment.id,
-                assignment.op_id,
-                fingerprint(input)?,
-                assignment.run_id,
-                serde_json::to_string(assignment)?
-            ],
-        )?;
+        self.connection.execute("INSERT INTO task_assignments VALUES (?,?,?,?,?)", params![
+            assignment.id,
+            assignment.op_id,
+            fingerprint(input)?,
+            assignment.run_id,
+            serde_json::to_string(assignment)?
+        ])?;
         Ok(())
     }
 
     pub fn save(&mut self, assignment: &Assignment) -> Result<()> {
         ensure!(
-            self.connection.execute(
-                "UPDATE task_assignments SET run_id=?,record=? WHERE id=?",
-                params![assignment.run_id, serde_json::to_string(assignment)?, assignment.id]
-            )? == 1,
+            self.connection.execute("UPDATE task_assignments SET run_id=?,record=? WHERE id=?", params![
+                assignment.run_id,
+                serde_json::to_string(assignment)?,
+                assignment.id
+            ])? == 1,
             "not_found: task assignment is unknown"
         );
         Ok(())
@@ -203,10 +200,10 @@ impl Assignments {
     }
 
     pub fn finish_commit(&mut self, op_id: &str, result: &Value) -> Result<()> {
-        self.connection.execute(
-            "UPDATE canonical_commits SET result=? WHERE op_id=?",
-            params![serde_json::to_string(result)?, op_id],
-        )?;
+        self.connection.execute("UPDATE canonical_commits SET result=? WHERE op_id=?", params![
+            serde_json::to_string(result)?,
+            op_id
+        ])?;
         Ok(())
     }
 }

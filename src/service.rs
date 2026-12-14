@@ -1,22 +1,23 @@
 pub mod shared;
-use std::{collections::HashMap, path::PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinHandle};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-use crate::{
-    agent::{self, AgentEvent, AgentInput, AgentOutput, Draft},
-    assignment::{Assignment, Assignments, string},
-    protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, StartParams},
-    semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector},
-    store::Store,
-    workspace::Workspace,
-};
+use crate::agent::{self, AgentEvent, AgentInput, AgentOutput, Draft};
+use crate::assignment::{Assignment, Assignments, string};
+use crate::protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, StartParams};
+use crate::semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector};
+use crate::store::Store;
+use crate::workspace::Workspace;
 
 enum Output {
     Single(mpsc::Sender<Value>),

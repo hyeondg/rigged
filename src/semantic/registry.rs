@@ -1,18 +1,20 @@
 //! Native parsers are executable code. Only trusted startup configuration can
 //! load them; document bindings select an already configured registry entry.
 
-use super::{ByteRange, Occurrence, ParsedDocument, hash};
-use anyhow::{Context, Result, ensure};
-use libloading::Library;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use libloading::Library;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator};
+
+use super::{ByteRange, Occurrence, ParsedDocument, hash};
 
 const ADAPTER: &str = "rigged-semantic-v2;tree-sitter-0.27.2";
 const MAX_NODES: usize = 200_000;

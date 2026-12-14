@@ -1,6 +1,7 @@
+use tempfile::TempDir;
+
 use super::*;
 use crate::store::Store;
-use tempfile::TempDir;
 
 struct TestWorkspace {
     directory: TempDir,
@@ -19,21 +20,26 @@ impl TestWorkspace {
         let workspace = Workspace::open(&db, &root).unwrap();
         Self { directory, root, db, workspace }
     }
+
     fn restart(&mut self) {
         self.workspace = Workspace::open(&self.db, &self.root).unwrap();
     }
+
     fn request(&mut self, method: &str, mut input: Value) -> Value {
         if !input.as_object().unwrap().contains_key("op_id") {
             input["op_id"] = uuid().into();
         }
         self.workspace.request(method, input).unwrap()
     }
+
     fn create(&mut self, path: &str, text: &str) -> Value {
         self.request("document.open", json!({"path":path,"text":text}))
     }
+
     fn read(&self, id: &str) -> DocumentView {
         self.workspace.document(id, None).unwrap()
     }
+
     fn edit(&mut self, id: &str, start: usize, end: usize, text: &str) -> Value {
         let base = self.read(id).version;
         self.request(
@@ -42,9 +48,11 @@ impl TestWorkspace {
             "edits":[{"start":start,"end":end,"text":text}]}),
         )
     }
+
     fn export(&mut self) -> Value {
         self.request("workspace.export", json!({}))
     }
+
     fn import(&mut self, envelope: Value) -> Value {
         self.request("workspace.import", json!({"envelope":envelope}))
     }

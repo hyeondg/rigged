@@ -7,20 +7,16 @@
 //! unversioned client filesystem writes. Its advertised extensions expose the
 //! checked canonical-document broker instead.
 
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    path::{Component, Path, PathBuf},
-    process::Stdio,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
-    process::Command,
-};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::process::Command;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 use crate::protocol::MAX_FRAME_BYTES;
@@ -417,23 +413,20 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         {
             return self.error(id, -32602, "Mock options require --provider mock").await;
         }
-        self.turns.insert(
-            session.clone(),
-            Turn {
-                request_id: id,
-                prompt,
-                run_id: None,
-                stage: Stage::Reading,
-                cancelled: false,
-                completed: false,
-                proposal: None,
-                binding: None,
-                mock_replacement: meta.get("mock_replacement_lines").cloned(),
-                mock_delay_ms: meta.get("mock_delay_ms").cloned(),
-                open_tools: VecDeque::new(),
-                next_tool: 0,
-            },
-        );
+        self.turns.insert(session.clone(), Turn {
+            request_id: id,
+            prompt,
+            run_id: None,
+            stage: Stage::Reading,
+            cancelled: false,
+            completed: false,
+            proposal: None,
+            binding: None,
+            mock_replacement: meta.get("mock_replacement_lines").cloned(),
+            mock_delay_ms: meta.get("mock_delay_ms").cloned(),
+            open_tools: VecDeque::new(),
+            next_tool: 0,
+        });
         match target {
             Target::Workspace(document_id) => {
                 self.request_owner("document.read", json!({"document_id":document_id}), Pending::ReadDocument(session))

@@ -10,8 +10,14 @@
 //! session. The effects are durable; public Loro undo stacks are not serialized.
 //! History compaction is deliberately absent: historical cursors remain usable.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use loro::cursor::{Cursor, Side};
 use loro::{CommitOptions, ContainerTrait, ExportMode, Frontiers, LoroDoc, UndoManager};
 use ropey::Rope;
@@ -19,10 +25,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
@@ -173,10 +175,11 @@ impl Workspace {
                 let id = uuid();
                 insert_record(&doc, "identity", "workspace", &json!({"workspace_id":id,"format":FORMAT}))?;
                 doc.commit_with(CommitOptions::new().origin("rigged/meta"));
-                tx.execute(
-                    "INSERT INTO workspace_state VALUES (1,?,?,?)",
-                    params![id, doc.export(ExportMode::Snapshot)?, version_of(&id, &doc),],
-                )?;
+                tx.execute("INSERT INTO workspace_state VALUES (1,?,?,?)", params![
+                    id,
+                    doc.export(ExportMode::Snapshot)?,
+                    version_of(&id, &doc),
+                ])?;
                 id
             }
         };
@@ -275,6 +278,7 @@ impl Workspace {
             json!({"stream_id":self.replica_id,"workspace_id":self.workspace_id,"sequence":sequence,"version":self.version()}),
         )
     }
+
     fn changes(&self, input: &Value) -> Result<Value> {
         let mut head = self.cursor()?;
         let after = integer(input, "after")? as i64;
@@ -472,36 +476,36 @@ impl Workspace {
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let after_version = self.version();
             let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1",
-                params![self.workspace_id, snapshot, after_version],
-            )?;
-            tx.execute(
-                "INSERT INTO workspace_receipts VALUES (?,?,?,?)",
-                params![op_id, request_hash, serde_json::to_string(&result)?, now()],
-            )?;
+            tx.execute("UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1", params![
+                self.workspace_id,
+                snapshot,
+                after_version
+            ])?;
+            tx.execute("INSERT INTO workspace_receipts VALUES (?,?,?,?)", params![
+                op_id,
+                request_hash,
+                serde_json::to_string(&result)?,
+                now()
+            ])?;
             tx.execute("INSERT OR IGNORE INTO workspace_views VALUES (?,?)", params![after_version, now()])?;
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at) VALUES (?,?,?,?,?,?)",
                 params![op_id,method,before_version,after_version,update,now()])?;
             if method == "annotation.create" {
-                tx.execute(
-                    "INSERT INTO annotation_inputs VALUES (?,?)",
-                    params![op_id, hash(&serde_json::to_vec(&public)?)],
-                )?;
+                tx.execute("INSERT INTO annotation_inputs VALUES (?,?)", params![
+                    op_id,
+                    hash(&serde_json::to_vec(&public)?)
+                ])?;
             }
             if let Some(client) = input["_client"].as_str() {
-                tx.execute(
-                    "INSERT INTO shared_operations VALUES (?,?,?,?,?,?,?)",
-                    params![
-                        op_id,
-                        client,
-                        string(&input, "_external")?,
-                        input["document_id"].as_str().or(result["document_id"].as_str()),
-                        input["annotation_id"].as_str().or(result["annotation_id"].as_str()),
-                        result["authored_version"].as_str(),
-                        input["sequence"].as_i64()
-                    ],
-                )?;
+                tx.execute("INSERT INTO shared_operations VALUES (?,?,?,?,?,?,?)", params![
+                    op_id,
+                    client,
+                    string(&input, "_external")?,
+                    input["document_id"].as_str().or(result["document_id"].as_str()),
+                    input["annotation_id"].as_str().or(result["annotation_id"].as_str()),
+                    result["authored_version"].as_str(),
+                    input["sequence"].as_i64()
+                ])?;
             }
             if let Some(v) = result["authored_version"].as_str() {
                 tx.execute("INSERT OR IGNORE INTO workspace_views VALUES (?,?)", params![v, now()])?;
@@ -1097,12 +1101,14 @@ impl Workspace {
     fn observed(&self, input: &Value) -> Result<LoroDoc> {
         self.observed_version(optional_string(input, "observed_version")?)
     }
+
     fn observed_version(&self, version: Option<&str>) -> Result<LoroDoc> {
         match version {
             Some(v) => self.at_version(v),
             None => Ok(self.doc.clone()),
         }
     }
+
     fn rebind(&mut self, input: &Value) -> Result<Value> {
         let id = string(input, "annotation_id")?;
         require_record(&self.doc, "annotations", id)?;

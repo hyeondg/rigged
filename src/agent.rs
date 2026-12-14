@@ -286,16 +286,20 @@ struct QueryThreads {
     shared: Arc<RunTools>,
 }
 impl Tool for QueryThreads {
-    const NAME: &'static str = "query_threads";
     type Args = QueryArgs;
-    type Output = Value;
     type Error = ToolError;
+    type Output = Value;
+
+    const NAME: &'static str = "query_threads";
+
     fn description(&self) -> String {
         "Query positional comments and replies in this run's immutable workspace view. Empty results include the observed frontier and scope; they do not claim absence in later versions.".into()
     }
+
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"query":{"type":"string"},"document_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false})
     }
+
     async fn call(&self, _context: &mut ToolContext, args: QueryArgs) -> Result<Value, ToolError> {
         self.shared.called(Self::NAME, json!(&args)).await?;
         let query = args.query.to_lowercase();
@@ -331,16 +335,20 @@ struct ReadThread {
     shared: Arc<RunTools>,
 }
 impl Tool for ReadThread {
-    const NAME: &'static str = "read_thread";
     type Args = ThreadArgs;
-    type Output = Value;
     type Error = ToolError;
+    type Output = Value;
+
+    const NAME: &'static str = "read_thread";
+
     fn description(&self) -> String {
         "Read an annotation's immutable original quote, live resolution, replies, and binding claims from this run's pinned workspace view.".into()
     }
+
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"annotation_id":{"type":"string"}},"required":["annotation_id"],"additionalProperties":false})
     }
+
     async fn call(&self, _context: &mut ToolContext, args: ThreadArgs) -> Result<Value, ToolError> {
         self.shared.called(Self::NAME, json!(&args)).await?;
         let result = self.shared.workspace_context["annotations"]
@@ -358,16 +366,20 @@ struct FindSymbols {
     shared: Arc<RunTools>,
 }
 impl Tool for FindSymbols {
-    const NAME: &'static str = "find_symbols";
     type Args = QueryArgs;
-    type Output = Value;
     type Error = ToolError;
+    type Output = Value;
+
+    const NAME: &'static str = "find_symbols";
+
     fn description(&self) -> String {
         "Find Tree-sitter symbol occurrences in the pinned registered documents. Occurrence IDs identify a parse/version, not a persistent symbol. Optional LSP is not required.".into()
     }
+
     fn parameters(&self) -> Value {
         QueryThreads { shared: Arc::clone(&self.shared) }.parameters()
     }
+
     async fn call(&self, _context: &mut ToolContext, args: QueryArgs) -> Result<Value, ToolError> {
         self.shared.called(Self::NAME, json!(&args)).await?;
         let query = args.query.to_lowercase();
@@ -416,10 +428,11 @@ struct ReadBuffer {
 }
 
 impl Tool for ReadBuffer {
-    const NAME: &'static str = "read_buffer";
     type Args = ReadArgs;
-    type Output = Value;
     type Error = ToolError;
+    type Output = Value;
+
+    const NAME: &'static str = "read_buffer";
 
     fn description(&self) -> String {
         "Read the immutable captured Neovim buffer. The exact path and base_hash \
@@ -459,10 +472,11 @@ struct ProposeEdit {
 }
 
 impl Tool for ProposeEdit {
-    const NAME: &'static str = "propose_edit";
     type Args = ProposeArgs;
-    type Output = Value;
     type Error = ToolError;
+    type Output = Value;
+
+    const NAME: &'static str = "propose_edit";
 
     fn description(&self) -> String {
         "Propose one complete replacement for the captured buffer after reading it. \

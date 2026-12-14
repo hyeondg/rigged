@@ -2,18 +2,20 @@
 //! lock before `open`, including startup reconciliation. No method performs
 //! model network calls or applies file/editor changes.
 
-use crate::protocol::{
-    BufferLease, CaptureParams, Event, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Proposal, Run, Session, Snapshot, StartParams,
-};
-use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::protocol::{
+    BufferLease, CaptureParams, Event, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Proposal, Run, Session, Snapshot, StartParams,
+};
 
 // Persist only values that can subsequently be returned over the JSONL channel.
 // Leave room for the response envelope, request ID, and a later apply token.
@@ -87,10 +89,12 @@ impl Store {
         let session =
             Session { id: new_id(), title: title.to_owned(), root: path_text(&self.root)?, created_at: now() };
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO sessions VALUES (?,?,?,?)",
-            params![session.id, session.title, session.root, session.created_at],
-        )?;
+        tx.execute("INSERT INTO sessions VALUES (?,?,?,?)", params![
+            session.id,
+            session.title,
+            session.root,
+            session.created_at
+        ])?;
         append_event(&tx, &new_id(), &session.id, None, "session.created", &json!({"title": session.title}), &[])?;
         tx.commit()?;
         Ok(session)
@@ -204,20 +208,17 @@ impl Store {
             }),
             &parents,
         )?;
-        tx.execute(
-            "INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?)",
-            params![
-                snapshot.id,
-                snapshot.session_id,
-                snapshot.path,
-                snapshot.content_hash,
-                snapshot.endofline,
-                snapshot.fileformat,
-                serde_json::to_string(&snapshot.lease)?,
-                event_id,
-                now()
-            ],
-        )?;
+        tx.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?)", params![
+            snapshot.id,
+            snapshot.session_id,
+            snapshot.path,
+            snapshot.content_hash,
+            snapshot.endofline,
+            snapshot.fileformat,
+            serde_json::to_string(&snapshot.lease)?,
+            event_id,
+            now()
+        ])?;
         if let Some((id, version)) = source {
             tx.execute("INSERT INTO snapshot_sources VALUES (?,?,?)", params![snapshot.id, id, version])?;
         }
@@ -453,10 +454,11 @@ impl Store {
         ensure_running(&run)?;
         let event =
             append_event(&tx, &new_id(), &run.session_id, Some(id), kind, payload, &[run_last_event(&tx, id)?])?;
-        require_cas(tx.execute(
-            "UPDATE runs SET last_event_id=? WHERE id=? AND generation=? AND status='running'",
-            params![event.id, id, expected],
-        )?)?;
+        require_cas(
+            tx.execute("UPDATE runs SET last_event_id=? WHERE id=? AND generation=? AND status='running'", params![
+                event.id, id, expected
+            ])?,
+        )?;
         tx.commit()?;
         Ok(event)
     }
@@ -505,10 +507,11 @@ impl Store {
                 event_id
             ],
         )?;
-        require_cas(tx.execute(
-            "UPDATE runs SET last_event_id=? WHERE id=? AND generation=? AND status='running'",
-            params![event_id, id, expected],
-        )?)?;
+        require_cas(
+            tx.execute("UPDATE runs SET last_event_id=? WHERE id=? AND generation=? AND status='running'", params![
+                event_id, id, expected
+            ])?,
+        )?;
         let proposal = load_proposal(&tx, &proposal_id)?;
         validate_result_frame(&proposal, "proposal")?;
         tx.commit()?;
@@ -539,10 +542,12 @@ impl Store {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let proposal = prepare_proposal_in(&tx, id)?;
         let intent = json!({"proposal_id":id,"apply_token":proposal.apply_token,"edit":edit});
-        tx.execute(
-            "INSERT INTO canonical_commits(op_id,proposal_id,fingerprint,intent) VALUES (?,?,?,?)",
-            params![op_id, id, hash_bytes(&serde_json::to_vec(input)?), serde_json::to_string(&intent)?],
-        )?;
+        tx.execute("INSERT INTO canonical_commits(op_id,proposal_id,fingerprint,intent) VALUES (?,?,?,?)", params![
+            op_id,
+            id,
+            hash_bytes(&serde_json::to_vec(input)?),
+            serde_json::to_string(&intent)?
+        ])?;
         tx.commit()?;
         Ok(intent)
     }
@@ -865,18 +870,17 @@ fn append_event(
     }
     let hash = put_blob(tx, &bytes)?;
     let created_at = now();
-    tx.execute(
-        "INSERT INTO events(id,session_id,run_id,kind,payload_hash,created_at) VALUES (?,?,?,?,?,?)",
-        params![id, session, run, kind, hash, created_at],
-    )?;
+    tx.execute("INSERT INTO events(id,session_id,run_id,kind,payload_hash,created_at) VALUES (?,?,?,?,?,?)", params![
+        id, session, run, kind, hash, created_at
+    ])?;
     let sequence = tx.last_insert_rowid();
     for parent in parents.iter().collect::<BTreeSet<_>>() {
         tx.execute("INSERT INTO event_parents VALUES (?,?,?)", params![session, id, parent])?;
     }
-    tx.execute(
-        "INSERT INTO memory_documents(event_id,body) VALUES (?,?)",
-        params![id, format!("{kind} {}", String::from_utf8(bytes)?)],
-    )?;
+    tx.execute("INSERT INTO memory_documents(event_id,body) VALUES (?,?)", params![
+        id,
+        format!("{kind} {}", String::from_utf8(bytes)?)
+    ])?;
     Ok(Event {
         sequence: sequence.to_string(),
         id: id.to_owned(),
@@ -1095,6 +1099,7 @@ mod tests {
             let db = directory.join("history.sqlite");
             Self { directory, root, db }
         }
+
         fn open(&self) -> Store {
             Store::open(&self.db, &self.root).unwrap()
         }
