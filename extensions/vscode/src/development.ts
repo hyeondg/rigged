@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import * as v from "vscode";
+import { hash } from "./core";
 
 export async function startDevelopmentOwner(context: v.ExtensionContext) {
   const workspace = v.workspace.workspaceFile;
@@ -55,6 +56,17 @@ export async function startDevelopmentOwner(context: v.ExtensionContext) {
       resolve(line);
     });
   });
+  // The owner removes this private directory even if the debugger kills the host.
+  try {
+    writeFileSync(path.join(path.dirname(socket), "vscode-" + hash(root)), "", {
+      flag: "wx",
+      mode: 0o600,
+    });
+  } catch (error) {
+    stopping = true;
+    server.stdin.end();
+    throw error;
+  }
   return {
     root,
     socket,

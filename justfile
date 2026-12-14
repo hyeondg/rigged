@@ -42,6 +42,10 @@ debug-build:
 debug: debug-build
     "${CODE_BIN:-code}" --new-window --extensionDevelopmentPath="$PWD/extensions/vscode" "$PWD/.vscode/rigged.code-workspace"
 
+# Join this checkout's running F5 or just debug session with Neovim.
+debug-nvim file='README.md':
+    nvim --clean -n -c 'luafile .vscode/debug-nvim.lua' -- {{quote(file)}}
+
 # Print a private development socket and serve until Ctrl+C or stdin EOF.
 debug-server:
     cargo run --locked -- debug-server --root "$PWD"

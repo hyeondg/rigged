@@ -602,9 +602,18 @@ settings stay separate.
 | --- | --- |
 | `just debug-build` | Build the Rust server and extension without opening VS Code. |
 | `just debug` | Open the same development workspace using the `code` CLI, without attaching the debugger. |
+| `just debug-nvim [file]` | Open Neovim 0.10+ on the running F5 or `just debug` server. Defaults to `README.md`. |
 | `just debug-server` | Run a separate temporary owner and print its socket path. Stop it with Ctrl+C or by closing stdin. |
 
-F5 starts its own server. For persistent work, follow the [quick start](#quick-start).
+To test both editors, open `justfile` in the connected development host and run
+`just debug-nvim justfile` in a terminal in the same checkout. Neovim loads
+the local plugin with a clean configuration and attaches the file. Post a
+comment in VS Code, then run `:RiggedThreads` and `:RiggedReply <id> hello` in
+Neovim. Use `:RiggedAttach` for additional files.
+
+Quitting Neovim leaves the server running. After restarting F5, rerun
+`just debug-nvim` to join the new session. For persistent work, follow the
+[quick start](#quick-start).
 
 ### Extension and cross-editor tests
 
