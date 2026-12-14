@@ -1,6 +1,7 @@
 """Cross-file selection tests with a deterministic stdio language server."""
 
 import concurrent.futures
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -170,7 +171,13 @@ class LanguageServerTests(unittest.TestCase):
                 self.root,
                 "--lsp-config",
                 manifest,
-            ]
+            ],
+            env=dict(
+                os.environ,
+                RIGGED_ACP_CONFIG=str(
+                    Path(__file__).with_name("agents.json").resolve()
+                ),
+            ),
         )
         self.owner = process
         self.addCleanup(process.wait, 5)
@@ -268,7 +275,7 @@ class LanguageServerTests(unittest.TestCase):
             "annotation.assign",
             annotation_id=focal["annotation_id"],
             op_id="assign",
-            provider="mock",
+            agent_id="rigged",
         )
         self.assertEqual(task["base_version"], focal["version"])
         (self.root / "crash").touch()
@@ -295,7 +302,7 @@ class LanguageServerTests(unittest.TestCase):
                 "annotation.assign",
                 annotation_id=focal["annotation_id"],
                 op_id="assign",
-                provider="mock",
+                agent_id="rigged",
             )
             for _ in range(200):
                 if (self.root / "waiting").exists():
@@ -370,6 +377,12 @@ class LanguageServerTests(unittest.TestCase):
                 "--lsp-config",
                 manifest,
             ],
+            env=dict(
+                os.environ,
+                RIGGED_ACP_CONFIG=str(
+                    Path(__file__).with_name("agents.json").resolve()
+                ),
+            ),
             input=frame + frame,
             text=True,
             capture_output=True,

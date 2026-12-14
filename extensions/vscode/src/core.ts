@@ -197,6 +197,7 @@ type State = {
   cursor?: number;
   projected?: number;
   branch?: string;
+  agents?: string[];
   docs: Record<string, Mirror>;
   queue: Intent[];
   receipts: Record<string, Params>;
@@ -309,13 +310,7 @@ export class Journal {
     this.save();
     return d;
   }
-  submit(
-    path: string,
-    method: string,
-    params: Params,
-    capture?: Capture,
-    provider = "openai",
-  ) {
+  submit(path: string, method: string, params: Params, capture?: Capture) {
     const op_id = randomUUID();
     this.state.queue.push({
       path,
@@ -323,16 +318,19 @@ export class Journal {
       params: { ...params, op_id },
       capture,
     });
-    if (
-      typeof params.body === "string" &&
-      /(^|[^\w@])@rigged(?![\w-])/.test(params.body)
-    ) {
-      this.state.queue.push({
-        path,
-        method: "annotation.assign",
-        params: { op_id: randomUUID(), provider, mode: "review" },
-        depends: op_id,
-      });
+    if (typeof params.body === "string") {
+      const mentions = new Set(
+        Array.from(params.body.matchAll(/(?:^|[^\w@])@([\w-]+)/g), (m) => m[1]),
+      );
+      for (const agent_id of this.state.agents ?? []) {
+        if (!mentions.has(agent_id)) continue;
+        this.state.queue.push({
+          path,
+          method: "annotation.assign",
+          params: { op_id: randomUUID(), agent_id, mode: "review" },
+          depends: op_id,
+        });
+      }
     }
     this.save();
     return op_id;
@@ -396,7 +394,7 @@ export class Journal {
           !error.includes("undo_unavailable:") &&
           !(
             method === "annotation.assign" &&
-            /(provider_configuration|unresolved_target|permission_denied):/.test(
+            /(agent_configuration|unknown_agent|unresolved_target|permission_denied):/.test(
               error,
             )
           )

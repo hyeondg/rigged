@@ -50,7 +50,6 @@ local ok, reason = pcall(rigged.setup, {
   root = root,
   socket = socket,
   outbox_dir = vim.fs.dirname(socket) .. '/nvim',
-  provider = 'mock',
 })
 if not ok then
   fail(tostring(reason))

@@ -39,7 +39,7 @@ impl Access {
         let (reader, mut writer) =
             UnixStream::connect(socket).await.context("connect to the running owner socket")?.into_split();
         let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
-        let hello = json!({"client_instance_id":uuid::Uuid::new_v4()});
+        let hello = json!({"client_instance_id":uuid::Uuid::new_v4().to_string()});
         for (method, params) in [("hello", hello), (method, params)] {
             let frame = json!({"v":1,"id":method,"method":method,"params":params});
             writer.write_all(format!("{frame}\n").as_bytes()).await?;

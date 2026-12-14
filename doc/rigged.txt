@@ -15,7 +15,7 @@ Run :RiggedAttach for each buffer. Clients under the same trusted account
 receive automatic updates. Use a separate outbox for each active client and
 reuse it for recovery. Submitted comments and edits are journaled offline.
 Use :lua print(vim.inspect(require('rigged').status().workspace)) for queue
-and error details. Parser settings and model credentials belong on the owner.
+and error details. Parser settings and ACP commands belong on the owner.
 The same endpoint accepts rigged acp --socket PATH --root DIR.
 
 STANDALONE MODE                                            *rigged-standalone*
@@ -23,15 +23,20 @@ STANDALONE MODE                                            *rigged-standalone*
 Build the Rust sidecar with `cargo install --path . --locked` from the plugin
 directory, then configure:
 >lua
-    require('rigged').setup({ provider = 'openai', model = 'gpt-4.1-mini' })
+    require('rigged').setup({ agent_id = 'reviewer' })
 <
-Requires Neovim 0.10+. OpenAI runs need OPENAI_API_KEY. The `binary`
-option can name an absolute sidecar path. `root` and `db` override the project
-root and local SQLite state file. Use `provider = 'mock'` explicitly for offline
-fixtures; missing credentials never select mock mode automatically.
+Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
+path. `root` and `db` override the project root and local SQLite state file.
+Agent tasks use the owner's ~/.config/rigged/agents.json or RIGGED_ACP_CONFIG.
+Register trusted ACP commands on the owner and restart it. Example:
+>json
+    {"agents":{"reviewer":{"command":"codex-acp"}}}
+<
+Omit agent_id to use the server default. Editing needs no agents.
 
 COMMANDS                                                    *rigged-commands*
 
+:RiggedAgent [id]           Select a registered ACP agent by ID or picker.
 :Rigged                     Open the activity pane.
 :RiggedAsk [prompt]          Ask about the current named UTF-8 file buffer.
 :RiggedReview [id]           Review the captured base and proposal in a diff tab.
@@ -45,11 +50,11 @@ COMMANDS                                                    *rigged-commands*
 SHARED DOCUMENTS                                            *rigged-workspace*
 
 :RiggedAttach               Attach the current source buffer to replicated text.
-:[range]RiggedComment [text] Add a positional comment; @rigged assigns work.
+:[range]RiggedComment [text] Add a positional comment; @id assigns work.
 :RiggedCommentSelection     Comment on a characterwise visual selection.
 :RiggedThreads              View original evidence and current thread targets.
 :RiggedSemanticStatus       Inspect configured parsers and index diagnostics.
-:RiggedReply [id] [text]     Reply. In socket mode @rigged assigns work.
+:RiggedReply [id] [text]     Reply. In socket mode @id assigns work.
 :RiggedReopen [id]          Reopen a discussion.
 :RiggedResolve [id]         Record a discussion resolution.
 :[range]RiggedRebind [id]    Confirm a source target and supersede seen claims.
@@ -125,10 +130,9 @@ operation. A user edit, reload, changed file format, or obsolete editor lease
 causes a stale proposal to be rejected. Start another run from current content.
 
 The first version captures one existing regular file, including unsaved text,
-up to 1 MiB. It does not run shell commands or edit multiple files. The provider
-can call read_buffer, query_threads, read_thread, find_symbols, and propose_edit.
-Tool reads use the captured text and pinned discussion view. Source files are
-never saved automatically.
+up to 1 MiB. ACP file requests read that snapshot and stage one replacement
+for review. Registered commands run with the owner's OS permissions. Rigged
+does not save source files automatically.
 
 Shared assignment proposals use a canonical version-checked broker. Review is
 the default. RiggedAssignDirect explicitly grants one document and agent for one
@@ -138,8 +142,8 @@ replaying an assignment never starts another agent.
 RECOVERY                                                    *rigged-recovery*
 
 State defaults to stdpath('state')/rigged/<root-hash>.sqlite3. Sessions include
-captured source, prompts, tool results, proposal receipts, and successful native
-Rig messages. Interrupted runs are retained and never automatically rerun.
+captured source, prompts, tool results, proposal receipts, and successful
+agent turns. Interrupted runs are retained and never automatically rerun.
 Prepared edits without a receipt become unknown and are never reapplied.
 An explicit identical canonical commit request can resume its durable journal;
 startup alone does not replay it. Local queued/running assignments become

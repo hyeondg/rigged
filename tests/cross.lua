@@ -5,7 +5,7 @@ local uv = vim.uv or vim.loop
 vim.cmd('edit ' .. root .. '/demo.txt')
 local buf = vim.api.nvim_get_current_buf()
 local rig = require('rigged')
-rig.setup({ root = root, socket = dir .. '/owner', outbox_dir = dir .. '/nv', provider = 'mock' })
+rig.setup({ root = root, socket = dir .. '/owner', outbox_dir = dir .. '/nv' })
 local function wait(fn)
   assert(vim.wait(12000, fn, 10), vim.inspect(rig.status()))
 end

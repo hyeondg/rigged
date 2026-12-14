@@ -158,24 +158,25 @@ rejected. These legacy snapshots are captured on demand; attached shared documen
 use the continuous UTF-8 text protocol below.
 
 `Session = {id,title,root,created_at}`.
-`Run = {id,session_id,snapshot_id,prompt,provider,model,status,generation,answer}`;
+`Run = {id,session_id,snapshot_id,prompt,agent_id,status,generation,answer}`;
 `generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
 base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
 `Event = {sequence,id,session_id,run_id,kind,payload,created_at}`; sequence is a decimal
 string for reconnect/display, not causal order. Parent event identities are stored
-separately. A model request identifies its actual snapshot, prompt and prior messages.
+separately. An agent request identifies its actual snapshot, prompt and prior messages.
 
 ## Requests
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{}` | `{name:"rigged",protocol_version:1,version,root,username}` |
+| `hello` | `{}` | `{name:"rigged",protocol_version:1,version,root,username,acp}` |
+| `agent.list` | `{}` | `{agents:[string],default:string|null}` |
 | `session.open` | `{title?:string}` | Session |
 | `session.list` | `{}` | `{sessions:[Session]}` |
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
 | `session.events` | `{session_id,after_sequence?:string,limit?:1..100,conversation_only?:bool}` | `{events,next_sequence,done}`; oldest-first, untruncated selected events |
 | `buffer.capture` | `{session_id,path,lines,endofline,fileformat,lease}` | Snapshot |
-| `run.start` | `{session_id,snapshot_id,prompt,selection?,provider?:"openai"|"mock",model?:string,mock_replacement_lines?:[string],mock_delay_ms?:integer}` | Run; execution continues asynchronously |
+| `run.start` | `{session_id,snapshot_id,prompt,selection?,agent_id?:string}` | Run; execution continues asynchronously |
 | `run.context` | `{run_id}` | Exact stored context at run admission, including the selection page when available |
 | `run.cancel` | `{run_id}` | Run, with incremented generation and durable cancellation |
 | `proposal.get` | `{proposal_id}` | Proposal |
@@ -209,10 +210,23 @@ The `selection` field holds the native page, and `annotations` mirrors its first
 page of direct thread summaries. Additional tool results are available in
 `session.events`. Replaying evidence makes no new language server requests.
 
-`run.start` never chooses the mock provider implicitly. `openai` is default and
-requires OPENAI_API_KEY. Mock is an explicit offline fixture: the replacement is
-`mock_replacement_lines`, or the prompt split into lines when omitted. No model API
-call is made in mock mode. The frontend exposes mock mode only by explicit setup.
+Private clients receive the same registry through `hello.acp` and `agent.list`.
+Only the owner loads [executable names and arguments](../README.md#agent-review).
+Omitting `agent_id` selects the default, implicit for a single agent. An empty
+registry or missing choice returns `agent_configuration`. Unregistered IDs
+return `unknown_agent`. Grants are scoped to the resolved ID and document.
+
+Each run opens one ACP v1 stdio process, initializes it, creates a session and
+sends a prompt with pinned context, earlier completed turns and the user's text.
+`acp.request_prepared` records the prompt before dispatch. The subsequent
+`acp.request_outcome` records success or failure if a result is available.
+Text chunks from `session/update` form the answer. Only `end_turn` completes
+the run. `session/request_permission` returns a cancelled outcome.
+`fs/read_text_file` accepts the full captured path. After reading it,
+`fs/write_text_file` stages one full replacement for review. The optional
+`_rigged/context` request accepts `{sessionId,name,arguments}` for
+`query_threads`, `read_thread`, `find_symbols`, `read_context_region` and
+`expand_symbol` at the captured version.
 
 `conversation_only:true` selects conversation/tool/proposal lifecycle events for
 ACP replay, excluding large internal prepared-request manifests. The default
@@ -360,14 +374,14 @@ not hide a newly observed reply; such a reply derives an open thread and its
 
 | Method | Params | Result/behavior |
 | --- | --- | --- |
-| `annotation.assign` | `{op_id,annotation_id,agent_id?:"rigged",mode?:"review"|"direct",grant_id?,provider?,model?,mock_replacement_lines?,mock_delay_ms?}` | Durable local task and run identity; explicit dispatch only |
+| `annotation.assign` | `{op_id,annotation_id,agent_id?:string,mode?:"review"|"direct",grant_id?}` | Durable local task and run identity; explicit dispatch only |
 | `task.get` | `{task_id}` | Local execution state |
 | `task.list` | `{}` | Local tasks and replicated immutable assignment records |
-| `permission.grant` | `{op_id,document_id,agent_id?:"rigged",ttl_seconds?:1..86400}` | Explicit local direct-edit grant, default TTL 3600 seconds |
+| `permission.grant` | `{op_id,document_id,agent_id?:string,ttl_seconds?:1..86400}` | Explicit local direct-edit grant, default TTL 3600 seconds |
 | `permission.revoke` | `{grant_id}` | Revoke that local grant |
 
 The frontend submits an assignment separately when a user creates a comment
-containing `@rigged`. The storage API does not parse or execute text mentions.
+or reply containing a registered `@agent-id`. The storage API does not parse or execute text mentions.
 Imported assignment records never dispatch runs and never import local grants.
 Review is the default mode. Direct permission is checked again at application.
 
@@ -405,17 +419,19 @@ Use a local set of admitted apply tokens to prevent an identical request applyin
 twice. A lost receipt leaves an unknown outcome; startup must never reapply it.
 
 The frontend fences its run locally before sending `run.cancel`; the sidecar
-updates durable generation and aborts the provider task. Apply already admitted
+updates durable generation and stops the ACP agent process. Apply already admitted
 before cancellation may complete. Cancellation does not undo edits.
 
-On sidecar startup, unfinished model runs become interrupted; applying proposals
+On sidecar startup, unfinished agent runs become interrupted; applying proposals
 become unknown. Session resume restores history and proposals but never reruns
-an ambiguous effect. Persist successful structured Rig message suffixes for later
-turns; prompt history is project/session-scoped and tool-result pairs stay intact.
+an ambiguous effect. Completed turns persist the prompt, agent ID and
+answer for later requests in the same session.
 
 ## ACP transport
 
-`rigged acp --db <file> --root <root> --provider <openai|mock> --model <model>`
+Select an upstream agent with `--agent-id` or override it per prompt with
+`_meta.rigged.agent_id`. Without either, the owner resolves its default.
+`rigged acp --db <file> --root <root> [--agent-id <id>]`
 uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
 methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and
 `session/cancel`, with standard `session/update` and

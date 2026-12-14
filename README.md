@@ -14,8 +14,8 @@ submitted comments when you reconnect. The original quote and source version
 stay with the thread as the code changes.
 
 One Rust server owns the workspace, history, and agent tasks. **Editing and
-commenting need no model credentials.** When you want an agent to act, assign
-a thread or submit a comment containing `@rigged`. The default is a proposal
+commenting need no agent configuration.** When you want an agent to act, assign
+a thread or mention a configured ACP agent such as `@reviewer`. The default is a proposal
 you can review.
 
 [Quick start](#quick-start) · [Editor commands](#editor-commands) ·
@@ -45,7 +45,7 @@ and build artifacts.
 | VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and either util-linux `/usr/bin/flock` on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
-| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. `OPENAI_API_KEY` on the server for OpenAI runs. |
+| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. Local ACP executables for agent tasks. |
 
 You can use either editor individually. The walkthrough uses both.
 
@@ -112,8 +112,7 @@ To join another user's server, use [rigged.server](#remote-access) instead.
 
 ```json
 {
-  "rigged.socket": "/home/me/.local/state/rigged/demo/owner.sock",
-  "rigged.provider": "mock"
+  "rigged.socket": "/home/me/.local/state/rigged/demo/owner.sock"
 }
 ```
 
@@ -134,7 +133,6 @@ require('rigged').setup({
   root = rigged,
   socket = vim.fn.expand('~/.local/state/rigged/demo/owner.sock'),
   outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo-nvim',
-  provider = 'mock',
 })
 ```
 
@@ -173,7 +171,7 @@ still write them. Use separate checkouts if both editors may save at once.
 | Post | Submit the frozen selection and body, or reply to an existing thread. Draft keystrokes stay in VS Code until submission. |
 | Resolve / Reopen | Change the discussion state. A reply the resolver had not seen can reopen the thread. |
 | Rebind to Selection | Select the current target and confirm it from the thread. The original quote remains available. |
-| Assign to Rigged | Request a reviewed task for the thread. |
+| Assign to ACP Agent | Request a reviewed task for the thread. |
 | Rigged: Undo / Redo | Undo or redo this client's collaborative text edits in the active document. |
 | Rigged: Sync Status | Inspect connection state, queue length, and the journal location. |
 | Rigged: Accept Shared File | After reviewing a registration conflict, explicitly replace the buffer with the shared copy when no dependent requests would be lost. |
@@ -271,23 +269,48 @@ inspect the same version as an earlier result. Follow `selection.next` with
 `--page` and read a thread with `--thread ID --handle` followed by its page's
 JSON `context`. Use `--run` to retrieve the evidence saved when a run started.
 
-The helper only reads shared state. It needs no provider key or assignment.
+The helper only reads shared state. It needs no agent configuration or assignment.
 Threads may include unsaved code and private comments. Only supply them to
 a model authorized to see that workspace. Offline changes appear after sync.
 
 ## Agent review
 
-The quick start selects `mock` explicitly. To use OpenAI, supply
-`OPENAI_API_KEY` in the **server process environment**, restart the owner
-and set the submitting client's provider to `openai`. In VS Code use
-`rigged.provider`. In Neovim use `provider = 'openai'` and optionally set
-`model`. A missing key produces an error. Prompts, source and relevant
-context can be sent to the configured model provider.
+Rigged can run multiple [ACP](https://agentclientprotocol.com/) agents over
+stdio. Editing, discussion and context lookup work with no agents installed.
 
-Submit `@rigged` in a new shared comment or reply, or assign an existing
-thread. Each assignment requests one task. Rendering or replaying a thread
-does not scan it for new work. For proposals, use Neovim or an ACP client
-to review the change.
+1. Install and authenticate each agent on the machine running the owner.
+   Check that its ACP executable is available to the server process.
+2. Create `~/.config/rigged/agents.json` on that machine, or set
+   `RIGGED_ACP_CONFIG` to another configuration file. For example, if
+   `codex-acp` and `claude-agent-acp` are installed, you could use
+
+   ```json
+   {
+     "default": "reviewer",
+     "agents": {
+       "reviewer": { "command": "codex-acp", "args": [] },
+       "editor": { "command": "claude-agent-acp" }
+     }
+   }
+   ```
+
+3. Restart the owner (`just serve`, the F5 session or your private sidecar).
+   Rigged resolves bare command names on the owner's PATH and relative
+   paths such as `./bin/agent` from the configuration directory. Each
+   argument is a separate string. IDs accept 1–64 ASCII letters, digits,
+   underscores and hyphens. A single agent becomes the default. With several,
+   set `default` or choose an ID for each request.
+
+Use **Assign to ACP Agent** on a VS Code thread or **Rigged: Ask About
+Selection**. Both offer a picker when multiple agents are available. In
+Neovim, use `:RiggedAgent` to pick an agent, `:RiggedAgent reviewer` to select
+one by ID or `agent_id = 'reviewer'` in setup. Agent execution requires a
+private connection to the owner. WebSocket guests can discuss code.
+
+In either shared editor, post `@reviewer Check the error handling` or mention
+several registered IDs in one comment or reply. Each distinct ID queues one
+review task. Rendering or replaying a thread never dispatches new work.
+Use Neovim or an ACP client to review proposals.
 
 ```vim
 :RiggedAssign <annotation-id>
@@ -311,8 +334,13 @@ can invalidate the proposal even if undo restored the same bytes.
 
 Direct grants expire after one hour by default. Confirm an inferred attachment
 with a rebind before granting direct edits. Proposals affect one document.
-Agent filesystem tools use the configured server checkout, which may differ
-from a dirty client buffer.
+Rigged starts a fresh process per run and supplies the prompt, session history
+and pinned context. ACP file reads return the captured document, including
+unsaved text. A full-file write after a read stages one proposal. Rigged
+declines agent permission requests. **Only register trusted commands.** The
+process runs with the owner's OS permissions and environment in the project
+directory. ACP checks do not sandbox it. Check where each agent sends data
+before sharing private code or comments.
 
 ### ACP sessions
 
@@ -321,7 +349,7 @@ to launch the adapter with the shared endpoint and its local project root.
 
 ```sh
 ./target/debug/rigged acp --root "$PWD" \
-  --socket "$HOME/.local/state/rigged/demo/owner.sock" --provider mock
+  --socket "$HOME/.local/state/rigged/demo/owner.sock" --agent-id reviewer
 ```
 
 Rigged uses the [agent-client-protocol Rust SDK](https://crates.io/crates/agent-client-protocol)
@@ -351,7 +379,7 @@ without repeating the effect.
 | Wrong workspace, changed checkout or unavailable history | Stop editing, preserve dirty buffers and journals, and restore the original checkout or database. A blocked request can hold up later work. |
 | Ambiguous or deleted target | Inspect the original quote and explicitly rebind the intended span. Workflow status and attachment status are independent. |
 | Storage failure | Preserve visible edits, repair storage and reopen the client. Check the queue before resubmitting anything. |
-| Interrupted run or unknown proposal outcome | Review the stored session and receipts. An owner restart does not automatically repeat a model call or apply an uncertain proposal. |
+| Interrupted run or unknown proposal outcome | Review the stored session and receipts. An owner restart does not automatically repeat an agent request or apply an uncertain proposal. |
 
 Before switching branches, let queues drain and preserve any dirty text.
 Git and reload notifications can arrive late. Renames and ambiguous external
@@ -518,7 +546,7 @@ When you select a call, Rigged can ask a language server for its definition
 and return the code and discussions at that location. Register both documents
 with the workspace first. Both editors, ACP, the skill and agent runs use
 the private owner's `context.selection` API. A selection pins discussion
-and symbol context. The model can still read the complete captured buffer
+and symbol context. The agent can still read the complete captured buffer
 and explicitly search registered documents at that version. The original
 proposal review and direct grant rules still apply.
 
@@ -565,7 +593,7 @@ flowchart LR
     B <--> S
     S <--> D[(SQLite)]
     S --> P[Tree-sitter]
-    S --> R[Rig agent tasks]
+    S --> R[ACP agent tasks]
 ```
 
 The owner serializes mutations to one project-wide [Loro](https://loro.dev/)
@@ -597,15 +625,14 @@ cargo install --path . --locked
 
 ```lua
 require('rigged').setup({
-  provider = 'mock',
-  mock_replacement_lines = { 'print("hello")' },
+  agent_id = 'reviewer',
 })
 ```
 
 With the plugin on `runtimepath`, try `:RiggedAsk Prepare an example` in
 a scratch project with an existing named file, then `:RiggedReview`.
-Applying this mock proposal replaces the captured buffer with the supplied
-lines. Save through Neovim when ready.
+If the agent proposes a change, inspect it before applying. Save through
+Neovim when ready.
 
 Standalone Neovim starts its child on demand. The default database is
 `stdpath('state')/rigged/<project-root-hash>.sqlite3`. Override `root`,
@@ -623,8 +650,8 @@ Never start a second owner on a running server's database.
 
 ## Development
 
-Run the Rust and process checks from the repository root. Tests use explicit
-mock providers. Set `RIGGED_TEST_PARSER_ROOT` to a directory containing
+Run the Rust and process checks from the repository root. Tests launch local
+ACP fixtures. Set `RIGGED_TEST_PARSER_ROOT` to a directory containing
 `c.so` to require the additional C-parser regression.
 
 ```sh
@@ -660,8 +687,8 @@ Rigged sidebar opens automatically. Wait for **Local debug server** to show
 Set breakpoints in `extensions/vscode/src` and open a tracked file in the
 new window. To reopen the sidebar, run **Rigged: Configure Connection**.
 
-The development host opens this checkout with a private Unix socket and the
-mock provider. It uses a temporary database and offline journal. **Stopping
+The development host opens this checkout with a private Unix socket and
+the owner’s configured ACP agents. It uses a temporary database and offline journal. **Stopping
 the host discards its threads, sessions and queued changes.** Files you save
 in the editor still change the checkout. Your usual server and VS Code
 settings stay separate.
@@ -706,8 +733,8 @@ VSCODE_VERSION=stable xvfb-run -a npm run host
 With a graphical display, omit `xvfb-run -a`. Set `CODE_BIN` to use an
 installed VS Code executable. The host suite launches a real extension host,
 headless Neovim and one server. It exercises composition across editor views,
-offline replay, concurrent edits, replies, status changes, relocation and a
-mock assignment. The [CI workflow](.github/workflows/ci.yml) pairs the
+offline replay, concurrent edits, replies, status changes, relocation and an
+ACP assignment. The [CI workflow](.github/workflows/ci.yml) pairs the
 minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 0.13.0.
 

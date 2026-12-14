@@ -196,7 +196,7 @@ local function integration()
   local rigged = require('rigged')
   local database = fixture .. '/service.sqlite3'
   local function configure()
-    rigged.setup({ root = project, db = database, binary = binary, provider = 'mock', treesitter = options })
+    rigged.setup({ root = project, db = database, binary = binary, treesitter = options })
   end
   local function rpc(method, params)
     local done, failure, value

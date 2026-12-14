@@ -17,25 +17,25 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-use crate::agent::{self, AgentEvent, AgentInput, AgentOutput, Draft};
+use crate::agent::{self, AgentEvent, AgentInput, AgentOutput};
 use crate::assignment::{Assignment, Assignments, string};
 use crate::protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, StartParams};
 use crate::semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector};
 use crate::store::Store;
 use crate::workspace::Workspace;
 
-pub struct Providers {
+pub struct LanguageServices {
     semantics: SemanticIndex,
     languages: lsp::Manager,
 }
 
-impl Providers {
+impl LanguageServices {
     pub fn new(semantics: SemanticIndex, path: Option<&std::path::Path>) -> Result<Self> {
         Ok(Self { semantics, languages: lsp::Manager::load(path)? })
     }
 }
 
-impl From<SemanticIndex> for Providers {
+impl From<SemanticIndex> for LanguageServices {
     fn from(semantics: SemanticIndex) -> Self {
         Self { semantics, languages: lsp::Manager::default() }
     }
@@ -52,6 +52,7 @@ enum RuntimeMessage {
 }
 
 struct Service {
+    agents: agent::Registry,
     username: String,
     store: Store,
     workspace: Workspace,
@@ -152,7 +153,9 @@ impl Service {
             "invalid_params: request id must contain 1..128 bytes"
         );
         match request.method.as_str() {
+            "agent.list" => Ok(self.agents.info()),
             "hello" => Ok(json!({
+                "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
@@ -232,7 +235,9 @@ impl Service {
             }
             "permission.grant" => {
                 self.workspace.document(string(&request.params, "document_id")?, None)?;
-                self.assignments.grant(&request.params)
+                let mut args = request.params.clone();
+                args["agent_id"] = json!(self.selected_agent(&args, &["document_id", "ttl_seconds"])?);
+                self.assignments.grant(&args)
             }
             "permission.revoke" => self.assignments.revoke(string(&request.params, "grant_id")?),
             "annotation.assign" => {
@@ -391,24 +396,12 @@ impl Service {
         }
     }
 
-    fn start_run(&mut self, p: StartParams, page: Option<Value>) -> Result<Value> {
-        ensure!(
-            matches!(p.provider.as_str(), "openai" | "mock"),
-            "invalid_params: supported providers are openai and mock"
-        );
+    fn start_run(&mut self, mut p: StartParams, page: Option<Value>) -> Result<Value> {
+        let (id, command) = self.agents.resolve(&p.agent_id)?;
+        p.agent_id = id;
+        let root = self.root.clone();
         ensure!(!p.prompt.trim().is_empty(), "invalid_params: prompt cannot be empty");
         ensure!(p.prompt.len() <= 256 * 1024, "invalid_params: prompt exceeds 256 KiB");
-        ensure!(p.mock_delay_ms <= 30_000, "invalid_params: mock delay exceeds 30 seconds");
-        if p.provider == "openai" {
-            ensure!(
-                std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
-                "provider_configuration: OPENAI_API_KEY is required"
-            );
-            ensure!(
-                p.mock_replacement_lines.is_none() && p.mock_delay_ms == 0,
-                "invalid_params: mock options require provider mock"
-            );
-        }
         let snapshot = self.store.snapshot(&p.snapshot_id)?;
         ensure!(snapshot.session_id == p.session_id, "invalid_params: snapshot belongs to another session");
         let history = self.store.history(&p.session_id)?;
@@ -417,16 +410,10 @@ impl Service {
         let run_id = run.id.clone();
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
-        let input =
-            AgentInput { snapshot, prompt: p.prompt.clone(), model: p.model.clone(), history, workspace_context };
+        let input = AgentInput { snapshot, prompt: p.prompt.clone(), agent_id: p.agent_id, history, workspace_context };
         let task = tokio::spawn(async move {
             let (notice_tx, mut notices) = mpsc::channel(32);
-            let future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<AgentOutput>> + Send>> =
-                if p.provider == "mock" {
-                    Box::pin(mock_run(input, p.mock_replacement_lines, p.mock_delay_ms, notice_tx))
-                } else {
-                    Box::pin(agent::run(input, notice_tx))
-                };
+            let future = agent::run(root, command, input, notice_tx);
             tokio::pin!(future);
             loop {
                 tokio::select! {
@@ -444,7 +431,7 @@ impl Service {
             }
         });
         self.tasks.insert(run.id.clone(), task);
-        // The reply is queued by the caller before model/tool notifications
+        // The reply is queued by the caller before agent/tool notifications
         // can be processed by the owner loop.
         Ok(serde_json::to_value(run)?)
     }
@@ -480,7 +467,7 @@ impl Service {
             input["part"].as_str().unwrap_or("declaration"),
         )?;
         // Semantic evidence is extracted by this host, never trusted from
-        // model/client-supplied hashes or parser node identities.
+        // agent/client-supplied hashes or parser node identities.
         input["semantic"] = serde_json::to_value(selector)?;
         Ok(())
     }
@@ -550,13 +537,30 @@ impl Service {
         Ok(value)
     }
 
+    fn selected_agent(&self, input: &Value, fields: &[&str]) -> Result<String> {
+        // Never redirect a queued request from an older client to the owner's default agent.
+        for key in input.as_object().context("invalid_params: expected an object")?.keys() {
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "op_id" | "agent_id" | "workspace_id" | "_external" | "_client" | "author" | "origin"
+                ) || fields.contains(&key.as_str()),
+                "agent_configuration: unsupported agent option {key}"
+            );
+        }
+        let id = match input.get("agent_id") {
+            None => "",
+            Some(value) => value.as_str().filter(|id| !id.is_empty()).context("invalid_params: expected agent_id")?,
+        };
+        Ok(self.agents.resolve(id)?.0)
+    }
+
     fn assign(&mut self, input: &Value, page: Option<Value>) -> Result<Assignment> {
         let op_id = string(input, "op_id")?;
         if let Some(task) = self.assignments.previous(op_id, input)? {
             return Ok(task);
         }
-        let agent_id = input["agent_id"].as_str().unwrap_or("rigged");
-        ensure!(agent_id == "rigged", "unknown_agent: only the configured rigged agent is available");
+        let agent_id = self.selected_agent(input, &["annotation_id", "observed_version", "mode", "grant_id"])?;
         let mode = input["mode"].as_str().unwrap_or("review");
         ensure!(matches!(mode, "review" | "direct"), "invalid_params: mode must be review or direct");
         let mut annotation = self.workspace.annotation(string(input, "annotation_id")?, None)?;
@@ -602,23 +606,15 @@ impl Service {
             self.assignments.authorize(
                 grant_id.as_deref().context("permission_denied: direct mode needs grant_id")?,
                 &document.document_id,
-                agent_id,
+                &agent_id,
             )?;
-        }
-        let provider = input["provider"].as_str().unwrap_or("openai");
-        ensure!(matches!(provider, "openai" | "mock"), "invalid_params: supported providers are openai and mock");
-        if provider == "openai" {
-            ensure!(
-                std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
-                "provider_configuration: OPENAI_API_KEY is required"
-            );
         }
         let instruction = annotation["body"].as_str().context("invalid_annotation: missing body")?.to_owned();
         let mut task = Assignment {
             id: uuid::Uuid::new_v4().to_string(),
             op_id: op_id.into(),
             annotation_id: string(input, "annotation_id")?.into(),
-            agent_id: agent_id.into(),
+            agent_id,
             executor_replica: self.workspace.replica_id(),
             document_id: document.document_id.clone(),
             base_version: document.version.clone(),
@@ -635,13 +631,12 @@ impl Service {
             let session = self.store.create_session(&format!("Assignment {}", &task.id[..8]))?;
             let snapshot = self.capture_document(session.id.clone(), &document)?;
             let prompt = format!(
-                "Explicit assignment from a positional discussion.\nInstruction:\n{instruction}\n\nOriginal code evidence:\n{}\n\nCurrent attachment evidence:\n{}\n\nRead query_threads/read_thread for further discussion. Prepare an edit for the captured document.",
+                "Explicit assignment from a positional discussion.\nInstruction:\n{instruction}\n\nOriginal code evidence:\n{}\n\nCurrent attachment evidence:\n{}\n\nUse the supplied thread and replies as context. If an edit is needed, propose it for the captured document.",
                 annotation["original"]["quote"].as_str().unwrap_or(""),
                 resolution
             );
             let p: StartParams = params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":prompt,
-                "provider":provider,"model":input["model"].as_str().unwrap_or("gpt-4.1-mini"),
-                "mock_replacement_lines":input["mock_replacement_lines"],"mock_delay_ms":input["mock_delay_ms"].as_u64().unwrap_or(0)}))?;
+                "agent_id":task.agent_id}))?;
             self.start_run(p, Some(page))
         })();
         match outcome {
@@ -746,7 +741,6 @@ impl Service {
                     AgentEvent::ToolCalled { name, arguments } => {
                         ("tool.called", json!({"name": name, "arguments": arguments}))
                     }
-                    AgentEvent::ToolResult { name, result } => ("tool.result", json!({"name": name, "result": result})),
                     AgentEvent::Durable { kind, payload, acknowledgement } => {
                         let result = self.store.record_tool_event(&run_id, &generation, &kind, &payload);
                         match result {
@@ -855,7 +849,7 @@ impl Service {
     }
 
     async fn fail(&mut self, id: &str, generation: &str, message: &str) -> Result<()> {
-        // Provider errors may include response bodies. Keep failure records and
+        // Agent errors may include response bodies. Keep failure records and
         // their notifications bounded even when those bodies are very large.
         let mut detail = message.chars().take(64 * 1024).collect::<String>();
         if detail.len() < message.len() {
@@ -972,54 +966,16 @@ fn validate_source_path(root: &std::path::Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-async fn mock_run(
-    input: AgentInput,
-    replacement: Option<Vec<String>>,
-    delay_ms: u64,
-    events: mpsc::Sender<AgentEvent>,
-) -> Result<AgentOutput> {
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-    }
-    let replacement_lines = replacement.unwrap_or_else(|| input.prompt.split('\n').map(str::to_owned).collect());
-    let _ = events
-        .send(AgentEvent::ToolCalled { name: "read_buffer".into(), arguments: json!({"path": input.snapshot.path}) })
-        .await;
-    let _ = events
-        .send(AgentEvent::ToolResult {
-            name: "read_buffer".into(),
-            result: json!({"content_hash": input.snapshot.content_hash, "lines": input.snapshot.lines}),
-        })
-        .await;
-    let _ = events.send(AgentEvent::ToolCalled { name: "propose_edit".into(), arguments: json!({"path": input.snapshot.path, "base_hash": input.snapshot.content_hash, "replacement_lines": replacement_lines}) }).await;
-    let _ = events
-        .send(AgentEvent::ToolResult {
-            name: "propose_edit".into(),
-            result: json!({"status": "proposed", "applied": false}),
-        })
-        .await;
-    let answer = "Offline mock: prepared the supplied replacement for review. No model API was called.".to_owned();
-    let messages = serde_json::to_value(vec![
-        rig::completion::Message::user(input.prompt),
-        rig::completion::Message::assistant(answer.clone()),
-    ])?;
-    Ok(AgentOutput {
-        answer,
-        proposal: Some(Draft { replacement_lines, reason: "Explicit offline fixture".into() }),
-        messages,
-    })
-}
-
 /// A bounded, single-owner protocol loop. The store never crosses an await into
-/// a model call, and delayed results are checked against durable generations.
+/// an agent call, and delayed results are checked against durable generations.
 pub async fn serve(
     store: Store,
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    providers: impl Into<Providers>,
+    language_services: impl Into<LanguageServices>,
 ) -> Result<()> {
-    let Providers { semantics, languages } = providers.into();
+    let LanguageServices { semantics, languages } = language_services.into();
     let (output_tx, mut output_rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -1034,6 +990,7 @@ pub async fn serve(
     });
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
+        agents: agent::Registry::load()?,
         username: identity::username(&root).await,
         store,
         workspace,
@@ -1148,7 +1105,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn late_provider_failure_cannot_change_a_cancelled_assignment() {
+    async fn late_agent_failure_cannot_change_a_cancelled_assignment() {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("state.sqlite3");
         let store = Store::open(&db, root.path()).unwrap();
@@ -1157,6 +1114,7 @@ mod tests {
         let (output, _output_rx) = mpsc::channel(16);
         let (runtime_tx, _runtime_rx) = mpsc::channel(16);
         let mut service = Service {
+            agents: agent::Registry::fixture(),
             username: "tester".into(),
             store,
             workspace,
@@ -1172,12 +1130,17 @@ mod tests {
             .request("document.open", json!({"op_id":"open","path":"main.rs","text":"fn main() {}"}))
             .unwrap();
         let annotation=service.workspace.request("annotation.create",json!({"op_id":"comment","document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
-        let task=service.assign(&json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"provider":"mock","mock_delay_ms":30_000}),None).unwrap();
+        let task = service
+            .assign(
+                &json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"agent_id":"rigged"}),
+                None,
+            )
+            .unwrap();
         let run_id = task.run_id.as_deref().unwrap();
         let generation = service.store.get_run(run_id).unwrap().generation;
         service.store.cancel_run(run_id).unwrap();
         service.update_task(run_id, "cancelled", None).unwrap();
-        service.fail(run_id, &generation, "late provider error").await.unwrap();
+        service.fail(run_id, &generation, "late agent error").await.unwrap();
         assert_eq!(service.assignments.get(&task.id).unwrap().status, "cancelled");
         assert!(!service.workspace.records("task_events").unwrap().iter().any(|e| e["status"] == "failed"));
         service.shutdown();
@@ -1190,6 +1153,7 @@ mod tests {
         let (output, mut output_rx) = mpsc::channel(1);
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
+            agents: agent::Registry::fixture(),
             username: "tester".into(),
             store,
             workspace: Workspace::open(&root.path().join("state.sqlite3"), root.path()).unwrap(),

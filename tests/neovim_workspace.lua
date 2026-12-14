@@ -1,3 +1,4 @@
+vim.env.RIGGED_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
 -- nvim --headless -u NONE -l tests/neovim_workspace.lua
 -- Set RIGGED_BIN to additionally exercise the real Rust workspace service.
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
@@ -377,7 +378,9 @@ local function service()
   vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'fn main() { println!("사람"); }' })
   local initial = text.from_buffer(buf)
   local agent_lines = { '// agent revision', 'fn main() { println!("reviewed"); }', '' }
-  rigged.setup({ root = project, db = database, binary = binary, provider = 'mock', mock_replacement_lines = agent_lines, mock_delay_ms = 30 })
+  vim.env.RIGGED_FIXTURE_PLAN = root .. '/edit.json'
+  vim.fn.writefile({ vim.json.encode({ lines = agent_lines }) }, vim.env.RIGGED_FIXTURE_PLAN)
+  rigged.setup({ root = project, db = database, binary = binary })
   for _, command in ipairs({
     'RiggedAttach',
     'RiggedContext',
@@ -582,7 +585,7 @@ local function service()
   await(function()
     return not uv.kill(pid, 0)
   end, 'workspace sidecar shuts down')
-  rigged.setup({ root = project, db = database, binary = binary, provider = 'mock' })
+  rigged.setup({ root = project, db = database, binary = binary })
   same(rpc('document.read', { document_id = document_id }).text, edited, 'shared edits survive process restart')
   same(rpc('annotation.read', { annotation_id = annotation }).body, 'A persistent comment', 'annotations survive process restart')
   rigged.stop()

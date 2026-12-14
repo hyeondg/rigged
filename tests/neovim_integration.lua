@@ -1,3 +1,4 @@
+vim.env.RIGGED_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
 -- Build first with cargo build. Then, from the repository root:
 -- RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_integration.lua
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
@@ -23,7 +24,7 @@ local function await(predicate, message)
 end
 
 local function configure()
-  rigged.setup({ root = root, db = database, binary = binary, provider = 'mock', model = 'offline-fixture', mock_delay_ms = 250 })
+  rigged.setup({ root = root, db = database, binary = binary, agent_id = 'echo' })
 end
 
 local function stop()
@@ -43,7 +44,7 @@ local function wait_proposal(previous)
   await(function()
     local status = rigged.status()
     return status.latest_proposal ~= nil and status.latest_proposal ~= previous and not status.active_run and not status.starting
-  end, 'mock task produces a completed proposal')
+  end, 'ACP task produces a completed proposal')
   local status = rigged.status()
   return status.proposals[status.latest_proposal]
 end
@@ -107,7 +108,7 @@ local function integration()
   local first = wait_proposal(nil)
   same(first.base.lines, unsaved, 'the service receives unsaved text rather than disk contents')
   same(first.base.content_hash, vim.fn.sha256(table.concat(unsaved, '\n')), 'Lua and Rust agree on the snapshot hash')
-  same(first.replacement_lines, replacement, 'explicit mock output follows the fixture contract')
+  same(first.replacement_lines, replacement, 'explicit ACP output follows the fixture contract')
   local session = rigged.status().session_id
   local tabs = #vim.api.nvim_list_tabpages()
   rigged.review(first.id)
@@ -146,7 +147,7 @@ local function integration()
   rigged.ask('cancelled proposal text')
   await(function()
     return rigged.status().active_run ~= nil
-  end, 'delayed mock run becomes active')
+  end, 'delayed ACP run becomes active')
   local run_id = rigged.status().active_run
   rigged.cancel()
   await(function()
@@ -156,7 +157,7 @@ local function integration()
   local unexpected = vim.wait(500, function()
     return vim.tbl_count(rigged.status().proposals) ~= count
   end, 10)
-  check(not unexpected, 'cancelled mock task cannot emit a late proposal')
+  check(not unexpected, 'cancelled ACP task cannot emit a late proposal')
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), human, 'cancellation does not alter the buffer')
 
   rigged.ask('pending proposal after reopen')

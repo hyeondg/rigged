@@ -84,12 +84,12 @@ test("exclusive journal replays an unknown outcome unchanged and retains a captu
   const d = j.observe("a", "two");
   const source = { ...span("two", 0, 2), ...d.source, path: "a" };
   j.observe("a", "three");
+  j.state.agents = ["review", "edit"];
   j.submit(
     "a",
     "annotation.create",
-    { body: "@rigged review" },
+    { body: "@review @edit @review test@edit @unregistered" },
     source,
-    "mock",
   );
   let lost;
   await assert.rejects(
@@ -136,6 +136,10 @@ test("exclusive journal replays an unknown outcome unchanged and retains a captu
   assert.equal(sent[3].version, "prefix1");
   assert.equal(sent[3].quote, "tw");
   assert.equal(sent[4].annotation_id, "server-id");
+  assert.deepEqual(
+    sent.slice(4).map((item) => item.agent_id),
+    ["review", "edit"],
+  );
   assert.equal(JSON.parse(readFileSync(file)).queue.length, 0);
   next.close();
 });

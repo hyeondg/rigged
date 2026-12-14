@@ -32,7 +32,7 @@ The primary interaction is:
    reconnection without duplicating the submission.
 
 Comments use the existing annotation data model and remain available to agent
-tools. An explicit assignment or a locally submitted `@rigged` mention starts
+tools. An explicit assignment or a locally submitted `@agent-id` mention starts
 agent work after server admission. Reviewed proposals remain the default; direct
 editing requires an explicit scoped grant. Receiving a server event never starts
 another run. While disconnected, assignments remain queued until the server can
@@ -696,7 +696,7 @@ The source capture defaults to the existing fragment intent. Symbol/body intent
 can be offered where parsing supports it. Original positional evidence remains
 immutable even when semantic resolution follows a refactor.
 
-On explicit assignment or a submitted `@rigged` mention, queue
+On explicit assignment or a submitted `@agent-id` mention, queue
 `annotation.assign` after the annotation creation receipt, with its own stable
 operation ID. The server admits one durable task for that assignment. Event replay,
 rehydration, and background rendering never dispatch work. A submitted reply can

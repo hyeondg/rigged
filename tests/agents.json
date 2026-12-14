@@ -1,0 +1,9 @@
+{
+  "default": "rigged",
+  "agents": {
+    "rigged": { "command": "./acp_agent.py", "args": ["edit"] },
+    "review": { "command": "./acp_agent.py", "args": ["review"] },
+    "slow": { "command": "./acp_agent.py", "args": ["slow"] },
+    "echo": { "command": "./acp_agent.py", "args": ["echo"] }
+  }
+}

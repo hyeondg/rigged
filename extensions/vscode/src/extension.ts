@@ -57,8 +57,15 @@ let controller: v.CommentController;
 let git: Git;
 let development: Awaited<ReturnType<typeof startDevelopmentOwner>>;
 let debugSidebar: Sidebar | undefined;
-const provider = () =>
-  development ? "mock" : config().get<string>("provider");
+async function chooseAgent(root: Root) {
+  const ids = root.j.state.agents ?? [];
+  if (!ids.length)
+    throw Error(
+      "Configure ACP agents in ~/.config/rigged/agents.json and restart the owner.",
+    );
+  if (ids.length === 1) return ids[0];
+  return v.window.showQuickPick(ids, { title: "Choose an ACP agent" });
+}
 let storage: string;
 let status: v.StatusBarItem;
 const message = (e: unknown) =>
@@ -328,6 +335,8 @@ class Root {
           throw Error("Wrong workspace or incompatible service");
         }
         this.username = h.username;
+        s.agents = h.acp?.agents ?? [];
+        debugSidebar?.showAgents(s.agents ?? []);
         this.selectionRuns = h.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;
         s.stream = h.stream_id;
@@ -776,6 +785,8 @@ export async function activate(context: v.ExtensionContext) {
     const { root, wire, selection, source } = await frozenSelection();
     if (!root.selectionRuns)
       throw Error("The owner does not support selection runs");
+    const agent_id = await chooseAgent(root);
+    if (!agent_id) return;
     const prompt = await v.window.showInputBox({
       prompt: "Ask Rigged about the captured selection",
     });
@@ -799,7 +810,7 @@ export async function activate(context: v.ExtensionContext) {
         snapshot_id: snapshot.id,
         selection,
         prompt,
-        provider: provider(),
+        agent_id,
       });
       if (root.prompts.has(session.id)) root.show("Running · " + session.id);
       return run;
@@ -828,7 +839,6 @@ export async function activate(context: v.ExtensionContext) {
       m.id ? "annotation.reply" : "annotation.create",
       { annotation_id: m.id, body: text },
       m.capture,
-      provider(),
     );
     if (!m.id) {
       m.op = op;
@@ -853,7 +863,9 @@ export async function activate(context: v.ExtensionContext) {
         source = f.capture;
         params.supersedes = a.resolution.claim_ids;
       } else if (action === "assign") {
-        params.provider = provider();
+        params.agent_id = await chooseAgent(m.root);
+        if (!params.agent_id) return;
+        if (m.root.fenced || m.root.stopped) throw Error("Attachment changed");
         params.mode = "review";
       } else params.status = action === "resolve" ? "resolved" : "open";
       m.root.j.submit(

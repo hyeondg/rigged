@@ -70,10 +70,10 @@ pub async fn listen(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    providers: impl Into<Providers>,
+    language_services: impl Into<LanguageServices>,
     remote: Option<websocket::Endpoint>,
 ) -> Result<()> {
-    listen_inner(path, store, workspace, assignments, root, providers.into(), Mode::Normal(remote)).await
+    listen_inner(path, store, workspace, assignments, root, language_services.into(), Mode::Normal(remote)).await
 }
 
 async fn listen_inner(
@@ -82,7 +82,7 @@ async fn listen_inner(
     workspace: Workspace,
     assignments: Assignments,
     root: PathBuf,
-    providers: Providers,
+    language_services: LanguageServices,
     mode: Mode,
 ) -> Result<()> {
     let directory = path.parent().context("socket needs a private parent directory")?;
@@ -104,8 +104,9 @@ async fn listen_inner(
     let (events, _) = broadcast::channel(64);
     let (runtime_tx, mut runtime) = mpsc::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
-    let Providers { semantics, languages } = providers;
+    let LanguageServices { semantics, languages } = language_services;
     let service = Service {
+        agents: agent::Registry::load()?,
         username: identity::username(&root).await,
         store,
         workspace,
@@ -213,7 +214,7 @@ impl Actor {
                 Ok(hello)
             } else {
                 Ok(json!({
-                    "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
+                    "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
                     "capabilities":["automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))

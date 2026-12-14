@@ -166,7 +166,12 @@ class Shared(unittest.TestCase):
                 self.path,
                 *extra,
             ],
-            env=env,
+            env=dict(
+                env or os.environ,
+                RIGGED_ACP_CONFIG=str(
+                    Path(__file__).with_name("agents.json").resolve()
+                ),
+            ),
         )
         self.addCleanup(self.stop)
         for _ in range(200):
@@ -290,7 +295,7 @@ echo octo-test
             "run.start",
             session_id=session,
             snapshot_id=snapshot["id"],
-            provider="mock",
+            agent_id="rigged",
             prompt="review prefix",
             selection=seed,
         )
@@ -432,14 +437,14 @@ echo octo-test
         args = dict(
             session_id=session,
             snapshot_id=snapshot["id"],
-            provider="mock",
+            agent_id="slow",
             prompt="explain",
         )
         with self.assertRaisesRegex(ValueError, "source_mismatch"):
             self.a.call(
                 "run.start", **args, selection={**seed, "version": view["version"]}
             )
-        run = self.a.call("run.start", **args, selection=seed, mock_delay_ms=30000)
+        run = self.a.call("run.start", **args, selection=seed)
         pinned = self.a.call("run.context", run_id=run["id"])
         self.assertEqual(pinned["selection"], page)
         self.assertEqual(
@@ -785,9 +790,7 @@ echo octo-test
         params = dict(
             annotation_id=anchor["annotation_id"],
             op_id="assign",
-            provider="mock",
-            mock_delay_ms=300,
-            mock_replacement_lines=["mock"],
+            agent_id="rigged",
         )
         task = self.a.call("annotation.assign", **params)
         self.a.close()

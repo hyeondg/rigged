@@ -65,7 +65,7 @@ local function notification(event, data)
     if not state.fences[data.id] then
       state.active_run = data.id
     end
-    ui.message('Run started', data.id .. '\n' .. data.provider .. ' / ' .. data.model)
+    ui.message('Run started', data.id .. '\n' .. data.agent_id)
     if state.starting and state.starting.cancelled then
       cancel_run(data.id)
     end
@@ -134,10 +134,6 @@ function M.setup(opts)
   local db = opts.db or (vim.fn.stdpath('state') .. '/rigged/' .. vim.fn.sha256(root):sub(1, 24) .. '.sqlite3')
   db = vim.fn.fnamemodify(db, ':p')
   vim.fn.mkdir(vim.fn.fnamemodify(db, ':h'), 'p')
-  local provider = opts.provider or 'openai'
-  if provider ~= 'openai' and provider ~= 'mock' then
-    error('Rigged provider must be openai or explicitly mock')
-  end
   if opts.server then
     assert(not opts.socket and not opts.cmd, 'Choose one of server, socket or cmd')
     assert(opts.server:match('^https?://'), 'Expected an HTTP(S) server origin')
@@ -167,10 +163,7 @@ function M.setup(opts)
     root = root,
     db = db,
     cmd = cmd,
-    provider = provider,
-    model = opts.model or 'gpt-4.1-mini',
-    mock_replacement_lines = opts.mock_replacement_lines,
-    mock_delay_ms = opts.mock_delay_ms,
+    agent_id = opts.agent_id,
   }
   state.client, state.session, state.active_run, state.starting = nil, nil, nil, nil
   state.ready, state.connecting = false, false
@@ -351,6 +344,8 @@ local function service(callback)
     end
     state.selection_runs = vim.tbl_contains(hello.capabilities or {}, 'run_selection_context')
     state.username = hello.username
+    state.agents = hello.acp and hello.acp.agents or {}
+    state.default_agent = hello.acp and type(hello.acp.default) == 'string' and hello.acp.default or nil
     state.ready = true
     state.opts.delay = nil
     if state.opts.socket then
@@ -437,13 +432,8 @@ local function start_prompt(prompt, capture, selection)
         snapshot_id = snapshot.id,
         prompt = prompt,
         selection = selection,
-        provider = state.opts.provider,
-        model = state.opts.model,
+        agent_id = state.opts.agent_id,
       }
-      if state.opts.provider == 'mock' then
-        params.mock_replacement_lines = state.opts.mock_replacement_lines
-        params.mock_delay_ms = state.opts.mock_delay_ms
-      end
       request('run.start', params, function(run_error, run)
         if run_error then
           fail(run_error)
@@ -896,7 +886,9 @@ function M.comment(body, range)
       local agents = {}
       for position, agent in body:gmatch('()@([%w_%-]+)') do
         if position == 1 or not body:sub(position - 1, position - 1):match('[%w_@]') then
-          agents[agent] = true
+          if vim.tbl_contains(state.agents, agent) then
+            agents[agent] = true
+          end
         end
       end
       for agent in pairs(agents) do
@@ -905,7 +897,7 @@ function M.comment(body, range)
     end)
   end
   if type(body) ~= 'string' or body:match('^%s*$') then
-    vim.ui.input({ prompt = 'Comment (use @rigged to assign): ' }, function(value)
+    vim.ui.input({ prompt = 'Comment (use @agent-id to assign): ' }, function(value)
       if value and not value:match('^%s*$') then
         submit(value)
       end
@@ -977,6 +969,34 @@ function M.resolve(id)
   state.workspace:resolve(id)
 end
 
+function M.agent(id)
+  ensure_setup()
+  request('agent.list', {}, function(err, result)
+    if err then
+      ui.error(error_text(err))
+      return
+    end
+    local function select_agent(agent)
+      if not agent then
+        return
+      end
+      if not vim.tbl_contains(result.agents, agent) then
+        ui.error('Unknown ACP agent: ' .. agent)
+        return
+      end
+      state.opts.agent_id = agent
+      vim.notify('Rigged ACP agent: ' .. agent)
+    end
+    if id and id ~= '' then
+      select_agent(id)
+    elseif #result.agents == 0 then
+      ui.error('Configure ACP agents on the owner')
+    else
+      vim.ui.select(result.agents, { prompt = 'Choose an ACP agent' }, select_agent)
+    end
+  end)
+end
+
 function M.assign(id, opts, bound)
   ensure_setup()
   opts = opts or {}
@@ -986,9 +1006,9 @@ function M.assign(id, opts, bound)
     end)
     return
   end
-  local agent = opts.agent_id or 'rigged'
-  if agent ~= 'rigged' then
-    ui.message('Unknown agent', '@' .. agent .. ' is not configured. The comment remains saved; no task was started.')
+  local agent = opts.agent_id or state.opts.agent_id or state.default_agent
+  if not agent then
+    ui.error('Use :RiggedAgent to select an ACP agent')
     return
   end
   if not id or id == '' then
@@ -1003,15 +1023,9 @@ function M.assign(id, opts, bound)
       op_id = Workspace.operation_id(),
       annotation_id = id,
       agent_id = agent,
-      provider = state.opts.provider,
-      model = state.opts.model,
       mode = opts.mode or 'review',
       grant_id = grant_id,
     }
-    if state.opts.provider == 'mock' then
-      params.mock_replacement_lines = state.opts.mock_replacement_lines
-      params.mock_delay_ms = state.opts.mock_delay_ms
-    end
     local send = state.opts.socket and function(_, p, cb)
       state.workspace:queue('annotation.assign', p, nil, cb)
     end or request

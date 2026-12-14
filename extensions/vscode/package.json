@@ -51,15 +51,6 @@
           "default": {},
           "description": "Map absolute Git worktree roots to sockets. Overrides the single-root socket."
         },
-        "rigged.provider": {
-          "type": "string",
-          "enum": [
-            "openai",
-            "mock"
-          ],
-          "scope": "machine",
-          "default": "openai"
-        },
         "rigged.authentication": {
           "type": "string",
           "scope": "machine",
@@ -129,7 +120,7 @@
       },
       {
         "command": "rigged.assign",
-        "title": "Assign to Rigged",
+        "title": "Assign to ACP Agent",
         "category": "Rigged"
       },
       {

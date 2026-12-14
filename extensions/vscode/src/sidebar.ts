@@ -12,6 +12,7 @@ export class Sidebar implements v.WebviewViewProvider {
   readonly remote = new Remote(() => this.refresh());
   private view?: v.WebviewView;
   private ownerStatus?: string;
+  private agents: string[] = [];
   private saving = false;
   private error = "";
 
@@ -73,6 +74,11 @@ export class Sidebar implements v.WebviewViewProvider {
       );
   }
 
+  showAgents(agents: string[]) {
+    this.agents = agents;
+    void this.view?.webview.postMessage({ type: "agents", agents });
+  }
+
   showOwnerStatus(status: string) {
     if (this.ownerStatus === status) return;
     this.ownerStatus = status;
@@ -83,6 +89,7 @@ export class Sidebar implements v.WebviewViewProvider {
     void this.view?.webview.postMessage({
       type: "state",
       ownerStatus: this.ownerStatus,
+      agents: this.agents,
       server: config().get<string>("server") || "",
       github:
         !token ||

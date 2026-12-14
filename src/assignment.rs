@@ -1,5 +1,5 @@
 //! Local execution authority is deliberately separate from replicated comments.
-//! Importing a task record cannot obtain a grant or start another model run.
+//! Importing a task record cannot obtain a grant or start another agent run.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -68,8 +68,7 @@ impl Assignments {
     pub fn grant(&mut self, value: &Value) -> Result<Value> {
         let op = string(value, "op_id")?;
         let document = string(value, "document_id")?;
-        let agent = value["agent_id"].as_str().unwrap_or("rigged");
-        ensure!(agent == "rigged", "unknown_agent: only the configured rigged agent is available");
+        let agent = string(value, "agent_id")?;
         let ttl = value["ttl_seconds"].as_u64().unwrap_or(3600);
         ensure!((1..=86_400).contains(&ttl), "invalid_params: direct-edit grant TTL must be 1..86400 seconds");
         let fingerprint = fingerprint(&json!({"document_id":document,"agent_id":agent,"ttl_seconds":ttl}))?;
@@ -231,13 +230,14 @@ mod tests {
     fn grants_are_local_scoped_revocable_and_idempotent() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Assignments::open(&temp.path().join("tasks.db")).unwrap();
-        let input = json!({"op_id":"grant-1","document_id":"doc-1"});
+        let input = json!({"op_id":"grant-1","agent_id":"rigged","document_id":"doc-1"});
         let grant = store.grant(&input).unwrap();
         assert_eq!(grant, store.grant(&input).unwrap());
         let id = grant["id"].as_str().unwrap();
         assert!(store.authorize(id, "doc-1", "rigged").is_ok());
+        assert!(store.authorize(id, "doc-1", "review").is_err());
         assert!(store.authorize(id, "doc-2", "rigged").is_err());
-        assert!(store.grant(&json!({"op_id":"grant-1","document_id":"doc-2"})).is_err());
+        assert!(store.grant(&json!({"op_id":"grant-1","agent_id":"rigged","document_id":"doc-2"})).is_err());
         store.revoke(id).unwrap();
         assert!(store.authorize(id, "doc-1", "rigged").is_err());
     }

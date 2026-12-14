@@ -42,6 +42,7 @@ function Shared:enroll(hello)
     return false
   end
   s.workspace, s.stream = hello.workspace_id, hello.stream_id
+  s.agents = hello.acp and hello.acp.agents or {}
   return persist(self)
 end
 
@@ -177,11 +178,18 @@ function Shared:queue(method, params, path, callback, source, dependency)
     self.callbacks[id] = callback
   end
   table.insert(s.queue, { method = method, params = params, path = path, source = source, dependency = dependency })
-  if params.body and (' ' .. params.body):match('[^%w_@]@rigged%f[^%w_%-]') then
-    table.insert(
-      s.queue,
-      { method = 'annotation.assign', dependency = id, params = { op_id = uuid(), mode = 'review', provider = self.provider, model = self.model } }
-    )
+  if params.body then
+    local mentions = {}
+    for position, agent in params.body:gmatch('()@([%w_%-]+)') do
+      if position == 1 or not params.body:sub(position - 1, position - 1):match('[%w_@]') then
+        mentions[agent] = true
+      end
+    end
+    for _, agent in ipairs(s.agents or {}) do
+      if mentions[agent] then
+        table.insert(s.queue, { method = 'annotation.assign', dependency = id, params = { op_id = uuid(), mode = 'review', agent_id = agent } })
+      end
+    end
   end
   if persist(self) then
     vim.schedule(function()
@@ -197,21 +205,14 @@ function Shared:record(entry)
   end
   local before, dependency, version = d.text, d.dependency, d.version
   d.seq, d.text, d.dependency, d.version = d.seq + 1, entry.latest, uuid(), nil
-  self:queue(
-    'document.edit_local',
-    {
-      op_id = d.dependency,
-      sequence = d.seq,
-      before_hash = vim.fn.sha256(before),
-      after_hash = vim.fn.sha256(d.text),
-      edits = text.edits(before, d.text),
-      base_version = version,
-    },
-    entry.path,
-    nil,
-    nil,
-    dependency
-  )
+  self:queue('document.edit_local', {
+    op_id = d.dependency,
+    sequence = d.seq,
+    before_hash = vim.fn.sha256(before),
+    after_hash = vim.fn.sha256(d.text),
+    edits = text.edits(before, d.text),
+    base_version = version,
+  }, entry.path, nil, nil, dependency)
 end
 
 function Shared:pump()
@@ -268,7 +269,10 @@ function Shared:pump()
       err
       and (
         err.code == 'undo_unavailable'
-        or (item.method == 'annotation.assign' and (err.code == 'provider_configuration' or err.code == 'unresolved_target' or err.code == 'permission_denied'))
+        or (
+          item.method == 'annotation.assign'
+          and (err.code == 'agent_configuration' or err.code == 'unknown_agent' or err.code == 'unresolved_target' or err.code == 'permission_denied')
+        )
       )
     then
       -- Definitive rejections cannot become effects. Preserve them for review
@@ -513,7 +517,7 @@ local function install(ws, opts)
     ws[k] = v
   end
   ws.file = ws.opts.outbox_dir .. '/shared-v2.journal'
-  ws.callbacks, ws.provider, ws.model = {}, opts.provider or 'openai', opts.model
+  ws.callbacks = {}
   local ffi = require('ffi')
   ffi.cdef('int flock(int fd, int operation);')
   ws.lock = assert(uv.fs_open(ws.file .. '.lock', 'a', 384))

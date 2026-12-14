@@ -59,8 +59,6 @@ struct Turn {
     completed: bool,
     proposal: Option<Value>,
     binding: Option<Binding>,
-    mock_replacement: Option<Value>,
-    mock_delay_ms: Option<Value>,
     open_tools: VecDeque<(String, String)>,
     next_tool: u64,
 }
@@ -115,8 +113,7 @@ struct Adapter<W> {
     output: W,
     child: Box<dyn AsyncWrite + Unpin + Send>,
     root: PathBuf,
-    provider: String,
-    model: String,
+    agent_id: Option<String>,
     initialized: bool,
     client_can_read: bool,
     connection: String,
@@ -139,11 +136,9 @@ pub async fn serve(
     socket: Option<PathBuf>,
     db: Option<PathBuf>,
     root: PathBuf,
-    provider: String,
-    model: String,
+    agent_id: Option<String>,
     treesitter_config: Option<PathBuf>,
 ) -> Result<()> {
-    ensure!(matches!(provider.as_str(), "mock" | "openai"), "unsupported provider");
     let root = root.canonicalize().context("cannot resolve ACP project root")?;
     ensure!(root.is_dir(), "ACP project root must be a directory");
     let mut legacy = None;
@@ -176,8 +171,7 @@ pub async fn serve(
         output: tokio::io::stdout(),
         child: child_stdin,
         root,
-        provider,
-        model,
+        agent_id,
         initialized: false,
         client_can_read: false,
         connection: uuid::Uuid::new_v4().to_string(),
@@ -407,12 +401,6 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         if self.turns.len() >= 64 {
             return self.error(id, -32602, "Too many active turns").await;
         }
-        let meta = &params["_meta"]["rigged"];
-        if self.provider != "mock"
-            && (meta.get("mock_replacement_lines").is_some() || meta.get("mock_delay_ms").is_some())
-        {
-            return self.error(id, -32602, "Mock options require --provider mock").await;
-        }
         self.turns.insert(session.clone(), Turn {
             request_id: id,
             prompt,
@@ -422,8 +410,6 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             completed: false,
             proposal: None,
             binding: None,
-            mock_replacement: meta.get("mock_replacement_lines").cloned(),
-            mock_delay_ms: meta.get("mock_delay_ms").cloned(),
             open_tools: VecDeque::new(),
             next_tool: 0,
         });
@@ -546,12 +532,9 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 }
                 let turn = self.turns.get_mut(&session).unwrap();
                 turn.stage = Stage::Starting;
-                let mut args = json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt,"provider":self.provider,"model":self.model});
-                if let Some(value) = &turn.mock_replacement {
-                    args["mock_replacement_lines"] = value.clone();
-                }
-                if let Some(value) = &turn.mock_delay_ms {
-                    args["mock_delay_ms"] = value.clone();
+                let mut args = json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt});
+                if let Some(agent) = &self.agent_id {
+                    args["agent_id"] = json!(agent);
                 }
                 self.request_owner("run.start", args, Pending::Start(session)).await
             }
@@ -1004,7 +987,7 @@ fn native_error_code(code: &str) -> i64 {
     match code {
         "unknown_method" => -32601,
         "not_found" => -32002,
-        "provider_configuration" => -32000,
+        "unknown_agent" | "agent_configuration" => -32000,
         "invalid_params" | "busy" | "stale_version" | "stale_generation" | "invalid_state" => -32602,
         _ => -32603,
     }

@@ -69,7 +69,7 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    let frame = json!({"v":1,"id":uuid::Uuid::new_v4(),"method":method,"params":params});
+    let frame = json!({"v":1,"id":uuid::Uuid::new_v4().to_string(),"method":method,"params":params});
     socket.send(Message::text(frame.to_string())).await?;
     let answer = socket.next().await.context("missing response")??;
     Ok(serde_json::from_str(answer.to_text()?)?)

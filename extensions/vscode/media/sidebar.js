@@ -18,12 +18,18 @@ function updateAuth() {
     ? "Use a trusted server. Sign in with a GitHub device code."
     : "This sends RIGGED_TOKEN to the selected server.";
 }
+function showAgents(ids) {
+  el("agents").textContent = ids.length
+    ? "ACP agents · " + ids.join(", ")
+    : "No ACP agents configured";
+}
 function showOwner(status) {
   el("owner").hidden = !status;
   el("ownerStatus").textContent = status || "";
 }
 function render(state) {
   showOwner(state.ownerStatus);
+  showAgents(state.agents);
   const connection = state.connection;
   const { user, code } = connection || {};
   if (!initialized || !state.error) {
@@ -63,6 +69,9 @@ function render(state) {
 
 window.addEventListener("message", ({ data }) => {
   switch (data.type) {
+    case "agents":
+      showAgents(data.agents);
+      break;
     case "owner":
       showOwner(data.status);
       break;

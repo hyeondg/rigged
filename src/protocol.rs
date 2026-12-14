@@ -39,8 +39,7 @@ pub struct Run {
     pub session_id: String,
     pub snapshot_id: String,
     pub prompt: String,
-    pub provider: String,
-    pub model: String,
+    pub agent_id: String,
     pub status: String,
     pub generation: String,
     pub answer: Option<String>,
@@ -81,18 +80,14 @@ pub struct CaptureParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartParams {
     pub selection: Option<RunSelection>,
     pub session_id: String,
     pub snapshot_id: String,
     pub prompt: String,
-    #[serde(default = "default_provider")]
-    pub provider: String,
-    #[serde(default = "default_model")]
-    pub model: String,
-    pub mock_replacement_lines: Option<Vec<String>>,
     #[serde(default)]
-    pub mock_delay_ms: u64,
+    pub agent_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -102,13 +97,6 @@ pub struct RunSelection {
     pub version: String,
     pub start: usize,
     pub end: usize,
-}
-
-fn default_provider() -> String {
-    "openai".into()
-}
-fn default_model() -> String {
-    "gpt-4.1-mini".into()
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,9 +1,10 @@
+vim.env.RIGGED_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
 -- Journal an unknown document and a composer barrier before an owner exists.
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
 local dir = vim.fn.tempname()
 assert(vim.fn.mkdir(dir, 'p', 448) == 1)
 local root = (vim.uv or vim.loop).fs_realpath(dir)
-local opts = { root = root, socket = root .. '/server', outbox_dir = root .. '/pending', provider = 'mock' }
+local opts = { root = root, socket = root .. '/server', outbox_dir = root .. '/pending' }
 local rig = require('rigged')
 vim.fn.writefile({ 'hello' }, root .. '/sample')
 vim.cmd('edit ' .. vim.fn.fnameescape(root .. '/sample'))
@@ -60,7 +61,7 @@ local ok, err = pcall(function()
     vim.wait(5000, function()
       return rig.status().latest_proposal ~= nil
     end, 10),
-    'mock did not finish'
+    'ACP did not finish'
   )
   local status = rig.status()
   local proposal = status.proposals[status.latest_proposal]

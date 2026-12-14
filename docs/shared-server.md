@@ -209,8 +209,7 @@ unsaved contents, are automatically shared with the mapped server.
   "rigged.roots": {
     "/work/app": "/home/me/.local/state/rigged/demo/owner.sock",
     "/work/lib": "/home/me/.local/state/rigged/lib/owner.sock"
-  },
-  "rigged.provider": "mock"
+  }
 }
 ```
 
@@ -224,7 +223,6 @@ require('rigged').setup({
   socket = '/home/me/.local/state/rigged/demo/owner.sock',
   root = '/work/app',
   outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo-nvim',
-  provider = 'mock',
 })
 ```
 
@@ -248,22 +246,21 @@ and Git remotes do not identify the collaboration workspace.
    **Rigged: Sync Status** and `:lua print(vim.inspect(require('rigged').status()))`
    show delivery state. Use Rigged Undo and Redo for selective history.
    Native editor undo can publish a new local edit.
-4. A submitted `@rigged` or an explicit assignment queues a review task.
-   Ordinary commenting requires no model key. To use OpenAI configure
-   `OPENAI_API_KEY` in the owner's environment and select the OpenAI
-   provider on the client. Use the Neovim review commands or ACP for review.
-   Direct application requires a live scoped grant, rechecked at application.
+4. To assign work, [configure ACP agents](../README.md#agent-review) on
+   the owner and restart it. Mention a registered ID such as `@reviewer`
+   in a comment or reply, or assign the thread explicitly. Use Neovim or
+   ACP to review proposals. Ordinary commenting requires no agents.
 
 For an ACP client use the same endpoint and local project root
 
 ```sh
-target/debug/rigged acp --root /work/app --socket /home/me/.local/state/rigged/demo/owner.sock --provider mock
+target/debug/rigged acp --root /work/app --socket /home/me/.local/state/rigged/demo/owner.sock --agent-id reviewer
 ```
 
 Closing an adapter leaves the owner and admitted tasks running. Interrupting
 the owner itself can leave uncertain tasks. Review the stored session and
-task outcome before explicitly assigning new work. Restart never repeats a
-model invocation by scanning comments.
+task outcome before explicitly assigning new work. Restart never dispatches
+agent tasks by scanning comments.
 
 ## Storage and recovery
 
@@ -311,10 +308,10 @@ development dependencies. The host test needs a display, or use
 `VSCODE_VERSION=1.96.0` for the minimum host or leave it unset for stable.
 `CODE_BIN` selects an already installed executable. The test invokes native
 extension commands in VS Code and starts real headless Neovim against the
-same mock-enabled owner. It verifies a frozen selection, switching editor
+same owner with a test ACP agent. It verifies a frozen selection, switching editor
 views, reply, Resolve/Reopen, disconnect, overlapping changes, offline
 evidence, convergence, unchanged disk bytes, cross-file rebinding and
-one explicit mock assignment. To verify database compatibility, build the
+one explicit ACP assignment. To verify database compatibility, build the
 audited revision in another checkout and run
 `python3 tests/upgrade.py /path/to/audited/target/debug/rigged` from this
 checkout. The test uses a fresh temporary database.

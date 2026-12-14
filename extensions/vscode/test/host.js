@@ -20,10 +20,21 @@ async function main() {
     path.join(user, "User/settings.json"),
     JSON.stringify({
       "rigged.socket": socket,
-      "rigged.provider": "mock",
       "git.openRepositoryInParentFolders": "always",
       "workbench.startupEditor": "none",
       "security.workspace.trust.enabled": false,
+    }),
+  );
+  const registry = path.join(home, "agents.json");
+  fs.writeFileSync(
+    registry,
+    JSON.stringify({
+      agents: {
+        edit: {
+          command: path.resolve("../../tests/acp_agent.py"),
+          args: ["edit"],
+        },
+      },
     }),
   );
   const server = spawn(
@@ -37,7 +48,7 @@ async function main() {
       "--db",
       path.join(home, "db"),
     ],
-    { stdio: "inherit" },
+    { stdio: "inherit", env: { ...process.env, RIGGED_ACP_CONFIG: registry } },
   );
   try {
     await runTests({

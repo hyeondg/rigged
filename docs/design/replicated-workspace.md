@@ -16,7 +16,7 @@ flowchart TD
     P[Peer replica] --> I[Validated packet import]
     I --> O
     O --> W[Loro project state]
-    O --> R[Rig agent runner]
+    O --> R[ACP agent process]
     R --> T[Tools and durable receipts]
     T --> O
     R --> Q[Reviewed proposal]
@@ -262,13 +262,11 @@ unmatched buffer has captured-buffer-only scope.
 | `find_symbols` | Versioned Tree-sitter occurrences in the pinned registered documents |
 | `propose_edit` | One proposed replacement after successful text inspection |
 
-Tool results wait for their durable event receipt. Returned receipt IDs can
-then appear in subsequent prepared model requests. Rig's dispatch hook stores
-the actual prepared completion request and its effect identity before invoking
-the provider handler. A separate outcome records when the handler returned.
-Prepared, delivered, and attended are not treated as equivalent facts.
+Tool results wait for their durable event receipt. Rigged records the prepared
+ACP prompt before sending it and records the outcome separately. See the
+[protocol](../protocol.md) for ACP file and context requests.
 
-The local frontend turns a submitted `@rigged` mention into `annotation.assign`.
+The local frontend turns each registered `@agent-id` into `annotation.assign`.
 Ordinary storage, imports, reads, and replay never dispatch mentions. Assignments
 record an immutable executor replica, target document/view, instruction, mode,
 and optional local grant. A local idempotency receipt prevents repeated execution
@@ -338,7 +336,7 @@ are limited to 64 KiB. Pinned annotation context is limited to 2 MiB. Protocol
 frames and full-history packet envelopes must fit 8 MiB. Oversized admission
 returns an error rather than terminating the sidecar. Large-history incremental
 transport, compaction, network relays, project-wide symbol identity, LSP-assisted
-refactor mapping, multi-file proposals, and provider-call resumption are not
+refactor mapping, multi-file proposals, and ACP process resumption are not
 implemented in this iteration.
 
 ## Primary design references

@@ -1,6 +1,6 @@
 //! Local durable storage. The caller must hold the database's external owner
 //! lock before `open`, including startup reconciliation. No method performs
-//! model network calls or applies file/editor changes.
+//! agent calls or applies file/editor changes.
 
 pub(crate) mod github;
 
@@ -62,7 +62,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../migrations/001_initial.sql"))?;
             }
-            1 => {}
+            1 | 2 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -79,6 +79,9 @@ impl Store {
                 }
             }
             tx.commit()?;
+        }
+        if version < 2 {
+            connection.execute_batch(include_str!("../migrations/006_acp_agents.sql"))?;
         }
         connection.execute_batch(include_str!("../migrations/005_github.sql"))?;
         let mut store = Self { connection, root };
@@ -242,16 +245,7 @@ impl Store {
         if input.prompt.trim().is_empty() {
             bail!("invalid_params: prompt must not be empty");
         }
-        if !matches!(input.provider.as_str(), "openai" | "mock") {
-            bail!("invalid_params: provider must be openai or explicit mock");
-        }
-        validate_text(&input.model, 256, "model")?;
-        if input.model.trim().is_empty() {
-            bail!("invalid_params: model must not be empty");
-        }
-        if let Some(lines) = &input.mock_replacement_lines {
-            validate_lines(lines)?;
-        }
+        ensure!(!input.agent_id.is_empty(), "invalid_params: missing agent id");
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         load_session(&tx, &input.session_id)?;
         let snapshot = load_snapshot(&tx, &input.snapshot_id)?;
@@ -264,7 +258,7 @@ impl Store {
             |r| r.get(0),
         )?;
         if active {
-            bail!("busy: this session already has a running model request");
+            bail!("busy: this session already has a running agent request");
         }
         let history = load_history(&tx, &input.session_id)?;
         let history_hash = put_blob(&tx, &serde_json::to_vec(&history)?)?;
@@ -273,15 +267,14 @@ impl Store {
             bail!("context_too_large: pinned context exceeds 2 MiB, narrow the selection");
         }
         let context_hash = put_blob(&tx, &context_bytes)?;
-        // This is a logical input manifest, not an invented provider HTTP body.
         let manifest = json!({
             "schema_version": 1, "representation": "neovim-lines-lf-joined",
             "snapshot_id": snapshot.id, "path": snapshot.path,
             "content_hash": snapshot.content_hash, "endofline": snapshot.endofline,
             "fileformat": snapshot.fileformat, "lease": snapshot.lease,
             "prompt": input.prompt, "history_hash": history_hash,
-            "provider": input.provider, "model": input.model,
-            "scope": "logical input before provider translation",
+            "agent_id": input.agent_id,
+            "scope": "logical input before ACP dispatch",
             "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
         });
         let manifest_hash = put_blob(&tx, &serde_json::to_vec(&manifest)?)?;
@@ -290,23 +283,21 @@ impl Store {
             session_id: input.session_id.clone(),
             snapshot_id: input.snapshot_id.clone(),
             prompt: input.prompt.clone(),
-            provider: input.provider.clone(),
-            model: input.model.clone(),
+            agent_id: input.agent_id.clone(),
             status: "running".to_owned(),
             generation: "0".to_owned(),
             answer: None,
         };
         let event_id = new_id();
         tx.execute(
-            "INSERT INTO runs(id,session_id,snapshot_id,prompt,provider,model,status,generation,\
-             request_manifest_hash,started_event_id,last_event_id,created_at) VALUES (?,?,?,?,?,?,'running',0,?,?,?,?)",
+            "INSERT INTO runs(id,session_id,snapshot_id,prompt,agent_id,status,generation,\
+             request_manifest_hash,started_event_id,last_event_id,created_at) VALUES (?,?,?,?,?,'running',0,?,?,?,?)",
             params![
                 run.id,
                 run.session_id,
                 run.snapshot_id,
                 run.prompt,
-                run.provider,
-                run.model,
+                run.agent_id,
                 manifest_hash,
                 event_id,
                 event_id,
@@ -330,7 +321,7 @@ impl Store {
             &json!({
                 "generation": run.generation, "request_manifest_hash": manifest_hash, "context_hash":context_hash,
                 "snapshot_id": snapshot.id, "prompt": input.prompt,
-                "provider": input.provider, "model": input.model, "history_hash": history_hash
+                "agent_id": input.agent_id, "history_hash": history_hash
             }),
             &parents,
         )?;
@@ -377,7 +368,7 @@ impl Store {
         load_history(&self.connection, session)
     }
 
-    /// `messages` is the native structured message suffix from this successful
+    /// `messages` is the message history from this successful
     /// run, not the entire conversation. Failed/interrupted suffixes are omitted.
     pub fn complete_run(&mut self, id: &str, generation: &str, answer: &str, messages: &Value) -> Result<Run> {
         validate_messages(messages)?;
@@ -775,7 +766,7 @@ fn load_session(db: &Connection, id: &str) -> Result<Session> {
 
 fn load_run(db: &Connection, id: &str) -> Result<Run> {
     db.query_row(
-        "SELECT id,session_id,snapshot_id,prompt,provider,model,status,generation,answer FROM runs WHERE id=?",
+        "SELECT id,session_id,snapshot_id,prompt,agent_id,status,generation,answer FROM runs WHERE id=?",
         [id],
         |r| {
             Ok(Run {
@@ -783,11 +774,10 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
                 session_id: r.get(1)?,
                 snapshot_id: r.get(2)?,
                 prompt: r.get(3)?,
-                provider: r.get(4)?,
-                model: r.get(5)?,
-                status: r.get(6)?,
-                generation: r.get::<_, i64>(7)?.to_string(),
-                answer: r.get(8)?,
+                agent_id: r.get(4)?,
+                status: r.get(5)?,
+                generation: r.get::<_, i64>(6)?.to_string(),
+                answer: r.get(7)?,
             })
         },
     )
@@ -1179,10 +1169,7 @@ mod tests {
                 session_id: session.id.clone(),
                 snapshot_id: snapshot.id.clone(),
                 prompt: prompt.to_owned(),
-                provider: "mock".to_owned(),
-                model: "fixture".to_owned(),
-                mock_replacement_lines: None,
-                mock_delay_ms: 0,
+                agent_id: "fixture".into(),
             })
             .unwrap()
     }
@@ -1201,7 +1188,7 @@ mod tests {
         let mut store = project.open();
         let (session, snapshot) = setup(&mut store);
         let input: StartParams = serde_json::from_value(
-            json!({"session_id":session.id,"snapshot_id":snapshot.id,"provider":"mock","prompt":"explain"}),
+            json!({"session_id":session.id,"snapshot_id":snapshot.id,"agent_id":"fixture","prompt":"explain"}),
         )?;
         let count = store.events(&session.id)?.len();
         store.connection.execute_batch(
@@ -1226,7 +1213,7 @@ mod tests {
         let mut store = project.open();
         let (session, snapshot) = setup(&mut store);
         let input: StartParams = serde_json::from_value(
-            json!({"session_id":session.id,"snapshot_id":snapshot.id,"provider":"mock","prompt":"explain"}),
+            json!({"session_id":session.id,"snapshot_id":snapshot.id,"agent_id":"fixture","prompt":"explain"}),
         )?;
         let run = store.start_with_context(&input, &json!({"version":"view"}))?;
         store.connection.execute_batch("DROP TRIGGER events_no_update")?;
@@ -1274,7 +1261,7 @@ mod tests {
             .record_tool_event(
                 &run.id,
                 &run.generation,
-                "model.request_prepared",
+                "acp.request_prepared",
                 &json!({"history":"x".repeat(MAX_FRAME_BYTES-2048)}),
             )
             .unwrap();
@@ -1334,17 +1321,14 @@ mod tests {
         assert_eq!(store.history(&a.id).unwrap(), messages());
         assert_eq!(store.history(&b.id).unwrap(), json!([]));
         let run = start(&mut store, &a, &sa, "will fail");
-        store.fail_run(&run.id, &run.generation, "provider failed").unwrap();
+        store.fail_run(&run.id, &run.generation, "agent failed").unwrap();
         assert_eq!(store.history(&a.id).unwrap(), messages());
         let bad = StartParams {
             selection: None,
             session_id: a.id.clone(),
             snapshot_id: sb.id,
             prompt: "wrong snapshot".into(),
-            provider: "mock".into(),
-            model: "fixture".into(),
-            mock_replacement_lines: None,
-            mock_delay_ms: 0,
+            agent_id: "fixture".into(),
         };
         assert!(store.start_run(&bad).unwrap_err().to_string().contains("different session"));
     }
@@ -1360,10 +1344,7 @@ mod tests {
             session_id: session.id.clone(),
             snapshot_id: snapshot.id.clone(),
             prompt: "second".into(),
-            provider: "mock".into(),
-            model: "fixture".into(),
-            mock_replacement_lines: None,
-            mock_delay_ms: 0,
+            agent_id: "fixture".into(),
         };
         assert!(store.start_run(&duplicate).unwrap_err().to_string().starts_with("busy:"));
         let cancelled = store.cancel_run(&run.id).unwrap();

@@ -43,8 +43,10 @@ reset when the server restarts. Native undo publishes a new local change.
 With a private socket, select code and choose **Rigged: Show Selection
 Context** to inspect the source, paired discussions and related symbols.
 **Rigged: Ask About Selection** freezes the selection before opening the
-prompt and starts a session with `rigged.provider`. The default is OpenAI.
-Use `mock` for local testing. The result includes the session and run IDs.
+prompt. [Configure ACP agents](https://github.com/hyeondg/rigged#agent-review)
+on the owner and restart it. Choose an agent for the prompt or use **Assign
+to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
+`@editor` in one submitted comment or reply to request separate reviews.
 Review proposed edits in Neovim or an ACP client.
 
 Review the [server and recovery guide](https://github.com/hyeondg/rigged/blob/main/docs/shared-server.md)

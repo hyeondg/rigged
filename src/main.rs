@@ -44,11 +44,9 @@ enum Command {
         socket: Option<PathBuf>,
         #[arg(long)]
         root: PathBuf,
-        #[arg(long, default_value = "openai")]
-        provider: String,
-        #[arg(long, default_value = "gpt-4.1-mini")]
-        model: String,
-        /// Local Tree-sitter parser and query manifest shared with the owner process.
+        /// Registered ACP agent for this adapter's turns.
+        #[arg(long)]
+        agent_id: Option<String>,
         #[arg(long, conflicts_with = "socket")]
         treesitter_config: Option<PathBuf>,
         /// Trusted language server commands for selection context.
@@ -87,11 +85,11 @@ async fn main() -> Result<()> {
         Command::DebugServer { root } => service::shared::debug_server(root).await?,
         Command::Access { socket, action } => action.run(&socket).await?,
         Command::Connect { server } => service::shared::websocket::connect(&server).await?,
-        Command::Acp { socket, db, root, provider, model, treesitter_config, lsp_config } => {
-            acp::serve(socket, db, root, provider, model, treesitter_config, lsp_config).await?
+        Command::Acp { socket, db, root, agent_id, treesitter_config, lsp_config } => {
+            acp::serve(socket, db, root, agent_id, treesitter_config, lsp_config).await?
         }
         Command::Serve { listen, members, socket, db, root, treesitter_config, lsp_config } => {
-            let providers = service::Providers::new(
+            let language_services = service::LanguageServices::new(
                 SemanticIndex::from_config(treesitter_config.as_deref())?,
                 lsp_config.as_deref(),
             )?;
@@ -125,9 +123,9 @@ async fn main() -> Result<()> {
                     }
                     None => None,
                 };
-                service::shared::listen(path, store, workspace, assignments, root, providers, remote).await?;
+                service::shared::listen(path, store, workspace, assignments, root, language_services, remote).await?;
             } else {
-                service::serve(store, workspace, assignments, root, providers).await?;
+                service::serve(store, workspace, assignments, root, language_services).await?;
             }
             drop(owner_lock);
         }

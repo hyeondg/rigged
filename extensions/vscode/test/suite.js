@@ -118,7 +118,9 @@ exports.run = async () => {
     );
     await v.commands.executeCommand("rigged.assign", moved());
     await until(() => !r.j.state.queue.length, "explicit assignment");
-    assert.equal((await r.wire.request("task.list")).tasks.length, 1);
+    const tasks = (await r.wire.request("task.list")).tasks;
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].agent_id, "edit");
     const active = await v.window.showTextDocument(target);
     active.selection = new v.Selection(0, 0, 0, 3);
     const page = await v.commands.executeCommand("rigged.context");
@@ -131,7 +133,7 @@ exports.run = async () => {
       await r.wire.request("context.selection", page.context.seed),
     );
     console.log(
-      "Selection, relocation, reply and single mock assignment verified",
+      "Selection, relocation, reply and single ACP assignment verified",
     );
   } finally {
     nv.kill();
