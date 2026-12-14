@@ -31,6 +31,8 @@ use self::projection::{DocumentSnapshot, WorkspaceSnapshot};
 use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
 mod projection;
+mod thread_index;
+pub use thread_index::ThreadSpan;
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
@@ -129,6 +131,7 @@ pub struct Workspace {
     replica_id: String,
     doc: LoroDoc,
     snapshot: WorkspaceSnapshot,
+    thread_indexes: BTreeMap<String, thread_index::ThreadIndex>,
     undo: BTreeMap<String, UndoManager>,
 }
 
@@ -194,6 +197,7 @@ impl Workspace {
             replica_id,
             doc,
             snapshot: WorkspaceSnapshot::default(),
+            thread_indexes: BTreeMap::new(),
             undo: BTreeMap::new(),
             ledgers: BTreeMap::new(),
         };
@@ -508,6 +512,7 @@ impl Workspace {
             }
             tx.commit()?;
             self.snapshot = projection;
+            self.invalidate_threads(method, result["document_id"].as_str().or(input["document_id"].as_str()));
             Ok(result)
         })();
         match outcome {
@@ -1379,6 +1384,10 @@ fn active_claims(doc: &LoroDoc, namespace: &str, annotation: &str) -> Result<Vec
         .into_iter()
         .filter(|(_, v)| v["annotation_id"].as_str() == Some(annotation))
         .collect();
+    unsuperseded(claims)
+}
+
+fn unsuperseded(claims: Vec<(String, Value)>) -> Result<Vec<(String, Value)>> {
     let superseded: BTreeSet<String> = claims
         .iter()
         .map(|(_, v)| claim_ids(v, "supersedes"))
@@ -1485,6 +1494,10 @@ fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange
 impl Workspace {
     fn resolve_range(&self, doc: &LoroDoc, range: &OriginalRange) -> Result<Value> {
         let view = self.projected(doc, &range.document_id)?;
+        self.resolve_in(doc, range, &view)
+    }
+
+    fn resolve_in(&self, doc: &LoroDoc, range: &OriginalRange, view: &DocumentSnapshot) -> Result<Value> {
         let index = &view.text;
         let start = Cursor::decode(&BASE64.decode(&range.start_cursor)?)?;
         let end = Cursor::decode(&BASE64.decode(&range.end_cursor)?)?;

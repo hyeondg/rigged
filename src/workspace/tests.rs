@@ -192,10 +192,16 @@ fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
         json!({"op_id":"claim-B","annotation_id":annotation_id,
         "document_id":id,"version":b.read(id).version,"start":8,"end":13,"supersedes":[]}),
     );
+    let before = a.workspace.threads_in(id, &a.workspace.version(), 0, 13).unwrap();
+    assert!(matches!(before.as_slice(), [ThreadSpan { ambiguous: false, .. }]));
     let ea = a.export();
     let eb = b.export();
     a.import(eb);
     b.import(ea);
+    let candidates = a.workspace.threads_in(id, &a.workspace.version(), 0, 13).unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|span| span.ambiguous));
+    assert_eq!(candidates, b.workspace.threads_in(id, &b.workspace.version(), 0, 13).unwrap());
     let merged = a.workspace.annotation(annotation_id, None).unwrap();
     assert_eq!(merged["resolution"]["status"], "ambiguous");
     assert_eq!(merged["resolution"]["claim_ids"], json!(["claim-A", "claim-B"]));
@@ -452,5 +458,61 @@ fn failed_checkpoint_keeps_the_published_projection() -> Result<()> {
     assert_eq!(instance.read(id).text, "before");
     instance.restart();
     assert_eq!(instance.read(id).text, "before");
+    Ok(())
+}
+
+#[test]
+fn native_thread_index_tracks_origins_and_historical_bindings() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let first = instance.create("one.rs", "abcde");
+    let second = instance.create("two.rs", "한🙂");
+    let id = string(&first, "document_id")?;
+    let other = string(&second, "document_id")?;
+    let note = instance.request(
+        "annotation.create",
+        json!({
+            "document_id":id,"version":first["version"],"start":1,"end":4,"body":"check"
+        }),
+    );
+    let thread_id = string(&note, "annotation_id")?;
+    let version = instance.workspace.version();
+    let original = instance.workspace.threads_in(id, &version, 2, 3)?;
+    assert_eq!(original.len(), 1);
+    assert!(instance.workspace.threads_in(id, &version, 4, 4)?.is_empty());
+    assert!(instance.workspace.threads_in(other, &version, 1, 2).is_err());
+    instance.request("annotation.reply", json!({"annotation_id":thread_id,"body":"reply"}));
+    assert!(instance.workspace.thread_indexes.contains_key(id));
+    instance.edit(id, 0, 0, "한");
+    let shifted = instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?;
+    assert!(matches!(shifted.as_slice(), [ThreadSpan { start: 4, end: 7, .. }]));
+    instance.request("document.undo", json!({"document_id":id}));
+    assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 2, 3)?, original);
+    instance.request("document.redo", json!({"document_id":id}));
+    assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?, shifted);
+    instance.edit(id, 4, 7, "bcd");
+    assert_eq!(instance.read(id).text, "한abcde");
+    assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 0, 8)?.is_empty());
+    assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
+    instance.request("document.undo", json!({"document_id":id}));
+    // Undo restores the bytes using new insertion IDs, not the deleted origins.
+    assert_eq!(instance.read(id).text, "한abcde");
+    assert_eq!(instance.workspace.annotation(thread_id, None)?["resolution"]["status"], "deleted");
+    assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?.is_empty());
+    let before = instance.workspace.version();
+    assert!(instance.workspace.threads_in(other, &before, 0, 7)?.is_empty());
+    instance.request(
+        "annotation.rebind",
+        json!({
+            "op_id":"move","annotation_id":thread_id,"version":before,"document_id":other,
+            "start":3,"end":7,"supersedes":[]
+        }),
+    );
+    let after = instance.workspace.version();
+    assert!(instance.workspace.threads_in(id, &after, 0, 8)?.is_empty());
+    let rebound = instance.workspace.threads_in(other, &after, 3, 3)?;
+    assert!(matches!(rebound.as_slice(), [ThreadSpan{claim_id:Some(claim),ambiguous:false,..}] if claim=="move"));
+    instance.restart();
+    assert_eq!(instance.workspace.threads_in(other, &after, 3, 7)?, rebound);
+    assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
     Ok(())
 }

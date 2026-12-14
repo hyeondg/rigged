@@ -21,7 +21,7 @@ pub(super) struct DocumentSnapshot {
     pub text: Rope,
     pub path: String,
     path_candidates: Vec<String>,
-    retired: bool,
+    pub retired: bool,
     pub content_hash: String,
 }
 
