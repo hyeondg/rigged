@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use loro::LoroDoc;
 use serde::Serialize;
+use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
 
-use super::{DocumentSnapshot, OriginalRange, Workspace, integer, read_map, string, unsuperseded};
+use super::{DocumentSnapshot, OriginalRange, Workspace, integer, read_map, require_record, string, unsuperseded};
 
 /// One native attachment at a requested frontier. A concurrent rebind can
 /// yield several candidates for one discussion, even across documents.
@@ -68,42 +69,91 @@ impl ThreadIndex {
     }
 }
 
-impl Workspace {
-    fn build_thread_index(&self, doc: &LoroDoc, id: &str, document: &DocumentSnapshot) -> Result<ThreadIndex> {
+struct Attachment {
+    annotation_id: String,
+    claim_id: Option<String>,
+    ambiguous: bool,
+}
+
+// Keep only keys at the published frontier. Quotes, origins and cursors
+// remain in Loro until a document actually needs an interval index.
+#[derive(Default)]
+pub(super) struct ThreadDirectory(BTreeMap<String, Vec<Attachment>>);
+
+impl ThreadDirectory {
+    pub(super) fn original(&mut self, document: String, annotation_id: String) {
+        self.0.entry(document).or_default().push(Attachment { annotation_id, claim_id: None, ambiguous: false });
+    }
+
+    pub(super) fn bind(&mut self, records: BTreeMap<String, Value>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
         let mut bindings = BTreeMap::<String, Vec<_>>::new();
-        for (key, claim) in read_map(doc, "bindings")? {
+        for (key, claim) in records {
             bindings.entry(string(&claim, "annotation_id")?.to_owned()).or_default().push((key, claim));
         }
-        let mut spans = Vec::new();
-        for (annotation_id, annotation) in read_map(doc, "annotations")? {
-            let active = unsuperseded(bindings.remove(&annotation_id).unwrap_or_default())?;
+        for entries in self.0.values_mut() {
+            entries.retain(|entry| !bindings.contains_key(&entry.annotation_id));
+        }
+        for (annotation_id, claims) in bindings {
+            let active = unsuperseded(claims)?;
+            // Count candidates before partitioning by document.
             let ambiguous = active.len() > 1;
-            let mut add = |claim_id, value: &serde_json::Value| -> Result<()> {
-                if value["document_id"].as_str() != Some(id) {
-                    return Ok(());
-                }
-                let range: OriginalRange = serde_json::from_value(value.clone())?;
-                let target = self.resolve_in(doc, &range, document)?;
-                if matches!(
-                    target["status"].as_str(),
-                    Some("present_unchanged" | "present_modified" | "partially_deleted")
-                ) {
-                    spans.push(ThreadSpan {
-                        annotation_id: annotation_id.clone(),
-                        claim_id,
-                        ambiguous,
-                        start: integer(&target, "start")?,
-                        end: integer(&target, "end")?,
-                    });
-                }
-                Ok(())
+            for (key, claim) in active {
+                let document = string(&claim["target"], "document_id")?;
+                self.0.entry(document.to_owned()).or_default().push(Attachment {
+                    annotation_id: annotation_id.clone(),
+                    claim_id: Some(key),
+                    ambiguous,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn historical(doc: &LoroDoc) -> Result<Self> {
+        let mut directory = Self::default();
+        for (id, annotation) in read_map(doc, "annotations")? {
+            directory.original(string(&annotation["original"], "document_id")?.into(), id);
+        }
+        directory.bind(read_map(doc, "bindings")?)?;
+        Ok(directory)
+    }
+}
+
+impl Workspace {
+    fn build_thread_index(
+        &self,
+        doc: &LoroDoc,
+        id: &str,
+        document: &DocumentSnapshot,
+        current: bool,
+    ) -> Result<ThreadIndex> {
+        let historical;
+        let directory = if current {
+            &self.snapshot.attachments
+        } else {
+            historical = ThreadDirectory::historical(doc)?;
+            &historical
+        };
+        let mut spans = Vec::new();
+        for entry in directory.0.get(id).into_iter().flatten() {
+            let value = match &entry.claim_id {
+                Some(key) => require_record(doc, "bindings", key)?["target"].take(),
+                None => require_record(doc, "annotations", &entry.annotation_id)?["original"].take(),
             };
-            if active.is_empty() {
-                add(None, &annotation["original"])?;
-            } else {
-                for (claim_id, binding) in active {
-                    add(Some(claim_id), &binding["target"])?;
-                }
+            let range: OriginalRange = serde_json::from_value(value)?;
+            let target = self.resolve_in(doc, &range, document)?;
+            if matches!(target["status"].as_str(), Some("present_unchanged" | "present_modified" | "partially_deleted"))
+            {
+                spans.push(ThreadSpan {
+                    annotation_id: entry.annotation_id.clone(),
+                    claim_id: entry.claim_id.clone(),
+                    ambiguous: entry.ambiguous,
+                    start: integer(&target, "start")?,
+                    end: integer(&target, "end")?,
+                });
             }
         }
         Ok(ThreadIndex::new(spans))
@@ -137,7 +187,7 @@ impl Workspace {
         if current && let Some(index) = self.thread_indexes.get(document_id) {
             return Ok(index.clone());
         }
-        let index = self.build_thread_index(doc, document_id, document)?;
+        let index = self.build_thread_index(doc, document_id, document, current)?;
         if current {
             self.thread_indexes.insert(document_id.to_owned(), index.clone());
         }

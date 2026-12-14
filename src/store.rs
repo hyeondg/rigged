@@ -343,11 +343,25 @@ impl Store {
     }
 
     pub(crate) fn run_context(&self, id: &str) -> Result<Value> {
-        let (hash, bytes): (String, Vec<u8>) = self.connection.query_row(
-            "SELECT e.payload_hash,b.bytes FROM events e JOIN blobs b ON b.hash=e.payload_hash WHERE e.run_id=? AND e.kind='run.context_pinned'",
-            [id], |row| Ok((row.get(0)?,row.get(1)?))
-        ).optional()?.context("not_found: missing run context")?;
+        let (hash, bytes, manifest_hash, manifest): (String, Vec<u8>, String, Vec<u8>) = self
+            .connection
+            .query_row(
+                "SELECT e.payload_hash,b.bytes,r.request_manifest_hash,m.bytes
+             FROM events e JOIN blobs b ON b.hash=e.payload_hash
+             JOIN runs r ON r.id=e.run_id JOIN blobs m ON m.hash=r.request_manifest_hash
+             WHERE e.run_id=? AND e.kind='run.context_pinned'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .context("not_found: missing run context")?;
         ensure!(hash_bytes(&bytes) == hash, "storage: corrupted run context");
+        ensure!(hash_bytes(&manifest) == manifest_hash, "storage: corrupted request manifest");
+        let manifest: Value = serde_json::from_slice(&manifest)?;
+        // Older request manifests predate the pinned context digest.
+        if let Some(expected) = manifest.get("context_hash") {
+            ensure!(expected == &hash, "storage: run context differs from request manifest");
+        }
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -1200,6 +1214,26 @@ mod tests {
         store.connection.execute_batch("DROP TRIGGER reject_context")?;
         let run = store.start_with_context(&input, &context)?;
         assert_eq!(store.run_context(&run.id)?, context);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_a_valid_blob_from_a_different_event() -> Result<()> {
+        let project = Project::new();
+        let mut store = project.open();
+        let (session, snapshot) = setup(&mut store);
+        let input: StartParams = serde_json::from_value(
+            json!({"session_id":session.id,"snapshot_id":snapshot.id,"provider":"mock","prompt":"explain"}),
+        )?;
+        let run = store.start_with_context(&input, &json!({"version":"view"}))?;
+        store.connection.execute_batch("DROP TRIGGER events_no_update")?;
+        store.connection.execute(
+            "UPDATE events SET payload_hash=(SELECT payload_hash FROM events WHERE run_id=?1 AND kind='run.started')
+             WHERE run_id=?1 AND kind='run.context_pinned'",
+            [&run.id],
+        )?;
+        let error = store.run_context(&run.id).expect_err("misdirected evidence must fail");
+        assert!(error.to_string().contains("differs from request manifest"));
         Ok(())
     }
 

@@ -14,6 +14,7 @@ use crate::protocol::MAX_BUFFER_BYTES;
 #[derive(Default)]
 pub(super) struct WorkspaceSnapshot {
     pub version: String,
+    pub attachments: super::thread_index::ThreadDirectory,
     pub documents: BTreeMap<String, Arc<DocumentSnapshot>>,
 }
 

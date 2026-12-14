@@ -1,9 +1,11 @@
 # Selection context for Rigged threads
 
-Stages 1–6 implement versioned Rope projections, native discussion lookup,
-same-document Tree-sitter context and opt-in language server lookups.
+All seven stages are implemented. Rigged uses versioned Rope projections,
+native discussion lookup, same-document Tree-sitter context and opt-in
+language server lookups.
 Both editors, ACP, the context skill and agent runs use the selection API.
-Stage 7 covers hardening and performance measurements.
+See [hardening and measurements](#hardening-and-measurements) for the test
+workload and results.
 
 A Rigged thread pairs a discussion with code in a replicated workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
@@ -247,12 +249,14 @@ state, claims and native evidence, call `context.read` with the returned
 at that frontier. The focal thread always comes first, including after deletion.
 Other results follow range order, then thread and claim ID.
 
-Current indexes are built on first lookup per document. A cold lookup
-reads the annotation and binding maps. Only matching document ranges need
-native origin resolution. Replies and status updates keep cached spans.
-Imports and rebindings invalidate all positional indexes conservatively.
-Historical reads rebuild from retained history. Explicit `annotation.list`
-requests retain their previous behavior.
+While validating a candidate snapshot, group original and active binding
+IDs by document. Determine ambiguity across all documents before grouping.
+Publish this directory with the snapshot after SQLite commits. A first
+lookup reads the selected document's records from Loro, resolves their
+native origins and builds its interval SumTree. Replies and status updates
+keep cached spans. Imports and rebindings invalidate all positional indexes
+conservatively. Historical reads rebuild the directory from the requested
+frontier. Explicit `annotation.list` requests retain their previous behavior.
 
 ### Agent runs and editors
 
@@ -301,9 +305,63 @@ point and nested ranges, identical replacements, concurrent replies and
 rebindings, moved definitions, cycles, ambiguous paths, malformed syntax,
 unavailable history, stale responses and large paginated results.
 
-Benchmark 1,000 documents and 100,000 threads, including dense overlaps.
-Initial targets for warm p95 are 5 ms for local interval lookup, 20 ms with
-local syntax and 50 ms with cached semantic edges. These are goals, not
-measurements. Start with a 128 KiB initial page, 24 related symbols, 48
-related regions and a 1.5 s provider timeout. Tune after measurements and
-always surface partial coverage.
+## Hardening and measurements
+
+The [history tests](../../src/workspace/tests/hardening.rs) compare interval
+results and complete context pages with exhaustive discussion reads after
+each step of two seeded edit histories. Two replicas also exchange concurrent
+changes over five rounds, including duplicate deliveries, rebindings to
+different documents and a restart. Tests compare retained versions as well
+as the merged head.
+
+The [shared server tests](../../tests/shared.py) exercise a failed publication,
+a forced stop during a selected run and a WebSocket member with a real owner
+handle. The member can read the shared conversation and one allowed thread.
+The other overlapping discussion and the private context API remain inaccessible.
+On restart the interrupted run retains its original evidence. Replay verifies
+the payload and manifest digests and checks the recorded context hash when
+the manifest includes one.
+
+The benchmark uses the default 128 KiB thread page budget and local syntax
+limits of 24 references and 48 regions. Live language servers have a
+configurable timeout with a default of 1.5 seconds.
+
+### Reproduce the read benchmark
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false \
+CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 \
+cargo test --release --locked --lib selection_scale -- --ignored --nocapture --test-threads=1
+```
+
+The [fixture](../../src/workspace/tests/benchmark.rs) batches 100,000 threads
+into Loro across 1,000 small Rust documents. One call has 10,000 overlapping
+threads. The other 90,000 threads are distributed across the remaining 999
+documents. The sparse query matches one thread in a document with 91.
+The fixture checks page order through the last match and follows a local
+Tree-sitter reference to its declaration. CI runs a smaller version of the
+same test. The full workload runs on demand.
+
+One Linux x86-64 run on an AMD EPYC 9V74 with a four-CPU quota produced
+the following times in milliseconds. Cold figures are single observations.
+Warm figures are p95 over 200 calls per case.
+
+| Operation | One match | 10,000 matches | Warm p95 target |
+| --- | ---: | ---: | ---: |
+| First interval lookup before the directory | 793.65 | 1,211.80 | — |
+| First interval lookup with the directory | 1.79 | 106.61 | — |
+| First syntax page with a built interval index | 0.42 | 10.19 | — |
+| Warm interval lookup | 0.0008 | 0.8942 | 5 |
+| Warm first page with direct threads | 0.0562 | 3.4060 | — |
+| Warm first page with local syntax and previews | 0.2620 | 10.1752 | 20 |
+| Follow a retained declaration seed at depth zero | 0.0493 | 0.0062 | 50 |
+
+The declaration has one thread in the sparse case and none in the dense
+case. The final row measures a read using the previously returned target
+coordinates. It excludes live language server work. All timings exclude
+fixture ingestion, SQLite writes and RPC transport. Full snapshot validation
+and projection still traverse the workspace and took 1.42 seconds before
+the first lookup. Historical reconstruction and larger source files need
+separate measurements. These timings are observations on one machine and
+are unsuitable as hard CI thresholds.

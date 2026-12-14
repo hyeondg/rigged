@@ -1216,6 +1216,7 @@ impl Workspace {
             };
             documents.insert(id, document);
         }
+        let mut attachments = thread_index::ThreadDirectory::default();
         for (id, record) in read_map(doc, "annotations")? {
             let annotation: AnnotationRecord =
                 serde_json::from_value(record).context("invalid_params: invalid replicated annotation")?;
@@ -1225,13 +1226,15 @@ impl Workspace {
             require_record(doc, "documents", &annotation.original.document_id)?;
             validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
             validate_original_range(doc, workspace_id, &annotation.original)?;
+            attachments.original(annotation.original.document_id, id);
         }
         for namespace in ["bindings", "statuses", "replies"] {
-            for (_, record) in read_map(doc, namespace)? {
-                let id = string(&record, "annotation_id")?;
+            let records = read_map(doc, namespace)?;
+            for record in records.values() {
+                let id = string(record, "annotation_id")?;
                 require_record(doc, "annotations", id)?;
                 if namespace != "replies" {
-                    validate_supersedes(doc, namespace, id, &claim_ids(&record, "supersedes")?)?;
+                    validate_supersedes(doc, namespace, id, &claim_ids(record, "supersedes")?)?;
                     if namespace == "bindings" {
                         let target: OriginalRange = serde_json::from_value(record["target"].clone())?;
                         validate_original_range(doc, workspace_id, &target)?;
@@ -1239,14 +1242,17 @@ impl Workspace {
                         bail!("invalid_params: invalid replicated annotation status");
                     }
                 } else {
-                    validate_text(string(&record, "body")?, MAX_BODY, "replicated reply")?;
+                    validate_text(string(record, "body")?, MAX_BODY, "replicated reply")?;
                 }
             }
             if namespace != "replies" {
-                validate_claim_dag(doc, namespace)?;
+                validate_claim_dag(&records, namespace)?;
+            }
+            if namespace == "bindings" {
+                attachments.bind(records)?;
             }
         }
-        Ok(WorkspaceSnapshot { version: version_of(workspace_id, doc), documents })
+        Ok(WorkspaceSnapshot { version: version_of(workspace_id, doc), documents, attachments })
     }
 }
 
@@ -1394,8 +1400,7 @@ fn validate_supersedes(doc: &LoroDoc, namespace: &str, annotation: &str, ids: &[
     }
     Ok(())
 }
-fn validate_claim_dag(doc: &LoroDoc, namespace: &str) -> Result<()> {
-    let records = read_map(doc, namespace)?;
+fn validate_claim_dag(records: &BTreeMap<String, Value>, namespace: &str) -> Result<()> {
     let mut remaining: BTreeMap<String, BTreeSet<String>> = records
         .iter()
         .map(|(id, record)| Ok((id.clone(), claim_ids(record, "supersedes")?.into_iter().collect())))

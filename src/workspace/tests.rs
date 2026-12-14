@@ -170,7 +170,7 @@ fn idempotent_retry_is_exact_and_mismatched_retry_is_rejected() {
 }
 
 #[test]
-fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
+fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() -> Result<()> {
     let mut a = TestWorkspace::new();
     let doc = a.create("a.rs", "one two three");
     let id = doc["document_id"].as_str().unwrap();
@@ -202,6 +202,11 @@ fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(|span| span.ambiguous));
     assert_eq!(candidates, b.workspace.threads_in(id, &b.workspace.version(), 0, 13).unwrap());
+    let page = a
+        .workspace
+        .request("context.selection", json!({"document_id":id,"version":a.workspace.version(),"start":0,"end":13}))?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["threads"][0]["matches"], json!(candidates));
     let merged = a.workspace.annotation(annotation_id, None).unwrap();
     assert_eq!(merged["resolution"]["status"], "ambiguous");
     assert_eq!(merged["resolution"]["claim_ids"], json!(["claim-A", "claim-B"]));
@@ -214,6 +219,7 @@ fn concurrent_rebindings_remain_ambiguous_until_explicitly_acknowledged() {
     assert_eq!(resolved["resolution"]["status"], "present_unchanged");
     assert_eq!(resolved["claims"].as_array().unwrap().len(), 3);
     assert_eq!(resolved["original"]["quote"], "one");
+    Ok(())
 }
 
 #[test]
@@ -695,3 +701,6 @@ fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -
     assert!(instance.workspace.selection_context(seed, &provider).is_err());
     Ok(())
 }
+
+mod benchmark;
+mod hardening;

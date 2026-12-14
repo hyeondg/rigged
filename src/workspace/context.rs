@@ -70,12 +70,12 @@ impl Handle {
 #[derive(Default)]
 struct Discussions {
     items: Vec<Discussion>,
-    positions: BTreeMap<String, usize>,
+    grouped: BTreeMap<String, usize>,
 }
 
 impl Discussions {
-    fn include(&mut self, id: &str) -> Result<&mut Discussion> {
-        let index = *self.positions.entry(id.to_owned()).or_insert_with(|| {
+    fn group(&mut self, id: &str) -> Result<&mut Discussion> {
+        let index = *self.grouped.entry(id.to_owned()).or_insert_with(|| {
             self.items.push(Discussion { id: id.into(), matches: Vec::new() });
             self.items.len() - 1
         });
@@ -83,8 +83,15 @@ impl Discussions {
     }
 
     fn extend(&mut self, spans: Vec<ThreadSpan>) -> Result<()> {
+        self.items.reserve(spans.len());
         for span in spans {
-            self.include(&span.annotation_id)?.matches.push(span);
+            // Only concurrent claims can repeat an ID, apart from the
+            // focal discussion already inserted by a thread seed.
+            if span.ambiguous || self.grouped.contains_key(&span.annotation_id) {
+                self.group(&span.annotation_id)?.matches.push(span);
+            } else {
+                self.items.push(Discussion { id: span.annotation_id.clone(), matches: vec![span] });
+            }
         }
         Ok(())
     }
@@ -119,7 +126,7 @@ impl Workspace {
                 let status = string(resolution, "status")?;
                 focus = Some(json!({"annotation_id":annotation_id, "status":status}));
                 // Keep the original evidence even if no current target is safe to expand.
-                discussions.include(annotation_id)?;
+                discussions.group(annotation_id)?;
                 if matches!(status, "present_unchanged" | "present_modified" | "partially_deleted") {
                     let target = &resolution["targets"][0];
                     let id = string(target, "document_id")?;
@@ -162,7 +169,7 @@ impl Workspace {
 
         if method == "context.read" {
             let id = string(input, "annotation_id")?;
-            ensure!(discussions.positions.contains_key(id), "not_found: thread outside the pinned context");
+            ensure!(discussions.items.iter().any(|item| item.id == id), "not_found: thread outside the pinned context");
             return checked(self.annotation_view(&doc, id)?);
         }
         let offset = match method {
