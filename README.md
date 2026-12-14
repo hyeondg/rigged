@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Rigged
 
 Rigged keeps the reasoning behind code in **threads**. Each thread pairs a
@@ -281,10 +284,11 @@ to launch the adapter with the shared endpoint and its local project root.
   --socket "$HOME/.local/state/rigged/demo/owner.sock" --provider mock
 ```
 
-The ACP v1 subset includes initialization, session creation and loading,
+Rigged uses the [agent-client-protocol Rust SDK](https://crates.io/crates/agent-client-protocol)
+for ACP v1 over stdio. It supports initialization, session creation and loading,
 paginated history replay, prompts, cancellation, tool updates, attachment
 reads and review permissions. A prompt can specify a registered target
-with `"_meta":{"rigged.document_id":"<document-id>"}`. An approved
+with `"_meta":{"rigged":{"document_id":"<document-id>"}}`. An approved
 document-bound proposal goes through the shared version checks. External
 attachments retain a proposal for explicit application. The adapter does
 not issue an unversioned file write. Terminal execution, nonempty MCP server
