@@ -82,6 +82,8 @@ impl Member {
                 let after = req.params["after"].as_str().unwrap_or("0");
                 let page = service.store.event_page(id, after, 100, true)?;
                 let mut text = String::new();
+                let mut author_lines = Vec::new();
+                let mut line = 0;
                 for event in page["events"].as_array().context("missing events")? {
                     let (label, key) = match event["kind"].as_str() {
                         Some("run.started") => ("Prompt", "prompt"),
@@ -89,10 +91,15 @@ impl Member {
                         _ => continue,
                     };
                     if let Some(body) = event["payload"][key].as_str() {
-                        text.push_str(&format!("{label}\n{body}\n\n"));
+                        if key == "prompt" {
+                            author_lines.push(line);
+                        }
+                        let entry = format!("{label}\n{body}\n\n");
+                        line += entry.matches('\n').count();
+                        text.push_str(&entry);
                     }
                 }
-                Ok(json!({"text":text,"done":page["done"],"next":page["next_sequence"]}))
+                Ok(json!({"text":text,"author_lines":author_lines,"done":page["done"],"next":page["next_sequence"]}))
             }
             "shared.read" if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) => {
                 let note = service.workspace.annotation(id, None)?;
@@ -105,14 +112,19 @@ impl Member {
                 );
                 let mut replies = note["replies"].as_array().context("missing replies")?.iter().collect::<Vec<_>>();
                 replies.sort_by_key(|r| (r["created_at"].as_str(), r["reply_id"].as_str()));
+                let mut author_lines = Vec::new();
+                let mut line = text.matches('\n').count();
                 for message in std::iter::once(&note).chain(replies) {
-                    text.push_str(&format!(
+                    author_lines.push(line + 1);
+                    let entry = format!(
                         "\n{}\n{}\n",
                         message["author"].as_str().context("invalid shared author")?,
                         message["body"].as_str().context("invalid shared body")?
-                    ));
+                    );
+                    line += entry.matches('\n').count();
+                    text.push_str(&entry);
                 }
-                Ok(json!({"text":text,"done":true}))
+                Ok(json!({"text":text,"author_lines":author_lines,"done":true}))
             }
             "shared.reply" if access.reply && access.threads.iter().any(|s| s == id) => {
                 let mut reply = super::Request {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import * as path from "node:path";
+import { avatarUri } from "./avatar";
 import { startDevelopmentOwner } from "./development";
 import {
   Capture,
@@ -81,7 +82,11 @@ function point(text: string, offset: number) {
   return new v.Position(lines.length - 1, lines.at(-1)!.length);
 }
 function comment(body: string, name: string): v.Comment {
-  return { body, author: { name }, mode: v.CommentMode.Preview };
+  return {
+    body,
+    author: { name, iconPath: v.Uri.parse(avatarUri(name)) },
+    mode: v.CommentMode.Preview,
+  };
 }
 function route(doc: Doc) {
   if (doc.uri.scheme !== "file" || doc.isClosed)
@@ -657,6 +662,8 @@ export async function activate(context: v.ExtensionContext) {
       }),
     );
   }
+  const avatars = v.window.createTextEditorDecorationType({});
+  context.subscriptions.push(avatars);
   let remote: { server: string; wire: Wire; hello: Promise<any> } | undefined;
   const disconnect = () => {
     remote?.wire.close();
@@ -761,9 +768,17 @@ export async function activate(context: v.ExtensionContext) {
       if (!choice) return;
       const { id, kind, reply } = choice.item;
       let after = "0",
-        content = "";
+        content = "",
+        firstLine = 0;
+      const authorLines: number[] = [];
       for (;;) {
         const page = await wire.request("shared.read", { kind, id, after });
+        const lines = page.text.split("\n");
+        for (const line of page.author_lines ?? []) {
+          if (Number.isInteger(line) && line >= 0 && line < lines.length)
+            authorLines.push(firstLine + line);
+        }
+        firstLine += lines.length - 1;
         content += page.text;
         if (page.done) break;
         after = page.next;
@@ -772,7 +787,22 @@ export async function activate(context: v.ExtensionContext) {
         language: "plaintext",
         content: content || "No messages yet.",
       });
-      await v.window.showTextDocument(doc, { preview: true });
+      const editor = await v.window.showTextDocument(doc, { preview: true });
+      editor.setDecorations(
+        avatars,
+        authorLines.map((line) => {
+          const { range, text } = doc.lineAt(line);
+          return {
+            range,
+            renderOptions: {
+              before: {
+                contentIconPath: v.Uri.parse(avatarUri(text)),
+                margin: "0 0.45em 0 0",
+              },
+            },
+          };
+        }),
+      );
       if (
         reply &&
         (await v.window.showInformationMessage(

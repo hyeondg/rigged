@@ -402,7 +402,7 @@ local function start_prompt(prompt, capture, selection)
   local start = { cancelled = false }
   state.starting = start
   ui.open()
-  ui.message('User', prompt)
+  ui.message(ui.author('User', state.username), prompt)
   local function fail(err)
     if state.starting == start then
       state.starting = nil
@@ -593,7 +593,7 @@ function M.shared()
             ui.error(error_text(failure))
             return
           end
-          ui.append(page.text)
+          ui.append(page.text, page.author_lines)
           if not page.done then
             read(page.next)
           elseif choice.reply then
@@ -603,7 +603,7 @@ function M.shared()
                   if problem then
                     ui.error(error_text(problem))
                   else
-                    ui.message('You', body)
+                    ui.message(ui.author('You', state.username), body)
                   end
                 end)
               end

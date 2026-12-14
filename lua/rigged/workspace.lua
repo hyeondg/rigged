@@ -1,5 +1,6 @@
 local text = require('rigged.text')
 local buffers = require('rigged.buffers')
+local ui = require('rigged.ui')
 local uv = vim.uv or vim.loop
 local Workspace = {}
 Workspace.__index = Workspace
@@ -685,7 +686,7 @@ function Workspace:threads(buf)
               .. ' · attachment: '
               .. (resolved.status or 'unknown')
               .. (resolved.confidence and (' · ' .. resolved.confidence) or ''),
-            (thread.author or 'user') .. ': ' .. (thread.body or ''),
+            ui.author(thread.author or 'user') .. ': ' .. (thread.body or ''),
           }
           for _, target in ipairs(resolved.targets or {}) do
             rows[#rows + 1] = (target.path or target.document_id or 'Unknown document')
@@ -695,7 +696,7 @@ function Workspace:threads(buf)
             rows[#rows + 1] = 'Confirm a selected source range with :RiggedRebind ' .. thread.annotation_id
           end
           for _, reply in ipairs(thread.replies or {}) do
-            rows[#rows + 1] = (reply.author or 'reply') .. ': ' .. (reply.body or '')
+            rows[#rows + 1] = ui.author(reply.author or 'reply') .. ': ' .. (reply.body or '')
           end
           self:_message(thread.annotation_id, table.concat(rows, '\n'))
         end

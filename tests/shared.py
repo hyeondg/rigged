@@ -341,6 +341,7 @@ echo octo-test
         conversation = alice.call("shared.read", kind="session", id=session)
         self.assertTrue(conversation["done"])
         self.assertIn("review prefix", conversation["text"])
+        self.assertEqual(conversation["author_lines"], [0])
         for hidden in ["Why private?", private, "abc", handle["context_id"]]:
             self.assertNotIn(hidden, json.dumps(conversation))
         for method, params in [
@@ -385,7 +386,12 @@ echo octo-test
         note = self.a.call("annotation.read", annotation_id=key)
         self.assertEqual(len(note["replies"]), 1)
         self.assertEqual(note["replies"][0]["author"], "member:alice")
-        text = bob.call("shared.read", kind="thread", id=key)["text"]
+        page = bob.call("shared.read", kind="thread", id=key)
+        text = page["text"]
+        self.assertEqual(
+            [text.split("\n")[line] for line in page["author_lines"]],
+            [note["author"], "member:alice"],
+        )
         self.assertIn("Why public?", text)
         self.assertIn("For compatibility.", text)
         self.assertNotIn("Why private?", text)

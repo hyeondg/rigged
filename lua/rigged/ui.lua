@@ -51,9 +51,24 @@ function M.reset(title)
   vim.bo[buf].modifiable = false
 end
 
-function M.append(lines)
+function M.author(name, identity)
+  local label = (identity or name):gsub('^github:', ''):gsub('^member:', '')
+  local initial = label:match('^%s*([A-Za-z])')
+  if label == 'Prompt' or label:match('^uid:%d+$') then
+    initial = nil
+  end
+  local icon = initial and vim.fn.nr2char(0x24B6 + initial:upper():byte() - string.byte('A')) or '◉'
+  return icon .. ' ' .. name
+end
+
+function M.append(lines, author_lines)
   if type(lines) == 'string' then
     lines = vim.split(lines, '\n', { plain = true })
+  end
+  for _, line in ipairs(author_lines or {}) do
+    if type(line) == 'number' and lines[line + 1] then
+      lines[line + 1] = M.author(lines[line + 1])
+    end
   end
   local buf = ensure()
   vim.bo[buf].modifiable = true
@@ -142,7 +157,8 @@ function M.event(event)
       text = text:sub(1, 1400) .. ' …'
     end
   end
-  M.message(tostring(event.sequence) .. ' · ' .. event.kind, text)
+  local title = tostring(event.sequence) .. ' · ' .. event.kind
+  M.message(event.kind == 'run.started' and M.author(title, 'User') or title, text)
 end
 
 return M

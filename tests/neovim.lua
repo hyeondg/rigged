@@ -49,6 +49,17 @@ end
 
 local function run()
   do
+    local ui = require('rigged.ui')
+    same(ui.author('github:alice'), 'Ⓐ github:alice', 'round GitHub author initial')
+    same(ui.author('member:bob'), 'Ⓑ member:bob', 'round member initial')
+    same(ui.author('You', 'Carlos'), 'Ⓒ You', 'signed in user initial')
+    same(ui.author('홍길동'), '◉ 홍길동', 'non-Latin author fallback')
+    ui.reset('Discussion')
+    ui.append('Quote\nmember:bob\nReply\ngithub:alice\n', { 1 })
+    local lines = vim.api.nvim_buf_get_lines(vim.fn.bufnr('rigged://activity'), 2, -1, true)
+    same(lines, { 'Quote', 'Ⓑ member:bob', 'Reply', 'github:alice', '' }, 'only author rows receive icons')
+  end
+  do
     local buf = source({ 'original' })
     local base = assert(buffers.capture(buf, root))
     vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'human change' })

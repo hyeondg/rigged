@@ -10,6 +10,18 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { span, patch, tracked, Journal } = require("../dist/core");
+const { avatarUri } = require("../dist/avatar");
+
+test("round avatars are local, stable and safe for untrusted names", () => {
+  const svg = (name) =>
+    Buffer.from(avatarUri(name).split(",")[1], "base64").toString();
+  assert.equal(avatarUri("github:alice"), avatarUri("Alice"));
+  assert.match(svg("member:홍길동"), />홍<\/text>/);
+  assert.match(svg("Alice"), /<circle cx="20" cy="20" r="20"/);
+  assert.match(svg("uid:42"), /<path/);
+  assert.doesNotMatch(svg("A</text><script>bad()</script>"), /script/);
+});
+
 const temp = () => mkdtempSync(join(tmpdir(), "rigged-test-"));
 test("frozen UTF-16 selection, CRLF, combining mark, supplementary scalar and final LF", () => {
   const s = span("X\r\n한😀é\r\n", 3, 8);

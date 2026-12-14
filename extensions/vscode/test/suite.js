@@ -45,6 +45,9 @@ exports.run = async () => {
     const a = api.threads.get(t).annotation;
     assert.equal(a.original.quote, "한😀");
     await until(() => t.comments.some((c) => c.body === "from nvim"), "reply");
+    for (const entry of t.comments) {
+      assert.equal(entry.author.iconPath?.scheme, "data");
+    }
     await until(() => doc.getText().includes("NV"), "nvim edit");
     await v.commands.executeCommand("rigged.resolve", t);
     await until(

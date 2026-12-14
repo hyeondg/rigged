@@ -34,7 +34,7 @@ notifications. The server checks grants on every request.
 | Method | Parameters and result |
 | --- | --- |
 | `shared.list` | Returns `items` with `id`, `kind`, `title` and optional `reply`. |
-| `shared.read` | Send `kind` (`session` or `thread`) and `id`. Append the returned `text`. Until `done` is true, pass `next` as `after`. |
+| `shared.read` | Send `kind` (`session` or `thread`) and `id`. Append the returned `text`. Optional `author_lines` contains zero-based line numbers within each page for user avatars. Until `done` is true, pass `next` as `after`. |
 | `shared.reply` | Send a shared thread's `id`, `body` and stable `op_id`. Requires explicit reply permission. Returns `posted`. |
 
 The owner socket methods below are unavailable on WebSocket connections.
