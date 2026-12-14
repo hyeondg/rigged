@@ -43,7 +43,9 @@ local function proposal(base, replacement, token)
   }
 end
 
-local function admitted() return true end
+local function admitted()
+  return true
+end
 
 local function run()
   do
@@ -100,7 +102,9 @@ local function run()
   do
     local buf = source({ 'original' })
     local base = assert(buffers.capture(buf, root))
-    local result = buffers.apply(proposal(base, { 'cancelled output' }, 'cancel'), root, function() return false end)
+    local result = buffers.apply(proposal(base, { 'cancelled output' }, 'cancel'), root, function()
+      return false
+    end)
     same(result.status, 'stale', 'local cancellation fence rejects a delayed apply')
     same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), base.lines, 'cancelled apply preserves text')
     vim.bo[buf].endofline = not base.endofline
@@ -119,17 +123,25 @@ local function run()
     local events, responses, failures = {}, {}, {}
     local transport = Transport.new({
       cmd = { 'unused' },
-      on_event = function(event, data) table.insert(events, { event, data }) end,
+      on_event = function(event, data)
+        table.insert(events, { event, data })
+      end,
     })
     transport.pending['request-test'] = function(err, result)
       table.insert(responses, { err = err, result = result })
     end
-    local wire = vim.json.encode({ v = 1, event = 'text', data = { text = '안녕 🌍' } }) .. '\n'
-      .. vim.json.encode({ v = 1, id = 'request-test', result = { answer = 'ok' } }) .. '\n'
-    for index = 1, #wire do transport:_on_data(wire:sub(index, index)) end
+    local wire = vim.json.encode({ v = 1, event = 'text', data = { text = '안녕 🌍' } })
+      .. '\n'
+      .. vim.json.encode({ v = 1, id = 'request-test', result = { answer = 'ok' } })
+      .. '\n'
+    for index = 1, #wire do
+      transport:_on_data(wire:sub(index, index))
+    end
     same(events, { { 'text', { text = '안녕 🌍' } } }, 'one-byte fragments preserve complete UTF-8 frames')
     same(responses, { { result = { answer = 'ok' } } }, 'response resolves its callback once')
-    transport.pending.waiting = function(err) table.insert(failures, err.code) end
+    transport.pending.waiting = function(err)
+      table.insert(failures, err.code)
+    end
     transport:_finish('test exit')
     same(failures, { 'transport_closed' }, 'sidecar exit fails pending callbacks')
     transport:_finish('second exit')
@@ -138,7 +150,13 @@ local function run()
 
   do
     local stopped = false
-    local transport = Transport.new({ cmd = { 'unused' }, max_frame = 16, on_exit = function() stopped = true end })
+    local transport = Transport.new({
+      cmd = { 'unused' },
+      max_frame = 16,
+      on_exit = function()
+        stopped = true
+      end,
+    })
     transport:_on_data(string.rep('x', 17))
     check(stopped and transport.closed, 'oversized partial frames close the connection')
   end

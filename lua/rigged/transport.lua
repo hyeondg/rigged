@@ -14,7 +14,8 @@ end
 
 function Transport.new(opts)
   return setmetatable({
-    socket = opts.socket, cmd = assert(opts.cmd or opts.socket, 'sidecar command is required'),
+    socket = opts.socket,
+    cmd = assert(opts.cmd or opts.socket, 'sidecar command is required'),
     on_event = opts.on_event,
     on_error = opts.on_error,
     on_exit = opts.on_exit,
@@ -32,7 +33,9 @@ function Transport:_finish(message)
     return
   end
   self.closed = true
-  if self.pipe and not self.pipe:is_closing() then self.pipe:close() end
+  if self.pipe and not self.pipe:is_closing() then
+    self.pipe:close()
+  end
   local pending = self.pending
   self.pending = {}
   for _, callback in pairs(pending) do
@@ -101,19 +104,38 @@ function Transport:start()
     local pipe = (vim.uv or vim.loop).new_pipe(false)
     self.pipe = pipe
     local backlog = {}
-    self.process = { write = function(_, line)
-      if backlog then table.insert(backlog, line) else assert(pipe:write(line)) end
-    end }
-    pipe:connect(self.socket, vim.schedule_wrap(function(err)
-      if self.closed then return end
-      if err then self:_finish(tostring(err)); return end
-      pipe:read_start(vim.schedule_wrap(function(failure, data)
-        if failure or not data then self:_finish(failure or 'Endpoint disconnected')
-        else self:_on_data(data) end
-      end))
-      for _, line in ipairs(backlog) do pipe:write(line) end
-      backlog = nil
-    end))
+    self.process = {
+      write = function(_, line)
+        if backlog then
+          table.insert(backlog, line)
+        else
+          assert(pipe:write(line))
+        end
+      end,
+    }
+    pipe:connect(
+      self.socket,
+      vim.schedule_wrap(function(err)
+        if self.closed then
+          return
+        end
+        if err then
+          self:_finish(tostring(err))
+          return
+        end
+        pipe:read_start(vim.schedule_wrap(function(failure, data)
+          if failure or not data then
+            self:_finish(failure or 'Endpoint disconnected')
+          else
+            self:_on_data(data)
+          end
+        end))
+        for _, line in ipairs(backlog) do
+          pipe:write(line)
+        end
+        backlog = nil
+      end)
+    )
     return true
   end
   local ok, process = pcall(vim.system, self.cmd, {

@@ -218,9 +218,14 @@ local function preflight(proposal, root, is_current)
   if not vim.bo[buf].modifiable then
     return nil, 'The source buffer is not modifiable'
   end
-  if current.path ~= base.path or current.lease.changedtick ~= lease.changedtick
-      or current.lease.generation ~= lease.generation or current.endofline ~= base.endofline
-      or current.fileformat ~= base.fileformat or not equal_lines(current.lines, base.lines) then
+  if
+    current.path ~= base.path
+    or current.lease.changedtick ~= lease.changedtick
+    or current.lease.generation ~= lease.generation
+    or current.endofline ~= base.endofline
+    or current.fileformat ~= base.fileformat
+    or not equal_lines(current.lines, base.lines)
+  then
     return nil, 'The source buffer changed after capture; the proposal is stale'
   end
   return buf

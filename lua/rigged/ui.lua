@@ -113,7 +113,10 @@ function M.review_text(path, local_text, shared_text)
   vim.cmd('rightbelow vsplit')
   vim.api.nvim_win_set_buf(0, right)
   vim.cmd('diffthis')
-  M.message('Reconcile ' .. path, 'Left: preserved local text. Right: shared text. Edit the source buffer, then :RiggedReconcile submits your explicit resolution.')
+  M.message(
+    'Reconcile ' .. path,
+    'Left: preserved local text. Right: shared text. Edit the source buffer, then :RiggedReconcile submits your explicit resolution.'
+  )
 end
 
 function M.event(event)

@@ -26,9 +26,7 @@ pub async fn listen(
     root: PathBuf,
     semantics: SemanticIndex,
 ) -> Result<()> {
-    let directory = path
-        .parent()
-        .context("socket needs a private parent directory")?;
+    let directory = path.parent().context("socket needs a private parent directory")?;
     let metadata = fs::metadata(directory)?;
     let uid = fs::metadata("/proc/self")?.uid();
     ensure!(
@@ -37,9 +35,7 @@ pub async fn listen(
     );
     if let Ok(m) = fs::symlink_metadata(&path) {
         ensure!(
-            m.file_type().is_socket()
-                && m.uid() == uid
-                && UnixStream::connect(&path).await.is_err(),
+            m.file_type().is_socket() && m.uid() == uid && UnixStream::connect(&path).await.is_err(),
             "endpoint in use"
         );
         fs::remove_file(&path)?;
@@ -76,11 +72,7 @@ pub async fn listen(
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut actor = Actor {
-        service,
-        uid,
-        connections: HashMap::new(),
-    };
+    let mut actor = Actor { service, uid, connections: HashMap::new() };
     let result = tokio::select! {
         result=accept=>result,
         result=actor.run(&mut calls,&mut runtime)=>result,
@@ -122,16 +114,10 @@ impl Actor {
 
     async fn handle(&mut self, mut call: Call, head: &Value) -> Result<()> {
         let req = &mut call.request;
-        let active = self
-            .connections
-            .get(&call.client)
-            .and_then(std::sync::Weak::upgrade);
+        let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
         let result = if req.method == "hello" && req.v == 1 {
             self.connections.retain(|_, weak| weak.strong_count() > 0);
-            self.connections.insert(
-                call.client.clone(),
-                std::sync::Arc::downgrade(&call.connection),
-            );
+            self.connections.insert(call.client.clone(), std::sync::Arc::downgrade(&call.connection));
             Ok(json!({
                 "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                 "principal_id":format!("uid:{}",self.uid),"connection_id":*call.connection,
@@ -146,11 +132,7 @@ impl Actor {
             Ok(value) => protocol::response(&req.id, value),
             Err(e) => {
                 let msg = format!("{e:#}");
-                let code = msg
-                    .split(':')
-                    .next()
-                    .filter(|c| !c.contains(' '))
-                    .unwrap_or("internal_error");
+                let code = msg.split(':').next().filter(|c| !c.contains(' ')).unwrap_or("internal_error");
                 protocol::error(&req.id, code, &msg)
             }
         };
@@ -164,12 +146,7 @@ impl Actor {
     }
 }
 
-async fn dispatch(
-    service: &mut Service,
-    client: &str,
-    uid: u32,
-    req: &mut Request,
-) -> Result<Value> {
+async fn dispatch(service: &mut Service, client: &str, uid: u32, req: &mut Request) -> Result<Value> {
     let p = &mut req.params;
     if p.is_null() {
         *p = json!({});
@@ -177,10 +154,7 @@ async fn dispatch(
     ensure!(p.is_object(), "invalid_params: expected object");
     let method = req.method.as_str();
     ensure!(
-        !matches!(
-            method,
-            "workspace.import" | "workspace.export" | "workspace.record"
-        ),
+        !matches!(method, "workspace.import" | "workspace.export" | "workspace.record"),
         "permission_denied: use offline administration"
     );
     if method == "workspace.status" {
@@ -190,15 +164,9 @@ async fn dispatch(
         return Ok(status);
     }
     if method == "document.open" {
-        ensure!(
-            p["text"].is_string(),
-            "invalid_params: explicit seed required"
-        );
+        ensure!(p["text"].is_string(), "invalid_params: explicit seed required");
     }
-    if matches!(
-        method,
-        "annotation.set_status" | "document.rename" | "annotation.rebind"
-    ) {
+    if matches!(method, "annotation.set_status" | "document.rename" | "annotation.rebind") {
         string(p, "observed_version")?;
     }
     for key in [
@@ -216,17 +184,11 @@ async fn dispatch(
         p.as_object_mut().unwrap().remove(key);
     }
     if let Some(workspace) = p.get("workspace_id") {
-        ensure!(
-            *workspace == service.workspace.cursor()?["workspace_id"],
-            "workspace_mismatch: wrong workspace"
-        )
+        ensure!(*workspace == service.workspace.cursor()?["workspace_id"], "workspace_mismatch: wrong workspace")
     }
     if let Some(op) = p.get("op_id") {
-        let external = op
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .context("invalid_params: op_id")?
-            .to_owned();
+        let external =
+            op.as_str().filter(|s| !s.is_empty() && s.len() <= 256).context("invalid_params: op_id")?.to_owned();
         let issuer = json!([uid, client, external]);
         p["op_id"] = format!("shared:{:x}", Sha256::digest(serde_json::to_vec(&issuer)?)).into();
         p["_external"] = external.into();
@@ -237,11 +199,7 @@ async fn dispatch(
     service.request(req).await
 }
 
-async fn connection(
-    stream: UnixStream,
-    tx: mpsc::Sender<Call>,
-    mut events: broadcast::Receiver<Value>,
-) -> Result<()> {
+async fn connection(stream: UnixStream, tx: mpsc::Sender<Call>, mut events: broadcast::Receiver<Value>) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut frames = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
     let connection = std::sync::Arc::new(Uuid::new_v4().to_string());
@@ -280,42 +238,29 @@ impl Session {
             Err(e) => return Ok(protocol::error("", "invalid_request", &e.to_string())),
         };
         let id = request.id.clone();
-        ensure!(
-            !id.is_empty() && id.len() <= 128 && self.seen.len() < 100_000,
-            "request limit"
-        );
+        ensure!(!id.is_empty() && id.len() <= 128 && self.seen.len() < 100_000, "request limit");
         let digest = format!("{:x}", Sha256::digest(line.as_bytes()));
         let value = if let Some(old) = self.seen.get(&id) {
             if old != &digest {
                 protocol::error(&id, "request_id_reused", "different content")
             } else {
-                self.cached.get(&id).cloned().unwrap_or_else(|| {
-                    protocol::error(&id, "response_expired", "retry with a new transport id")
-                })
+                self.cached
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| protocol::error(&id, "response_expired", "retry with a new transport id"))
             }
         } else {
             if self.client.is_empty() {
-                ensure!(
-                    request.method == "hello" && request.v == 1,
-                    "hello required"
-                );
+                ensure!(request.method == "hello" && request.v == 1, "hello required");
                 self.client = string(&request.params, "client_instance_id")?.into();
-                ensure!(
-                    !self.client.is_empty() && self.client.len() <= 128,
-                    "invalid client"
-                );
+                ensure!(!self.client.is_empty() && self.client.len() <= 128, "invalid client");
             } else {
                 ensure!(request.method != "hello", "already enrolled");
             }
             let (reply, rx) = oneshot::channel();
-            tx.send(Call {
-                connection: connection.clone(),
-                client: self.client.clone(),
-                request,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("server stopped"))?;
+            tx.send(Call { connection: connection.clone(), client: self.client.clone(), request, reply })
+                .await
+                .map_err(|_| anyhow::anyhow!("server stopped"))?;
             let mut answer = rx.await?;
             let size = serde_json::to_vec(&answer)?.len();
             if size > MAX_FRAME_BYTES {

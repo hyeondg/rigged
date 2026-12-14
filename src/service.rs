@@ -24,16 +24,8 @@ enum Output {
 }
 
 enum RuntimeMessage {
-    Notice {
-        run_id: String,
-        generation: String,
-        event: AgentEvent,
-    },
-    Finished {
-        run_id: String,
-        generation: String,
-        output: Result<AgentOutput>,
-    },
+    Notice { run_id: String, generation: String, event: AgentEvent },
+    Finished { run_id: String, generation: String, output: Result<AgentOutput> },
 }
 
 struct Service {
@@ -84,14 +76,9 @@ fn params<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T> {
 impl Service {
     async fn emit(&self, event: &str, data: impl serde::Serialize) -> Result<()> {
         let mut notification = protocol::notification(event, data);
-        if matches!(event, "tool.called" | "tool.result")
-            && serde_json::to_vec(&notification)?.len() > MAX_FRAME_BYTES
+        if matches!(event, "tool.called" | "tool.result") && serde_json::to_vec(&notification)?.len() > MAX_FRAME_BYTES
         {
-            let field = if event == "tool.called" {
-                "arguments"
-            } else {
-                "result"
-            };
+            let field = if event == "tool.called" { "arguments" } else { "result" };
             let encoded = serde_json::to_vec(&notification["data"][field])?;
             notification["data"][field] = json!({
                 "truncated": true,
@@ -101,10 +88,7 @@ impl Service {
             });
         }
         match &self.output {
-            Output::Single(tx) => tx
-                .send(notification)
-                .await
-                .context("output connection closed"),
+            Output::Single(tx) => tx.send(notification).await.context("output connection closed"),
             Output::Shared(tx) => {
                 let _ = tx.send(notification);
                 Ok(())
@@ -113,10 +97,7 @@ impl Service {
     }
 
     async fn request(&mut self, request: &Request) -> Result<Value> {
-        ensure!(
-            request.v == PROTOCOL_VERSION,
-            "unsupported_protocol: expected protocol version 1"
-        );
+        ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
         ensure!(
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
@@ -129,9 +110,7 @@ impl Service {
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
-                Ok(serde_json::to_value(self.store.create_session(
-                    p.title.as_deref().unwrap_or("New session"),
-                )?)?)
+                Ok(serde_json::to_value(self.store.create_session(p.title.as_deref().unwrap_or("New session"))?)?)
             }
             "session.list" => Ok(json!({"sessions": self.store.list_sessions()?})),
             "session.resume" => {
@@ -142,17 +121,13 @@ impl Service {
                 string(&request.params, "session_id")?,
                 request.params["after_sequence"].as_str().unwrap_or("0"),
                 request.params["limit"].as_u64().unwrap_or(100) as usize,
-                request.params["conversation_only"]
-                    .as_bool()
-                    .unwrap_or(false),
+                request.params["conversation_only"].as_bool().unwrap_or(false),
             ),
             "document.capture" => {
-                let doc = self.workspace.document(
-                    string(&request.params, "document_id")?,
-                    Some(string(&request.params, "version")?),
-                )?;
-                let snapshot =
-                    self.capture_document(string(&request.params, "session_id")?.into(), &doc)?;
+                let doc = self
+                    .workspace
+                    .document(string(&request.params, "document_id")?, Some(string(&request.params, "version")?))?;
+                let snapshot = self.capture_document(string(&request.params, "session_id")?.into(), &doc)?;
                 Ok(
                     json!({"id":snapshot.id,"document_id":doc.document_id,"version":doc.version,"content_hash":doc.content_hash}),
                 )
@@ -184,9 +159,7 @@ impl Service {
             }
             "proposal.prepare" => {
                 let p: ProposalRef = params(&request.params)?;
-                Ok(serde_json::to_value(
-                    self.store.prepare_proposal(&p.proposal_id)?,
-                )?)
+                Ok(serde_json::to_value(self.store.prepare_proposal(&p.proposal_id)?)?)
             }
             "proposal.record" => {
                 let p: Receipt = params(&request.params)?;
@@ -200,9 +173,7 @@ impl Service {
             }
             "proposal.reject" => {
                 let p: ProposalRef = params(&request.params)?;
-                Ok(serde_json::to_value(
-                    self.store.reject_proposal(&p.proposal_id)?,
-                )?)
+                Ok(serde_json::to_value(self.store.reject_proposal(&p.proposal_id)?)?)
             }
             "memory.search" => {
                 let p: Search = params(&request.params)?;
@@ -210,18 +181,12 @@ impl Service {
                 Ok(json!({"events": self.store.search(&p.query, limit)?}))
             }
             "permission.grant" => {
-                self.workspace
-                    .document(string(&request.params, "document_id")?, None)?;
+                self.workspace.document(string(&request.params, "document_id")?, None)?;
                 self.assignments.grant(&request.params)
             }
-            "permission.revoke" => self
-                .assignments
-                .revoke(string(&request.params, "grant_id")?),
+            "permission.revoke" => self.assignments.revoke(string(&request.params, "grant_id")?),
             "annotation.assign" => {
-                if let Some(saved) = self
-                    .assignments
-                    .previous(string(&request.params, "op_id")?, &request.params)?
-                {
+                if let Some(saved) = self.assignments.previous(string(&request.params, "op_id")?, &request.params)? {
                     return Ok(serde_json::to_value(saved)?);
                 }
                 let result = self.assign(&request.params)?;
@@ -231,9 +196,7 @@ impl Service {
                 self.emit("task.updated", &result).await?;
                 Ok(serde_json::to_value(result)?)
             }
-            "task.get" => Ok(serde_json::to_value(
-                self.assignments.get(string(&request.params, "task_id")?)?,
-            )?),
+            "task.get" => Ok(serde_json::to_value(self.assignments.get(string(&request.params, "task_id")?)?)?),
             "task.list" => Ok(
                 json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
             ),
@@ -291,26 +254,18 @@ impl Service {
                     "permission_denied: service records are not a public mutation method"
                 );
                 let mut input = request.params.clone();
-                if matches!(self.output, Output::Single(_))
-                    && matches!(method, "document.open" | "document.rename")
-                {
+                if matches!(self.output, Output::Single(_)) && matches!(method, "document.open" | "document.rename") {
                     validate_source_path(&self.root, string(&input, "path")?)?;
                 }
                 if method == "annotation.create" {
-                    input
-                        .as_object_mut()
-                        .context("invalid_params: object expected")?
-                        .remove("semantic");
+                    input.as_object_mut().context("invalid_params: object expected")?.remove("semantic");
                     if let Some(saved) = self.workspace.retry_annotation(&input)? {
                         return Ok(saved);
                     }
                     self.attach_semantic_selector(&mut input)?;
                 }
-                let annotation_document_filter = if method == "annotation.list" {
-                    input["document_id"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
+                let annotation_document_filter =
+                    if method == "annotation.list" { input["document_id"].as_str().map(str::to_owned) } else { None };
                 if method == "annotation.list"
                     && let Some(object) = input.as_object_mut()
                 {
@@ -318,18 +273,13 @@ impl Service {
                 }
                 let pinned = input["version"].as_str().map(str::to_owned);
                 let mut result = if method == "annotation.create" {
-                    let mut documents = if input["semantic"].is_null() {
-                        Vec::new()
-                    } else {
-                        self.parsed_documents()?
-                    };
-                    self.workspace
-                        .request_with_receipt(method, input, |value| {
-                            for d in &mut documents {
-                                d.version = string(value, "version")?.to_owned();
-                            }
-                            Self::enrich_with_documents(value, &documents)
-                        })?
+                    let mut documents = if input["semantic"].is_null() { Vec::new() } else { self.parsed_documents()? };
+                    self.workspace.request_with_receipt(method, input, |value| {
+                        for d in &mut documents {
+                            d.version = string(value, "version")?.to_owned();
+                        }
+                        Self::enrich_with_documents(value, &documents)
+                    })?
                 } else {
                     self.workspace.request(method, input)?
                 };
@@ -345,11 +295,8 @@ impl Service {
                 } else if method == "annotation.list"
                     && let Some(items) = result["annotations"].as_array_mut()
                 {
-                    let documents = if let Some(v) = pinned {
-                        self.parsed_documents_at(&v)?
-                    } else {
-                        self.parsed_documents()?
-                    };
+                    let documents =
+                        if let Some(v) = pinned { self.parsed_documents_at(&v)? } else { self.parsed_documents()? };
                     for item in items.iter_mut() {
                         Self::enrich_with_documents(item, &documents)?;
                     }
@@ -358,9 +305,7 @@ impl Service {
                             a["original"]["document_id"].as_str() == Some(document.as_str())
                                 || ["resolution", "semantic_resolution"].iter().any(|key| {
                                     a[*key]["targets"].as_array().is_some_and(|targets| {
-                                        targets.iter().any(|t| {
-                                            t["document_id"].as_str() == Some(document.as_str())
-                                        })
+                                        targets.iter().any(|t| t["document_id"].as_str() == Some(document.as_str()))
                                     })
                                 })
                         });
@@ -394,18 +339,9 @@ impl Service {
             matches!(p.provider.as_str(), "openai" | "mock"),
             "invalid_params: supported providers are openai and mock"
         );
-        ensure!(
-            !p.prompt.trim().is_empty(),
-            "invalid_params: prompt cannot be empty"
-        );
-        ensure!(
-            p.prompt.len() <= 256 * 1024,
-            "invalid_params: prompt exceeds 256 KiB"
-        );
-        ensure!(
-            p.mock_delay_ms <= 30_000,
-            "invalid_params: mock delay exceeds 30 seconds"
-        );
+        ensure!(!p.prompt.trim().is_empty(), "invalid_params: prompt cannot be empty");
+        ensure!(p.prompt.len() <= 256 * 1024, "invalid_params: prompt exceeds 256 KiB");
+        ensure!(p.mock_delay_ms <= 30_000, "invalid_params: mock delay exceeds 30 seconds");
         if p.provider == "openai" {
             ensure!(
                 std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
@@ -417,43 +353,24 @@ impl Service {
             );
         }
         let snapshot = self.store.snapshot(&p.snapshot_id)?;
-        ensure!(
-            snapshot.session_id == p.session_id,
-            "invalid_params: snapshot belongs to another session"
-        );
+        ensure!(snapshot.session_id == p.session_id, "invalid_params: snapshot belongs to another session");
         let history = self.store.history(&p.session_id)?;
         let workspace_context = self.pinned_context(&snapshot)?;
         let run = self.store.start_run(&p)?;
-        self.store.record_tool_event(
-            &run.id,
-            &run.generation,
-            "run.context_pinned",
-            &workspace_context,
-        )?;
+        self.store.record_tool_event(&run.id, &run.generation, "run.context_pinned", &workspace_context)?;
         let run_id = run.id.clone();
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
-        let input = AgentInput {
-            snapshot,
-            prompt: p.prompt.clone(),
-            model: p.model.clone(),
-            history,
-            workspace_context,
-        };
+        let input =
+            AgentInput { snapshot, prompt: p.prompt.clone(), model: p.model.clone(), history, workspace_context };
         let task = tokio::spawn(async move {
             let (notice_tx, mut notices) = mpsc::channel(32);
-            let future: std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<AgentOutput>> + Send>,
-            > = if p.provider == "mock" {
-                Box::pin(mock_run(
-                    input,
-                    p.mock_replacement_lines,
-                    p.mock_delay_ms,
-                    notice_tx,
-                ))
-            } else {
-                Box::pin(agent::run(input, notice_tx))
-            };
+            let future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<AgentOutput>> + Send>> =
+                if p.provider == "mock" {
+                    Box::pin(mock_run(input, p.mock_replacement_lines, p.mock_delay_ms, notice_tx))
+                } else {
+                    Box::pin(agent::run(input, notice_tx))
+                };
             tokio::pin!(future);
             loop {
                 tokio::select! {
@@ -480,10 +397,7 @@ impl Service {
         self.workspace
             .documents()?
             .into_iter()
-            .map(|d| {
-                self.semantics
-                    .extract(&d.document_id, &d.path, &d.version, &d.text)
-            })
+            .map(|d| self.semantics.extract(&d.document_id, &d.path, &d.version, &d.text))
             .collect()
     }
 
@@ -491,31 +405,16 @@ impl Service {
         self.workspace
             .documents_at_version(version)?
             .into_iter()
-            .map(|d| {
-                self.semantics
-                    .extract(&d.document_id, &d.path, &d.version, &d.text)
-            })
+            .map(|d| self.semantics.extract(&d.document_id, &d.path, &d.version, &d.text))
             .collect()
     }
 
     fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
-        let document = self.workspace.document(
-            string(input, "document_id")?,
-            Some(string(input, "version")?),
-        )?;
-        let parsed = self.semantics.extract(
-            &document.document_id,
-            &document.path,
-            &document.version,
-            &document.text,
-        )?;
-        let start = input["start"]
-            .as_u64()
-            .context("invalid_params: start must be a UTF-8 byte offset")?
-            as usize;
-        let end = input["end"]
-            .as_u64()
-            .context("invalid_params: end must be a UTF-8 byte offset")? as usize;
+        let document = self.workspace.document(string(input, "document_id")?, Some(string(input, "version")?))?;
+        let parsed =
+            self.semantics.extract(&document.document_id, &document.path, &document.version, &document.text)?;
+        let start = input["start"].as_u64().context("invalid_params: start must be a UTF-8 byte offset")? as usize;
+        let end = input["end"].as_u64().context("invalid_params: end must be a UTF-8 byte offset")? as usize;
         let selector = semantic::selector(
             &parsed,
             string(input, "op_id")?,
@@ -544,17 +443,14 @@ impl Service {
         }
         let selector: SemanticSelector = serde_json::from_value(annotation["semantic"].clone())
             .context("invalid_semantic_record: unsupported annotation selector")?;
-        let explicit = annotation["resolution"]["claim_ids"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty());
+        let explicit = annotation["resolution"]["claim_ids"].as_array().is_some_and(|v| !v.is_empty());
         if explicit {
             annotation["semantic_resolution"] = json!({"status":annotation["resolution"]["status"],
                 "targets":annotation["resolution"]["targets"],"method":"explicit_binding_claim",
                 "confidence":if annotation["resolution"]["status"]=="ambiguous"{"ambiguous"}else{"confirmed"},
                 "symbol_id":selector.symbol_id,"semantic_equivalence_proven":false});
         } else {
-            annotation["semantic_resolution"] =
-                semantic::resolve(&selector, documents, &annotation["resolution"]);
+            annotation["semantic_resolution"] = semantic::resolve(&selector, documents, &annotation["resolution"]);
         }
         Ok(())
     }
@@ -585,11 +481,7 @@ impl Service {
     fn pinned_context(&mut self, snapshot: &protocol::Snapshot) -> Result<Value> {
         let status = self.workspace.request("workspace.status", json!({}))?;
         let joined = snapshot.lines.join("\n");
-        let materialized = if snapshot.endofline {
-            format!("{joined}\n")
-        } else {
-            joined.clone()
-        };
+        let materialized = if snapshot.endofline { format!("{joined}\n") } else { joined.clone() };
         let (matched, version) = if let Some((id, version)) = self.store.source(&snapshot.id)? {
             let doc = self.workspace.document(&id, Some(&version))?;
             ensure!(
@@ -607,14 +499,10 @@ impl Service {
             )
         };
         if matched.is_none() {
-            return Ok(
-                json!({"available":false,"version":status["version"],"scope":"captured_buffer_only",
-                "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}),
-            );
+            return Ok(json!({"available":false,"version":status["version"],"scope":"captured_buffer_only",
+                "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}));
         }
-        let mut annotations = self
-            .workspace
-            .request("annotation.list", json!({"version":version}))?["annotations"]
+        let mut annotations = self.workspace.request("annotation.list", json!({"version":version}))?["annotations"]
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -622,10 +510,7 @@ impl Service {
         for annotation in &mut annotations {
             Self::enrich_with_documents(annotation, &documents)?;
         }
-        let symbols = documents
-            .into_iter()
-            .flat_map(|d| d.occurrences)
-            .collect::<Vec<_>>();
+        let symbols = documents.into_iter().flat_map(|d| d.occurrences).collect::<Vec<_>>();
         let value = json!({"available":true,"version":version,"scope":"registered_documents",
             "document_id":matched.unwrap().document_id,"annotations":annotations,"symbols":symbols,
             "text_snapshot_id":snapshot.id,"text_hash":snapshot.content_hash});
@@ -638,8 +523,7 @@ impl Service {
 
     async fn workspace_changed(&mut self) -> Result<()> {
         let status = self.workspace.request("workspace.status", json!({}))?;
-        self.emit("workspace.changed", json!({"version":status["version"]}))
-            .await
+        self.emit("workspace.changed", json!({"version":status["version"]})).await
     }
 
     fn proposal_view(&self, proposal: &protocol::Proposal) -> Result<Value> {
@@ -659,18 +543,10 @@ impl Service {
             return Ok(task);
         }
         let agent_id = input["agent_id"].as_str().unwrap_or("rigged");
-        ensure!(
-            agent_id == "rigged",
-            "unknown_agent: only the configured rigged agent is available"
-        );
+        ensure!(agent_id == "rigged", "unknown_agent: only the configured rigged agent is available");
         let mode = input["mode"].as_str().unwrap_or("review");
-        ensure!(
-            matches!(mode, "review" | "direct"),
-            "invalid_params: mode must be review or direct"
-        );
-        let mut annotation = self
-            .workspace
-            .annotation(string(input, "annotation_id")?, None)?;
+        ensure!(matches!(mode, "review" | "direct"), "invalid_params: mode must be review or direct");
+        let mut annotation = self.workspace.annotation(string(input, "annotation_id")?, None)?;
         self.enrich_annotation(&mut annotation)?;
         let resolution = if annotation["semantic_resolution"].is_object() {
             &annotation["semantic_resolution"]
@@ -680,34 +556,20 @@ impl Service {
         ensure!(
             matches!(
                 resolution["status"].as_str(),
-                Some(
-                    "present"
-                        | "partial"
-                        | "present_unchanged"
-                        | "present_modified"
-                        | "partially_deleted"
-                )
+                Some("present" | "partial" | "present_unchanged" | "present_modified" | "partially_deleted")
             ),
             "unresolved_target: rebind the annotation before assigning work"
         );
         if mode == "direct" {
             ensure!(
-                resolution["confidence"]
-                    .as_str()
-                    .is_none_or(|c| c == "confirmed"),
+                resolution["confidence"].as_str().is_none_or(|c| c == "confirmed"),
                 "unresolved_target: inferred attachment needs explicit rebinding before direct edits"
             );
         }
-        let targets = resolution["targets"]
-            .as_array()
-            .context("unresolved_target: annotation has no resolved target")?;
-        ensure!(
-            targets.len() == 1,
-            "unresolved_target: assignment requires one unambiguous document target"
-        );
-        let document = self
-            .workspace
-            .document(string(&targets[0], "document_id")?, None)?;
+        let targets =
+            resolution["targets"].as_array().context("unresolved_target: annotation has no resolved target")?;
+        ensure!(targets.len() == 1, "unresolved_target: assignment requires one unambiguous document target");
+        let document = self.workspace.document(string(&targets[0], "document_id")?, None)?;
         ensure!(
             !document.retired && document.path_candidates.len() == 1,
             "unresolved_target: retired or ambiguous document"
@@ -715,28 +577,20 @@ impl Service {
         let grant_id = input["grant_id"].as_str().map(str::to_owned);
         if mode == "direct" {
             self.assignments.authorize(
-                grant_id
-                    .as_deref()
-                    .context("permission_denied: direct mode needs grant_id")?,
+                grant_id.as_deref().context("permission_denied: direct mode needs grant_id")?,
                 &document.document_id,
                 agent_id,
             )?;
         }
         let provider = input["provider"].as_str().unwrap_or("openai");
-        ensure!(
-            matches!(provider, "openai" | "mock"),
-            "invalid_params: supported providers are openai and mock"
-        );
+        ensure!(matches!(provider, "openai" | "mock"), "invalid_params: supported providers are openai and mock");
         if provider == "openai" {
             ensure!(
                 std::env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()),
                 "provider_configuration: OPENAI_API_KEY is required"
             );
         }
-        let instruction = annotation["body"]
-            .as_str()
-            .context("invalid_annotation: missing body")?
-            .to_owned();
+        let instruction = annotation["body"].as_str().context("invalid_annotation: missing body")?.to_owned();
         let mut task = Assignment {
             id: uuid::Uuid::new_v4().to_string(),
             op_id: op_id.into(),
@@ -753,23 +607,18 @@ impl Service {
             detail: None,
         };
         self.assignments.insert(&task, input)?;
-        self.workspace
-            .put_record("assignments", &task.id, serde_json::to_value(&task)?)?;
+        self.workspace.put_record("assignments", &task.id, serde_json::to_value(&task)?)?;
         let outcome = (|| -> Result<Value> {
-            let session = self
-                .store
-                .create_session(&format!("Assignment {}", &task.id[..8]))?;
+            let session = self.store.create_session(&format!("Assignment {}", &task.id[..8]))?;
             let snapshot = self.capture_document(session.id.clone(), &document)?;
             let prompt = format!(
                 "Explicit assignment from a positional discussion.\nInstruction:\n{instruction}\n\nOriginal code evidence:\n{}\n\nCurrent attachment evidence:\n{}\n\nRead query_threads/read_thread for further discussion. Prepare an edit for the captured document.",
                 annotation["original"]["quote"].as_str().unwrap_or(""),
                 resolution
             );
-            let p: StartParams = params(
-                &json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":prompt,
+            let p: StartParams = params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":prompt,
                 "provider":provider,"model":input["model"].as_str().unwrap_or("gpt-4.1-mini"),
-                "mock_replacement_lines":input["mock_replacement_lines"],"mock_delay_ms":input["mock_delay_ms"].as_u64().unwrap_or(0)}),
-            )?;
+                "mock_replacement_lines":input["mock_replacement_lines"],"mock_delay_ms":input["mock_delay_ms"].as_u64().unwrap_or(0)}))?;
             self.start_run(p)
         })();
         match outcome {
@@ -788,12 +637,7 @@ impl Service {
         Ok(task)
     }
 
-    fn update_task(
-        &mut self,
-        run_id: &str,
-        status: &str,
-        detail: Option<String>,
-    ) -> Result<Option<Assignment>> {
+    fn update_task(&mut self, run_id: &str, status: &str, detail: Option<String>) -> Result<Option<Assignment>> {
         let Some(mut task) = self.assignments.for_run(run_id)? else {
             return Ok(None);
         };
@@ -818,9 +662,7 @@ impl Service {
         let proposal_id = string(input, "proposal_id")?;
         let document_id = string(input, "document_id")?;
         let expected_version = string(input, "expected_version")?;
-        let intent = if let Some((intent, result)) =
-            self.assignments.commit_journal(op_id, input)?
-        {
+        let intent = if let Some((intent, result)) = self.assignments.commit_journal(op_id, input)? {
             if let Some(result) = result {
                 return Ok(result);
             }
@@ -836,38 +678,32 @@ impl Service {
                 "unsupported_representation: canonical broker requires a Unix/canonical snapshot; recapture the shared document"
             );
             let current = self.workspace.document(document_id, None)?;
-            let base = self
-                .workspace
-                .document(document_id, Some(expected_version))?;
-            self.workspace
-                .validate_text_base(document_id, expected_version)?;
+            let base = self.workspace.document(document_id, Some(expected_version))?;
+            self.workspace.validate_text_base(document_id, expected_version)?;
             let preimage = materialized_text(&proposal.base, &proposal.base.lines);
             ensure!(
-                base.text == current.text
-                    && current.text == preimage
-                    && current.path == proposal.base.path,
+                base.text == current.text && current.text == preimage && current.path == proposal.base.path,
                 "stale_version: proposal preimage no longer matches the shared document"
             );
             let edit = json!({"op_id":format!("proposal:{proposal_id}"),"document_id":document_id,"base_version":expected_version,
                     "text":materialized_text(&proposal.base,&proposal.replacement_lines),"origin":"agent"});
-            self.store
-                .prepare_canonical_proposal(proposal_id, op_id, input, &edit)?
+            self.store.prepare_canonical_proposal(proposal_id, op_id, input, &edit)?
         };
         let proposal = self.store.get_proposal(proposal_id)?;
         let run = self.store.get_run(&proposal.run_id)?;
         ensure!(
-            matches!(run.status.as_str(), "running" | "completed")
-                && run.generation == proposal.run_generation,
+            matches!(run.status.as_str(), "running" | "completed") && run.generation == proposal.run_generation,
             "stale_generation: run authority has been revoked"
         );
-        let document = self
-            .workspace
-            .request("document.replace", intent["edit"].clone())?;
-        let result_hash = format!(
-            "{:x}",
-            Sha256::digest(proposal.replacement_lines.join("\n").as_bytes())
-        );
-        let recorded=self.store.record_proposal(proposal_id,string(&intent,"apply_token")?,"applied",Some(&result_hash),Some("Canonical CRDT mutation committed with a durable operation receipt; disk unchanged"))?;
+        let document = self.workspace.request("document.replace", intent["edit"].clone())?;
+        let result_hash = format!("{:x}", Sha256::digest(proposal.replacement_lines.join("\n").as_bytes()));
+        let recorded = self.store.record_proposal(
+            proposal_id,
+            string(&intent, "apply_token")?,
+            "applied",
+            Some(&result_hash),
+            Some("Canonical CRDT mutation committed with a durable operation receipt; disk unchanged"),
+        )?;
         let result = json!({"proposal":self.proposal_view(&recorded)?,"document":document});
         self.update_task(&proposal.run_id, "applied", None)?;
         self.assignments.finish_commit(op_id, &result)?;
@@ -876,26 +712,14 @@ impl Service {
 
     async fn runtime_message(&mut self, message: RuntimeMessage) -> Result<()> {
         match message {
-            RuntimeMessage::Notice {
-                run_id,
-                generation,
-                event,
-            } => {
+            RuntimeMessage::Notice { run_id, generation, event } => {
                 let (kind, payload) = match event {
                     AgentEvent::ToolCalled { name, arguments } => {
                         ("tool.called", json!({"name": name, "arguments": arguments}))
                     }
-                    AgentEvent::ToolResult { name, result } => {
-                        ("tool.result", json!({"name": name, "result": result}))
-                    }
-                    AgentEvent::Durable {
-                        kind,
-                        payload,
-                        acknowledgement,
-                    } => {
-                        let result =
-                            self.store
-                                .record_tool_event(&run_id, &generation, &kind, &payload);
+                    AgentEvent::ToolResult { name, result } => ("tool.result", json!({"name": name, "result": result})),
+                    AgentEvent::Durable { kind, payload, acknowledgement } => {
+                        let result = self.store.record_tool_event(&run_id, &generation, &kind, &payload);
                         match result {
                             Ok(record) => {
                                 let _ = acknowledgement.send(Ok(record.id.clone()));
@@ -914,10 +738,7 @@ impl Service {
                         return Ok(());
                     }
                 };
-                match self
-                    .store
-                    .record_tool_event(&run_id, &generation, kind, &payload)
-                {
+                match self.store.record_tool_event(&run_id, &generation, kind, &payload) {
                     Ok(record) => {
                         let mut data = payload;
                         data["run_id"] = json!(run_id);
@@ -928,11 +749,7 @@ impl Service {
                     Err(error) => return Err(error),
                 }
             }
-            RuntimeMessage::Finished {
-                run_id,
-                generation,
-                output,
-            } => {
+            RuntimeMessage::Finished { run_id, generation, output } => {
                 self.tasks.remove(&run_id);
                 match output {
                     Ok(output) => {
@@ -946,19 +763,13 @@ impl Service {
                                 Ok(proposal) => Some(proposal),
                                 Err(error) if is_fenced(&error) => return Ok(()),
                                 Err(error) => {
-                                    self.fail(&run_id, &generation, &format!("{error:#}"))
-                                        .await?;
+                                    self.fail(&run_id, &generation, &format!("{error:#}")).await?;
                                     return Ok(());
                                 }
                             },
                             None => None,
                         };
-                        match self.store.complete_run(
-                            &run_id,
-                            &generation,
-                            &output.answer,
-                            &output.messages,
-                        ) {
+                        match self.store.complete_run(&run_id, &generation, &output.answer, &output.messages) {
                             Ok(run) => {
                                 if let Some(proposal) = proposal {
                                     self.update_task(&run_id, "awaiting_review", None)?;
@@ -967,9 +778,9 @@ impl Service {
                                     {
                                         let result = (|| -> Result<Value> {
                                             self.assignments.authorize(
-                                                task.grant_id.as_deref().context(
-                                                    "permission_denied: direct grant is missing",
-                                                )?,
+                                                task.grant_id
+                                                    .as_deref()
+                                                    .context("permission_denied: direct grant is missing")?,
                                                 &task.document_id,
                                                 &task.agent_id,
                                             )?;
@@ -983,18 +794,14 @@ impl Service {
                                                 self.update_task(
                                                     &run_id,
                                                     "awaiting_review",
-                                                    Some(format!(
-                                                        "Direct application deferred: {error:#}"
-                                                    )),
+                                                    Some(format!("Direct application deferred: {error:#}")),
                                                 )?;
                                             }
                                         }
                                     }
                                     self.emit(
                                         "run.proposal",
-                                        self.proposal_view(
-                                            &self.store.get_proposal(&proposal.id)?,
-                                        )?,
+                                        self.proposal_view(&self.store.get_proposal(&proposal.id)?)?,
                                     )
                                     .await?;
                                 } else {
@@ -1007,15 +814,11 @@ impl Service {
                             }
                             Err(error) if is_fenced(&error) => {}
                             Err(error) => {
-                                self.fail(&run_id, &generation, &format!("{error:#}"))
-                                    .await?;
+                                self.fail(&run_id, &generation, &format!("{error:#}")).await?;
                             }
                         }
                     }
-                    Err(error) => {
-                        self.fail(&run_id, &generation, &format!("{error:#}"))
-                            .await?
-                    }
+                    Err(error) => self.fail(&run_id, &generation, &format!("{error:#}")).await?,
                 }
             }
         }
@@ -1033,11 +836,7 @@ impl Service {
         match self.store.fail_run(id, generation, &detail) {
             Ok(run) => {
                 self.update_task(id, "failed", Some(detail.clone()))?;
-                self.emit(
-                    "run.failed",
-                    json!({"run_id": id, "session_id": run.session_id, "message": detail}),
-                )
-                .await
+                self.emit("run.failed", json!({"run_id": id, "session_id": run.session_id, "message": detail})).await
             }
             Err(error) if is_fenced(&error) => Ok(()),
             Err(error) => Err(error),
@@ -1131,19 +930,15 @@ fn validate_source_path(root: &std::path::Path, relative: &str) -> Result<()> {
         };
         current.push(part);
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
-                "invalid_params: symlink paths are not supported"
-            ),
+            Ok(metadata) => {
+                ensure!(!metadata.file_type().is_symlink(), "invalid_params: symlink paths are not supported")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).context("cannot inspect buffer path"),
         }
     }
     if let Ok(metadata) = std::fs::metadata(&current) {
-        ensure!(
-            metadata.is_file(),
-            "invalid_params: only regular files are supported"
-        );
+        ensure!(metadata.is_file(), "invalid_params: only regular files are supported");
     }
     Ok(())
 }
@@ -1157,15 +952,16 @@ async fn mock_run(
     if delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
-    let replacement_lines =
-        replacement.unwrap_or_else(|| input.prompt.split('\n').map(str::to_owned).collect());
+    let replacement_lines = replacement.unwrap_or_else(|| input.prompt.split('\n').map(str::to_owned).collect());
     let _ = events
-        .send(AgentEvent::ToolCalled {
+        .send(AgentEvent::ToolCalled { name: "read_buffer".into(), arguments: json!({"path": input.snapshot.path}) })
+        .await;
+    let _ = events
+        .send(AgentEvent::ToolResult {
             name: "read_buffer".into(),
-            arguments: json!({"path": input.snapshot.path}),
+            result: json!({"content_hash": input.snapshot.content_hash, "lines": input.snapshot.lines}),
         })
         .await;
-    let _ = events.send(AgentEvent::ToolResult { name: "read_buffer".into(), result: json!({"content_hash": input.snapshot.content_hash, "lines": input.snapshot.lines}) }).await;
     let _ = events.send(AgentEvent::ToolCalled { name: "propose_edit".into(), arguments: json!({"path": input.snapshot.path, "base_hash": input.snapshot.content_hash, "replacement_lines": replacement_lines}) }).await;
     let _ = events
         .send(AgentEvent::ToolResult {
@@ -1173,19 +969,14 @@ async fn mock_run(
             result: json!({"status": "proposed", "applied": false}),
         })
         .await;
-    let answer =
-        "Offline mock: prepared the supplied replacement for review. No model API was called."
-            .to_owned();
+    let answer = "Offline mock: prepared the supplied replacement for review. No model API was called.".to_owned();
     let messages = serde_json::to_value(vec![
         rig::completion::Message::user(input.prompt),
         rig::completion::Message::assistant(answer.clone()),
     ])?;
     Ok(AgentOutput {
         answer,
-        proposal: Some(Draft {
-            replacement_lines,
-            reason: "Explicit offline fixture".into(),
-        }),
+        proposal: Some(Draft { replacement_lines, reason: "Explicit offline fixture".into() }),
         messages,
     })
 }
@@ -1204,10 +995,7 @@ pub async fn serve(
         let mut stdout = tokio::io::stdout();
         while let Some(value) = output_rx.recv().await {
             let mut bytes = serde_json::to_vec(&value)?;
-            ensure!(
-                bytes.len() <= MAX_FRAME_BYTES,
-                "outgoing protocol frame is too large"
-            );
+            ensure!(bytes.len() <= MAX_FRAME_BYTES, "outgoing protocol frame is too large");
             bytes.push(b'\n');
             stdout.write_all(&bytes).await?;
             stdout.flush().await?;
@@ -1225,10 +1013,7 @@ pub async fn serve(
         runtime_tx,
         output: Output::Single(output_tx.clone()),
     };
-    let mut input = FramedRead::new(
-        tokio::io::stdin(),
-        LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
-    );
+    let mut input = FramedRead::new(tokio::io::stdin(), LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
     // Connection-local response cache. Once an answer is evicted, its ID stays
     // seen and cannot execute again. Clients resume explicitly after reconnect.
     let mut seen: HashMap<String, String> = HashMap::new();
@@ -1325,10 +1110,7 @@ mod tests {
         };
         let document = service
             .workspace
-            .request(
-                "document.open",
-                json!({"op_id":"open","path":"main.rs","text":"fn main() {}"}),
-            )
+            .request("document.open", json!({"op_id":"open","path":"main.rs","text":"fn main() {}"}))
             .unwrap();
         let annotation=service.workspace.request("annotation.create",json!({"op_id":"comment","document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
         let task=service.assign(&json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"provider":"mock","mock_delay_ms":30_000})).unwrap();
@@ -1336,22 +1118,9 @@ mod tests {
         let generation = service.store.get_run(run_id).unwrap().generation;
         service.store.cancel_run(run_id).unwrap();
         service.update_task(run_id, "cancelled", None).unwrap();
-        service
-            .fail(run_id, &generation, "late provider error")
-            .await
-            .unwrap();
-        assert_eq!(
-            service.assignments.get(&task.id).unwrap().status,
-            "cancelled"
-        );
-        assert!(
-            !service
-                .workspace
-                .records("task_events")
-                .unwrap()
-                .iter()
-                .any(|e| e["status"] == "failed")
-        );
+        service.fail(run_id, &generation, "late provider error").await.unwrap();
+        assert_eq!(service.assignments.get(&task.id).unwrap().status, "cancelled");
+        assert!(!service.workspace.records("task_events").unwrap().iter().any(|e| e["status"] == "failed"));
         service.shutdown();
     }
 
@@ -1381,12 +1150,7 @@ mod tests {
             assert_eq!(notification["data"]["run_id"], "run");
             assert_eq!(notification["data"]["session_id"], "session");
             assert_eq!(notification["data"][field]["truncated"], true);
-            assert!(
-                notification["data"][field]["encoded_bytes"]
-                    .as_u64()
-                    .unwrap()
-                    >= MAX_FRAME_BYTES as u64
-            );
+            assert!(notification["data"][field]["encoded_bytes"].as_u64().unwrap() >= MAX_FRAME_BYTES as u64);
         }
     }
 

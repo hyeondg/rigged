@@ -2,10 +2,7 @@ use std::{fs::OpenOptions, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rigged::{
-    acp, assignment::Assignments, semantic::SemanticIndex, service, store::Store,
-    workspace::Workspace,
-};
+use rigged::{acp, assignment::Assignments, semantic::SemanticIndex, service, store::Store, workspace::Workspace};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -52,20 +49,10 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
-        Command::Acp {
-            socket,
-            db,
-            root,
-            provider,
-            model,
-            treesitter_config,
-        } => acp::serve(socket, db, root, provider, model, treesitter_config).await?,
-        Command::Serve {
-            socket,
-            db,
-            root,
-            treesitter_config,
-        } => {
+        Command::Acp { socket, db, root, provider, model, treesitter_config } => {
+            acp::serve(socket, db, root, provider, model, treesitter_config).await?
+        }
+        Command::Serve { socket, db, root, treesitter_config } => {
             let semantics = SemanticIndex::from_config(treesitter_config.as_deref())?;
             let root = root.canonicalize().context("project root does not exist")?;
             anyhow::ensure!(root.is_dir(), "project root must be a directory");
@@ -75,13 +62,8 @@ async fn main() -> Result<()> {
             let db = if db.exists() {
                 db.canonicalize().context("cannot resolve state file")?
             } else {
-                let parent = db
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(std::path::Path::new("."));
-                parent
-                    .canonicalize()?
-                    .join(db.file_name().context("database file name is missing")?)
+                let parent = db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+                parent.canonicalize()?.join(db.file_name().context("database file name is missing")?)
             };
             let lock_path = db.with_extension("sqlite3.lock");
             let owner_lock = OpenOptions::new()
@@ -91,14 +73,12 @@ async fn main() -> Result<()> {
                 .write(true)
                 .open(lock_path)
                 .context("cannot open workspace ownership lock")?;
-            fs2::FileExt::try_lock_exclusive(&owner_lock)
-                .context("another Rigged sidecar owns this state database")?;
+            fs2::FileExt::try_lock_exclusive(&owner_lock).context("another Rigged sidecar owns this state database")?;
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;
             if let Some(path) = socket {
-                service::shared::listen(path, store, workspace, assignments, root, semantics)
-                    .await?;
+                service::shared::listen(path, store, workspace, assignments, root, semantics).await?;
             } else {
                 service::serve(store, workspace, assignments, root, semantics).await?;
             }

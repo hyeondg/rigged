@@ -44,14 +44,20 @@ end, { nargs = '?', range = true })
 
 -- Invoke after leaving characterwise visual mode. Marks are byte columns.
 vim.api.nvim_create_user_command('RiggedCommentSelection', function(args)
-  if vim.fn.visualmode() ~= 'v' then error('Use a characterwise visual selection') end
+  if vim.fn.visualmode() ~= 'v' then
+    error('Use a characterwise visual selection')
+  end
   local a, b = vim.api.nvim_buf_get_mark(0, '<'), vim.api.nvim_buf_get_mark(0, '>')
-  if a[1] == 0 or b[1] == 0 then error('Select text first') end
-  local line = vim.api.nvim_buf_get_lines(0, b[1]-1, b[1], true)[1]
+  if a[1] == 0 or b[1] == 0 then
+    error('Select text first')
+  end
+  local line = vim.api.nvim_buf_get_lines(0, b[1] - 1, b[1], true)[1]
   local last = math.min(#line, b[2])
-  if vim.o.selection ~= 'exclusive' then last = last + #vim.fn.strcharpart(line:sub(last+1), 0, 1) end
+  if vim.o.selection ~= 'exclusive' then
+    last = last + #vim.fn.strcharpart(line:sub(last + 1), 0, 1)
+  end
   require('rigged').comment(args.args, {
-    start = vim.api.nvim_buf_get_offset(0, a[1]-1) + a[2],
-    ['end'] = vim.api.nvim_buf_get_offset(0, b[1]-1) + last,
+    start = vim.api.nvim_buf_get_offset(0, a[1] - 1) + a[2],
+    ['end'] = vim.api.nvim_buf_get_offset(0, b[1] - 1) + last,
   })
 end, { nargs = '*', range = true })

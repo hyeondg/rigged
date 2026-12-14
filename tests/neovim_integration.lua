@@ -30,7 +30,12 @@ local function stop()
   local pid = rigged.status().sidecar_pid
   rigged.stop()
   if pid then
-    check(vim.wait(5000, function() return not uv.kill(pid, 0) end, 10), 'sidecar exits and releases its database lock')
+    check(
+      vim.wait(5000, function()
+        return not uv.kill(pid, 0)
+      end, 10),
+      'sidecar exits and releases its database lock'
+    )
   end
 end
 
@@ -59,14 +64,19 @@ local function reopen_child()
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), before, 'session resume does not replay edits')
   check(rigged.status().active_run == nil, 'session resume does not restart a completed run')
   rigged.apply(pending_id)
-  await(function() return rigged.status().proposals[pending_id].status == 'stale' end, 'old editor lease is rejected even on explicit apply')
+  await(function()
+    return rigged.status().proposals[pending_id].status == 'stale'
+  end, 'old editor lease is rejected even on explicit apply')
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), before, 'old editor proposal cannot mutate the new buffer')
   stop()
 end
 
 local function integration()
   check(vim.fn.executable(binary) == 1, 'RIGGED_BIN must name the built sidecar')
-  if child then reopen_child(); return end
+  if child then
+    reopen_child()
+    return
+  end
   fixture = vim.fn.tempname()
   root, database = fixture .. '/project', fixture .. '/history.sqlite3'
   vim.fn.mkdir(root, 'p')
@@ -80,7 +90,17 @@ local function integration()
   local buf = vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_lines(buf, 0, -1, true, unsaved)
   configure()
-  for _, command in ipairs({ 'Rigged', 'RiggedAsk', 'RiggedSessions', 'RiggedResume', 'RiggedReview', 'RiggedApply', 'RiggedReject', 'RiggedCancel', 'RiggedSearch' }) do
+  for _, command in ipairs({
+    'Rigged',
+    'RiggedAsk',
+    'RiggedSessions',
+    'RiggedResume',
+    'RiggedReview',
+    'RiggedApply',
+    'RiggedReject',
+    'RiggedCancel',
+    'RiggedSearch',
+  }) do
     check(vim.fn.exists(':' .. command) == 2, command .. ' is registered')
   end
   rigged.ask(table.concat(replacement, '\n'))
@@ -91,7 +111,9 @@ local function integration()
   local session = rigged.status().session_id
   local tabs = #vim.api.nvim_list_tabpages()
   rigged.review(first.id)
-  await(function() return #vim.api.nvim_list_tabpages() == tabs + 1 end, 'review opens an isolated before/after diff')
+  await(function()
+    return #vim.api.nvim_list_tabpages() == tabs + 1
+  end, 'review opens an isolated before/after diff')
   local windows = vim.api.nvim_tabpage_list_wins(0)
   same(#windows, 2, 'review uses two scratch windows')
   for _, win in ipairs(windows) do
@@ -100,10 +122,14 @@ local function integration()
     check(vim.wo[win].diff, 'review window participates in native diff')
   end
   rigged.apply(first.id)
-  await(function() return rigged.status().proposals[first.id].status == 'applied' end, 'application receipt is durably accepted')
+  await(function()
+    return rigged.status().proposals[first.id].status == 'applied'
+  end, 'application receipt is durably accepted')
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), replacement, 'public API applies the reviewed output')
   same(vim.fn.readfile(path), disk, 'public apply keeps the filesystem untouched')
-  vim.api.nvim_buf_call(buf, function() vim.cmd('undo') end)
+  vim.api.nvim_buf_call(buf, function()
+    vim.cmd('undo')
+  end)
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), unsaved, 'one undo preserves the earlier unsaved human edit')
 
   rigged.ask('stale proposal text')
@@ -111,19 +137,25 @@ local function integration()
   local human = { 'fn main() { println!("concurrent human"); }' }
   vim.api.nvim_buf_set_lines(buf, 0, -1, true, human)
   rigged.apply(second.id)
-  await(function() return rigged.status().proposals[second.id].status == 'stale' end, 'stale status reaches durable storage')
+  await(function()
+    return rigged.status().proposals[second.id].status == 'stale'
+  end, 'stale status reaches durable storage')
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), human, 'stale proposal preserves concurrent human changes')
 
   local count = vim.tbl_count(rigged.status().proposals)
   rigged.ask('cancelled proposal text')
-  await(function() return rigged.status().active_run ~= nil end, 'delayed mock run becomes active')
+  await(function()
+    return rigged.status().active_run ~= nil
+  end, 'delayed mock run becomes active')
   local run_id = rigged.status().active_run
   rigged.cancel()
   await(function()
     local run = rigged.status().runs[run_id]
     return run and run.status == 'cancelled'
   end, 'cancellation is acknowledged by the service')
-  local unexpected = vim.wait(500, function() return vim.tbl_count(rigged.status().proposals) ~= count end, 10)
+  local unexpected = vim.wait(500, function()
+    return vim.tbl_count(rigged.status().proposals) ~= count
+  end, 10)
   check(not unexpected, 'cancelled mock task cannot emit a late proposal')
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), human, 'cancellation does not alter the buffer')
 
@@ -140,28 +172,34 @@ local function integration()
   same(rigged.status().proposals[second.id].status, 'stale', 'stale receipt survives restart')
   same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), human, 'reopening a session never reapplies history')
   rigged.search('pending')
-  await(function() return rigged.status().last_search ~= nil end, 'project memory search is exposed through the public API')
+  await(function()
+    return rigged.status().last_search ~= nil
+  end, 'project memory search is exposed through the public API')
   check(#rigged.status().last_search.event_ids > 0, 'lexical search returns saved evidence IDs')
   stop()
 
-  local result = vim.system({ vim.v.progpath, '--headless', '-u', 'NONE', '-l', 'tests/neovim_integration.lua' }, {
-    text = true,
-    env = {
-      RIGGED_BIN = binary,
-      RIGGED_REOPEN_CHILD = '1',
-      RIGGED_TEST_ROOT = root,
-      RIGGED_TEST_DB = database,
-      RIGGED_TEST_SESSION = session,
-      RIGGED_TEST_PENDING = pending.id,
-    },
-  }):wait(15000)
+  local result = vim
+    .system({ vim.v.progpath, '--headless', '-u', 'NONE', '-l', 'tests/neovim_integration.lua' }, {
+      text = true,
+      env = {
+        RIGGED_BIN = binary,
+        RIGGED_REOPEN_CHILD = '1',
+        RIGGED_TEST_ROOT = root,
+        RIGGED_TEST_DB = database,
+        RIGGED_TEST_SESSION = session,
+        RIGGED_TEST_PENDING = pending.id,
+      },
+    })
+    :wait(15000)
   check(result.code == 0, 'fresh-editor recovery checks pass:\n' .. (result.stdout or '') .. (result.stderr or ''))
   same(vim.fn.readfile(path), disk, 'all integration operations leave source disk contents unchanged')
 end
 
 local ok, err = xpcall(integration, debug.traceback)
 rigged.stop()
-if fixture then vim.fn.delete(fixture, 'rf') end
+if fixture then
+  vim.fn.delete(fixture, 'rf')
+end
 if not ok then
   io.stderr:write(err .. '\n')
   vim.cmd('cquit 1')

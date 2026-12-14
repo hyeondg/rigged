@@ -96,14 +96,8 @@ struct ReplayTools {
 
 impl ReplayTools {
     fn started(&mut self, session: &str, run: &str, name: String, call: String) {
-        self.session_runs
-            .entry(session.to_owned())
-            .or_default()
-            .insert(run.to_owned());
-        self.calls
-            .entry(run.to_owned())
-            .or_default()
-            .push_back((name, call));
+        self.session_runs.entry(session.to_owned()).or_default().insert(run.to_owned());
+        self.calls.entry(run.to_owned()).or_default().push_back((name, call));
     }
 
     fn completed(&mut self, run: &str, name: &str) -> Option<String> {
@@ -153,13 +147,8 @@ pub async fn serve(
     model: String,
     treesitter_config: Option<PathBuf>,
 ) -> Result<()> {
-    ensure!(
-        matches!(provider.as_str(), "mock" | "openai"),
-        "unsupported provider"
-    );
-    let root = root
-        .canonicalize()
-        .context("cannot resolve ACP project root")?;
+    ensure!(matches!(provider.as_str(), "mock" | "openai"), "unsupported provider");
+    let root = root.canonicalize().context("cannot resolve ACP project root")?;
     ensure!(root.is_dir(), "ACP project root must be a directory");
     let mut legacy = None;
     let (child_stdin, child_stdout): (
@@ -171,12 +160,7 @@ pub async fn serve(
         (Box::new(write), Box::new(read))
     } else {
         let mut command = Command::new(std::env::current_exe()?);
-        command
-            .arg("serve")
-            .arg("--db")
-            .arg(db.context("missing database")?)
-            .arg("--root")
-            .arg(&root);
+        command.arg("serve").arg("--db").arg(db.context("missing database")?).arg("--root").arg(&root);
         if let Some(path) = treesitter_config {
             command.arg("--treesitter-config").arg(path);
         }
@@ -214,14 +198,8 @@ pub async fn serve(
         replay_tools: ReplayTools::default(),
         replay_counter: 0,
     };
-    let mut input = FramedRead::new(
-        tokio::io::stdin(),
-        LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
-    );
-    let mut owner = FramedRead::new(
-        child_stdout,
-        LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
-    );
+    let mut input = FramedRead::new(tokio::io::stdin(), LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
+    let mut owner = FramedRead::new(child_stdout, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
     let outcome: Result<()> = async {
         loop {
             tokio::select! {
@@ -244,13 +222,12 @@ pub async fn serve(
             }
         }
         Ok(())
-    }.await;
+    }
+    .await;
     // Closing the pipe lets the owner durably fence and abort its active runs.
     drop(adapter);
     if let Some(mut child) = legacy
-        && tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-            .await
-            .is_err()
+        && tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.is_err()
     {
         let _ = child.kill().await;
     }
@@ -263,8 +240,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
     }
 
     async fn reply(&mut self, id: Value, result: Value) -> Result<()> {
-        self.answer(json!({"jsonrpc":"2.0", "id":id, "result":result}))
-            .await
+        self.answer(json!({"jsonrpc":"2.0", "id":id, "result":result})).await
     }
 
     async fn error(&mut self, id: Value, code: i64, message: &str) -> Result<()> {
@@ -286,18 +262,15 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
     }
 
     async fn update(&mut self, session: &str, update: Value) -> Result<()> {
-        self.send(json!({"jsonrpc":"2.0","method":"session/update", "params":{"sessionId":session,"update":update}})).await
+        self.send(json!({"jsonrpc":"2.0","method":"session/update", "params":{"sessionId":session,"update":update}}))
+            .await
     }
 
     async fn text(&mut self, session: &str, kind: &str, text: &str) -> Result<()> {
         // Bound JSON expansion while preserving every character of the message.
         for chunk in text.chars().collect::<Vec<_>>().chunks(16_000) {
             let text: String = chunk.iter().collect();
-            self.update(
-                session,
-                json!({"sessionUpdate":kind,"content":{"type":"text","text":text}}),
-            )
-            .await?;
+            self.update(session, json!({"sessionUpdate":kind,"content":{"type":"text","text":text}})).await?;
         }
         Ok(())
     }
@@ -309,47 +282,27 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
 
     async fn request_owner(&mut self, method: &str, params: Value, pending: Pending) -> Result<()> {
         let id = self.fresh_id();
-        write_frame(
-            &mut self.child,
-            &json!({"v":1,"id":id,"method":method,"params":params}),
-        )
-        .await?;
+        write_frame(&mut self.child, &json!({"v":1,"id":id,"method":method,"params":params})).await?;
         self.pending.insert(id, pending);
         Ok(())
     }
 
-    async fn request_client(
-        &mut self,
-        method: &str,
-        params: Value,
-        pending: ClientRequest,
-    ) -> Result<()> {
+    async fn request_client(&mut self, method: &str, params: Value, pending: ClientRequest) -> Result<()> {
         let id = self.fresh_id();
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
         self.client_pending.insert(id, pending);
         Ok(())
     }
 
     async fn incoming(&mut self, message: Value) -> Result<()> {
         if !message.is_object() || message["jsonrpc"] != "2.0" {
-            return self
-                .send(rpc_error(
-                    Value::Null,
-                    -32600,
-                    "Expected a JSON-RPC 2.0 object",
-                ))
-                .await;
+            return self.send(rpc_error(Value::Null, -32600, "Expected a JSON-RPC 2.0 object")).await;
         }
         let Some(method) = message.get("method").and_then(Value::as_str) else {
-            if message.get("id").is_some()
-                && (message.get("result").is_some() || message.get("error").is_some())
-            {
+            if message.get("id").is_some() && (message.get("result").is_some() || message.get("error").is_some()) {
                 return self.client_response(message).await;
             }
-            return self
-                .send(rpc_error(Value::Null, -32600, "Invalid JSON-RPC message"))
-                .await;
+            return self.send(rpc_error(Value::Null, -32600, "Invalid JSON-RPC message")).await;
         };
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
         let Some(id) = message.get("id").cloned() else {
@@ -362,47 +315,31 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             return Ok(());
         };
         if !(id.is_null() || id.is_number() || id.is_string()) || id.to_string().len() > 256 {
-            return self
-                .send(rpc_error(Value::Null, -32600, "Invalid request id"))
-                .await;
+            return self.send(rpc_error(Value::Null, -32600, "Invalid request id")).await;
         }
         let key = id.to_string();
         let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&message)?));
         if let Some(previous) = self.seen.get(&key) {
             if previous != &fingerprint {
-                return self
-                    .send(rpc_error(
-                        id,
-                        -32600,
-                        "Request id belongs to different content",
-                    ))
-                    .await;
+                return self.send(rpc_error(id, -32600, "Request id belongs to different content")).await;
             }
             if let Some(reply) = self.replies.get(&key).cloned() {
                 return self.send(reply).await;
             }
             if self.completed_ids.contains(&key) {
                 return self
-                    .send(rpc_error(
-                        id,
-                        -32600,
-                        "Previous response expired; resume without repeating the mutation",
-                    ))
+                    .send(rpc_error(id, -32600, "Previous response expired; resume without repeating the mutation"))
                     .await;
             }
             // An identical outstanding request is already being handled.
             return Ok(());
         }
         if self.seen.len() >= 100_000 {
-            return self
-                .error(id, -32600, "Connection request limit reached; reconnect")
-                .await;
+            return self.error(id, -32600, "Connection request limit reached; reconnect").await;
         }
         self.seen.insert(key, fingerprint);
         if method != "initialize" && !self.initialized {
-            return self
-                .error(id, -32600, "Initialize the connection first")
-                .await;
+            return self.error(id, -32600, "Initialize the connection first").await;
         }
         if !params.is_object() {
             return self.error(id, -32602, "Parameters must be an object").await;
@@ -410,18 +347,10 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         match method {
             "initialize" => {
                 if self.initialized {
-                    return self
-                        .error(id, -32600, "Connection is already initialized")
-                        .await;
+                    return self.error(id, -32600, "Connection is already initialized").await;
                 }
                 if params["protocolVersion"].as_u64().is_none_or(|v| v > 65535) {
-                    return self
-                        .error(
-                            id,
-                            -32602,
-                            "protocolVersion must be an unsigned 16-bit integer",
-                        )
-                        .await;
+                    return self.error(id, -32602, "protocolVersion must be an unsigned 16-bit integer").await;
                 }
                 self.client_can_read = params["clientCapabilities"]["fs"]["readTextFile"] == true;
                 self.initialized = true;
@@ -432,15 +361,9 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     return self.error(id, -32602, &error.to_string()).await;
                 }
                 if method == "session/new" {
-                    self.request_owner(
-                        "session.open",
-                        json!({"title":"ACP session"}),
-                        Pending::New(id),
-                    )
-                    .await
+                    self.request_owner("session.open", json!({"title":"ACP session"}), Pending::New(id)).await
                 } else {
-                    let Some(session) = params["sessionId"].as_str().filter(|x| !x.is_empty())
-                    else {
+                    let Some(session) = params["sessionId"].as_str().filter(|x| !x.is_empty()) else {
                         return self.error(id, -32602, "sessionId is required").await;
                     };
                     let session = session.to_owned();
@@ -461,8 +384,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 if native.is_empty() || native.contains('/') {
                     return self.error(id, -32601, "Unknown Rigged extension").await;
                 }
-                self.request_owner(native, params, Pending::Forward(id))
-                    .await
+                self.request_owner(native, params, Pending::Forward(id)).await
             }
             _ => self.error(id, -32601, "Method not found").await,
         }
@@ -474,14 +396,10 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         };
         let session = session.to_owned();
         if !self.sessions.contains(&session) {
-            return self
-                .error(id, -32002, "Session is not active; create or load it first")
-                .await;
+            return self.error(id, -32002, "Session is not active; create or load it first").await;
         }
         if self.turns.contains_key(&session) || self.loading.contains(&session) {
-            return self
-                .error(id, -32602, "Session already has an active turn")
-                .await;
+            return self.error(id, -32602, "Session already has an active turn").await;
         }
         let (prompt, target) = match parse_prompt(&self.root, &params) {
             Ok(parsed) => parsed,
@@ -497,9 +415,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         if self.provider != "mock"
             && (meta.get("mock_replacement_lines").is_some() || meta.get("mock_delay_ms").is_some())
         {
-            return self
-                .error(id, -32602, "Mock options require --provider mock")
-                .await;
+            return self.error(id, -32602, "Mock options require --provider mock").await;
         }
         self.turns.insert(
             session.clone(),
@@ -520,12 +436,8 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         );
         match target {
             Target::Workspace(document_id) => {
-                self.request_owner(
-                    "document.read",
-                    json!({"document_id":document_id}),
-                    Pending::ReadDocument(session),
-                )
-                .await
+                self.request_owner("document.read", json!({"document_id":document_id}), Pending::ReadDocument(session))
+                    .await
             }
             Target::ClientFile { path } => {
                 self.request_client(
@@ -539,25 +451,13 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         }
     }
 
-    async fn capture(
-        &mut self,
-        session: &str,
-        path: &str,
-        text: &str,
-        canonical: bool,
-    ) -> Result<()> {
+    async fn capture(&mut self, session: &str, path: &str, text: &str, canonical: bool) -> Result<()> {
         if canonical {
             let turn = self.turns.get_mut(session).context("missing turn")?;
             turn.stage = Stage::Capturing;
             let binding = turn.binding.as_ref().context("missing document binding")?;
             let params = json!({"session_id":session,"document_id":binding.document_id,"version":binding.version});
-            return self
-                .request_owner(
-                    "document.capture",
-                    params,
-                    Pending::Capture(session.to_owned()),
-                )
-                .await;
+            return self.request_owner("document.capture", params, Pending::Capture(session.to_owned())).await;
         }
         let (lines, endofline, fileformat) = {
             match split_text(text) {
@@ -587,9 +487,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                         self.replay_tools.finish_session(&session);
                         self.error(id, code, text).await
                     }
-                    Pending::Cancel(session)
-                        if self.turns.get(&session).is_some_and(|t| t.cancelled) =>
-                    {
+                    Pending::Cancel(session) if self.turns.get(&session).is_some_and(|t| t.cancelled) => {
                         self.finish(&session, "cancelled").await
                     }
                     Pending::ReadDocument(session)
@@ -600,10 +498,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     | Pending::Reject(session) => self.turn_error(&session, code, text).await,
                 };
             }
-            let result = message
-                .get("result")
-                .cloned()
-                .context("missing owner result")?;
+            let result = message.get("result").cloned().context("missing owner result")?;
             return self.owner_reply(pending, result).await;
         }
         if let Some(event) = message["event"].as_str() {
@@ -616,17 +511,12 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         match pending {
             Pending::Forward(id) => self.reply(id, result).await,
             Pending::New(id) => {
-                let session = result["id"]
-                    .as_str()
-                    .context("owner returned no session id")?
-                    .to_owned();
+                let session = result["id"].as_str().context("owner returned no session id")?.to_owned();
                 self.sessions.insert(session.clone());
                 self.reply(id, json!({"sessionId":session})).await
             }
             Pending::Load { id, session } => {
-                let events = result["events"]
-                    .as_array()
-                    .context("owner returned no history")?;
+                let events = result["events"].as_array().context("owner returned no history")?;
                 for event in events {
                     self.replay(&session, event).await?;
                 }
@@ -636,9 +526,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     self.sessions.insert(session);
                     self.reply(id, json!({})).await
                 } else {
-                    let cursor = result["next_sequence"]
-                        .as_str()
-                        .context("history cursor missing")?;
+                    let cursor = result["next_sequence"].as_str().context("history cursor missing")?;
                     ensure!(!events.is_empty(), "history page made no progress");
                     self.request_owner(
                         "session.events",
@@ -652,19 +540,11 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 if self.cancelled_or_missing(&session).await? {
                     return Ok(());
                 }
-                let document_id = result["document_id"]
-                    .as_str()
-                    .context("document id missing")?
-                    .to_owned();
-                let path = relative_path(
-                    &self.root,
-                    result["path"].as_str().context("document path missing")?,
-                )?;
+                let document_id = result["document_id"].as_str().context("document id missing")?.to_owned();
+                let path = relative_path(&self.root, result["path"].as_str().context("document path missing")?)?;
                 let text = result["text"].as_str().context("document text missing")?;
-                self.turns.get_mut(&session).unwrap().binding = Some(Binding {
-                    document_id,
-                    version: result["version"].clone(),
-                });
+                self.turns.get_mut(&session).unwrap().binding =
+                    Some(Binding { document_id, version: result["version"].clone() });
                 self.capture(&session, &path, text, true).await
             }
             Pending::Capture(session) => {
@@ -680,8 +560,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 if let Some(value) = &turn.mock_delay_ms {
                     args["mock_delay_ms"] = value.clone();
                 }
-                self.request_owner("run.start", args, Pending::Start(session))
-                    .await
+                self.request_owner("run.start", args, Pending::Start(session)).await
             }
             Pending::Start(session) => {
                 let Some(turn) = self.turns.get_mut(&session) else {
@@ -691,12 +570,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 turn.run_id = Some(run.clone());
                 turn.stage = Stage::Running;
                 if turn.cancelled {
-                    self.request_owner(
-                        "run.cancel",
-                        json!({"run_id":run}),
-                        Pending::Cancel(session),
-                    )
-                    .await?;
+                    self.request_owner("run.cancel", json!({"run_id":run}), Pending::Cancel(session)).await?;
                 }
                 Ok(())
             }
@@ -706,10 +580,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     return Ok(());
                 };
                 turn.stage = Stage::Reviewed;
-                let proposal = turn
-                    .proposal
-                    .as_ref()
-                    .context("missing committed proposal")?;
+                let proposal = turn.proposal.as_ref().context("missing committed proposal")?;
                 let tool = review_tool_id(proposal);
                 self.update(&session,json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":"completed","rawOutput":bounded_value(&result),"content":[text_content("Applied to the canonical shared document. Editor and filesystem projection are separate operations.")]})).await?;
                 self.maybe_finish(&session).await
@@ -719,11 +590,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     return Ok(());
                 };
                 turn.stage = Stage::Reviewed;
-                let tool = review_tool_id(
-                    turn.proposal
-                        .as_ref()
-                        .context("missing rejected proposal")?,
-                );
+                let tool = review_tool_id(turn.proposal.as_ref().context("missing rejected proposal")?);
                 self.update(&session,json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":"failed","content":[text_content("Proposal rejected; no edit was applied.")]})).await?;
                 self.maybe_finish(&session).await
             }
@@ -734,7 +601,8 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         let session = data["session_id"].as_str().unwrap_or("").to_owned();
         if !self.turns.contains_key(&session) {
             if event != "run.started" {
-                self.send(json!({"jsonrpc":"2.0","method":"_rigged/event","params":{"event":event,"data":data}})).await?;
+                self.send(json!({"jsonrpc":"2.0","method":"_rigged/event","params":{"event":event,"data":data}}))
+                    .await?;
             }
             return Ok(());
         }
@@ -750,11 +618,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     return Ok(());
                 }
                 turn.next_tool += 1;
-                let call = format!(
-                    "{}:tool:{}",
-                    turn.run_id.as_deref().unwrap_or("run"),
-                    turn.next_tool
-                );
+                let call = format!("{}:tool:{}", turn.run_id.as_deref().unwrap_or("run"), turn.next_tool);
                 let name = data["name"].as_str().unwrap_or("tool").to_owned();
                 turn.open_tools.push_back((name.clone(), call.clone()));
                 self.update(&session,json!({"sessionUpdate":"tool_call","toolCallId":call,"title":name,"kind":if name=="read_buffer" {"read"} else {"other"},"status":"in_progress","rawInput":bounded_value(&data["arguments"])})).await
@@ -779,12 +643,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             }
             "run.cancelled" => self.finish(&session, "cancelled").await,
             "run.failed" => {
-                self.turn_error(
-                    &session,
-                    -32603,
-                    data["message"].as_str().unwrap_or("Agent run failed"),
-                )
-                .await
+                self.turn_error(&session, -32603, data["message"].as_str().unwrap_or("Agent run failed")).await
             }
             _ => Ok(()),
         }
@@ -817,11 +676,8 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 )
                 .await;
         }
-        let name = if canonical {
-            "Apply once to shared document"
-        } else {
-            "Keep draft for explicit checked application"
-        };
+        let name =
+            if canonical { "Apply once to shared document" } else { "Keep draft for explicit checked application" };
         self.request_client("session/request_permission",json!({
             "sessionId":session,
             "toolCall":{"toolCallId":tool,"title":title,"kind":"edit","status":"pending","content":[proposal_diff(&self.root,&proposal)?]},
@@ -843,11 +699,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 }
                 let Some(content) = message["result"]["content"].as_str() else {
                     return self
-                        .turn_error(
-                            &session,
-                            -32603,
-                            "Client could not provide the requested file content",
-                        )
+                        .turn_error(&session, -32603, "Client could not provide the requested file content")
                         .await;
                 };
                 self.capture(&session, &path, content, false).await
@@ -861,14 +713,9 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     return self.cancel(&session).await;
                 }
                 let turn = self.turns.get_mut(&session).unwrap();
-                let proposal = turn
-                    .proposal
-                    .as_ref()
-                    .context("permission has no proposal")?
-                    .clone();
-                let allowed = !turn.cancelled
-                    && outcome["outcome"] == "selected"
-                    && outcome["optionId"] == "allow-once";
+                let proposal = turn.proposal.as_ref().context("permission has no proposal")?.clone();
+                let allowed =
+                    !turn.cancelled && outcome["outcome"] == "selected" && outcome["optionId"] == "allow-once";
                 if allowed {
                     if let Some(binding) = turn.binding.clone() {
                         turn.stage = Stage::Committing;
@@ -903,9 +750,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         }
         turn.cancelled = true;
         self.client_pending.retain(|_, p| match p {
-            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => {
-                s != session
-            }
+            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
         });
         match turn.stage {
             Stage::Committing | Stage::Rejecting | Stage::Starting | Stage::Capturing => Ok(()),
@@ -921,12 +766,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             }
             Stage::Running => {
                 let run = turn.run_id.clone().context("missing running id")?;
-                self.request_owner(
-                    "run.cancel",
-                    json!({"run_id":run}),
-                    Pending::Cancel(session.to_owned()),
-                )
-                .await
+                self.request_owner("run.cancel", json!({"run_id":run}), Pending::Cancel(session.to_owned())).await
             }
             Stage::Reading | Stage::Reviewed => self.finish(session, "cancelled").await,
         }
@@ -948,11 +788,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             && (turn.completed || turn.cancelled)
             && (turn.proposal.is_none() || turn.stage == Stage::Reviewed)
         {
-            let reason = if turn.cancelled {
-                "cancelled"
-            } else {
-                "end_turn"
-            };
+            let reason = if turn.cancelled { "cancelled" } else { "end_turn" };
             self.finish(session, reason).await?;
         }
         Ok(())
@@ -963,15 +799,12 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             return Ok(());
         };
         self.client_pending.retain(|_, p| match p {
-            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => {
-                s != session
-            }
+            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
         });
         for (_, call) in turn.open_tools {
             self.update(session,json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"failed","content":[text_content("Turn ended before the tool completed.")]})).await?;
         }
-        self.reply(turn.request_id, json!({"stopReason":reason}))
-            .await
+        self.reply(turn.request_id, json!({"stopReason":reason})).await
     }
 
     async fn turn_error(&mut self, session: &str, code: i64, message: &str) -> Result<()> {
@@ -980,8 +813,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         }
         if let Some(turn) = self.turns.remove(session) {
             self.client_pending.retain(|_, p| match p {
-                ClientRequest::Read { session: s, .. }
-                | ClientRequest::Permission { session: s } => s != session,
+                ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
             });
             if let Some(proposal) = &turn.proposal {
                 self.update(session,json!({"sessionUpdate":"tool_call_update","toolCallId":review_tool_id(proposal),"status":"failed","content":[text_content(message)]})).await?;
@@ -1034,51 +866,31 @@ fn initialize_result() -> Value {
 
 fn validate_setup(root: &Path, params: &Value) -> Result<()> {
     let cwd = Path::new(params["cwd"].as_str().context("cwd is required")?);
-    ensure!(
-        cwd.is_absolute() && cwd.canonicalize()? == root,
-        "cwd must match the configured absolute project root"
-    );
+    ensure!(cwd.is_absolute() && cwd.canonicalize()? == root, "cwd must match the configured absolute project root");
     ensure!(
         params["mcpServers"].as_array().is_some_and(Vec::is_empty),
         "This adapter supports mcpServers: [] only; external MCP tools are not enabled"
     );
     ensure!(
-        params
-            .get("additionalDirectories")
-            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
+        params.get("additionalDirectories").is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
         "Additional directories are not supported"
     );
-    ensure!(
-        params.get("systemPrompt").is_none_or(Value::is_null),
-        "Client system prompts are not supported"
-    );
+    ensure!(params.get("systemPrompt").is_none_or(Value::is_null), "Client system prompts are not supported");
     Ok(())
 }
 
 fn parse_prompt(root: &Path, params: &Value) -> Result<(String, Target)> {
-    let blocks = params["prompt"]
-        .as_array()
-        .context("prompt must be a content-block array")?;
+    let blocks = params["prompt"].as_array().context("prompt must be a content-block array")?;
     let mut texts = Vec::new();
     let mut targets = Vec::new();
     for block in blocks {
         match block["type"].as_str().unwrap_or("") {
-            "text" => texts.push(
-                block["text"]
-                    .as_str()
-                    .context("text block requires text")?
-                    .to_owned(),
-            ),
+            "text" => texts.push(block["text"].as_str().context("text block requires text")?.to_owned()),
             "resource_link" => targets.push(Target::ClientFile {
                 path: uri_path(root, block["uri"].as_str().context("resource URI missing")?)?,
             }),
             "resource" => targets.push(Target::Embedded {
-                path: uri_path(
-                    root,
-                    block["resource"]["uri"]
-                        .as_str()
-                        .context("resource URI missing")?,
-                )?,
+                path: uri_path(root, block["resource"]["uri"].as_str().context("resource URI missing")?)?,
                 text: block["resource"]["text"]
                     .as_str()
                     .context("Only embedded text resources are supported")?
@@ -1092,71 +904,42 @@ fn parse_prompt(root: &Path, params: &Value) -> Result<(String, Target)> {
         targets.push(Target::Workspace(document.to_owned()));
     }
     if let Some(path) = meta["path"].as_str() {
-        targets.push(Target::ClientFile {
-            path: relative_path(root, path)?,
-        });
+        targets.push(Target::ClientFile { path: relative_path(root, path)? });
     }
-    ensure!(
-        targets.len() == 1,
-        "Attach exactly one text document, or provide _meta.rigged.document_id/path"
-    );
+    ensure!(targets.len() == 1, "Attach exactly one text document, or provide _meta.rigged.document_id/path");
     let prompt = texts.join("\n");
-    ensure!(
-        !prompt.trim().is_empty() && prompt.len() <= 256 * 1024,
-        "Prompt text must contain 1..262144 bytes"
-    );
+    ensure!(!prompt.trim().is_empty() && prompt.len() <= 256 * 1024, "Prompt text must contain 1..262144 bytes");
     Ok((prompt, targets.remove(0)))
 }
 
 fn relative_path(root: &Path, input: &str) -> Result<String> {
-    ensure!(
-        !input.contains('\0') && !input.contains('\\'),
-        "Invalid document path"
-    );
+    ensure!(!input.contains('\0') && !input.contains('\\'), "Invalid document path");
     let path = Path::new(input);
     let relative = if path.is_absolute() {
-        path.strip_prefix(root)
-            .context("Document is outside the project root")?
+        path.strip_prefix(root).context("Document is outside the project root")?
     } else {
         path
     };
     ensure!(
-        !relative.as_os_str().is_empty()
-            && relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
+        !relative.as_os_str().is_empty() && relative.components().all(|c| matches!(c, Component::Normal(_))),
         "Document path must stay inside the project root"
     );
     let mut current = root.to_owned();
     for component in relative.components() {
         current.push(component);
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
-                "Symlink document paths are not supported"
-            ),
+            Ok(metadata) => ensure!(!metadata.file_type().is_symlink(), "Symlink document paths are not supported"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Cannot inspect document path"),
         }
     }
-    relative
-        .to_str()
-        .map(str::to_owned)
-        .context("Document path is not UTF-8")
+    relative.to_str().map(str::to_owned).context("Document path is not UTF-8")
 }
 
 fn uri_path(root: &Path, uri: &str) -> Result<String> {
-    let value = uri
-        .strip_prefix("file://")
-        .context("Only local file resource URIs are supported")?;
-    let value = value
-        .strip_prefix("localhost/")
-        .map(|x| format!("/{x}"))
-        .unwrap_or_else(|| value.to_owned());
-    ensure!(
-        value.starts_with('/') && !value.contains('?') && !value.contains('#'),
-        "Invalid local file URI"
-    );
+    let value = uri.strip_prefix("file://").context("Only local file resource URIs are supported")?;
+    let value = value.strip_prefix("localhost/").map(|x| format!("/{x}")).unwrap_or_else(|| value.to_owned());
+    ensure!(value.starts_with('/') && !value.contains('?') && !value.contains('#'), "Invalid local file URI");
     let mut decoded = Vec::new();
     let mut bytes = value.bytes();
     while let Some(byte) = bytes.next() {
@@ -1169,40 +952,19 @@ fn uri_path(root: &Path, uri: &str) -> Result<String> {
             decoded.push(byte);
         }
     }
-    relative_path(
-        root,
-        &String::from_utf8(decoded).context("URI is not UTF-8")?,
-    )
+    relative_path(root, &String::from_utf8(decoded).context("URI is not UTF-8")?)
 }
 
 fn split_text(text: &str) -> Result<(Vec<String>, bool, &'static str)> {
     let crlf = text.contains("\r\n");
-    let normalized = if crlf {
-        text.replace("\r\n", "\n")
-    } else {
-        text.to_owned()
-    };
-    ensure!(
-        !normalized.contains('\r'),
-        "Mixed or bare-CR line endings are not supported"
-    );
+    let normalized = if crlf { text.replace("\r\n", "\n") } else { text.to_owned() };
+    ensure!(!normalized.contains('\r'), "Mixed or bare-CR line endings are not supported");
     if crlf {
-        ensure!(
-            !text.replace("\r\n", "").contains('\n'),
-            "Mixed line endings are not supported"
-        );
+        ensure!(!text.replace("\r\n", "").contains('\n'), "Mixed line endings are not supported");
     }
     let endofline = normalized.ends_with('\n');
-    let body = if endofline {
-        &normalized[..normalized.len() - 1]
-    } else {
-        &normalized
-    };
-    Ok((
-        body.split('\n').map(str::to_owned).collect(),
-        endofline,
-        if crlf { "dos" } else { "unix" },
-    ))
+    let body = if endofline { &normalized[..normalized.len() - 1] } else { &normalized };
+    Ok((body.split('\n').map(str::to_owned).collect(), endofline, if crlf { "dos" } else { "unix" }))
 }
 
 fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
@@ -1212,11 +974,7 @@ fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
         .iter()
         .map(|v| v.as_str().context("invalid proposal line"))
         .collect::<Result<Vec<_>>>()?;
-    let separator = if snapshot["fileformat"] == "dos" {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let separator = if snapshot["fileformat"] == "dos" { "\r\n" } else { "\n" };
     let mut text = lines.join(separator);
     if snapshot["endofline"] == true {
         text.push_str(separator);
@@ -1226,10 +984,7 @@ fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
 
 fn proposal_diff(root: &Path, proposal: &Value) -> Result<Value> {
     let base = &proposal["base"];
-    let relative = relative_path(
-        root,
-        base["path"].as_str().context("proposal path missing")?,
-    )?;
+    let relative = relative_path(root, base["path"].as_str().context("proposal path missing")?)?;
     Ok(
         json!({"type":"diff","path":root.join(relative),"oldText":snapshot_text(base,&base["lines"])?,"newText":snapshot_text(base,&proposal["replacement_lines"])?}),
     )
@@ -1257,9 +1012,7 @@ fn native_error_code(code: &str) -> i64 {
         "unknown_method" => -32601,
         "not_found" => -32002,
         "provider_configuration" => -32000,
-        "invalid_params" | "busy" | "stale_version" | "stale_generation" | "invalid_state" => {
-            -32602
-        }
+        "invalid_params" | "busy" | "stale_version" | "stale_generation" | "invalid_state" => -32602,
         _ => -32603,
     }
 }
@@ -1270,10 +1023,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
-    ensure!(
-        bytes.len() <= MAX_FRAME_BYTES,
-        "ACP frame exceeds the size limit"
-    );
+    ensure!(bytes.len() <= MAX_FRAME_BYTES, "ACP frame exceeds the size limit");
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await?;
@@ -1294,10 +1044,7 @@ mod tests {
         // waiting on its next page. Its call ID must survive that cleanup.
         replay.finish_session("first");
         assert_eq!(replay.completed("run-a", "read_buffer"), None);
-        assert_eq!(
-            replay.completed("run-b", "read_buffer"),
-            Some("call-b".into())
-        );
+        assert_eq!(replay.completed("run-b", "read_buffer"), Some("call-b".into()));
         assert_eq!(replay.completed("run-b", "read_buffer"), None);
         replay.finish_session("second");
         assert!(replay.calls.is_empty());
@@ -1309,14 +1056,8 @@ mod tests {
         let response = initialize_result();
         assert_eq!(response["protocolVersion"], 1);
         assert_eq!(response["agentCapabilities"]["loadSession"], true);
-        assert_eq!(
-            response["agentCapabilities"]["promptCapabilities"]["image"],
-            false
-        );
-        assert_eq!(
-            response["agentCapabilities"]["_meta"]["rigged/review"]["clientFilesystemWrites"],
-            false
-        );
+        assert_eq!(response["agentCapabilities"]["promptCapabilities"]["image"], false);
+        assert_eq!(response["agentCapabilities"]["_meta"]["rigged/review"]["clientFilesystemWrites"], false);
         assert!(response.get("v").is_none());
         assert_eq!(ACP_SCHEMA_REVISION.len(), 40);
     }
@@ -1324,10 +1065,7 @@ mod tests {
     #[test]
     fn resource_paths_decode_without_allowing_root_escape() {
         let root = Path::new("/project");
-        assert_eq!(
-            uri_path(root, "file:///project/a%20b.rs").unwrap(),
-            "a b.rs"
-        );
+        assert_eq!(uri_path(root, "file:///project/a%20b.rs").unwrap(), "a b.rs");
         assert!(uri_path(root, "file:///project/%2e%2e/private").is_err());
         assert!(uri_path(root, "file://remote/project/a").is_err());
         assert!(uri_path(root, "https://example.com/a").is_err());
@@ -1336,18 +1074,9 @@ mod tests {
 
     #[test]
     fn captures_preserve_empty_lines_and_line_endings() {
-        assert_eq!(
-            split_text("").unwrap(),
-            (vec![String::new()], false, "unix")
-        );
-        assert_eq!(
-            split_text("a\n\n").unwrap(),
-            (vec!["a".into(), "".into()], true, "unix")
-        );
-        assert_eq!(
-            split_text("a\r\n").unwrap(),
-            (vec!["a".into()], true, "dos")
-        );
+        assert_eq!(split_text("").unwrap(), (vec![String::new()], false, "unix"));
+        assert_eq!(split_text("a\n\n").unwrap(), (vec!["a".into(), "".into()], true, "unix"));
+        assert_eq!(split_text("a\r\n").unwrap(), (vec!["a".into()], true, "dos"));
         assert!(split_text("a\r\nb\n").is_err());
     }
 
@@ -1355,17 +1084,8 @@ mod tests {
     fn prompt_requires_explicit_single_document() {
         let root = Path::new("/project");
         let valid = json!({"prompt":[{"type":"text","text":"Change this"}],"_meta":{"rigged":{"document_id":"doc"}}});
-        assert!(matches!(
-            parse_prompt(root, &valid).unwrap().1,
-            Target::Workspace(_)
-        ));
-        assert!(
-            parse_prompt(
-                root,
-                &json!({"prompt":[{"type":"text","text":"Change this"}]})
-            )
-            .is_err()
-        );
+        assert!(matches!(parse_prompt(root, &valid).unwrap().1, Target::Workspace(_)));
+        assert!(parse_prompt(root, &json!({"prompt":[{"type":"text","text":"Change this"}]})).is_err());
         let mut ambiguous = valid;
         ambiguous["_meta"]["rigged"]["path"] = json!("src.rs");
         assert!(parse_prompt(root, &ambiguous).is_err());
@@ -1375,10 +1095,7 @@ mod tests {
     fn diff_content_matches_the_standard_schema_fields() {
         let proposal = json!({"id":"p","base":{"path":"a.rs","lines":["old"],"endofline":true,"fileformat":"unix"},"replacement_lines":["new"]});
         let diff = proposal_diff(Path::new("/project"), &proposal).unwrap();
-        assert_eq!(
-            diff,
-            json!({"type":"diff","path":"/project/a.rs","oldText":"old\n","newText":"new\n"})
-        );
+        assert_eq!(diff, json!({"type":"diff","path":"/project/a.rs","oldText":"old\n","newText":"new\n"}));
         assert_eq!(review_tool_id(&proposal), "proposal:p");
     }
 }
