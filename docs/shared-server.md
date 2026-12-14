@@ -47,7 +47,46 @@ Sharing includes future messages on those items until you revoke access.
 Check the content for sensitive information before sharing. Remote users
 cannot open documents, change source code, run agents or manage grants.
 
+### GitHub sign-in
+
+1. The host registers a dedicated [GitHub OAuth App](https://github.com/settings/applications/new).
+   Give it a recognizable name. Use the service's URL for the homepage and
+   the required callback URL. Enable **Device Flow** in the app settings.
+   The device flow uses neither a callback handler nor a client secret.
+2. Set `RIGGED_GITHUB_CLIENT_ID` to the app's public client ID in the owner
+   environment and run `just serve`. For a different checkout use the
+   `rigged serve` command below with `--listen` and omit `--members`.
+   The owner needs outbound HTTPS access to github.com and api.github.com.
+3. Share the trusted server origin. Guests run **Rigged: Shared Discussions**
+   or `:RiggedShared` and enter their code at
+   [github.com/login/device](https://github.com/login/device). Only enter a
+   code from a connection you started. Check the app name and permissions.
+   The app requests no extra scopes. The owner uses the GitHub access token
+   to fetch the account and discards it. Sign-in is bound to the connection
+   for up to eight hours. Reconnect to sign in again.
+4. Review the login and numeric ID with `just access list`. Verify that ID
+   belongs to the intended person before sharing. A null access entry means
+   no items are shared. Use the same `RIGGED_STATE` as the running owner.
+
+```sh
+just access list
+just access grant 12345 --thread THREAD_ID --session SESSION_ID --reply
+just access revoke 12345
+```
+
+Use the actual IDs from `:RiggedThreads` and `:RiggedSessions`. Each grant
+replaces the account's entire selection. Repeat `--thread` or `--session`
+for additional items. Omit `--reply` for read-only access. Revocation
+clears all grants immediately. Rerun the editor command to refresh the list.
+The owner stores the last verified login and grants by numeric GitHub ID in
+local SQLite. Restarting the server preserves grants. No `members.json` is
+needed. The equivalent installed command is
+`rigged access --socket "$RIGGED_STATE/owner.sock" list`.
+
 ### Issue credentials
+
+Legacy bearer tokens can coexist with GitHub sign-in. Skip this section
+when using only GitHub accounts.
 
 Choose existing IDs from the owner's `:RiggedSessions` and `:RiggedThreads`
 lists. The [context helper](../README.md#thread-context-for-agents) can
@@ -86,11 +125,12 @@ Stop any previous process owning this database. From the Rigged repository,
 run `just serve` for port 8787 or `just serve 9000` for a custom port.
 Both commands use the current checkout as the root and the state directory
 from the build instructions above. Set `RIGGED_STATE` to use another private
-directory. The owner reads `members.json` there on startup. If the file is
-absent, the listener rejects all WebSocket connections with HTTP 401.
-Create the file and restart to enable the listed members.
+directory. The owner reads an optional `members.json` there on startup.
+Without a GitHub client ID or legacy members, WebSocket connections
+receive HTTP 401. The local socket remains available.
 
-For a different project root, use the equivalent command below. The Unix
+For a different project root, use the command below. Include the final
+`--members` option only when using legacy tokens. The Unix
 socket remains available and the WebSocket listener only accepts loopback
 connections.
 
@@ -117,8 +157,9 @@ Plain HTTP to remote hosts is rejected.
 ### Connect each editor
 
 Install `rigged` with `cargo install --path . --locked` on each editor host.
-Use a secret manager or read the token into the environment in Bash before
-launching the editor. Start a fresh editor process so it inherits the variable.
+For GitHub sign-in, leave `RIGGED_TOKEN` unset and enter the server URL.
+To use a legacy token instead, read it into the environment in Bash before
+launching a fresh editor process. An existing token takes precedence.
 
 ```sh
 read -rs -p 'Rigged token: ' RIGGED_TOKEN

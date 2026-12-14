@@ -1,3 +1,4 @@
+mod access;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 
@@ -23,7 +24,14 @@ enum Command {
         #[arg(long)]
         root: PathBuf,
     },
-    /// Bridge editor JSONL over WebSocket using RIGGED_TOKEN.
+    /// Manage GitHub access on a running local owner.
+    Access {
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        action: access::Access,
+    },
+    /// Bridge editor JSONL over WebSocket with GitHub sign-in or RIGGED_TOKEN.
     Connect {
         #[arg(long)]
         server: String,
@@ -52,7 +60,7 @@ enum Command {
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
         #[arg(long, requires = "socket")]
         listen: Option<std::net::SocketAddr>,
-        /// JSON member file with token digests and shared IDs. Omit to deny all WebSocket clients.
+        /// Optional legacy token grants. Set RIGGED_GITHUB_CLIENT_ID to enable GitHub sign-in.
         #[arg(long, requires = "listen")]
         members: Option<PathBuf>,
         #[arg(long)]
@@ -77,6 +85,7 @@ async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
         Command::DebugServer { root } => service::shared::debug_server(root).await?,
+        Command::Access { socket, action } => action.run(&socket).await?,
         Command::Connect { server } => service::shared::websocket::connect(&server).await?,
         Command::Acp { socket, db, root, provider, model, treesitter_config, lsp_config } => {
             acp::serve(socket, db, root, provider, model, treesitter_config, lsp_config).await?

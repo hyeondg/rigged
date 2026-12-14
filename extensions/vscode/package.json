@@ -38,7 +38,7 @@
         "rigged.server": {
           "type": "string",
           "scope": "machine",
-          "description": "Rigged HTTPS origin (HTTP on 127.0.0.1 for testing). Requires rigged on PATH and RIGGED_TOKEN. Use Rigged: Shared Discussions to browse invited items."
+          "description": "Rigged HTTPS origin (HTTP on 127.0.0.1 for testing). Requires rigged on PATH. Run Rigged: Shared Discussions and sign in with GitHub. A legacy RIGGED_TOKEN takes precedence."
         },
         "rigged.socket": {
           "type": "string",
@@ -71,6 +71,11 @@
       {
         "command": "rigged.askSelection",
         "title": "Ask About Selection",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.disconnect",
+        "title": "Disconnect Shared Discussions",
         "category": "Rigged"
       },
       {

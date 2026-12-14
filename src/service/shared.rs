@@ -195,16 +195,22 @@ impl Actor {
 
     async fn handle(&mut self, mut call: Call, head: &Value) -> Result<()> {
         let req = &mut call.request;
-        let principal = call
-            .member
-            .as_ref()
-            .map_or_else(|| format!("uid:{}", self.uid), |member| format!("member:{}", member.name));
+        let principal = call.member.as_ref().map_or_else(|| format!("uid:{}", self.uid), |member| member.principal());
         let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
         let result = if req.method == "hello" && req.v == 1 {
             self.connections.retain(|_, weak| weak.strong_count() > 0);
             self.connections.insert(call.client.clone(), std::sync::Arc::downgrade(&call.connection));
-            if call.member.is_some() {
-                Ok(json!({"protocol_version":1,"principal_id":principal,"capabilities":["shared_discussions"]}))
+            if let Some(member) = &call.member {
+                let mut hello =
+                    json!({"protocol_version":1,"principal_id":principal,"capabilities":["shared_discussions"]});
+                if let Some(id) = member.github_id {
+                    if let Err(error) = self.service.store.github_login(id, &member.name) {
+                        self.connections.remove(&call.client);
+                        return self.reply(call, Err(error)).await;
+                    }
+                    hello["username"] = member.name.clone().into();
+                }
+                Ok(hello)
             } else {
                 Ok(json!({
                     "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
@@ -216,6 +222,8 @@ impl Actor {
             Err(anyhow::anyhow!("fenced: reconnect with hello"))
         } else if let Some(member) = &call.member {
             member.request(&mut self.service, &call.client, self.uid, req).await
+        } else if req.method.starts_with("access.") {
+            self.access(req)
         } else {
             match normalize(&self.service, &call.client, self.uid, &principal, req)
                 .and_then(|()| self.service.prepare(req, &self.languages))
@@ -229,6 +237,30 @@ impl Actor {
             }
         };
         self.reply(call, result).await
+    }
+
+    fn access(&self, request: &Request) -> Result<Value> {
+        ensure!(request.v == 1, "unsupported_protocol: expected protocol version 1");
+        let store = &self.service.store;
+        if request.method == "access.list" {
+            return store.github_accounts();
+        }
+        let id = request.params["id"].as_i64().context("invalid_params: numeric GitHub ID required")?;
+        match request.method.as_str() {
+            "access.grant" => {
+                let grants: crate::store::github::Grants = params(&request.params["access"])?;
+                ensure!(!grants.sessions.is_empty() || !grants.threads.is_empty(), "select a session or thread");
+                for session in &grants.sessions {
+                    store.get_session(session)?;
+                }
+                for thread in &grants.threads {
+                    self.service.workspace.annotation(thread, None)?;
+                }
+                store.set_github_access(id, Some(grants))
+            }
+            "access.revoke" => store.set_github_access(id, None),
+            _ => bail!("method_not_found: unsupported access method"),
+        }
     }
 
     async fn reply(&self, call: Call, mut result: Result<Value>) -> Result<()> {
@@ -364,9 +396,12 @@ impl Session {
                 self.client = string(&request.params, "client_instance_id")?.into();
                 ensure!(!self.client.is_empty() && self.client.len() <= 128, "invalid client");
                 if let Some(member) = &self.member {
-                    self.client = format!("member:{}:{}", member.name, self.client);
+                    self.client = format!("{}:{}", member.principal(), self.client);
                 } else {
-                    ensure!(!self.client.starts_with("member:"), "reserved client prefix");
+                    ensure!(
+                        !self.client.starts_with("member:") && !self.client.starts_with("github:"),
+                        "reserved client prefix"
+                    );
                 }
             } else {
                 ensure!(request.method != "hello", "already enrolled");
@@ -392,7 +427,10 @@ impl Session {
             }
             self.bytes += size;
             self.seen.insert(id.clone(), digest);
-            self.cached.insert(id, answer.clone());
+            // Never serve a cached read after a live grant has been revoked.
+            if !self.member.as_ref().is_some_and(|member| member.github_id.is_some()) {
+                self.cached.insert(id, answer.clone());
+            }
             answer
         };
         Ok(value)

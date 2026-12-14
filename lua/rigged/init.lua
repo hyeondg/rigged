@@ -263,10 +263,40 @@ local function service(callback)
   end
   state.connecting = true
   local client
+  local signing_in = state.opts.server and (vim.env.RIGGED_TOKEN or '') == ''
   client = Transport.new({
     cmd = state.opts.cmd,
     socket = state.opts.socket,
-    on_event = notification,
+    on_event = function(event, data)
+      if state.client ~= client then
+        return
+      end
+      if signing_in and event == 'auth.github' and state.connecting then
+        signing_in = false
+        local code = data.user_code
+        if type(code) ~= 'string' or not code:match('^%w%w%w%w%-%w%w%w%w$') then
+          client:stop()
+          return
+        end
+        vim.ui.select({ 'Open GitHub', 'Cancel' }, {
+          prompt = 'Sign in to ' .. state.opts.server .. ' with code ' .. code .. '. Verify the app and permissions.',
+        }, function(choice)
+          if state.client ~= client or client.closed then
+            return
+          end
+          if choice ~= 'Open GitHub' then
+            client:stop()
+            return
+          end
+          vim.notify('Enter ' .. code .. ' at https://github.com/login/device')
+          vim.ui.open('https://github.com/login/device')
+        end)
+      elseif state.opts.server and event == 'auth.error' then
+        ui.error('GitHub sign-in failed. Check the server URL, OAuth setup and device code, then retry.')
+      elseif not state.opts.server then
+        notification(event, data)
+      end
+    end,
     on_error = function(message)
       ui.message('Sidecar diagnostic', message)
     end,
@@ -540,6 +570,10 @@ function M.shared()
   request('shared.list', {}, function(err, list)
     if err then
       ui.error(error_text(err))
+      return
+    end
+    if #list.items == 0 then
+      vim.notify('Signed in as ' .. (state.username or 'member') .. '. Ask the owner to grant access, then run :RiggedShared again.')
       return
     end
     vim.ui.select(list.items, {

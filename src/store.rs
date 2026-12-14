@@ -2,6 +2,8 @@
 //! lock before `open`, including startup reconciliation. No method performs
 //! model network calls or applies file/editor changes.
 
+pub(crate) mod github;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +80,7 @@ impl Store {
             }
             tx.commit()?;
         }
+        connection.execute_batch(include_str!("../migrations/005_github.sql"))?;
         let mut store = Self { connection, root };
         store.reconcile_startup()?;
         Ok(store)

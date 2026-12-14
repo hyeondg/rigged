@@ -20,10 +20,21 @@ serve port='8787':
     printf 'Owner socket: %s\nWebSocket origin: http://127.0.0.1:%s\n' "$state/owner.sock" "$port"
     if [ -f "$state/members.json" ]; then
         set -- "$@" --members "$state/members.json"
-    else
-        echo "WebSocket access denied until you create $state/members.json and restart."
+    fi
+    if [ -n "${RIGGED_GITHUB_CLIENT_ID:-}" ]; then
+        echo "GitHub sign-in enabled. Run 'just access list' to review accounts."
+    elif [ ! -f "$state/members.json" ]; then
+        echo "WebSocket access disabled. Set RIGGED_GITHUB_CLIENT_ID and restart to enable GitHub sign-in."
     fi
     exec cargo run --locked -- serve "$@"
+
+# Review GitHub users, grant access to specific items, or revoke access.
+[positional-arguments]
+access +args:
+    #!/bin/sh
+    set -eu
+    state="${RIGGED_STATE:-$HOME/.local/state/rigged/demo}"
+    exec cargo run --quiet --locked -- access --socket "$state/owner.sock" "$@"
 
 release:
     cargo build --release --locked

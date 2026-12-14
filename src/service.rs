@@ -137,6 +137,15 @@ impl Service {
     }
 
     async fn request(&mut self, request: &Request, page: Option<Value>) -> Result<Value> {
+        self.request_as(request, page, None).await
+    }
+
+    async fn request_as(
+        &mut self,
+        request: &Request,
+        page: Option<Value>,
+        remote_author: Option<&str>,
+    ) -> Result<Value> {
         ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
         ensure!(
             !request.id.is_empty() && request.id.len() <= 128,
@@ -319,7 +328,7 @@ impl Service {
                     Output::Single(_) => input["author"].is_null(),
                     Output::Shared(_) => input["author"].as_str().is_some_and(|author| author.starts_with("uid:")),
                 };
-                let author = local.then_some(self.username.as_str());
+                let author = remote_author.or_else(|| local.then_some(self.username.as_str()));
                 let mut result = if method == "annotation.create" {
                     let mut documents = if input["semantic"].is_null() { Vec::new() } else { self.parsed_documents()? };
                     self.workspace.request_with_receipt(method, input, author, |value| {

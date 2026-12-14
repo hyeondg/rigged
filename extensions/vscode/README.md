@@ -8,9 +8,12 @@ Configure `rigged.socket` in user settings for a single repository,
 or use `rigged.roots` to map absolute worktree paths to server sockets.
 For [WebSocket access](https://github.com/hyeondg/rigged/blob/main/docs/shared-server.md#websocket-access),
 replace `rigged.socket` with `"rigged.server": "https://rigged.example.org"`.
-Install `rigged` on the workspace host and set `RIGGED_TOKEN` before launching
-VS Code. Run **Rigged: Shared Discussions** to read selected sessions or
-threads and reply when permitted. Only socket mode synchronizes files.
+Install `rigged` on the workspace host. Run **Rigged: Shared Discussions**
+to sign in with GitHub and browse the sessions or threads the owner shares.
+You can also enter the server URL at the prompt. Verify the app and enter
+your code at github.com/login/device. Use **Rigged: Disconnect Shared
+Discussions** to end the connection. An existing legacy `RIGGED_TOKEN`
+takes precedence over GitHub sign-in. Only socket mode synchronizes files.
 Reload the window after changing settings. In socket mode the extension shares
 open tracked text files with that server, including dirty contents.
 

@@ -657,29 +657,106 @@ export async function activate(context: v.ExtensionContext) {
       }),
     );
   }
+  let remote: { server: string; wire: Wire; hello: Promise<any> } | undefined;
+  const disconnect = () => {
+    remote?.wire.close();
+    remote = undefined;
+  };
+  context.subscriptions.push({ dispose: disconnect });
+  command("disconnect", disconnect);
   command("shared", async () => {
-    const server = config().get<string>("server");
-    if (!server) throw Error("Configure rigged.server in user settings");
-    const wire = new Wire(
-      { server },
-      () => {},
-      () => {},
-    );
+    const configured = config().get<string>("server");
+    if (!configured && process.env.RIGGED_TOKEN)
+      throw Error("Configure rigged.server before using a legacy RIGGED_TOKEN");
+    const server =
+      configured ||
+      remote?.server ||
+      (
+        await v.window.showInputBox({
+          prompt: "Enter your trusted Rigged server URL",
+          placeHolder: "https://rigged.example.org",
+        })
+      )?.trim();
+    if (!server) return;
+    if (remote?.server !== server) {
+      disconnect();
+      let signingIn = !process.env.RIGGED_TOKEN;
+      const connection = new Wire(
+        { server },
+        () => {},
+        () => {
+          if (remote?.wire === connection) remote = undefined;
+        },
+        (event, data) => {
+          if (
+            !signingIn ||
+            event !== "auth.github" ||
+            !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(data?.user_code)
+          )
+            return;
+          signingIn = false;
+          const code = data.user_code;
+          void v.window
+            .showInformationMessage(
+              "Sign in to " + server + " with GitHub",
+              {
+                modal: true,
+                detail:
+                  "Enter " +
+                  code +
+                  " at github.com/login/device. Verify the app and its permissions before authorizing.",
+              },
+              "Open GitHub",
+            )
+            .then(async (choice) => {
+              if (remote?.wire !== connection) return;
+              if (!choice) {
+                disconnect();
+                return;
+              }
+              void v.window.showInformationMessage(
+                "GitHub device code for " + server + ": " + code,
+              );
+              await v.env.openExternal(
+                v.Uri.parse("https://github.com/login/device"),
+              );
+            });
+        },
+      );
+      remote = {
+        server,
+        wire: connection,
+        hello: connection
+          .request("hello", {
+            client_instance_id: randomUUID(),
+          })
+          .finally(() => {
+            signingIn = false;
+          }),
+      };
+    }
+    const { wire, hello: pending } = remote;
     try {
-      const hello = await wire.request("hello", {
-        client_instance_id: randomUUID(),
-      });
+      const hello = await pending;
       if (!hello.capabilities?.includes("shared_discussions"))
         throw Error("Incompatible server");
       type Item = { kind: string; id: string; title: string; reply?: boolean };
       const { items }: { items: Item[] } = await wire.request("shared.list");
+      if (!items.length) {
+        void v.window.showInformationMessage(
+          "Signed in as " +
+            (hello.username || hello.principal_id) +
+            ". Ask the owner to grant access, then reopen Shared Discussions.",
+        );
+        return;
+      }
       const choice = await v.window.showQuickPick(
         items.map((item) => ({
           label: item.title,
           description: item.kind + " · " + item.id,
           item,
         })),
-        { title: "Shared with " + hello.principal_id },
+        { title: "Shared with " + (hello.username || hello.principal_id) },
       );
       if (!choice) return;
       const { id, kind, reply } = choice.item;
@@ -711,8 +788,9 @@ export async function activate(context: v.ExtensionContext) {
           void v.window.showInformationMessage("Reply posted");
         }
       }
-    } finally {
-      wire.close();
+    } catch (error) {
+      if (remote?.wire === wire) disconnect();
+      throw error;
     }
   });
   command("context", async () => {

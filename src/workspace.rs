@@ -369,7 +369,7 @@ impl Workspace {
         &mut self,
         method: &str,
         input: Value,
-        local_author: Option<&str>,
+        display_author: Option<&str>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input };
@@ -471,7 +471,7 @@ impl Workspace {
         // A retry after a login change must match the original receipt. Only
         // new records get the current display name, after hashing the stable input.
         let mut input = input;
-        if let Some(name) = local_author {
+        if let Some(name) = display_author {
             input["author"] = name.into();
         }
         // Retain a full rollback checkpoint before any in-memory CRDT mutation.

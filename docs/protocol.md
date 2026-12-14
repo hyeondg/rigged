@@ -13,15 +13,23 @@ and permission rights. The server supplies author and origin. Native
 import, export, service records and executable configuration are unavailable
 on the endpoint. SSH stream-local forwarding preserves the wire protocol.
 
-With [WebSocket access](shared-server.md#websocket-access), upgrade
-`GET /rpc` using `Authorization: Bearer <token>`. The server rejects
-browser Origin headers, credentials in URLs and unknown tokens. Exchange
-one v1 JSON object per UTF-8 text message without newlines, up to 8 MiB.
-Clients must answer ping frames. Send the same hello as on the Unix socket.
+For [WebSocket access](shared-server.md#websocket-access), upgrade
+`GET /rpc` with `Authorization: Rigged-GitHub` for device sign-in or
+`Authorization: Bearer <token>` for legacy members. Browser Origin headers,
+unknown tokens and disabled methods are rejected. Use one v1 JSON object
+per UTF-8 text message without newlines, up to 8 MiB. Answer ping frames.
 
-WebSocket hello returns `principal_id` as `member:<name>` and the
-`shared_discussions` capability. These connections receive no workspace
-notifications. The server checks the member's allowlist on every request.
+GitHub connections receive an `auth.github` event with `user_code`,
+`verification_uri` and `expires_in` in seconds. Display only the code and
+direct the user to the fixed GitHub device page. Wait for `auth.ready`
+before sending hello. The server closes the connection on denial or timeout.
+The `rigged connect` bridge handles this exchange before forwarding JSONL
+and emits the prompt to the editor. Bearer connections start with hello.
+
+WebSocket hello returns `principal_id` as `github:<numeric-id>` with
+`username` for verified GitHub accounts, or `member:<name>` for tokens.
+Both have the `shared_discussions` capability and receive no workspace
+notifications. The server checks grants on every request.
 
 | Method | Parameters and result |
 | --- | --- |
@@ -55,7 +63,12 @@ GitHub CLI's OAuth login, then Git `user.name`, then the Unix principal. The
 server ignores client-supplied `author` and `username` on the socket. New
 thread records store the resolved name. The stable principal remains in the
 request fingerprint so a retry after a login change returns the first receipt.
-WebSocket replies retain the server-assigned `member:<name>` author.
+WebSocket reply authors are `github:<login>` or `member:<name>`.
+
+The private socket provides `access.list` to list verified accounts,
+`access.grant {id, access: {threads, sessions, reply}}` to replace a
+numeric account ID's grants and `access.revoke {id}` to remove them.
+The owner checks item IDs before saving. A new login has no grants.
 
 ### Subscriptions
 

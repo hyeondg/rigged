@@ -79,8 +79,6 @@ export async function tracked(root: string, file: string) {
 function openServer(endpoint: string): Duplex {
   if (!/^https?:\/\//.test(endpoint))
     throw Error("Expected an HTTP(S) server origin");
-  if (!process.env.RIGGED_TOKEN)
-    throw Error("Set RIGGED_TOKEN before starting VS Code");
   const child = spawn("rigged", ["connect", "--server", endpoint], {
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -109,6 +107,7 @@ export class Wire {
         ? createConnection(endpoint)
         : openServer(endpoint.server));
     let rest = "";
+    let disconnected = "Disconnected";
     s.setEncoding("utf8");
     s.on("data", (part) => {
       const lines = (rest + part).split("\n");
@@ -121,6 +120,9 @@ export class Wire {
         for (const line of lines) {
           if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
           const msg = JSON.parse(line);
+          if (msg.event === "auth.error" && typeof endpoint !== "string")
+            disconnected =
+              "GitHub sign-in failed. Check the server URL, OAuth setup and device code, then retry.";
           if (msg.event === "workspace.available") available();
           if (msg.event) event?.(msg.event, msg.data);
           const listener = this.pending.get(msg.id);
@@ -134,7 +136,7 @@ export class Wire {
     });
     s.on("error", () => s.destroy());
     s.on("close", () => {
-      for (const p of this.pending.values()) p.reject(Error("Disconnected"));
+      for (const p of this.pending.values()) p.reject(Error(disconnected));
       this.pending.clear();
       closed();
     });

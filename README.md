@@ -65,7 +65,7 @@ Anyone who can read a thread can see its authors, including a Git full name.
 Check **Rigged: Sync Status** in VS Code or run
 `:lua print(require('rigged').status().username)` in Neovim. Restart the
 owner after switching accounts. Existing comments retain their authors.
-WebSocket replies keep the member name assigned by the server.
+Remote replies show the verified GitHub login or the configured token member name.
 
 ### 2. Build and start the owner
 
@@ -73,9 +73,9 @@ From an existing Rigged checkout, run `just serve` to build and start the
 persistent owner. It prints the private socket path and listens on
 `http://127.0.0.1:8787`. Use `just serve 9000` to choose another port.
 The database and socket live in `$RIGGED_STATE`, which defaults to
-`~/.local/state/rigged/demo`. WebSocket access requires a
-[members.json file](docs/shared-server.md#issue-credentials) in that
-directory. You can use the socket immediately.
+`~/.local/state/rigged/demo`. You can use the socket immediately. To accept
+remote users, [enable GitHub sign-in](docs/shared-server.md#github-sign-in)
+on the owner.
 
 For a fresh checkout and manual socket-only startup, run these commands
 from a directory where you want to keep the source checkout.
@@ -345,7 +345,7 @@ without repeating the effect.
 
 | Symptom | What to do |
 | --- | --- |
-| Offline or connection refused | Check the owner, absolute socket path, private parent directory and any SSH tunnel. For WebSocket, check the URL, token, TLS proxy and executable on PATH. Reconnect with the same journal. |
+| Offline or connection refused | Check the owner, absolute socket path, private parent directory and any SSH tunnel. For WebSocket, check the URL, GitHub device flow, TLS proxy and executable on PATH. Reconnect with the same journal. |
 | Journal locked | Close the other writer. Use a separate outbox for another active Neovim instance. |
 | Registration conflict | Preserve the local copy. Compare versions with `:RiggedRecover` before `:RiggedReconcile`, or use **Rigged: Accept Shared File** to choose the server copy. |
 | Wrong workspace, changed checkout or unavailable history | Stop editing, preserve dirty buffers and journals, and restore the original checkout or database. A blocked request can hold up later work. |
@@ -374,13 +374,39 @@ a document. See `document.retire` in the [protocol](docs/protocol.md).
 
 ## Remote access
 
+### Host with GitHub sign-in
+
+Register a [GitHub OAuth App](https://github.com/settings/applications/new)
+once for the server and enable **Device Flow**. Start the owner with the
+public client ID. Rigged requests no repository scopes.
+
+```sh
+export RIGGED_GITHUB_CLIENT_ID="YOUR_CLIENT_ID"
+just serve
+```
+
+Share the HTTPS origin of your [TLS proxy](docs/shared-server.md#start-the-owner)
+or use `http://127.0.0.1:8787` locally. New users start with an empty list.
+After a guest signs in, run these commands on the owner in another terminal.
+Substitute the numeric GitHub ID from the list and a thread ID from
+`:RiggedThreads`.
+
+```sh
+just access list
+just access grant 12345 --thread THREAD_ID --reply
+```
+
+Changes take effect immediately. [Manage grants and revoke access](docs/shared-server.md#github-sign-in).
+
 ### Join with a server address
 
-Use the same HTTPS address in either editor. Install the matching `rigged`
-executable on the editor host and set `RIGGED_TOKEN` in the editor's
-environment to the credential issued to you by the workspace owner.
-See [WebSocket setup](docs/shared-server.md#websocket-access) for issuing
-tokens and hosting a workspace.
+Install the current `rigged` executable on the editor host. Open **Rigged:
+Shared Discussions** in VS Code and enter the server URL, or configure the
+URL below. Run `:RiggedShared` in Neovim. Choose **Open GitHub**, enter the
+displayed code and check the app before authorizing. Open the discussions
+again after the owner grants access. No member file or shared token is
+needed. Unset any legacy `RIGGED_TOKEN` before launching the editor to
+use GitHub sign-in.
 
 In VS Code user settings, replace `rigged.socket` with
 
