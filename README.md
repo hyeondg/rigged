@@ -559,5 +559,6 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
 For further reading, see the [workspace design](docs/design/replicated-workspace.md),
+[selection context design and API](docs/design/selection-context.md),
 [editor implementation plan](docs/design/vscode-client.md) and
 [operational guide](docs/shared-server.md).

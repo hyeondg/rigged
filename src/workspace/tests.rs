@@ -516,3 +516,82 @@ fn native_thread_index_tracks_origins_and_historical_bindings() -> Result<()> {
     assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
     Ok(())
 }
+
+#[test]
+fn context_pages_and_detail_reads_survive_edits_and_restart() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let document = instance.create("example.rs", "abc한def");
+    let id = string(&document, "document_id")?;
+    let mut ids = Vec::new();
+    for (start, end) in [(0, 9), (2, 6), (3, 7), (6, 9)] {
+        let note = instance.request(
+            "annotation.create",
+            json!({
+                "document_id":id,"version":document["version"],"start":start,"end":end,
+                "body":"x".repeat(50_000)
+            }),
+        );
+        ids.push(note["annotation_id"].clone());
+    }
+    let version = instance.workspace.version();
+    let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
+    let first = instance.workspace.request("context.selection", seed.clone())?;
+    assert_eq!(first["root"]["text"], "한");
+    assert_eq!(first["total"], 3);
+    assert_eq!(first["threads"][0]["annotation_id"], ids[0]);
+    assert_eq!(first["threads"][1]["annotation_id"], ids[1]);
+    assert_eq!(first["next"]["offset"], 2);
+    instance.request("annotation.reply", json!({"annotation_id":ids[0],"body":"later"}));
+    instance.edit(id, 0, 9, "new");
+    instance.restart();
+    let page = instance.workspace.request("context.page", first["next"].clone())?;
+    assert_eq!(page["threads"][0]["annotation_id"], ids[2]);
+    assert!(page["next"].is_null());
+    assert_eq!(page["context"], first["context"]);
+    assert_eq!(instance.workspace.request("context.selection", seed)?, first);
+    let read = |id: &Value| json!({"context":first["context"],"annotation_id":id});
+    let detail = instance.workspace.request("context.read", read(&ids[0]))?;
+    assert_eq!(detail["version"], version);
+    assert_eq!(detail["replies"], json!([]));
+    assert!(instance.workspace.request("context.read", read(&ids[3])).is_err());
+    let mut bad = first["next"].clone();
+    bad["context"]["seed"]["end"] = 9.into();
+    assert!(instance.workspace.request("context.page", bad).is_err());
+    let focal = instance.workspace.request(
+        "context.selection",
+        json!({
+            "version":instance.workspace.version(),"annotation_id":ids[0]
+        }),
+    )?;
+    assert_eq!(focal["total"], 1);
+    assert_eq!(focal["focus"]["status"], "deleted");
+    assert!(focal["root"].is_null());
+    assert_eq!(focal["threads"][0]["original"]["quote"], "abc한def");
+    Ok(())
+}
+
+#[test]
+fn thread_context_is_focal_first_and_rejects_mixed_seeds() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let doc = instance.create("main.rs", "abc");
+    let id = string(&doc, "document_id")?;
+    let mut thread = Value::Null;
+    for (start, end) in [(0, 3), (1, 2)] {
+        thread = instance.request(
+            "annotation.create",
+            json!({
+                "version":doc["version"],"document_id":id,"start":start,"end":end,"body":"hello"
+            }),
+        );
+    }
+    let seed = json!({"version":thread["version"],"annotation_id":thread["annotation_id"]});
+    let result = instance.workspace.request("context.selection", seed.clone())?;
+    assert_eq!(result["total"], 2);
+    assert_eq!(result["root"]["text"], "b");
+    assert_eq!(result["threads"][0]["annotation_id"], thread["annotation_id"]);
+    assert_eq!(result["threads"][0]["matches"][0]["start"], 1);
+    let mut invalid = seed;
+    invalid["document_id"] = id.into();
+    assert!(instance.workspace.request("context.selection", invalid).is_err());
+    Ok(())
+}

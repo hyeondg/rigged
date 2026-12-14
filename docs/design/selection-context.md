@@ -1,7 +1,8 @@
 # Selection context for Rigged threads
 
-This document specifies the target design and staged rollout. The implementation
-checklist below distinguishes shipped behavior from planned APIs.
+Stages 1–3 implement versioned Rope projections, the native thread SumTree
+and local selection context. Stages 4–7 describe planned work. Semantic
+expansion and agent run integration are still pending.
 
 A Rigged thread pairs a discussion with code in a replicated workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
@@ -147,7 +148,11 @@ arbitrary file or follow an untrusted URI returned by a provider.
 
 ## Protocol and consumers
 
-Proposed additive owner request for a selection:
+The local owner advertises `native_selection_context` over stdio and its
+Unix socket. The public discussion WebSocket does not expose these methods.
+Send this request with the normal protocol version and request ID. Use the
+frontier after the discussions you want to include, even when the text
+has not changed.
 
 ```json
 {
@@ -156,19 +161,44 @@ Proposed additive owner request for a selection:
     "document_id": "doc-main",
     "version": "workspace-version",
     "start": 420,
-    "end": 462,
-    "max_depth": 1
+    "end": 462
   }
 }
 ```
 
 A thread seed uses `annotation_id` and `version` instead of document coordinates.
-The result includes the root region, source regions, threads, relationship
-edges, provider provenance, coverage and continuation information. Use
-`context.page` for additional matches and `context.read` for pinned details.
-Use stable ordering and bind continuations to the original request, version
-and access scope. Preserve the protocol frame limit and 2 MiB run limit.
-A page budget must never silently discard direct matches.
+The initial response contains the following fields.
+
+| Field | Local behavior |
+| --- | --- |
+| `context` | A seed and deterministic digest. This is a replay handle, not an access grant. |
+| `root` | Document ID, path, selection offsets, selected text and whole document hash. Null for a focal discussion without a unique live target. |
+| `focus` | Focal annotation ID and native resolution status for a thread seed. |
+| `threads` | Unique discussions with author, body, original quotation and matching ranges. Each match carries a claim ID when rebound and an ambiguity flag. |
+| `total`, `next` | Total unique discussions and continuation parameters or null. |
+| `coverage` | Native and explicit bindings only. No inferred targets, syntax or server lookups yet. |
+
+Pass the entire `next` object as the parameters of `context.page`. Pages
+contain up to 64 discussions and target 128 KiB of encoded thread data.
+A single larger thread is allowed within the existing frame bound. Only the
+initial response includes the selected source. To get all replies, workflow
+state, claims and native evidence, call `context.read` with the returned
+`context` object and one matching `annotation_id`. The owner rechecks membership
+at that frontier. The focal thread always comes first, including after deletion.
+Other results follow range order, then thread and claim ID.
+
+Current indexes are built on first lookup per document. A cold lookup
+reads the annotation and binding maps. Only matching document ranges need
+native origin resolution. Replies and status updates keep cached spans.
+Imports and rebindings invalidate all positional indexes conservatively.
+Historical reads rebuild from retained history. Existing `annotation.list`
+and agent runs retain their previous behavior.
+
+### Planned semantic expansion and consumers
+
+Extend the response with regions, edges and provider provenance. Add a
+`max_depth` option when expansion is supported. Preserve the protocol frame
+limit and 2 MiB run limit. Never silently discard direct matches.
 
 Freeze the selection before either editor awaits synchronization. Carry its
 document version or the focal assignment ID into StartParams before recording

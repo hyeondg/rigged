@@ -120,14 +120,25 @@ impl Workspace {
         let doc = self.at_version(version)?;
         let document = self.projected(&doc, document_id)?;
         document.text_in(start, end)?;
+        self.thread_matches(&doc, document_id, &document, start, end)
+    }
+
+    pub(super) fn thread_matches(
+        &mut self,
+        doc: &LoroDoc,
+        document_id: &str,
+        document: &DocumentSnapshot,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<ThreadSpan>> {
         if document.retired {
             return Ok(Vec::new());
         }
-        let current = version == self.snapshot.version;
+        let current = super::version_of(&self.workspace_id, doc) == self.snapshot.version;
         if current && let Some(index) = self.thread_indexes.get(document_id) {
             return Ok(index.intersecting(start, end));
         }
-        let index = self.build_thread_index(&doc, document_id, &document)?;
+        let index = self.build_thread_index(doc, document_id, document)?;
         let matches = index.intersecting(start, end);
         if current {
             self.thread_indexes.insert(document_id.to_owned(), index);

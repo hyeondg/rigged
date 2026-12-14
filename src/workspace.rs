@@ -30,6 +30,7 @@ use uuid::Uuid;
 use self::projection::{DocumentSnapshot, WorkspaceSnapshot};
 use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
+mod context;
 mod projection;
 mod thread_index;
 pub use thread_index::ThreadSpan;
@@ -343,6 +344,7 @@ impl Workspace {
             bail!("invalid_params: params must be an object");
         }
         match method {
+            "context.selection" | "context.page" | "context.read" => return self.context(method, &input),
             "workspace.status" => return self.status(),
             "workspace.subscribe" => return self.cursor(),
             "workspace.changes" => return self.changes(&input),

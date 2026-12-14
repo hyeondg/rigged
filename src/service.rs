@@ -107,7 +107,7 @@ impl Service {
             "hello" => Ok(json!({
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["replicated_documents", "positional_annotations", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["replicated_documents", "positional_annotations", "native_selection_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -201,6 +201,9 @@ impl Service {
             "task.list" => Ok(
                 json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
             ),
+            "context.selection" | "context.page" | "context.read" => {
+                self.workspace.request(&request.method, request.params.clone())
+            }
             "semantic.status" => Ok(self.semantics.status()),
             "semantic.bind" => {
                 let document_id = string(&request.params, "document_id")?;
