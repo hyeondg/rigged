@@ -234,6 +234,7 @@ mod tests {
         let (output, _receiver) = mpsc::channel(8);
         let (runtime_tx, _runtime) = mpsc::channel(8);
         let mut service = Service {
+            username: "tester".into(),
             store: Store::open(&db, root.path())?,
             workspace: Workspace::open(&db, root.path())?,
             assignments: Assignments::open(&db)?,

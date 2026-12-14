@@ -199,6 +199,7 @@ class Root {
   syncing?: Promise<void>;
   prompts = new Set<string>();
   selectionRuns = false;
+  username?: string;
   j: Journal;
   wire?: Wire;
   ready = false;
@@ -265,6 +266,7 @@ class Root {
       () => {
         if (this.stopped || this.fenced) return;
         this.ready = false;
+        this.username = undefined;
         this.show("Offline");
         this.timer = setTimeout(() => this.connect(), this.delay);
         this.delay = Math.min(15000, this.delay * 2);
@@ -317,6 +319,7 @@ class Root {
           this.fence();
           throw Error("Wrong workspace or incompatible service");
         }
+        this.username = h.username;
         this.selectionRuns = h.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;
         s.stream = h.stream_id;
@@ -789,7 +792,7 @@ export async function activate(context: v.ExtensionContext) {
       m.op = op;
       t.canReply = false;
     }
-    t.comments = [...t.comments, comment(text, "Queued")];
+    t.comments = [...t.comments, comment(text, m.root.username || "Queued")];
     t.label = "Queued";
     m.root.refresh();
   });
@@ -837,6 +840,7 @@ export async function activate(context: v.ExtensionContext) {
             r.dir +
             " · " +
             (r.ready ? "connected" : "offline") +
+            (r.username ? " as " + r.username : "") +
             " · " +
             r.j.state.queue.length +
             " queued · " +

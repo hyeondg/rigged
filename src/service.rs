@@ -1,3 +1,4 @@
+mod identity;
 mod lsp;
 mod selection;
 use selection::Preparation;
@@ -51,6 +52,7 @@ enum RuntimeMessage {
 }
 
 struct Service {
+    username: String,
     store: Store,
     workspace: Workspace,
     assignments: Assignments,
@@ -142,7 +144,7 @@ impl Service {
         );
         match request.method.as_str() {
             "hello" => Ok(json!({
-                "name": "rigged", "protocol_version": PROTOCOL_VERSION,
+                "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
@@ -313,16 +315,21 @@ impl Service {
                     object.remove("document_id");
                 }
                 let pinned = input["version"].as_str().map(str::to_owned);
+                let local = match self.output {
+                    Output::Single(_) => input["author"].is_null(),
+                    Output::Shared(_) => input["author"].as_str().is_some_and(|author| author.starts_with("uid:")),
+                };
+                let author = local.then_some(self.username.as_str());
                 let mut result = if method == "annotation.create" {
                     let mut documents = if input["semantic"].is_null() { Vec::new() } else { self.parsed_documents()? };
-                    self.workspace.request_with_receipt(method, input, |value| {
+                    self.workspace.request_with_receipt(method, input, author, |value| {
                         for d in &mut documents {
                             d.version = string(value, "version")?.to_owned();
                         }
                         Self::enrich_with_documents(value, &documents)
                     })?
                 } else {
-                    self.workspace.request(method, input)?
+                    self.workspace.request_with_receipt(method, input, author, |_| Ok(()))?
                 };
                 if matches!(
                     method,
@@ -1018,6 +1025,7 @@ pub async fn serve(
     });
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
+        username: identity::username(&root).await,
         store,
         workspace,
         assignments,
@@ -1140,6 +1148,7 @@ mod tests {
         let (output, _output_rx) = mpsc::channel(16);
         let (runtime_tx, _runtime_rx) = mpsc::channel(16);
         let mut service = Service {
+            username: "tester".into(),
             store,
             workspace,
             assignments,
@@ -1172,6 +1181,7 @@ mod tests {
         let (output, mut output_rx) = mpsc::channel(1);
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
+            username: "tester".into(),
             store,
             workspace: Workspace::open(&root.path().join("state.sqlite3"), root.path()).unwrap(),
             assignments: Assignments::open(&root.path().join("state.sqlite3")).unwrap(),

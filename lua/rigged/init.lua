@@ -320,6 +320,7 @@ local function service(callback)
       return
     end
     state.selection_runs = vim.tbl_contains(hello.capabilities or {}, 'run_selection_context')
+    state.username = hello.username
     state.ready = true
     state.opts.delay = nil
     if state.opts.socket then
@@ -1202,6 +1203,7 @@ end
 function M.status()
   return {
     ready = state.ready,
+    username = state.ready and state.username or nil,
     sidecar_pid = state.client and state.client.process and state.client.process.pid,
     session_id = state.session and state.session.id,
     active_run = state.active_run,

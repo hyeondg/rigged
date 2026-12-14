@@ -438,11 +438,15 @@ local function service()
     return rigged.status().workspace.last_annotation ~= nil
   end, 'real service stores an annotation')
   local annotation = rigged.status().workspace.last_annotation
+  local username = rigged.status().username
+  check(type(username) == 'string' and #username > 0, 'local owner reports a username')
   rigged.reply(annotation .. ' Reviewed offline')
   await(function()
     local doc = rigged.status().workspace.documents[buf]
     for _, thread in ipairs(doc.annotations) do
       if thread.annotation_id == annotation and #thread.replies > 0 then
+        same(thread.author, username, 'owner attributes the initial comment')
+        same(thread.replies[1].author, username, 'owner attributes the reply')
         return true
       end
     end

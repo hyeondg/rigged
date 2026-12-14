@@ -49,6 +49,24 @@ and build artifacts.
 
 You can use either editor individually. The walkthrough uses both.
 
+#### Comment authors
+
+Both editors use the local server owner's GitHub login for new comments and
+replies. To sign in with GitHub OAuth, install [GitHub CLI](https://cli.github.com/)
+on the machine running Rigged and run `gh auth login --hostname github.com --web`
+before starting the server or pressing F5. GitHub CLI handles the credentials.
+
+At startup Rigged asks `gh` for the active GitHub.com login. If the CLI is
+missing, signed out, or cannot reach GitHub in time, Rigged reads
+`git config user.name` in the project root. This honors repository settings
+before global settings. With neither name available, it uses `uid:<number>`.
+Anyone who can read a thread can see its authors, including a Git full name.
+
+Check **Rigged: Sync Status** in VS Code or run
+`:lua print(require('rigged').status().username)` in Neovim. Restart the
+owner after switching accounts. Existing comments retain their authors.
+WebSocket replies keep the member name assigned by the server.
+
 ### 2. Build and start the owner
 
 Run these commands from a directory where you want to keep the source checkout.

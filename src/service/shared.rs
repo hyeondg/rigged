@@ -106,6 +106,7 @@ async fn listen_inner(
     let (tx, mut calls) = mpsc::channel::<Call>(64);
     let Providers { semantics, languages } = providers;
     let service = Service {
+        username: identity::username(&root).await,
         store,
         workspace,
         assignments,
@@ -207,7 +208,7 @@ impl Actor {
             } else {
                 Ok(json!({
                     "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
-                    "principal_id":principal,"connection_id":*call.connection,
+                    "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
                     "capabilities":["automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
@@ -275,6 +276,7 @@ fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &m
         "_external",
         "origin",
         "author",
+        "username",
         "connection_id",
         "principal_id",
         "client_instance_id",

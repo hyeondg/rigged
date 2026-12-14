@@ -37,7 +37,7 @@ Send a fresh request ID per connection. The first frame is
 {"v":1,"id":"1","method":"hello","params":{"client_instance_id":"stable-journal-uuid"}}
 ```
 
-The response includes `workspace_id`, `stream_id`, `principal_id`,
+The response includes `workspace_id`, `stream_id`, `principal_id`, `username`,
 `connection_id` and the capabilities `automatic_sync`, `edit_local` and
 `normalized_lf_v1`. A new hello fences the previous connection for the same
 journal. A client ID is a routing identity, never a credential. Mutations
@@ -49,6 +49,13 @@ Ephemeral connection and attachment metadata do not enter a fingerprint.
 An annotation retry checks public inputs before consulting the parser.
 The first receipt retains its derived evidence. Reads can report a different
 current semantic projection.
+
+The local `username` is a display name resolved once per owner process from
+GitHub CLI's OAuth login, then Git `user.name`, then the Unix principal. The
+server ignores client-supplied `author` and `username` on the socket. New
+thread records store the resolved name. The stable principal remains in the
+request fingerprint so a retry after a login change returns the first receipt.
+WebSocket replies retain the server-assigned `member:<name>` author.
 
 ### Subscriptions
 
@@ -103,6 +110,9 @@ an edit followed by undo.
 
 ## Standalone stdio compatibility
 
+The standalone server applies the same local username when a request omits
+`author`. Explicit authors in this transport are preserved.
+
 The sidecar command is `rigged serve --db <absolute SQLite file> --root <project root>`.
 Pass `--treesitter-config <local manifest>` to load native Tree-sitter grammars
 and declaration queries. This option is also accepted by `rigged acp`; the ACP
@@ -146,7 +156,7 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{}` | `{name:"rigged",protocol_version:1,version,root}` |
+| `hello` | `{}` | `{name:"rigged",protocol_version:1,version,root,username}` |
 | `session.open` | `{title?:string}` | Session |
 | `session.list` | `{}` | `{sessions:[Session]}` |
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |

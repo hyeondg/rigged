@@ -646,7 +646,6 @@ function Workspace:comment(buf, body, range, callback)
         start = start,
         ['end'] = finish,
         body = body,
-        author = 'user',
       }, function(create_error, annotation)
         if not create_error then
           self.last_annotation = annotation.annotation_id
@@ -686,7 +685,7 @@ function Workspace:threads(buf)
               .. ' · attachment: '
               .. (resolved.status or 'unknown')
               .. (resolved.confidence and (' · ' .. resolved.confidence) or ''),
-            thread.body or '',
+            (thread.author or 'user') .. ': ' .. (thread.body or ''),
           }
           for _, target in ipairs(resolved.targets or {}) do
             rows[#rows + 1] = (target.path or target.document_id or 'Unknown document')
@@ -736,7 +735,6 @@ function Workspace:rebind(buf, id, range)
         start = start,
         ['end'] = finish,
         supersedes = (annotation.resolution or {}).claim_ids or {},
-        author = 'user',
         evidence = { kind = 'explicit_editor_selection' },
       }, function(bind_error)
         if bind_error then
@@ -751,7 +749,7 @@ function Workspace:rebind(buf, id, range)
 end
 
 function Workspace:reply(id, body)
-  self.opts.request('annotation.reply', { op_id = operation_id(), annotation_id = id, body = body, author = 'user' }, function(err)
+  self.opts.request('annotation.reply', { op_id = operation_id(), annotation_id = id, body = body }, function(err)
     if err then
       self:_error(error_text(err))
       return

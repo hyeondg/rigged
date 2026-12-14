@@ -153,7 +153,7 @@ class Shared(unittest.TestCase):
         self.path = self.root / "socket"
         self.start()
 
-    def start(self, *extra):
+    def start(self, *extra, env=None):
         self.server = subprocess.Popen(
             [
                 BIN,
@@ -165,7 +165,8 @@ class Shared(unittest.TestCase):
                 "--socket",
                 self.path,
                 *extra,
-            ]
+            ],
+            env=env,
         )
         self.addCleanup(self.stop)
         for _ in range(200):
@@ -188,6 +189,61 @@ class Shared(unittest.TestCase):
         self.doc = view["document_id"]
         self.assertEqual(view["text"], "abc\n")
         return view
+
+    def test_local_username_and_replay(self):
+        self.stop()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(
+            ["git", "config", "user.name", "Local Name"], cwd=self.root, check=True
+        )
+        gh = self.root / "gh"
+        gh.write_text(
+            """#!/bin/sh
+test "$*" = 'api --hostname github.com /user --jq .login // empty' || exit 1
+test -z "$GH_TOKEN$GITHUB_TOKEN" || exit 1
+echo octo-test
+"""
+        )
+        gh.chmod(0o700)
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", GH_TOKEN="ci")
+        self.start(env=env)
+        self.assertEqual(self.a.hello["username"], "octo-test")
+        self.assertEqual(self.b.hello["principal_id"], f"uid:{os.geteuid()}")
+        view = self.open()
+        create = dict(
+            op_id="note",
+            document_id=self.doc,
+            version=view["version"],
+            start=0,
+            end=1,
+            body="Why?",
+            author="forged",
+            username="forged",
+        )
+        note = self.a.call("annotation.create", **create)
+        self.assertEqual(note["author"], "octo-test")
+        reply = dict(op_id="reply", annotation_id=note["annotation_id"], body="Because")
+        saved = self.b.call("annotation.reply", **reply)
+        self.assertEqual(saved["replies"][0]["author"], "octo-test")
+
+        self.stop()
+        gh.write_text("#!/bin/sh\nexit 1\n")
+        self.start(env=env)
+        self.assertEqual(self.a.hello["username"], "Local Name")
+        self.assertEqual(self.a.call("annotation.create", **create), note)
+        self.assertEqual(self.b.call("annotation.reply", **reply), saved)
+        with self.assertRaisesRegex(ValueError, "idempotency_conflict"):
+            self.b.call("annotation.reply", **dict(reply, body="changed"))
+        updated = self.b.call("annotation.reply", **dict(reply, op_id="next"))
+        self.assertCountEqual(
+            [item["author"] for item in updated["replies"]], ["octo-test", "Local Name"]
+        )
+
+        self.stop()
+        gh.write_text("#!/bin/sh\necho 'not a login'\n")
+        subprocess.run(["git", "config", "user.name", " "], cwd=self.root, check=True)
+        self.start(env=env)
+        self.assertEqual(self.a.hello["username"], self.a.hello["principal_id"])
 
     def test_websocket_members(self):
         view = self.open()

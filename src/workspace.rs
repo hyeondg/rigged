@@ -362,13 +362,14 @@ impl Workspace {
     }
 
     pub fn request(&mut self, method: &str, input: Value) -> Result<Value> {
-        self.request_with_receipt(method, input, |_| Ok(()))
+        self.request_with_receipt(method, input, None, |_| Ok(()))
     }
 
     pub(crate) fn request_with_receipt(
         &mut self,
         method: &str,
         input: Value,
+        local_author: Option<&str>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input };
@@ -466,6 +467,12 @@ impl Workspace {
                 bail!("idempotency_conflict: replicated op_id has different parameters");
             }
             return Ok(json!({"already_applied":true,"op_id":op_id,"version":self.version()}));
+        }
+        // A retry after a login change must match the original receipt. Only
+        // new records get the current display name, after hashing the stable input.
+        let mut input = input;
+        if let Some(name) = local_author {
+            input["author"] = name.into();
         }
         // Retain a full rollback checkpoint before any in-memory CRDT mutation.
         // Validation failures usually leave the frontier unchanged and preserve
