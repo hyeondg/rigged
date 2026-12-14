@@ -390,3 +390,67 @@ fn root_binding_immutable_records_and_replicated_assignments() {
     assert!(connection.execute("DELETE FROM workspace_receipts", []).is_err());
     assert!(connection.execute("UPDATE workspace_changes SET method='tampered'", []).is_err());
 }
+
+#[test]
+fn projections_share_unchanged_documents_and_keep_historical_unicode_ranges() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let first = instance.create("first.rs", "a한🙂\r\n");
+    let second = instance.create("second.rs", "b");
+    let id = string(&first, "document_id")?;
+    let other = string(&second, "document_id")?;
+    let version = instance.workspace.snapshot.version.clone();
+    let original = instance.workspace.projected(&instance.workspace.doc, id)?;
+    let unrelated = instance.workspace.projected(&instance.workspace.doc, other)?;
+
+    assert_eq!(original.text_in(1, 8)?, "한🙂");
+    assert!(original.text_in(2, 8).is_err());
+    assert!(original.text_in(0, 10).is_err());
+    assert_eq!(instance.read(id).line_count, 2);
+    let thread = instance.request(
+        "annotation.create",
+        json!({
+            "document_id":id,"version":version,"start":1,"end":8,"body":"unicode"
+        }),
+    );
+    instance.request("annotation.reply", json!({"annotation_id":thread["annotation_id"],"body":"reply"}));
+    assert!(Arc::ptr_eq(&original, &instance.workspace.projected(&instance.workspace.doc, id)?));
+    instance.edit(id, 1, 8, "c");
+    assert!(Arc::ptr_eq(&unrelated, &instance.workspace.projected(&instance.workspace.doc, other)?));
+    assert_eq!(instance.read(id).text, "ac\n");
+    assert_eq!(original.text_in(1, 8)?, "한🙂");
+    assert_eq!(instance.workspace.capture_range(id, &version, 1, 8)?["quote"], "한🙂");
+    instance.restart();
+    assert_eq!(instance.workspace.document(id, Some(&version))?.text, "a한🙂\n");
+    assert_eq!(instance.read(id).text, "ac\n");
+    Ok(())
+}
+
+#[test]
+fn failed_checkpoint_keeps_the_published_projection() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let document = instance.create("rollback.rs", "before");
+    let id = string(&document, "document_id")?;
+    let before = instance.workspace.projected(&instance.workspace.doc, id)?;
+    instance.workspace.connection.execute_batch(
+        "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON workspace_receipts
+         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+    )?;
+    let error = instance
+        .workspace
+        .request(
+            "document.edit",
+            json!({
+                "op_id":"failed-edit", "document_id":id, "base_version":document["version"],
+                "edits":[{"start":0,"end":6,"text":"after"}]
+            }),
+        )
+        .expect_err("receipt should fail");
+    assert!(error.to_string().contains("injected receipt failure"));
+    assert_eq!(instance.workspace.snapshot.version, document["version"]);
+    assert_eq!(instance.workspace.version(), instance.workspace.snapshot.version);
+    assert!(Arc::ptr_eq(&before, &instance.workspace.projected(&instance.workspace.doc, id)?));
+    assert_eq!(instance.read(id).text, "before");
+    instance.restart();
+    assert_eq!(instance.read(id).text, "before");
+    Ok(())
+}
