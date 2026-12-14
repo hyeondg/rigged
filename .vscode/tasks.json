@@ -1,0 +1,68 @@
+{
+  "version": "2.0.0",
+  "options": {
+    "cwd": "${workspaceFolder}/extensions/vscode"
+  },
+  "tasks": [
+    {
+      "label": "Extension: Install dependencies",
+      "type": "process",
+      "command": "npm",
+      "args": ["ci"],
+      "problemMatcher": [],
+      "detail": "Run once after cloning or when the extension lockfile changes."
+    },
+    {
+      "label": "Extension: Build",
+      "type": "process",
+      "command": "npm",
+      "args": ["run", "build"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": "$tsc"
+    },
+    {
+      "label": "Extension: Watch",
+      "type": "process",
+      "command": "npm",
+      "args": ["run", "build", "--", "--watch", "--preserveWatchOutput"],
+      "isBackground": true,
+      "group": "build",
+      "problemMatcher": "$tsc-watch"
+    },
+    {
+      "label": "Extension: Typecheck",
+      "type": "process",
+      "command": "npm",
+      "args": ["run", "typecheck"],
+      "problemMatcher": "$tsc"
+    },
+    {
+      "label": "Extension: Unit tests",
+      "type": "process",
+      "command": "npm",
+      "args": ["test"],
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": "$tsc"
+    },
+    {
+      "label": "Extension: Package VSIX",
+      "type": "process",
+      "command": "npm",
+      "args": ["run", "package"],
+      "presentation": { "focus": true },
+      "group": "build",
+      "problemMatcher": "$tsc"
+    },
+    {
+      "label": "Extension: Cross-editor host tests",
+      "type": "process",
+      "command": "just",
+      "args": ["host"],
+      "presentation": { "focus": true },
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "test",
+      "problemMatcher": [],
+      "detail": "Build the server and run the extension suite with VS Code and Neovim."
+    }
+  ]
+}
