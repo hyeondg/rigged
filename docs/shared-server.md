@@ -2,11 +2,13 @@
 
 ## Build and start
 
-Use Linux with a local filesystem that supports advisory locks, Git and a
+Use Linux or macOS with a local filesystem that supports advisory locks, Git and a
 C compiler. Rustup reads the pinned 1.97.1 toolchain. Build the VSIX with
 Node 24 and npm 11. The extension runs in the workspace extension host
-and uses Git and util-linux `/usr/bin/flock` there. Neovim uses LuaJIT,
-libuv and Linux flock. Start in the Rigged source checkout.
+and uses Git there. The journal lock uses util-linux `/usr/bin/flock` on
+Linux and `/usr/bin/python3` from the Xcode Command Line Tools on macOS.
+Neovim uses LuaJIT, libuv and the system flock call. Start in the Rigged
+source checkout.
 
 ```sh
 cargo build --locked
@@ -23,9 +25,9 @@ The last command stays in the foreground. Stop the owner with Ctrl-C or
 SIGTERM. Each owner handles one workspace. Start it once, independently
 of either editor. The database lock rejects a competing owner. Restart with
 the same database, root and endpoint. Keep the socket path short enough for
-Linux Unix-domain sockets. Use a separate private directory for every owner.
+Unix-domain sockets. Use a separate private directory for every owner.
 
-All processes authenticated as the owner's Linux UID have full access to
+All processes authenticated as the owner's effective UID have full access to
 that workspace, including private sessions, agent actions, grants and review.
 The server checks the kernel peer credential. Treat the endpoint like access
 to that account. For separate trust domains use different accounts and

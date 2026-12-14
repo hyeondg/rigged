@@ -1,6 +1,11 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, writeFileSync, readFileSync } = require("node:fs");
+const {
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  symlinkSync,
+} = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { execFileSync } = require("node:child_process");
@@ -31,6 +36,8 @@ test("literal clean, ignored, untracked and staged index membership", async () =
     "user.name=Test",
     "-c",
     "user.email=test@example.com",
+    "-c",
+    "commit.gpgSign=false",
     "commit",
     "-qm",
     "seed",
@@ -39,6 +46,23 @@ test("literal clean, ignored, untracked and staged index membership", async () =
   writeFileSync(join(dir, ".gitignore"), "*\n");
   writeFileSync(file, "y");
   assert.equal(await tracked(dir, file), first);
+});
+test("a symlinked temp root permits tracked files but not links inside the repository", async () => {
+  const dir = temp(),
+    alias = join(temp(), "root");
+  symlinkSync(dir, alias, "dir");
+  execFileSync("git", ["init", "-q", dir]);
+  writeFileSync(join(dir, "tracked.txt"), "x");
+  symlinkSync("tracked.txt", join(dir, "link.txt"));
+  execFileSync("git", ["-C", dir, "add", "--force", "tracked.txt", "link.txt"]);
+  assert.equal(
+    await tracked(alias, join(alias, "tracked.txt")),
+    await tracked(dir, join(dir, "tracked.txt")),
+  );
+  await assert.rejects(
+    tracked(alias, join(alias, "link.txt")),
+    /regular working-tree file/,
+  );
 });
 test("exclusive journal replays an unknown outcome unchanged and retains a capture prefix", async () => {
   const file = join(temp(), "queue"),

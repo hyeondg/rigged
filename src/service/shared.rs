@@ -27,7 +27,7 @@ pub async fn listen(
 ) -> Result<()> {
     let directory = path.parent().context("socket needs a private parent directory")?;
     let metadata = fs::metadata(directory)?;
-    let uid = fs::metadata("/proc/self")?.uid();
+    let uid = rustix::process::geteuid().as_raw();
     ensure!(
         metadata.uid() == uid && metadata.mode() & 0o077 == 0,
         "socket directory must be owned by the server user and mode 0700"

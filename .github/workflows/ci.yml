@@ -85,3 +85,18 @@ jobs:
             export PATH="$RUNNER_TEMP/nvim-$nvim/nvim-linux-x86_64/bin:$PATH"
             VSCODE_VERSION="$version" xvfb-run -a npm run host
           done
+
+  vscode-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: extensions/vscode/.nvmrc
+          cache: npm
+          cache-dependency-path: extensions/vscode/package-lock.json
+      - name: Test Git paths and journal locking on macOS
+        working-directory: extensions/vscode
+        run: |
+          npm ci
+          npm test

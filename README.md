@@ -23,7 +23,7 @@ you can review.
 [Remote access](#remote-access) · [Development](#development)
 
 > [!IMPORTANT]
-> The private Linux socket gives the owner full access. WebSocket members
+> The private Unix socket gives the owner full access. WebSocket members
 > can read only the sessions and threads shared with them. The owner can
 > also allow replies to the selected threads.
 > VS Code automatically shares open tracked text files in configured worktrees,
@@ -42,7 +42,7 @@ and build artifacts.
 | Component | Requirements |
 | --- | --- |
 | Server build | Git, rustup, Rust 1.97.1 from `rust-toolchain.toml`, and a C build toolchain. SQLite is bundled. |
-| VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and `/usr/bin/flock` from util-linux on the workspace host |
+| VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and either util-linux `/usr/bin/flock` on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
 | Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. `OPENAI_API_KEY` on the server for OpenAI runs. |
@@ -397,7 +397,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
 
 Configure the client with the absolute path of the local `forward/demo.sock`.
 Keep the tunnel running. SSH provides encryption and authenticates the
-server account. Rigged checks Linux peer credentials on its socket. All
+server account. Rigged checks Unix peer credentials on its socket. All
 connections under that account have the same workspace permissions,
 including grants and cancellation. Use separate accounts and databases
 for separate trust domains. See the [operations guide](docs/shared-server.md).
@@ -585,6 +585,14 @@ To check an upgrade, build the earlier revision separately and run
 database and checks legacy receipts, reply identity and historical reads.
 
 ### Extension and cross-editor tests
+
+Run `just host` from the repository root with a graphical display, Node.js 24
+and Neovim on your PATH. On macOS, install the Xcode Command Line Tools
+with `xcode-select --install` if `/usr/bin/python3` is unavailable. The
+extension uses Python's `fcntl.flock` to hold the journal lock on macOS.
+
+To run the individual extension steps on headless Linux, use the following
+commands.
 
 ```sh
 cd extensions/vscode
