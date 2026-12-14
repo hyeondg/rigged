@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator};
 
+use super::cache::{Lookup, SyntaxCache};
 use super::{ByteRange, Occurrence, ParsedDocument, hash};
 
 const ADAPTER: &str = "rigged-semantic-v2;tree-sitter-0.27.2";
@@ -47,6 +49,7 @@ struct LanguageConfig {
 struct LoadedGrammar {
     // Rust drops fields in declaration order. Query and Language must be
     // destroyed before unloading the code/data to which they contain pointers.
+    cache: Mutex<SyntaxCache>,
     query: Option<Query>,
     language: Language,
     fingerprint: String,
@@ -167,7 +170,34 @@ impl SemanticIndex {
     }
 
     pub fn extract(&self, document_id: &str, path: &str, version: &str, text: &str) -> Result<ParsedDocument> {
-        let mut output = ParsedDocument {
+        let parsed = self.indexed(document_id, path, version, text)?;
+        let mut output = Arc::unwrap_or_clone(parsed);
+        if output.version != version {
+            output.version = version.into();
+            for symbol in &mut output.occurrences {
+                symbol.version = version.into();
+                symbol.occurrence_id = occurrence_id(
+                    document_id,
+                    version,
+                    output.parser_fingerprint.as_deref().unwrap_or_default(),
+                    &symbol.kind,
+                    &symbol.range,
+                );
+            }
+        }
+        Ok(output)
+    }
+
+    // The cache records the frontier at which a syntax tree was built. Only
+    // extract() exports versioned occurrences, retagging all IDs on a hit.
+    pub(super) fn indexed(
+        &self,
+        document_id: &str,
+        path: &str,
+        version: &str,
+        text: &str,
+    ) -> Result<Arc<ParsedDocument>> {
+        let blank = || ParsedDocument {
             document_id: document_id.into(),
             path: path.into(),
             version: version.into(),
@@ -185,29 +215,44 @@ impl SemanticIndex {
         };
         let language = match self.selected_language(document_id, path) {
             Ok(Some(language)) => language,
-            Ok(None) => return Ok(output),
-            Err(message) => {
-                output.diagnostic = Some(message);
-                return Ok(output);
-            }
+            Ok(None) => return Ok(Arc::new(blank())),
+            Err(message) => return Ok(Arc::new(ParsedDocument { diagnostic: Some(message), ..blank() })),
         };
-        output.language = Some(language.clone());
         let Some(entry) = self.entries.get(&language) else {
-            output.diagnostic = Some(format!("Language {language} has no trusted startup parser entry"));
-            return Ok(output);
+            return Ok(Arc::new(ParsedDocument {
+                diagnostic: Some(format!("Language {language} has no trusted startup parser entry")),
+                language: Some(language),
+                ..blank()
+            }));
         };
         let Some(grammar) = &entry.grammar else {
-            output.index_status = entry.status.into();
-            output.diagnostic = entry.diagnostic.clone();
-            return Ok(output);
+            return Ok(Arc::new(ParsedDocument {
+                language: Some(language),
+                index_status: entry.status.into(),
+                diagnostic: entry.diagnostic.clone(),
+                ..blank()
+            }));
         };
-        output.parser_fingerprint = Some(grammar.fingerprint.clone());
-        output.extraction_mode = Some(grammar.mode.into());
+        let previous = match grammar.cache.lock().map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?.lookup(
+            document_id,
+            path,
+            text,
+        ) {
+            Lookup::Hit(parsed) => return Ok(parsed),
+            Lookup::Edited(tree) => Some(tree),
+            Lookup::Miss => None,
+        };
+        let mut output = ParsedDocument {
+            language: Some(language),
+            parser_fingerprint: Some(grammar.fingerprint.clone()),
+            extraction_mode: Some(grammar.mode.into()),
+            ..blank()
+        };
         let mut parser = Parser::new();
         if let Err(error) = parser.set_language(&grammar.language) {
             output.index_status = "parser_error".into();
             output.diagnostic = Some(error.to_string());
-            return Ok(output);
+            return Ok(Arc::new(output));
         }
         let started = Instant::now();
         let mut progress = |_: &tree_sitter::ParseState| {
@@ -215,13 +260,13 @@ impl SemanticIndex {
         };
         let tree = parser.parse_with_options(
             &mut |offset, _| &text.as_bytes()[offset..],
-            None,
+            previous.as_ref(),
             Some(ParseOptions::new().progress_callback(&mut progress)),
         );
         let Some(tree) = tree else {
             output.index_status = "parse_error".into();
             output.diagnostic = Some("Parser cancelled or exceeded its analysis budget".into());
-            return Ok(output);
+            return Ok(Arc::new(output));
         };
         output.has_error = tree.root_node().has_error();
         let (nodes, traversal_complete) = bounded_nodes(tree.root_node());
@@ -285,6 +330,14 @@ impl SemanticIndex {
             "exhaustive_language_coverage":false,
             "traversal_complete":traversal_complete,"query_complete":extraction_complete,
             "generic_fields_require":["name","body"],"workspace_scan":false});
+        let output = Arc::new(output);
+        if !limited {
+            grammar
+                .cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?
+                .insert(Arc::clone(&output), tree);
+        }
         Ok(output)
     }
 
@@ -390,6 +443,7 @@ fn finish_grammar(
     // Establish the owning drop order immediately, including all early errors.
     // Independent function parameters would otherwise drop in reverse order.
     let mut grammar = LoadedGrammar {
+        cache: Mutex::default(),
         query: None,
         language,
         fingerprint: String::new(),
@@ -563,6 +617,10 @@ fn query_candidates<'tree>(
     };
     (output, complete, diagnostic)
 }
+fn occurrence_id(document_id: &str, version: &str, fingerprint: &str, kind: &str, range: &ByteRange) -> String {
+    hash(format!("{}\0{}\0{}\0{}\0{}\0{}", document_id, version, fingerprint, kind, range.start, range.end).as_bytes())
+}
+
 fn occurrence(
     output: &ParsedDocument,
     candidate: &Candidate<'_>,
@@ -582,17 +640,12 @@ fn occurrence(
     let body_hash = candidate.body.and_then(|body| token_hash(body, &output.text, budget));
     let complete = !node.has_error() && tokens_hash.is_some() && (candidate.body.is_none() || body_hash.is_some());
     Some(Occurrence {
-        occurrence_id: hash(
-            format!(
-                "{}\0{}\0{}\0{}\0{}\0{}",
-                output.document_id,
-                output.version,
-                output.parser_fingerprint.as_deref().unwrap_or(""),
-                candidate.kind,
-                range.start,
-                range.end
-            )
-            .as_bytes(),
+        occurrence_id: occurrence_id(
+            &output.document_id,
+            &output.version,
+            output.parser_fingerprint.as_deref().unwrap_or_default(),
+            &candidate.kind,
+            &range,
         ),
         document_id: output.document_id.clone(),
         path: output.path.clone(),
