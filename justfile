@@ -4,6 +4,27 @@ default:
 build:
     cargo build --locked
 
+# Host this checkout on a private socket and a loopback WebSocket port.
+serve port='8787':
+    #!/bin/sh
+    set -eu
+    port={{quote(port)}}
+    if ! [ "$port" -ge 1 ] 2>/dev/null || [ "$port" -gt 65535 ]; then
+        echo "Expected a port number from 1 to 65535" >&2
+        exit 1
+    fi
+    umask 077
+    state="${RIGGED_STATE:-$HOME/.local/state/rigged/demo}"
+    mkdir -p "$state"
+    set -- --root "$PWD" --db "$state/state.sqlite3" --socket "$state/owner.sock" --listen "127.0.0.1:$port"
+    printf 'Owner socket: %s\nWebSocket origin: http://127.0.0.1:%s\n' "$state/owner.sock" "$port"
+    if [ -f "$state/members.json" ]; then
+        set -- "$@" --members "$state/members.json"
+    else
+        echo "WebSocket access denied until you create $state/members.json and restart."
+    fi
+    exec cargo run --locked -- serve "$@"
+
 release:
     cargo build --release --locked
 

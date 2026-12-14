@@ -69,7 +69,16 @@ WebSocket replies keep the member name assigned by the server.
 
 ### 2. Build and start the owner
 
-Run these commands from a directory where you want to keep the source checkout.
+From an existing Rigged checkout, run `just serve` to build and start the
+persistent owner. It prints the private socket path and listens on
+`http://127.0.0.1:8787`. Use `just serve 9000` to choose another port.
+The database and socket live in `$RIGGED_STATE`, which defaults to
+`~/.local/state/rigged/demo`. WebSocket access requires a
+[members.json file](docs/shared-server.md#issue-credentials) in that
+directory. You can use the socket immediately.
+
+For a fresh checkout and manual socket-only startup, run these commands
+from a directory where you want to keep the source checkout.
 
 ```sh
 git clone https://github.com/hyeondg/rigged.git

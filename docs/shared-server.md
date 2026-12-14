@@ -82,8 +82,17 @@ restart the owner. To rotate a token, replace its digest and restart.
 
 ### Start the owner
 
-Stop any previous process owning this database. The Unix socket remains
-available and the WebSocket listener only accepts loopback connections.
+Stop any previous process owning this database. From the Rigged repository,
+run `just serve` for port 8787 or `just serve 9000` for a custom port.
+Both commands use the current checkout as the root and the state directory
+from the build instructions above. Set `RIGGED_STATE` to use another private
+directory. The owner reads `members.json` there on startup. If the file is
+absent, the listener rejects all WebSocket connections with HTTP 401.
+Create the file and restart to enable the listed members.
+
+For a different project root, use the equivalent command below. The Unix
+socket remains available and the WebSocket listener only accepts loopback
+connections.
 
 ```sh
 target/debug/rigged serve --root /absolute/server/checkout \

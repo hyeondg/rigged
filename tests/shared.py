@@ -245,6 +245,22 @@ echo octo-test
         self.start(env=env)
         self.assertEqual(self.a.hello["username"], self.a.hello["principal_id"])
 
+    def test_listener_without_members_denies_access_but_keeps_owner(self):
+        self.stop()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{listener.getsockname()[1]}"
+        self.start("--listen", address)
+        denied = subprocess.run(
+            [BIN, "connect", "--server", "http://" + address],
+            env=dict(os.environ, RIGGED_TOKEN="a" * 64),
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn(b"401", denied.stderr)
+        self.open()
+
     def test_websocket_members(self):
         view = self.open()
 
