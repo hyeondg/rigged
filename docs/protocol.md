@@ -331,7 +331,12 @@ file attachment without a document binding yields a retained reviewed proposal;
 it does not cause a non-atomic `fs/write_text_file` call. Session replay never
 requests permissions or replays edits.
 
-ACP schema/documents were checked against the stable protocol repository at
-[`6cfd016aa671d049c7ae35a0354f09b68168050c`](https://github.com/agentclientprotocol/agent-client-protocol/tree/6cfd016aa671d049c7ae35a0354f09b68168050c).
+The [Rust SDK](https://crates.io/crates/agent-client-protocol) handles ACP v1
+dispatch, request IDs for client calls, responses and notifications. Rigged
+uses the SDK's line transport with an 8 MiB limit. Rigged retains its own
+owner protocol, request deduplication and review policy. The previous
+standalone implementation is archived in [legacy/acp.rs](../legacy/acp.rs)
+and is excluded from the build.
+
 This adapter does not implement MCP servers, terminals, ACP v2, or every optional
 ACP method. Replication remains a Rigged extension rather than an ACP guarantee.

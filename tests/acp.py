@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Process tests for Rigged's stable ACP v1 adapter; all successful turns use mock.
 
-Wire assertions follow schema/v1/schema.json at
-agentclientprotocol/agent-client-protocol@6cfd016aa671d049c7ae35a0354f09b68168050c.
+Exercise the agent-client-protocol v1 connection as an independent JSON-RPC client.
 Run after building: python3 tests/acp.py. RIGGED_BIN selects another binary.
 """
 
@@ -202,6 +201,42 @@ class AcpTests(unittest.TestCase):
         external = self.client.response(self.client.start("session/new", {"cwd": str(self.root), "mcpServers": [{"name": "unapproved", "command": "/bin/false", "args": [], "env": []}]}))
         self.assertEqual(external["error"]["code"], -32602)
         self.assertIn("MCP", external["error"]["message"])
+
+    def test_sdk_retry_and_invalid_attachment(self) -> None:
+        self.client.initialize()
+        request = {
+            "jsonrpc": "2.0",
+            "id": "session-retry",
+            "method": "session/new",
+            "params": {"cwd": str(self.root), "mcpServers": []},
+        }
+        self.client.send(request)
+        first = self.client.response(request["id"])
+        self.client.send(request)
+        self.assertEqual(self.client.response(request["id"]), first)
+        self.client.send({**request, "method": "_rigged/session.list"})
+        conflict = self.client.response(request["id"])
+        self.assertEqual(conflict["error"]["code"], -32600)
+        session = first["result"]["sessionId"]
+        turn = self.client.start(
+            "session/prompt",
+            {
+                "sessionId": session,
+                "prompt": [
+                    {"type": "text", "text": "Review this."},
+                    {
+                        "type": "resource",
+                        "resource": {
+                            "uri": (self.root / "binary").as_uri(),
+                            "blob": "AA==",
+                        },
+                    },
+                ],
+            },
+        )
+        self.assertEqual(self.client.response(turn)["error"]["code"], -32602)
+        sessions = self.client.request("_rigged/session.list", {})["sessions"]
+        self.assertEqual([s["id"] for s in sessions], [session])
 
     def test_relative_and_symlink_roots_accept_the_canonical_cwd(self) -> None:
         self.client.close()

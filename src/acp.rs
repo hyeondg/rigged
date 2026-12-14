@@ -1,28 +1,33 @@
-//! Stable ACP v1 stdio adapter over Rigged's durable owner process.
-//!
-//! Wire contracts were checked against agentclientprotocol/agent-client-protocol
-//! commit 6cfd016aa671d049c7ae35a0354f09b68168050c, schema/v1/schema.json and
-//! docs/protocol/v1/{transports,initialization,session-setup,tool-calls}.mdx.
-//! This adapter intentionally does not execute external MCP servers or issue
-//! unversioned client filesystem writes. Its advertised extensions expose the
-//! checked canonical-document broker instead.
+//! ACP v1 connection to Rigged's durable owner. The SDK handles JSON-RPC,
+//! while the owner serializes document mutations and reviewed commits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
+use agent_client_protocol::{self as sdk, Agent, Client, UntypedMessage};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
+use sdk::v1::schema::{
+    ContentBlock, EmbeddedResourceResource, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+};
+use sdk::v1::{ConnectionTo, Dispatch, Responder, schema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 use crate::protocol::MAX_FRAME_BYTES;
 
-pub const ACP_PROTOCOL_VERSION: u64 = 1;
-pub const ACP_SCHEMA_REVISION: &str = "6cfd016aa671d049c7ae35a0354f09b68168050c";
+enum Input {
+    Request(UntypedMessage, Responder),
+    Cancel(schema::CancelNotification),
+    Read(String, sdk::Result<schema::ReadTextFileResponse>),
+    Permission(String, sdk::Result<schema::RequestPermissionResponse>),
+}
 
 #[derive(Debug, Clone)]
 enum Target {
@@ -51,7 +56,7 @@ enum Stage {
 
 #[derive(Debug)]
 struct Turn {
-    request_id: Value,
+    request_id: String,
     prompt: String,
     run_id: Option<String>,
     stage: Stage,
@@ -67,9 +72,9 @@ struct Turn {
 
 #[derive(Debug)]
 enum Pending {
-    Forward(Value),
-    New(Value),
-    Load { id: Value, session: String },
+    Forward(String),
+    New(String),
+    Load { id: String, session: String },
     ReadDocument(String),
     Capture(String),
     Start(String),
@@ -111,8 +116,10 @@ impl ReplayTools {
     }
 }
 
-struct Adapter<W> {
-    output: W,
+struct Adapter {
+    client: ConnectionTo<Client>,
+    callbacks: mpsc::Sender<Input>,
+    responders: HashMap<String, Vec<Responder>>,
     child: Box<dyn AsyncWrite + Unpin + Send>,
     root: PathBuf,
     provider: String,
@@ -128,7 +135,7 @@ struct Adapter<W> {
     client_pending: HashMap<String, ClientRequest>,
     seen: HashMap<String, String>,
     completed_ids: HashSet<String>,
-    replies: HashMap<String, Value>,
+    replies: HashMap<String, sdk::Result<Value>>,
     reply_bytes: usize,
     replay_tools: ReplayTools,
     replay_counter: u64,
@@ -172,103 +179,155 @@ pub async fn serve(
         legacy = Some(child);
         (Box::new(child_stdin), Box::new(child_stdout))
     };
-    let mut adapter = Adapter {
-        output: tokio::io::stdout(),
-        child: child_stdin,
-        root,
-        provider,
-        model,
-        initialized: false,
-        client_can_read: false,
-        connection: uuid::Uuid::new_v4().to_string(),
-        next_id: 0,
-        sessions: HashSet::new(),
-        loading: HashSet::new(),
-        turns: HashMap::new(),
-        pending: HashMap::new(),
-        client_pending: HashMap::new(),
-        seen: HashMap::new(),
-        completed_ids: HashSet::new(),
-        replies: HashMap::new(),
-        reply_bytes: 0,
-        replay_tools: ReplayTools::default(),
-        replay_counter: 0,
-    };
-    let mut input = FramedRead::new(tokio::io::stdin(), LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
-    let mut owner = FramedRead::new(child_stdout, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
-    let outcome: Result<()> = async {
-        loop {
-            tokio::select! {
-                line = input.next() => {
-                    let Some(line) = line else { break; };
-                    let line = line.context("invalid or oversized ACP frame")?;
-                    match serde_json::from_str::<Value>(&line) {
-                        Ok(message) => adapter.incoming(message).await?,
-                        Err(error) => adapter.send(rpc_error(Value::Null, -32700, &error.to_string())).await?,
+    let (callbacks, mut inbox) = mpsc::channel(64);
+    let incoming = callbacks.clone();
+    let input = FramedRead::new(tokio::io::stdin(), LinesCodec::new_with_max_length(MAX_FRAME_BYTES))
+        .map(|line| line.map_err(std::io::Error::other));
+    let output = futures_util::sink::unfold(tokio::io::stdout(), async |mut writer, line: String| {
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(std::io::Error::other("ACP frame exceeds the size limit"));
+        }
+        writer.write_all(line.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+        Ok(writer)
+    });
+    let agent = Agent.v1().name("rigged").on_receive_dispatch(
+        async move |message: Dispatch, _| {
+            // Never wait for a turn in the dispatch loop. The client can cancel it
+            // or answer a permission request while the owner is still running.
+            let input = match message {
+                Dispatch::Request(request, responder) => Input::Request(request, responder),
+                Dispatch::Notification(notification) if notification.method == "session/cancel" => {
+                    let Ok(cancel) = serde_json::from_value(notification.params) else { return Ok(()) };
+                    Input::Cancel(cancel)
+                }
+                Dispatch::Notification(_) => return Ok(()),
+                Dispatch::Response(result, router) => return router.route_with_result(result),
+            };
+            incoming.send(input).await.map_err(|_| sdk::Error::internal_error())
+        },
+        sdk::on_receive_dispatch!(),
+    );
+    let outcome = agent
+        .connect_with(sdk::Lines::new(output, input), async move |client| {
+            let mut adapter = Adapter {
+                client,
+                callbacks,
+                responders: HashMap::new(),
+                child: child_stdin,
+                root,
+                provider,
+                model,
+                initialized: false,
+                client_can_read: false,
+                connection: uuid::Uuid::new_v4().to_string(),
+                next_id: 0,
+                sessions: HashSet::new(),
+                loading: HashSet::new(),
+                turns: HashMap::new(),
+                pending: HashMap::new(),
+                client_pending: HashMap::new(),
+                seen: HashMap::new(),
+                completed_ids: HashSet::new(),
+                replies: HashMap::new(),
+                reply_bytes: 0,
+                replay_tools: ReplayTools::default(),
+                replay_counter: 0,
+            };
+            let mut owner = FramedRead::new(child_stdout, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
+            let result: Result<()> = async {
+                loop {
+                    tokio::select! {
+                        Some(input) = inbox.recv() => adapter.incoming(input).await?,
+                        line = owner.next() => {
+                            let line = line.context("Rigged owner process closed its connection")??;
+                            adapter.owner_message(serde_json::from_str(&line)?).await?;
+                        }
+                        _ = adapter.client.incoming_closed() => break,
+                        _ = tokio::signal::ctrl_c() => break,
                     }
                 }
-                line = owner.next() => {
-                    let Some(line) = line else {
-                        bail!("Rigged owner process closed its connection");
-                    };
-                    let message = serde_json::from_str(&line.context("invalid sidecar frame")?)?;
-                    adapter.owner_message(message).await?;
-                }
-                _ = tokio::signal::ctrl_c() => break,
+                Ok(())
             }
-        }
-        Ok(())
-    }
-    .await;
+            .await;
+            Ok(result)
+        })
+        .await;
     // Closing the pipe lets the owner durably fence and abort its active runs.
-    drop(adapter);
     if let Some(mut child) = legacy
         && tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.is_err()
     {
-        let _ = child.kill().await;
+        child.kill().await.context("cannot stop the standalone owner")?;
     }
-    outcome
+    match outcome {
+        Ok(result) => result,
+        Err(e) if sdk::is_incoming_transport_closed(&e) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
-impl<W: AsyncWrite + Unpin> Adapter<W> {
-    async fn send(&mut self, message: Value) -> Result<()> {
-        write_frame(&mut self.output, &message).await
+impl Adapter {
+    fn reply(&mut self, id: String, result: Value) -> Result<()> {
+        self.answer(id, Ok(result))
     }
 
-    async fn reply(&mut self, id: Value, result: Value) -> Result<()> {
-        self.answer(json!({"jsonrpc":"2.0", "id":id, "result":result})).await
+    fn error(&mut self, id: String, code: i32, message: &str) -> Result<()> {
+        self.answer(id, Err(sdk::Error::new(code, message)))
     }
 
-    async fn error(&mut self, id: Value, code: i64, message: &str) -> Result<()> {
-        self.answer(rpc_error(id, code, message)).await
-    }
-
-    async fn answer(&mut self, message: Value) -> Result<()> {
-        let size = serde_json::to_vec(&message)?.len();
+    fn answer(&mut self, id: String, result: sdk::Result<Value>) -> Result<()> {
+        let size = serde_json::to_vec(&result)?.len();
         if self.reply_bytes + size > 16 * 1024 * 1024 || self.replies.len() >= 1024 {
             self.replies.clear();
             self.reply_bytes = 0;
         }
-        if let Some(id) = message.get("id") {
-            self.completed_ids.insert(id.to_string());
-            self.replies.insert(id.to_string(), message.clone());
-            self.reply_bytes += size;
+        self.completed_ids.insert(id.clone());
+        self.reply_bytes += size;
+        self.replies.insert(id.clone(), result.clone());
+        for responder in self.responders.remove(&id).context("missing ACP responder")? {
+            responder.respond_with_result(result.clone())?;
         }
-        self.send(message).await
+        Ok(())
     }
 
-    async fn update(&mut self, session: &str, update: Value) -> Result<()> {
-        self.send(json!({"jsonrpc":"2.0","method":"session/update", "params":{"sessionId":session,"update":update}}))
-            .await
+    fn update(&self, session: &str, update: SessionUpdate) -> Result<()> {
+        self.client.send_notification(schema::SessionNotification::new(session.to_owned(), update))?;
+        Ok(())
     }
 
-    async fn text(&mut self, session: &str, kind: &str, text: &str) -> Result<()> {
+    fn text(&self, session: &str, kind: fn(schema::ContentChunk) -> SessionUpdate, text: &str) -> Result<()> {
         // Bound JSON expansion while preserving every character of the message.
         for chunk in text.chars().collect::<Vec<_>>().chunks(16_000) {
             let text: String = chunk.iter().collect();
-            self.update(session, json!({"sessionUpdate":kind,"content":{"type":"text","text":text}})).await?;
+            self.update(session, kind(schema::ContentChunk::new(ContentBlock::Text(schema::TextContent::new(text)))))?;
         }
         Ok(())
+    }
+
+    fn tool_started(&self, session: &str, call: String, name: String, input: &Value) -> Result<()> {
+        let kind = if name == "read_buffer" { ToolKind::Read } else { ToolKind::Other };
+        self.update(
+            session,
+            SessionUpdate::ToolCall(
+                ToolCall::new(call, name).kind(kind).status(ToolCallStatus::InProgress).raw_input(bounded_value(input)),
+            ),
+        )
+    }
+
+    fn tool_finished(
+        &self,
+        session: &str,
+        call: String,
+        status: ToolCallStatus,
+        output: Option<Value>,
+        message: Option<&str>,
+    ) -> Result<()> {
+        let mut fields = ToolCallUpdateFields::new().status(status).raw_output(output);
+        if let Some(text) = message {
+            fields = fields.content(vec![text_content(text)]);
+        }
+        self.update(session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call, fields)))
     }
 
     fn fresh_id(&mut self) -> String {
@@ -283,88 +342,89 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         Ok(())
     }
 
-    async fn request_client(&mut self, method: &str, params: Value, pending: ClientRequest) -> Result<()> {
-        let id = self.fresh_id();
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
-        self.client_pending.insert(id, pending);
-        Ok(())
-    }
-
-    async fn incoming(&mut self, message: Value) -> Result<()> {
-        if !message.is_object() || message["jsonrpc"] != "2.0" {
-            return self.send(rpc_error(Value::Null, -32600, "Expected a JSON-RPC 2.0 object")).await;
-        }
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            if message.get("id").is_some() && (message.get("result").is_some() || message.get("error").is_some()) {
-                return self.client_response(message).await;
+    async fn incoming(&mut self, input: Input) -> Result<()> {
+        let (request, responder) = match input {
+            Input::Cancel(cancel) if self.initialized => return self.cancel(&cancel.session_id.0).await,
+            Input::Cancel(_) => return Ok(()),
+            Input::Read(id, result) => {
+                let Some(ClientRequest::Read { session, path }) = self.client_pending.remove(&id) else {
+                    return Ok(());
+                };
+                if self.cancelled_or_missing(&session).await? {
+                    return Ok(());
+                }
+                let Ok(file) = result else {
+                    return self
+                        .turn_error(&session, -32603, "Client could not provide the requested file content")
+                        .await;
+                };
+                return self.capture(&session, &path, &file.content, false).await;
             }
-            return self.send(rpc_error(Value::Null, -32600, "Invalid JSON-RPC message")).await;
-        };
-        let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
-        let Some(id) = message.get("id").cloned() else {
-            if self.initialized
-                && method == "session/cancel"
-                && let Some(session) = params["sessionId"].as_str()
-            {
-                self.cancel(session).await?;
+            Input::Permission(id, result) => {
+                let Some(ClientRequest::Permission { session }) = self.client_pending.remove(&id) else {
+                    return Ok(());
+                };
+                return self.permission(session, result).await;
             }
-            return Ok(());
+            Input::Request(request, responder) => (request, responder),
         };
-        if !(id.is_null() || id.is_number() || id.is_string()) || id.to_string().len() > 256 {
-            return self.send(rpc_error(Value::Null, -32600, "Invalid request id")).await;
+        let id = serde_json::to_string(responder.id())?;
+        if id.len() > 256 {
+            return Ok(responder.respond_with_error(sdk::Error::invalid_request())?);
         }
-        let key = id.to_string();
-        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&message)?));
-        if let Some(previous) = self.seen.get(&key) {
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&request)?));
+        if let Some(previous) = self.seen.get(&id) {
             if previous != &fingerprint {
-                return self.send(rpc_error(id, -32600, "Request id belongs to different content")).await;
+                return Ok(
+                    responder.respond_with_error(sdk::Error::new(-32600, "Request id belongs to different content"))?
+                );
             }
-            if let Some(reply) = self.replies.get(&key).cloned() {
-                return self.send(reply).await;
+            if let Some(reply) = self.replies.get(&id) {
+                return Ok(responder.respond_with_result(reply.clone())?);
             }
-            if self.completed_ids.contains(&key) {
-                return self
-                    .send(rpc_error(id, -32600, "Previous response expired; resume without repeating the mutation"))
-                    .await;
+            if self.completed_ids.contains(&id) {
+                return Ok(responder.respond_with_error(sdk::Error::new(-32600, "Previous response expired"))?);
             }
-            // An identical outstanding request is already being handled.
+            let waiting = self.responders.get_mut(&id).context("missing outstanding request")?;
+            if waiting.len() >= 64 {
+                return Ok(responder.respond_with_error(sdk::Error::new(-32600, "Too many duplicate requests"))?);
+            }
+            waiting.push(responder);
             return Ok(());
         }
         if self.seen.len() >= 100_000 {
-            return self.error(id, -32600, "Connection request limit reached; reconnect").await;
+            return Ok(responder.respond_with_error(sdk::Error::new(-32600, "Connection request limit reached"))?);
         }
-        self.seen.insert(key, fingerprint);
+        self.seen.insert(id.clone(), fingerprint);
+        self.responders.insert(id.clone(), vec![responder]);
+        let method = request.method.as_str();
+        let params = request.params;
         if method != "initialize" && !self.initialized {
-            return self.error(id, -32600, "Initialize the connection first").await;
+            return self.error(id, -32600, "Initialize the connection first");
         }
         if !params.is_object() {
-            return self.error(id, -32602, "Parameters must be an object").await;
+            return self.error(id, -32602, "Parameters must be an object");
         }
         match method {
             "initialize" => {
                 if self.initialized {
-                    return self.error(id, -32600, "Connection is already initialized").await;
+                    return self.error(id, -32600, "Connection is already initialized");
                 }
-                if params["protocolVersion"].as_u64().is_none_or(|v| v > 65535) {
-                    return self.error(id, -32602, "protocolVersion must be an unsigned 16-bit integer").await;
-                }
-                self.client_can_read = params["clientCapabilities"]["fs"]["readTextFile"] == true;
+                let Ok(initialize) = serde_json::from_value::<schema::InitializeRequest>(params) else {
+                    return self.error(id, -32602, "Invalid initialize parameters");
+                };
+                self.client_can_read = initialize.client_capabilities.fs.read_text_file;
                 self.initialized = true;
-                self.reply(id, initialize_result()).await
+                self.reply(id, serde_json::to_value(initialize_result())?)
             }
             "session/new" | "session/load" => {
-                if let Err(error) = validate_setup(&self.root, &params) {
-                    return self.error(id, -32602, &error.to_string()).await;
-                }
-                if method == "session/new" {
-                    self.request_owner("session.open", json!({"title":"ACP session"}), Pending::New(id)).await
-                } else {
-                    let Some(session) = params["sessionId"].as_str().filter(|x| !x.is_empty()) else {
-                        return self.error(id, -32602, "sessionId is required").await;
-                    };
-                    let session = session.to_owned();
+                let session = match session_setup(&self.root, method, params) {
+                    Ok(session) => session,
+                    Err(error) => return self.error(id, -32602, &error.to_string()),
+                };
+                if let Some(session) = session {
                     if self.turns.contains_key(&session) || !self.loading.insert(session.clone()) {
-                        return self.error(id, -32602, "Session is busy").await;
+                        return self.error(id, -32602, "Session is busy");
                     }
                     self.request_owner(
                         "session.events",
@@ -372,46 +432,53 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                         Pending::Load { id, session },
                     )
                     .await
+                } else {
+                    self.request_owner("session.open", json!({"title":"ACP session"}), Pending::New(id)).await
                 }
             }
             "session/prompt" => self.prompt(id, params).await,
             _ if method.starts_with("_rigged/") => {
                 let native = &method["_rigged/".len()..];
                 if native.is_empty() || native.contains('/') {
-                    return self.error(id, -32601, "Unknown Rigged extension").await;
+                    return self.error(id, -32601, "Unknown Rigged extension");
                 }
                 self.request_owner(native, params, Pending::Forward(id)).await
             }
-            _ => self.error(id, -32601, "Method not found").await,
+            _ => self.error(id, -32601, "Method not found"),
         }
     }
 
-    async fn prompt(&mut self, id: Value, params: Value) -> Result<()> {
-        let Some(session) = params["sessionId"].as_str() else {
-            return self.error(id, -32602, "sessionId is required").await;
+    async fn prompt(&mut self, id: String, params: Value) -> Result<()> {
+        let params = match serde_json::from_value::<schema::PromptRequest>(params) {
+            Ok(params) => params,
+            Err(error) => return self.error(id, -32602, &error.to_string()),
         };
-        let session = session.to_owned();
+        let session = params.session_id.to_string();
         if !self.sessions.contains(&session) {
-            return self.error(id, -32002, "Session is not active; create or load it first").await;
+            return self.error(id, -32002, "Session is not active; create or load it first");
         }
         if self.turns.contains_key(&session) || self.loading.contains(&session) {
-            return self.error(id, -32602, "Session already has an active turn").await;
+            return self.error(id, -32602, "Session already has an active turn");
         }
         let (prompt, target) = match parse_prompt(&self.root, &params) {
             Ok(parsed) => parsed,
-            Err(error) => return self.error(id, -32602, &error.to_string()).await,
+            Err(error) => return self.error(id, -32602, &error.to_string()),
         };
         if matches!(target, Target::ClientFile { .. }) && !self.client_can_read {
-            return self.error(id, -32602, "Reading a resource link requires client fs.readTextFile; embed its text or attach a Rigged document").await;
+            return self.error(
+                id,
+                -32602,
+                "Reading a resource link requires client fs.readTextFile; embed its text or attach a Rigged document",
+            );
         }
         if self.turns.len() >= 64 {
-            return self.error(id, -32602, "Too many active turns").await;
+            return self.error(id, -32602, "Too many active turns");
         }
-        let meta = &params["_meta"]["rigged"];
+        let meta = params.meta.as_ref().and_then(|m| m.get("rigged")).unwrap_or(&Value::Null);
         if self.provider != "mock"
             && (meta.get("mock_replacement_lines").is_some() || meta.get("mock_delay_ms").is_some())
         {
-            return self.error(id, -32602, "Mock options require --provider mock").await;
+            return self.error(id, -32602, "Mock options require --provider mock");
         }
         self.turns.insert(session.clone(), Turn {
             request_id: id,
@@ -433,12 +500,16 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                     .await
             }
             Target::ClientFile { path } => {
-                self.request_client(
-                    "fs/read_text_file",
-                    json!({"sessionId":session,"path":self.root.join(&path)}),
-                    ClientRequest::Read { session, path },
-                )
-                .await
+                let key = self.fresh_id();
+                let callback = key.clone();
+                let tx = self.callbacks.clone();
+                self.client
+                    .prepare_request(schema::ReadTextFileRequest::new(session.clone(), self.root.join(&path)))
+                    .on_receiving_result(async move |result| {
+                    tx.send(Input::Read(callback, result)).await.map_err(|_| sdk::Error::internal_error())
+                })?;
+                self.client_pending.insert(key, ClientRequest::Read { session, path });
+                Ok(())
             }
             Target::Embedded { path, text } => self.capture(&session, &path, &text, false).await,
         }
@@ -474,14 +545,14 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 let text = error["message"].as_str().unwrap_or("Rigged request failed");
                 let code = native_error_code(error["code"].as_str().unwrap_or("internal_error"));
                 return match pending {
-                    Pending::Forward(id) | Pending::New(id) => self.error(id, code, text).await,
+                    Pending::Forward(id) | Pending::New(id) => self.error(id, code, text),
                     Pending::Load { id, session } => {
                         self.loading.remove(&session);
                         self.replay_tools.finish_session(&session);
-                        self.error(id, code, text).await
+                        self.error(id, code, text)
                     }
                     Pending::Cancel(session) if self.turns.get(&session).is_some_and(|t| t.cancelled) => {
-                        self.finish(&session, "cancelled").await
+                        self.finish(&session, StopReason::Cancelled).await
                     }
                     Pending::ReadDocument(session)
                     | Pending::Capture(session)
@@ -502,22 +573,22 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
 
     async fn owner_reply(&mut self, pending: Pending, result: Value) -> Result<()> {
         match pending {
-            Pending::Forward(id) => self.reply(id, result).await,
+            Pending::Forward(id) => self.reply(id, result),
             Pending::New(id) => {
                 let session = result["id"].as_str().context("owner returned no session id")?.to_owned();
                 self.sessions.insert(session.clone());
-                self.reply(id, json!({"sessionId":session})).await
+                self.reply(id, serde_json::to_value(schema::NewSessionResponse::new(session))?)
             }
             Pending::Load { id, session } => {
                 let events = result["events"].as_array().context("owner returned no history")?;
                 for event in events {
-                    self.replay(&session, event).await?;
+                    self.replay(&session, event)?;
                 }
                 if result["done"] == true {
                     self.loading.remove(&session);
                     self.replay_tools.finish_session(&session);
                     self.sessions.insert(session);
-                    self.reply(id, json!({})).await
+                    self.reply(id, serde_json::to_value(schema::LoadSessionResponse::new())?)
                 } else {
                     let cursor = result["next_sequence"].as_str().context("history cursor missing")?;
                     ensure!(!events.is_empty(), "history page made no progress");
@@ -536,7 +607,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 let document_id = result["document_id"].as_str().context("document id missing")?.to_owned();
                 let path = relative_path(&self.root, result["path"].as_str().context("document path missing")?)?;
                 let text = result["text"].as_str().context("document text missing")?;
-                self.turns.get_mut(&session).unwrap().binding =
+                self.turns.get_mut(&session).context("missing active turn")?.binding =
                     Some(Binding { document_id, version: result["version"].clone() });
                 self.capture(&session, &path, text, true).await
             }
@@ -544,7 +615,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 if self.cancelled_or_missing(&session).await? {
                     return Ok(());
                 }
-                let turn = self.turns.get_mut(&session).unwrap();
+                let turn = self.turns.get_mut(&session).context("missing active turn")?;
                 turn.stage = Stage::Starting;
                 let mut args = json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt,"provider":self.provider,"model":self.model});
                 if let Some(value) = &turn.mock_replacement {
@@ -567,7 +638,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 }
                 Ok(())
             }
-            Pending::Cancel(session) => self.finish(&session, "cancelled").await,
+            Pending::Cancel(session) => self.finish(&session, StopReason::Cancelled).await,
             Pending::Commit(session) => {
                 let Some(turn) = self.turns.get_mut(&session) else {
                     return Ok(());
@@ -575,7 +646,13 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 turn.stage = Stage::Reviewed;
                 let proposal = turn.proposal.as_ref().context("missing committed proposal")?;
                 let tool = review_tool_id(proposal);
-                self.update(&session,json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":"completed","rawOutput":bounded_value(&result),"content":[text_content("Applied to the canonical shared document. Editor and filesystem projection are separate operations.")]})).await?;
+                self.tool_finished(
+                    &session,
+                    tool,
+                    ToolCallStatus::Completed,
+                    Some(bounded_value(&result)),
+                    Some("Applied to the canonical shared document. Editor and filesystem projection are separate operations."),
+                )?;
                 self.maybe_finish(&session).await
             }
             Pending::Reject(session) => {
@@ -584,7 +661,13 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 };
                 turn.stage = Stage::Reviewed;
                 let tool = review_tool_id(turn.proposal.as_ref().context("missing rejected proposal")?);
-                self.update(&session,json!({"sessionUpdate":"tool_call_update","toolCallId":tool,"status":"failed","content":[text_content("Proposal rejected; no edit was applied.")]})).await?;
+                self.tool_finished(
+                    &session,
+                    tool,
+                    ToolCallStatus::Failed,
+                    None,
+                    Some("Proposal rejected; no edit was applied."),
+                )?;
                 self.maybe_finish(&session).await
             }
         }
@@ -594,19 +677,19 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         let session = data["session_id"].as_str().unwrap_or("").to_owned();
         if !self.turns.contains_key(&session) {
             if event != "run.started" {
-                self.send(json!({"jsonrpc":"2.0","method":"_rigged/event","params":{"event":event,"data":data}}))
-                    .await?;
+                self.client
+                    .send_notification(UntypedMessage::new("_rigged/event", json!({"event":event,"data":data}))?)?;
             }
             return Ok(());
         }
-        let turn = self.turns.get(&session).unwrap();
+        let turn = self.turns.get(&session).context("missing active turn")?;
         let event_run = data["run_id"].as_str().or_else(|| data["id"].as_str());
         if event_run.is_some() && turn.run_id.as_deref() != event_run {
             return Ok(());
         }
         match event {
             "tool.called" => {
-                let turn = self.turns.get_mut(&session).unwrap();
+                let turn = self.turns.get_mut(&session).context("missing active turn")?;
                 if turn.cancelled {
                     return Ok(());
                 }
@@ -614,27 +697,33 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 let call = format!("{}:tool:{}", turn.run_id.as_deref().unwrap_or("run"), turn.next_tool);
                 let name = data["name"].as_str().unwrap_or("tool").to_owned();
                 turn.open_tools.push_back((name.clone(), call.clone()));
-                self.update(&session,json!({"sessionUpdate":"tool_call","toolCallId":call,"title":name,"kind":if name=="read_buffer" {"read"} else {"other"},"status":"in_progress","rawInput":bounded_value(&data["arguments"])})).await
+                self.tool_started(&session, call, name, &data["arguments"])
             }
             "tool.result" => {
                 let name = data["name"].as_str().unwrap_or("tool");
-                let turn = self.turns.get_mut(&session).unwrap();
+                let turn = self.turns.get_mut(&session).context("missing active turn")?;
                 let position = turn.open_tools.iter().position(|(n, _)| n == name);
                 if let Some(position) = position {
-                    let (_, call) = turn.open_tools.remove(position).unwrap();
-                    self.update(&session,json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed","rawOutput":bounded_value(&data["result"])})).await?;
+                    let (_, call) = turn.open_tools.remove(position).context("missing tool call")?;
+                    self.tool_finished(
+                        &session,
+                        call,
+                        ToolCallStatus::Completed,
+                        Some(bounded_value(&data["result"])),
+                        None,
+                    )?;
                 }
                 Ok(())
             }
             "run.proposal" => self.review(&session, data.clone()).await,
             "run.completed" => {
-                self.turns.get_mut(&session).unwrap().completed = true;
+                self.turns.get_mut(&session).context("missing active turn")?.completed = true;
                 if let Some(answer) = data["answer"].as_str() {
-                    self.text(&session, "agent_message_chunk", answer).await?;
+                    self.text(&session, SessionUpdate::AgentMessageChunk, answer)?;
                 }
                 self.maybe_finish(&session).await
             }
-            "run.cancelled" => self.finish(&session, "cancelled").await,
+            "run.cancelled" => self.finish(&session, StopReason::Cancelled).await,
             "run.failed" => {
                 self.turn_error(&session, -32603, data["message"].as_str().unwrap_or("Agent run failed")).await
             }
@@ -654,12 +743,14 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         } else {
             "Review draft; application requires a Rigged document"
         };
-        let update = json!({
-            "sessionUpdate":"tool_call","toolCallId":tool,"title":title,"kind":"edit","status":"pending",
-            "content":[proposal_diff(&self.root,&proposal)?],
-            "_meta":{"rigged":{"proposal_id":proposal["id"],"canonical_document":canonical,"application":"_rigged/proposal.commit"}}
-        });
-        self.update(session, update).await?;
+        let mut meta = schema::Meta::new();
+        meta.insert("rigged".into(),json!({"proposal_id":proposal["id"],"canonical_document":canonical,"application":"_rigged/proposal.commit"}));
+        let tool = ToolCall::new(tool, title)
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Pending)
+            .content(vec![proposal_diff(&self.root, &proposal)?])
+            .meta(meta);
+        self.update(session, SessionUpdate::ToolCall(tool.clone()))?;
         if cancelled {
             return self
                 .request_owner(
@@ -671,66 +762,63 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         }
         let name =
             if canonical { "Apply once to shared document" } else { "Keep draft for explicit checked application" };
-        self.request_client("session/request_permission",json!({
-            "sessionId":session,
-            "toolCall":{"toolCallId":tool,"title":title,"kind":"edit","status":"pending","content":[proposal_diff(&self.root,&proposal)?]},
-            "options":[{"optionId":"allow-once","name":name,"kind":"allow_once"},{"optionId":"reject-once","name":"Reject proposal","kind":"reject_once"}]
-        }),ClientRequest::Permission { session:session.to_owned() }).await
+        let permission = schema::RequestPermissionRequest::new(session.to_owned(), tool.into(), vec![
+            schema::PermissionOption::new("allow-once", name, schema::PermissionOptionKind::AllowOnce),
+            schema::PermissionOption::new("reject-once", "Reject proposal", schema::PermissionOptionKind::RejectOnce),
+        ]);
+        let key = self.fresh_id();
+        let callback = key.clone();
+        let tx = self.callbacks.clone();
+        self.client.prepare_request(permission).on_receiving_result(async move |result| {
+            tx.send(Input::Permission(callback, result)).await.map_err(|_| sdk::Error::internal_error())
+        })?;
+        self.client_pending.insert(key, ClientRequest::Permission { session: session.to_owned() });
+        Ok(())
     }
 
-    async fn client_response(&mut self, message: Value) -> Result<()> {
-        let Some(id) = message["id"].as_str() else {
-            return Ok(());
+    async fn permission(
+        &mut self,
+        session: String,
+        result: sdk::Result<schema::RequestPermissionResponse>,
+    ) -> Result<()> {
+        use schema::RequestPermissionOutcome;
+        let selected = match result.map(|response| response.outcome) {
+            Ok(RequestPermissionOutcome::Cancelled) => return self.cancel(&session).await,
+            Ok(RequestPermissionOutcome::Selected(option)) => option.option_id.0.as_ref() == "allow-once",
+            _ => false,
         };
-        let Some(pending) = self.client_pending.remove(id) else {
-            return Ok(());
-        };
-        match pending {
-            ClientRequest::Read { session, path } => {
-                if self.cancelled_or_missing(&session).await? {
-                    return Ok(());
-                }
-                let Some(content) = message["result"]["content"].as_str() else {
-                    return self
-                        .turn_error(&session, -32603, "Client could not provide the requested file content")
-                        .await;
-                };
-                self.capture(&session, &path, content, false).await
+        let turn = self.turns.get_mut(&session).context("missing active turn")?;
+        let proposal = turn.proposal.as_ref().context("permission has no proposal")?.clone();
+        let allowed = !turn.cancelled && selected;
+        if allowed {
+            if let Some(binding) = turn.binding.clone() {
+                turn.stage = Stage::Committing;
+                let commit = json!({
+                    "proposal_id":proposal["id"],
+                    "document_id":binding.document_id,
+                    "expected_version":binding.version,
+                    "op_id":format!("acp-commit-{}", proposal["id"].as_str().context("missing proposal id")?)
+                });
+                self.request_owner("proposal.commit", commit, Pending::Commit(session)).await
+            } else {
+                turn.stage = Stage::Reviewed;
+                let output = json!({
+                    "proposal_id":proposal["id"],
+                    "applied":false,
+                    "status":"awaiting_explicit_document_attach"
+                });
+                self.tool_finished(
+                    &session,
+                    review_tool_id(&proposal),
+                    ToolCallStatus::Completed,
+                    Some(output),
+                    Some("Draft retained. No file was written. Attach the matching canonical document and invoke _rigged/proposal.commit to apply it with version checks."),
+                )?;
+                self.maybe_finish(&session).await
             }
-            ClientRequest::Permission { session } => {
-                if !self.turns.contains_key(&session) {
-                    return Ok(());
-                }
-                let outcome = &message["result"]["outcome"];
-                if outcome["outcome"] == "cancelled" {
-                    return self.cancel(&session).await;
-                }
-                let turn = self.turns.get_mut(&session).unwrap();
-                let proposal = turn.proposal.as_ref().context("permission has no proposal")?.clone();
-                let allowed =
-                    !turn.cancelled && outcome["outcome"] == "selected" && outcome["optionId"] == "allow-once";
-                if allowed {
-                    if let Some(binding) = turn.binding.clone() {
-                        turn.stage = Stage::Committing;
-                        self.request_owner("proposal.commit",json!({
-                            "proposal_id":proposal["id"],"document_id":binding.document_id,"expected_version":binding.version,
-                            "op_id":format!("acp-commit-{}",proposal["id"].as_str().unwrap_or(""))
-                        }),Pending::Commit(session)).await
-                    } else {
-                        turn.stage = Stage::Reviewed;
-                        self.update(&session,json!({"sessionUpdate":"tool_call_update","toolCallId":review_tool_id(&proposal),"status":"completed","rawOutput":{"proposal_id":proposal["id"],"applied":false,"status":"awaiting_explicit_document_attach"},"content":[text_content("Draft retained. No file was written. Attach the matching canonical document and invoke _rigged/proposal.commit to apply it with version checks.")]})).await?;
-                        self.maybe_finish(&session).await
-                    }
-                } else {
-                    turn.stage = Stage::Rejecting;
-                    self.request_owner(
-                        "proposal.reject",
-                        json!({"proposal_id":proposal["id"]}),
-                        Pending::Reject(session),
-                    )
-                    .await
-                }
-            }
+        } else {
+            turn.stage = Stage::Rejecting;
+            self.request_owner("proposal.reject", json!({"proposal_id":proposal["id"]}), Pending::Reject(session)).await
         }
     }
 
@@ -761,7 +849,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 let run = turn.run_id.clone().context("missing running id")?;
                 self.request_owner("run.cancel", json!({"run_id":run}), Pending::Cancel(session.to_owned())).await
             }
-            Stage::Reading | Stage::Reviewed => self.finish(session, "cancelled").await,
+            Stage::Reading | Stage::Reviewed => self.finish(session, StopReason::Cancelled).await,
         }
     }
 
@@ -770,7 +858,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             return Ok(true);
         };
         if turn.cancelled {
-            self.finish(session, "cancelled").await?;
+            self.finish(session, StopReason::Cancelled).await?;
             return Ok(true);
         }
         Ok(false)
@@ -781,13 +869,13 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             && (turn.completed || turn.cancelled)
             && (turn.proposal.is_none() || turn.stage == Stage::Reviewed)
         {
-            let reason = if turn.cancelled { "cancelled" } else { "end_turn" };
+            let reason = if turn.cancelled { StopReason::Cancelled } else { StopReason::EndTurn };
             self.finish(session, reason).await?;
         }
         Ok(())
     }
 
-    async fn finish(&mut self, session: &str, reason: &str) -> Result<()> {
+    async fn finish(&mut self, session: &str, reason: StopReason) -> Result<()> {
         let Some(turn) = self.turns.remove(session) else {
             return Ok(());
         };
@@ -795,104 +883,142 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
         });
         for (_, call) in turn.open_tools {
-            self.update(session,json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"failed","content":[text_content("Turn ended before the tool completed.")]})).await?;
+            self.tool_finished(
+                session,
+                call,
+                ToolCallStatus::Failed,
+                None,
+                Some("Turn ended before the tool completed."),
+            )?;
         }
-        self.reply(turn.request_id, json!({"stopReason":reason})).await
+        self.reply(turn.request_id, serde_json::to_value(schema::PromptResponse::new(reason))?)
     }
 
-    async fn turn_error(&mut self, session: &str, code: i64, message: &str) -> Result<()> {
+    async fn turn_error(&mut self, session: &str, code: i32, message: &str) -> Result<()> {
         if self.turns.get(session).is_some_and(|t| t.cancelled) {
-            return self.finish(session, "cancelled").await;
+            return self.finish(session, StopReason::Cancelled).await;
         }
         if let Some(turn) = self.turns.remove(session) {
             self.client_pending.retain(|_, p| match p {
                 ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
             });
             if let Some(proposal) = &turn.proposal {
-                self.update(session,json!({"sessionUpdate":"tool_call_update","toolCallId":review_tool_id(proposal),"status":"failed","content":[text_content(message)]})).await?;
+                self.tool_finished(session, review_tool_id(proposal), ToolCallStatus::Failed, None, Some(message))?;
             }
-            self.error(turn.request_id, code, message).await?;
+            self.error(turn.request_id, code, message)?;
         }
         Ok(())
     }
 
-    async fn replay(&mut self, session: &str, event: &Value) -> Result<()> {
+    fn replay(&mut self, session: &str, event: &Value) -> Result<()> {
         let payload = &event["payload"];
         let run = event["run_id"].as_str().unwrap_or("").to_owned();
         match event["kind"].as_str().unwrap_or("") {
-            "run.started" => self.text(session,"user_message_chunk",payload["prompt"].as_str().unwrap_or("")).await,
-            "run.completed" => self.text(session,"agent_message_chunk",payload["answer"].as_str().unwrap_or("")).await,
-            "run.failed" | "run.interrupted" | "run.cancelled" => self.text(session,"agent_message_chunk",payload["message"].as_str().unwrap_or("The prior run was cancelled or interrupted.")).await,
+            "run.started" => {
+                self.text(session, SessionUpdate::UserMessageChunk, payload["prompt"].as_str().unwrap_or(""))
+            }
+            "run.completed" => {
+                self.text(session, SessionUpdate::AgentMessageChunk, payload["answer"].as_str().unwrap_or(""))
+            }
+            "run.failed" | "run.interrupted" | "run.cancelled" => self.text(
+                session,
+                SessionUpdate::AgentMessageChunk,
+                payload["message"].as_str().unwrap_or("The prior run was cancelled or interrupted."),
+            ),
             "tool.called" => {
                 self.replay_counter += 1;
-                let call = format!("replay:{run}:{}",self.replay_counter);
+                let call = format!("replay:{run}:{}", self.replay_counter);
                 let name = payload["name"].as_str().unwrap_or("tool").to_owned();
-                self.replay_tools.started(session,&run,name.clone(),call.clone());
-                self.update(session,json!({"sessionUpdate":"tool_call","toolCallId":call,"title":name,"status":"in_progress","kind":if name=="read_buffer" {"read"} else {"other"},"rawInput":bounded_value(&payload["arguments"])})).await
+                self.replay_tools.started(session, &run, name.clone(), call.clone());
+                self.tool_started(session, call, name, &payload["arguments"])
             }
             "tool.result" => {
-                if let Some(call) = self.replay_tools.completed(&run,payload["name"].as_str().unwrap_or(""))
-                {
-                    self.update(session,json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed","rawOutput":bounded_value(&payload["result"])})).await?;
+                if let Some(call) = self.replay_tools.completed(&run, payload["name"].as_str().unwrap_or("")) {
+                    self.tool_finished(
+                        session,
+                        call,
+                        ToolCallStatus::Completed,
+                        Some(bounded_value(&payload["result"])),
+                        None,
+                    )?;
                 }
                 Ok(())
             }
-            "proposal.created" => self.update(session,json!({"sessionUpdate":"tool_call","toolCallId":format!("proposal:{}",payload["proposal_id"].as_str().unwrap_or("")),"title":"Stored review proposal","kind":"edit","status":"completed","rawOutput":payload,"content":[text_content("Stored proposal; inspect current status through _rigged/proposal.get. Replay never requests permission or applies edits.")]})).await,
+            "proposal.created" => self.update(
+                session,
+                SessionUpdate::ToolCall(
+                    ToolCall::new(
+                        format!("proposal:{}", payload["proposal_id"].as_str().unwrap_or("")),
+                        "Stored review proposal",
+                    )
+                    .kind(ToolKind::Edit)
+                    .status(ToolCallStatus::Completed)
+                    .raw_output(payload.clone())
+                    .content(vec![text_content("Stored proposal. Replay never requests permission or applies edits.")]),
+                ),
+            ),
             _ => Ok(()),
         }
     }
 }
 
-fn initialize_result() -> Value {
-    json!({
-        "protocolVersion":ACP_PROTOCOL_VERSION,
-        "agentInfo":{"name":"rigged","title":"Rigged","version":env!("CARGO_PKG_VERSION")},
-        "agentCapabilities":{
-            "loadSession":true,
-            "promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},
-            "mcpCapabilities":{"http":false,"sse":false},
-            "_meta":{"rigged/workspace":true,"rigged/review":{"canonicalApply":"_rigged/proposal.commit","clientFilesystemWrites":false},"rigged/externalMcp":false,"rigged/schemaRevision":ACP_SCHEMA_REVISION}
-        },
-        "authMethods":[]
-    })
+fn initialize_result() -> schema::InitializeResponse {
+    let mut meta = schema::Meta::new();
+    meta.insert("rigged/workspace".into(), json!(true));
+    meta.insert(
+        "rigged/review".into(),
+        json!({"canonicalApply":"_rigged/proposal.commit","clientFilesystemWrites":false}),
+    );
+    meta.insert("rigged/externalMcp".into(), json!(false));
+    schema::InitializeResponse::new(sdk::schema::ProtocolVersion::V1)
+        .agent_info(schema::Implementation::new("rigged", env!("CARGO_PKG_VERSION")).title("Rigged".to_string()))
+        .agent_capabilities(
+            schema::AgentCapabilities::new()
+                .load_session(true)
+                .prompt_capabilities(schema::PromptCapabilities::new().embedded_context(true))
+                .meta(meta),
+        )
 }
 
-fn validate_setup(root: &Path, params: &Value) -> Result<()> {
-    let cwd = Path::new(params["cwd"].as_str().context("cwd is required")?);
+fn session_setup(root: &Path, method: &str, params: Value) -> Result<Option<String>> {
+    let (cwd, mcp, additional, system_prompt, session) = if method == "session/new" {
+        let request: schema::NewSessionRequest = serde_json::from_value(params)?;
+        (request.cwd, request.mcp_servers, request.additional_directories, request.system_prompt, None)
+    } else {
+        let request: schema::LoadSessionRequest = serde_json::from_value(params)?;
+        ensure!(!request.session_id.0.is_empty(), "sessionId is required");
+        (
+            request.cwd,
+            request.mcp_servers,
+            request.additional_directories,
+            request.system_prompt,
+            Some(request.session_id.to_string()),
+        )
+    };
     ensure!(cwd.is_absolute() && cwd.canonicalize()? == root, "cwd must match the configured absolute project root");
-    ensure!(
-        params["mcpServers"].as_array().is_some_and(Vec::is_empty),
-        "This adapter supports mcpServers: [] only; external MCP tools are not enabled"
-    );
-    ensure!(
-        params.get("additionalDirectories").is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
-        "Additional directories are not supported"
-    );
-    ensure!(params.get("systemPrompt").is_none_or(Value::is_null), "Client system prompts are not supported");
-    Ok(())
+    ensure!(mcp.is_empty(), "This adapter supports mcpServers: [] only; external MCP tools are not enabled");
+    ensure!(additional.is_empty(), "Additional directories are not supported");
+    ensure!(system_prompt.is_none(), "Client system prompts are not supported");
+    Ok(session)
 }
 
-fn parse_prompt(root: &Path, params: &Value) -> Result<(String, Target)> {
-    let blocks = params["prompt"].as_array().context("prompt must be a content-block array")?;
+fn parse_prompt(root: &Path, params: &schema::PromptRequest) -> Result<(String, Target)> {
     let mut texts = Vec::new();
     let mut targets = Vec::new();
-    for block in blocks {
-        match block["type"].as_str().unwrap_or("") {
-            "text" => texts.push(block["text"].as_str().context("text block requires text")?.to_owned()),
-            "resource_link" => targets.push(Target::ClientFile {
-                path: uri_path(root, block["uri"].as_str().context("resource URI missing")?)?,
-            }),
-            "resource" => targets.push(Target::Embedded {
-                path: uri_path(root, block["resource"]["uri"].as_str().context("resource URI missing")?)?,
-                text: block["resource"]["text"]
-                    .as_str()
-                    .context("Only embedded text resources are supported")?
-                    .to_owned(),
-            }),
+    for block in &params.prompt {
+        match block {
+            ContentBlock::Text(content) => texts.push(content.text.as_str()),
+            ContentBlock::ResourceLink(link) => targets.push(Target::ClientFile { path: uri_path(root, &link.uri)? }),
+            ContentBlock::Resource(resource) => {
+                let EmbeddedResourceResource::TextResourceContents(content) = &resource.resource else {
+                    bail!("Only embedded text resources are supported");
+                };
+                targets.push(Target::Embedded { path: uri_path(root, &content.uri)?, text: content.text.clone() });
+            }
             _ => bail!("Unsupported prompt content type"),
         }
     }
-    let meta = &params["_meta"]["rigged"];
+    let meta = params.meta.as_ref().and_then(|m| m.get("rigged")).unwrap_or(&Value::Null);
     if let Some(document) = meta["document_id"].as_str() {
         targets.push(Target::Workspace(document.to_owned()));
     }
@@ -975,20 +1101,20 @@ fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
     Ok(text)
 }
 
-fn proposal_diff(root: &Path, proposal: &Value) -> Result<Value> {
+fn proposal_diff(root: &Path, proposal: &Value) -> Result<ToolCallContent> {
     let base = &proposal["base"];
     let relative = relative_path(root, base["path"].as_str().context("proposal path missing")?)?;
-    Ok(
-        json!({"type":"diff","path":root.join(relative),"oldText":snapshot_text(base,&base["lines"])?,"newText":snapshot_text(base,&proposal["replacement_lines"])?}),
-    )
+    Ok(schema::Diff::new(root.join(relative), snapshot_text(base, &proposal["replacement_lines"])?)
+        .old_text(snapshot_text(base, &base["lines"])?)
+        .into())
 }
 
 fn review_tool_id(proposal: &Value) -> String {
     format!("proposal:{}", proposal["id"].as_str().unwrap_or("unknown"))
 }
 
-fn text_content(text: &str) -> Value {
-    json!({"type":"content","content":{"type":"text","text":text}})
+fn text_content(text: &str) -> ToolCallContent {
+    ToolCallContent::Content(schema::Content::new(ContentBlock::Text(schema::TextContent::new(text))))
 }
 
 fn bounded_value(value: &Value) -> Value {
@@ -1000,7 +1126,7 @@ fn bounded_value(value: &Value) -> Value {
     }
 }
 
-fn native_error_code(code: &str) -> i64 {
+fn native_error_code(code: &str) -> i32 {
     match code {
         "unknown_method" => -32601,
         "not_found" => -32002,
@@ -1008,10 +1134,6 @@ fn native_error_code(code: &str) -> i64 {
         "invalid_params" | "busy" | "stale_version" | "stale_generation" | "invalid_state" => -32602,
         _ => -32603,
     }
-}
-
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
@@ -1046,13 +1168,12 @@ mod tests {
 
     #[test]
     fn stable_initialization_advertises_only_implemented_capabilities() {
-        let response = initialize_result();
+        let response = serde_json::to_value(initialize_result()).unwrap();
         assert_eq!(response["protocolVersion"], 1);
         assert_eq!(response["agentCapabilities"]["loadSession"], true);
         assert_eq!(response["agentCapabilities"]["promptCapabilities"]["image"], false);
         assert_eq!(response["agentCapabilities"]["_meta"]["rigged/review"]["clientFilesystemWrites"], false);
         assert!(response.get("v").is_none());
-        assert_eq!(ACP_SCHEMA_REVISION.len(), 40);
     }
 
     #[test]
@@ -1076,19 +1197,23 @@ mod tests {
     #[test]
     fn prompt_requires_explicit_single_document() {
         let root = Path::new("/project");
-        let valid = json!({"prompt":[{"type":"text","text":"Change this"}],"_meta":{"rigged":{"document_id":"doc"}}});
+        let mut valid =
+            schema::PromptRequest::new("session", vec![ContentBlock::Text(schema::TextContent::new("Change this"))]);
+        assert!(parse_prompt(root, &valid).is_err());
+        valid.meta = Some(schema::Meta::from_iter([("rigged".into(), json!({"document_id":"doc"}))]));
         assert!(matches!(parse_prompt(root, &valid).unwrap().1, Target::Workspace(_)));
-        assert!(parse_prompt(root, &json!({"prompt":[{"type":"text","text":"Change this"}]})).is_err());
-        let mut ambiguous = valid;
-        ambiguous["_meta"]["rigged"]["path"] = json!("src.rs");
-        assert!(parse_prompt(root, &ambiguous).is_err());
+        valid.meta = Some(schema::Meta::from_iter([("rigged".into(), json!({"document_id":"doc","path":"src.rs"}))]));
+        assert!(parse_prompt(root, &valid).is_err());
     }
 
     #[test]
     fn diff_content_matches_the_standard_schema_fields() {
         let proposal = json!({"id":"p","base":{"path":"a.rs","lines":["old"],"endofline":true,"fileformat":"unix"},"replacement_lines":["new"]});
         let diff = proposal_diff(Path::new("/project"), &proposal).unwrap();
-        assert_eq!(diff, json!({"type":"diff","path":"/project/a.rs","oldText":"old\n","newText":"new\n"}));
+        assert_eq!(
+            serde_json::to_value(diff).unwrap(),
+            json!({"type":"diff","path":"/project/a.rs","oldText":"old\n","newText":"new\n"})
+        );
         assert_eq!(review_tool_id(&proposal), "proposal:p");
     }
 }

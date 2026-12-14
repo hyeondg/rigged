@@ -7,11 +7,12 @@ description = "A Neovim agent workspace with durable sessions and version-checke
 repository = "https://github.com/hyeondg/rigged"
 
 [dependencies]
+agent-client-protocol = "5.9"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 libloading = "0.8"
 loro = "=1.20.0"
 ropey = "1.6"
