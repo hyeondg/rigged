@@ -426,3 +426,7 @@ The editor discovery and binding suite runs on both tested Neovim releases.
 See [the implemented data model](docs/design/replicated-workspace.md) and
 [the protocol reference](docs/protocol.md) for structures, admission rules, and
 the distinction between historical evidence and a current semantic projection.
+
+The [VS Code client implementation plan](docs/design/vscode-client.md) specifies
+exact-selection comments and automatic synchronization between VS Code and
+Neovim, including the required backend changes and release gates.
