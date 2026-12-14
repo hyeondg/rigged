@@ -31,3 +31,17 @@ shared: build
 
 host: build extension
     cd extensions/vscode && npm run host
+
+# Build both sides of the F5 session, including JS dependencies on first use.
+debug-build:
+    cargo build --locked --target-dir target
+    cd extensions/vscode && if [ ! -x node_modules/.bin/tsc ]; then npm ci; fi
+    cd extensions/vscode && npm run build
+
+# Open the same private development workspace without attaching the debugger.
+debug: debug-build
+    "${CODE_BIN:-code}" --new-window --extensionDevelopmentPath="$PWD/extensions/vscode" "$PWD/.vscode/rigged.code-workspace"
+
+# Print a private development socket and serve until Ctrl+C or stdin EOF.
+debug-server:
+    cargo run --locked -- debug-server --root "$PWD"

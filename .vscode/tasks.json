@@ -5,6 +5,18 @@
   },
   "tasks": [
     {
+      "label": "Extension: Prepare debug host",
+      "type": "process",
+      "command": "just",
+      "args": ["debug-build"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": {
+        "base": "$tsc",
+        "fileLocation": ["relative", "${workspaceFolder}/extensions/vscode"]
+      },
+      "detail": "Build the local owner and the VS Code extension for F5."
+    },
+    {
       "label": "Extension: Install dependencies",
       "type": "process",
       "command": "npm",

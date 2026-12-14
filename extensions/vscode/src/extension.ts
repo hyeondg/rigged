@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import * as path from "node:path";
+import { startDevelopmentOwner } from "./development";
 import {
   Capture,
   Journal,
@@ -52,6 +53,9 @@ const roots = new Map<string, Root>();
 const config = () => v.workspace.getConfiguration("rigged");
 let controller: v.CommentController;
 let git: Git;
+let development: Awaited<ReturnType<typeof startDevelopmentOwner>>;
+const provider = () =>
+  development ? "mock" : config().get<string>("provider");
 let storage: string;
 let status: v.StatusBarItem;
 const message = (e: unknown) =>
@@ -84,12 +88,16 @@ function route(doc: Doc) {
     throw Error("Use a working-tree file");
   const repo = git.getRepository(doc.uri);
   if (!repo) throw Error("Open the owning Git repository");
+  return connectRepository(repo);
+}
+function connectRepository(repo: Repo) {
   const dir = repo.rootUri.fsPath;
-  const socket =
-    config().get<Record<string, string>>("roots")?.[dir] ||
-    (v.workspace.workspaceFolders?.length === 1 &&
-      v.workspace.workspaceFolders[0].uri.fsPath === dir &&
-      config().get<string>("socket"));
+  const socket = development
+    ? development.root === dir && development.socket
+    : config().get<Record<string, string>>("roots")?.[dir] ||
+      (v.workspace.workspaceFolders?.length === 1 &&
+        v.workspace.workspaceFolders[0].uri.fsPath === dir &&
+        config().get<string>("socket"));
   if (!socket) throw Error("Configure rigged.roots for " + dir);
   let root = roots.get(dir);
   if (!root) {
@@ -632,6 +640,8 @@ export async function activate(context: v.ExtensionContext) {
   context.subscriptions.push(controller, status);
   const extension = v.extensions.getExtension("vscode.git")!;
   git = (await extension.activate()).getAPI(1);
+  development = await startDevelopmentOwner(context);
+  if (development) storage = path.dirname(development.socket);
   function command(id: string, fn: (...args: any[]) => any) {
     context.subscriptions.push(
       v.commands.registerCommand("rigged." + id, async (...args) => {
@@ -744,7 +754,7 @@ export async function activate(context: v.ExtensionContext) {
         snapshot_id: snapshot.id,
         selection,
         prompt,
-        provider: config().get("provider"),
+        provider: provider(),
       });
       if (root.prompts.has(session.id)) root.show("Running · " + session.id);
       return run;
@@ -773,7 +783,7 @@ export async function activate(context: v.ExtensionContext) {
       m.id ? "annotation.reply" : "annotation.create",
       { annotation_id: m.id, body: text },
       m.capture,
-      config().get("provider"),
+      provider(),
     );
     if (!m.id) {
       m.op = op;
@@ -798,7 +808,7 @@ export async function activate(context: v.ExtensionContext) {
         source = f.capture;
         params.supersedes = a.resolution.claim_ids;
       } else if (action === "assign") {
-        params.provider = config().get("provider");
+        params.provider = provider();
         params.mode = "review";
       } else params.status = action === "resolve" ? "resolved" : "open";
       m.root.j.submit(
@@ -878,8 +888,19 @@ export async function activate(context: v.ExtensionContext) {
     }
     if (!r.stopped && !r.fenced && !doc.isClosed) r.attach(doc);
   }
-  const scan = () =>
+  const scan = () => {
+    if (development) {
+      const repo = git.getRepository(v.Uri.file(development.root));
+      if (
+        repo &&
+        repo.rootUri.fsPath === development.root &&
+        !roots.has(development.root)
+      ) {
+        connectRepository(repo);
+      }
+    }
     v.workspace.textDocuments.forEach((d) => void open(d).catch(message));
+  };
   context.subscriptions.push(
     git.onDidOpenRepository(scan),
     git.onDidCloseRepository((repo) => roots.get(repo.rootUri.fsPath)?.fence()),
@@ -898,8 +919,10 @@ export async function activate(context: v.ExtensionContext) {
   scan();
   return { roots, threads, scan };
 }
-export function deactivate() {
+export async function deactivate() {
   for (const root of roots.values()) root.dispose();
   roots.clear();
   threads.clear();
+  await development?.stop();
+  development = undefined;
 }

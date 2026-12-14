@@ -16,6 +16,54 @@ struct Call {
     reply: oneshot::Sender<Value>,
 }
 
+// A debug host can exit without running extension deactivation. The owner
+// keeps its own temporary directory and watches the host's end of the pipe.
+pub async fn debug_server(root: PathBuf) -> Result<()> {
+    let root = root.canonicalize().context("project root does not exist")?;
+    ensure!(root.is_dir(), "project root must be a directory");
+    // macOS TMPDIR can exceed the Unix socket path limit.
+    let directory = tempfile::Builder::new()
+        .prefix("rigged-debug-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    let db = directory.path().join("state.sqlite3");
+    let owner_lock = fs::File::create_new(db.with_extension("sqlite3.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&owner_lock)?;
+    let result = listen_inner(
+        directory.path().join("owner.sock"),
+        Store::open(&db, &root)?,
+        Workspace::open(&db, &root)?,
+        Assignments::open(&db)?,
+        root,
+        SemanticIndex::from_config(None)?.into(),
+        Mode::Development,
+    )
+    .await;
+    drop(owner_lock);
+    directory.close()?;
+    result
+}
+
+async fn watch_debug_host(path: &std::path::Path) -> Result<()> {
+    use std::io::{self, Write};
+    writeln!(io::stdout(), "{}", path.display())?;
+    // Tokio waits for its blocking stdin reader on shutdown, even after SIGTERM.
+    let (finished, closed) = oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let result = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        if let Err(Err(error)) = finished.send(result) {
+            eprintln!("debug host pipe closed during shutdown: {error}");
+        }
+    })?;
+    closed.await??;
+    Ok(())
+}
+
+enum Mode {
+    Normal(Option<websocket::Endpoint>),
+    Development,
+}
+
 pub async fn listen(
     path: PathBuf,
     store: Store,
@@ -24,6 +72,18 @@ pub async fn listen(
     root: PathBuf,
     providers: impl Into<Providers>,
     remote: Option<websocket::Endpoint>,
+) -> Result<()> {
+    listen_inner(path, store, workspace, assignments, root, providers.into(), Mode::Normal(remote)).await
+}
+
+async fn listen_inner(
+    path: PathBuf,
+    store: Store,
+    workspace: Workspace,
+    assignments: Assignments,
+    root: PathBuf,
+    providers: Providers,
+    mode: Mode,
 ) -> Result<()> {
     let directory = path.parent().context("socket needs a private parent directory")?;
     let metadata = fs::metadata(directory)?;
@@ -44,7 +104,7 @@ pub async fn listen(
     let (events, _) = broadcast::channel(64);
     let (runtime_tx, mut runtime) = mpsc::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
-    let Providers { semantics, languages } = providers.into();
+    let Providers { semantics, languages } = providers;
     let service = Service {
         store,
         workspace,
@@ -72,9 +132,10 @@ pub async fn listen(
         }
     };
     let network = async {
-        match remote {
-            Some(endpoint) => endpoint.serve(tx.clone(), events.clone()).await,
-            None => std::future::pending().await,
+        match mode {
+            Mode::Normal(Some(endpoint)) => endpoint.serve(tx.clone(), events.clone()).await,
+            Mode::Normal(None) => std::future::pending().await,
+            Mode::Development => watch_debug_host(&path).await,
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -87,7 +148,7 @@ pub async fn listen(
         _=tokio::signal::ctrl_c()=>Ok(()),
     };
     actor.service.shutdown();
-    fs::remove_file(path)?;
+    fs::remove_file(&path)?;
     result
 }
 

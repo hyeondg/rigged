@@ -86,6 +86,65 @@ class Remote(Client):
         self.process.stdout.close()
 
 
+class DebugServer(unittest.TestCase):
+    def test_private_owner_lives_until_host_disconnects(self):
+        with tempfile.TemporaryDirectory() as root:
+            for stop in ("eof", "terminate"):
+                with (
+                    self.subTest(stop=stop),
+                    subprocess.Popen(
+                        [BIN, "debug-server", "--root", root],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        text=True,
+                    ) as owner,
+                ):
+                    try:
+                        self.assertTrue(select.select([owner.stdout], [], [], 5)[0])
+                        line = owner.stdout.readline().strip()
+                        self.assertTrue(line)
+                        socket_path = Path(line)
+                        self.assertEqual(
+                            socket_path.parent.stat().st_mode & 0o777, 0o700
+                        )
+                        self.assertEqual(socket_path.stat().st_mode & 0o777, 0o600)
+                        client = Client(socket_path, "development")
+                        try:
+                            self.assertIn(
+                                "automatic_sync", client.hello["capabilities"]
+                            )
+                            self.assertEqual(
+                                client.call("annotation.list")["annotations"], []
+                            )
+                            doc = client.call(
+                                "document.open",
+                                op_id="open",
+                                path="example",
+                                text="source",
+                            )
+                            client.call(
+                                "annotation.create",
+                                op_id="note",
+                                document_id=doc["document_id"],
+                                version=doc["version"],
+                                start=0,
+                                end=1,
+                                body="local",
+                            )
+                            if stop == "eof":
+                                owner.stdin.close()
+                            else:
+                                owner.terminate()
+                            self.assertEqual(owner.wait(5), 0)
+                        finally:
+                            client.close()
+                        self.assertFalse(socket_path.parent.exists())
+                        self.assertEqual(list(Path(root).iterdir()), [])
+                    finally:
+                        if owner.poll() is None:
+                            owner.kill()
+
+
 class Shared(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

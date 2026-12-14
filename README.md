@@ -584,6 +584,28 @@ To check an upgrade, build the earlier revision separately and run
 `python3 tests/upgrade.py /path/to/old/rigged`. The test creates a temporary
 database and checks legacy receipts, reply identity and historical reads.
 
+### Debug the VS Code extension
+
+Open the Rigged repository root in VS Code. With Rust, Node.js 24, npm and
+`just` on your PATH, press **F5** and choose **Debug Rigged Extension**.
+The first build installs missing extension dependencies. Trust the development
+workspace if prompted and wait for **Rigged · Connected**. Set breakpoints in
+`extensions/vscode/src` and open a tracked file in the new window.
+
+The development host opens this checkout with a private Unix socket and the
+mock provider. It uses a temporary database and offline journal. **Stopping
+the host discards its threads, sessions and queued changes.** Files you save
+in the editor still change the checkout. Your usual server and VS Code
+settings stay separate.
+
+| Command | Purpose |
+| --- | --- |
+| `just debug-build` | Build the Rust server and extension without opening VS Code. |
+| `just debug` | Open the same development workspace using the `code` CLI, without attaching the debugger. |
+| `just debug-server` | Run a separate temporary owner and print its socket path. Stop it with Ctrl+C or by closing stdin. |
+
+F5 starts its own server. For persistent work, follow the [quick start](#quick-start).
+
 ### Extension and cross-editor tests
 
 Run `just host` from the repository root with a graphical display, Node.js 24

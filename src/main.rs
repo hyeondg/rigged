@@ -18,6 +18,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start a temporary local owner, print its socket, and stop when stdin closes.
+    DebugServer {
+        #[arg(long)]
+        root: PathBuf,
+    },
     /// Bridge editor JSONL over WebSocket using RIGGED_TOKEN.
     Connect {
         #[arg(long)]
@@ -71,6 +76,7 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
+        Command::DebugServer { root } => service::shared::debug_server(root).await?,
         Command::Connect { server } => service::shared::websocket::connect(&server).await?,
         Command::Acp { socket, db, root, provider, model, treesitter_config, lsp_config } => {
             acp::serve(socket, db, root, provider, model, treesitter_config, lsp_config).await?
