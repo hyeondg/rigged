@@ -1,10 +1,14 @@
 # Rigged
 
-Rigged lets you discuss and edit the same source file in VS Code and Neovim.
-Select a few characters in VS Code, post a comment, and reply from Neovim.
-The thread retains the original quotation and source version even if someone
-edits the file while you write. Both editors can queue edits and submitted
-comments offline.
+Rigged keeps the reasoning behind code in **threads**. Each thread pairs a
+discussion with the code it refers to in a conflict-free replicated data type
+(CRDT). People and agents can read what was proposed, why it changed, and
+which questions remain open.
+
+VS Code and Neovim are equal clients. In either editor, you can select code,
+start a thread, reply, and keep working offline. Rigged merges edits and
+submitted comments when you reconnect. The original quote and source version
+stay with the thread as the code changes.
 
 One Rust server owns the workspace, history, and agent tasks. **Editing and
 commenting need no model credentials.** When you want an agent to act, assign
@@ -12,7 +16,7 @@ a thread or submit a comment containing `@rigged`. The default is a proposal
 you can review.
 
 [Quick start](#quick-start) · [Editor commands](#editor-commands) ·
-[Agent review](#agent-review) · [Offline recovery](#offline-recovery) ·
+[Thread context](#thread-context-for-agents) · [Agent review](#agent-review) · [Offline recovery](#offline-recovery) ·
 [Remote access](#remote-access) · [Development](#development)
 
 > [!IMPORTANT]
@@ -204,6 +208,29 @@ root an explicit socket. Entries take precedence over `rigged.socket`.
 For Neovim, set `root` to the client checkout. Run setup again to change
 projects. The first successful connection records the workspace and stream
 identities. You can also set `workspace_id` in Neovim to pin initial enrollment.
+
+## Thread context for agents
+
+The [rigged-context skill](.agents/skills/rigged-context/SKILL.md) lets an agent read
+discussions from a running shared owner. For example, ask “Why does the
+server keep the original selection? Check the Rigged threads for
+`src/workspace.rs` and cite the discussion.”
+
+For agents that discover project skills in `.agents/skills`, the skill is
+already in this checkout. For another project, copy the entire
+`rigged-context` directory into that project's skills directory. Set
+`RIGGED_SOCKET` in the agent's environment to the private socket for that
+project. With Python 3.9+ you can also inspect the same JSON directly.
+
+```sh
+export RIGGED_SOCKET="$HOME/.local/state/rigged/demo/owner.sock"
+python3 .agents/skills/rigged-context/scripts/context.py --path src/workspace.rs
+python3 .agents/skills/rigged-context/scripts/context.py --thread '<id-from-list>'
+```
+
+The helper only reads shared state. It needs no provider key or assignment.
+Threads may include unsaved code and private comments. Only supply them to
+a model authorized to see that workspace. Offline changes appear after sync.
 
 ## Agent review
 

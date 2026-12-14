@@ -4,6 +4,7 @@ import hashlib
 import json
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -89,6 +90,48 @@ class Shared(unittest.TestCase):
         self.doc = view["document_id"]
         self.assertEqual(view["text"], "abc\n")
         return view
+
+    def test_context_skill(self):
+        def context(*args):
+            script = BIN.parents[2] / ".agents/skills/rigged-context/scripts/context.py"
+            return json.loads(
+                subprocess.check_output(
+                    [sys.executable, script, "--socket", self.path, *args], timeout=10
+                )
+            )
+
+        view = self.open()
+        post = self.a.call(
+            "annotation.create",
+            document_id=self.doc,
+            version=view["version"],
+            start=0,
+            end=1,
+            op_id="post",
+            body="Keep this prefix?",
+        )
+        key = post["annotation_id"]
+        self.b.call(
+            "annotation.reply",
+            op_id="reply",
+            annotation_id=key,
+            body="Yes, for compatibility.",
+        )
+        self.assertEqual(context("--path", "other")["threads"], [])
+        page = context("--path", "file", "--limit", "1")
+        self.assertEqual(page["threads"][0]["id"], key)
+        self.assertEqual(page["workspace_id"], self.a.hello["workspace_id"])
+        more = context(
+            "--version", page["version"], "--offset", str(page["next_offset"])
+        )
+        self.assertEqual(more["threads"], [])
+        thread = context("--thread", key)["thread"]
+        self.assertEqual(thread["original"]["quote"], "a")
+        self.assertEqual(thread["original"]["version"], view["version"])
+        self.assertEqual(thread["comment"]["body"], "Keep this prefix?")
+        self.assertEqual(thread["replies"][0]["body"], "Yes, for compatibility.")
+        self.assertEqual(thread["resolution"]["targets"][0]["quote"], "a")
+        self.assertEqual(self.a.call("workspace.subscribe")["version"], page["version"])
 
     def test_merge(self):
         v = self.open()
