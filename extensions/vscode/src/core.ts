@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { execFile, execFileSync } from "node:child_process";
+import { Duplex } from "node:stream";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -73,6 +74,21 @@ export async function tracked(root: string, file: string) {
     throw Error("Resolve the Git index or select a tracked file");
   return rows[0].split("\t")[0];
 }
+function openServer(endpoint: string): Duplex {
+  if (!/^https?:\/\//.test(endpoint))
+    throw Error("Expected an HTTP(S) server origin");
+  if (!process.env.RIGGED_TOKEN)
+    throw Error("Set RIGGED_TOKEN before starting VS Code");
+  const child = spawn("rigged", ["connect", "--server", endpoint], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
+  child.on("error", () => stream.destroy());
+  child.on("close", () => stream.destroy());
+  stream.on("close", () => child.kill());
+  return stream;
+}
+
 export class Wire {
   private socket;
   private seq = 0;
@@ -80,8 +96,15 @@ export class Wire {
     string,
     { resolve: (value: any) => void; reject: (err: Error) => void }
   >();
-  constructor(endpoint: string, available: () => void, closed: () => void) {
-    const s = (this.socket = createConnection(endpoint));
+  constructor(
+    endpoint: string | { server: string },
+    available: () => void,
+    closed: () => void,
+  ) {
+    const s = (this.socket =
+      typeof endpoint === "string"
+        ? createConnection(endpoint)
+        : openServer(endpoint.server));
     let rest = "";
     s.setEncoding("utf8");
     s.on("data", (part) => {

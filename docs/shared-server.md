@@ -36,7 +36,92 @@ Use `--treesitter-config /absolute/server/manifest.json` on **serve**. See
 [the manifest examples](../README.md#tree-sitter-semantic-indexing).
 Without a manifest, comments remain positional.
 
-For remote access forward a private socket with OpenSSH using the server
+## WebSocket access
+
+Members can read only the sessions and threads listed under their name.
+Shared sessions include their title, prompts and answers. Shared threads
+include their original file path, source version, quote, comments and replies.
+Sharing includes future messages on those items until you revoke access.
+Check the content for sensitive information before sharing. Remote users
+cannot open documents, change source code, run agents or manage grants.
+
+### Issue credentials
+
+Choose existing IDs from the owner's `:RiggedSessions` and `:RiggedThreads`
+lists. The [context helper](../README.md#thread-context-for-agents) can
+also list thread IDs. Keep the member file in the private state directory.
+Replace the two IDs below with the items to share. Use an empty array for
+a category you want to leave out. Each member needs at least one item.
+
+```sh
+umask 077
+python3 - "$RIGGED_STATE/members.json" <<'PYTHON'
+import hashlib, json, secrets, sys
+members = {
+    "alice": {"sessions": ["SESSION_ID"], "threads": ["THREAD_ID"], "reply": True},
+    "bob": {"threads": ["THREAD_ID"]},
+}
+with open(sys.argv[1], "x") as out:
+    for name, access in members.items():
+        token = secrets.token_hex(32)
+        access["token_sha256"] = hashlib.sha256(token.encode()).hexdigest()
+        print(name, token)
+    json.dump(members, out)
+PYTHON
+```
+
+Deliver each printed token privately to its recipient. Only digests are
+saved. By default access is read-only. Setting `reply` to true lets that
+member reply to their listed threads. Replies do not trigger agents.
+
+Member names use 1–48 ASCII letters, digits, dots, underscores or hyphens.
+Use a stable name per person. To revoke access, remove the name and
+restart the owner. To rotate a token, replace its digest and restart.
+
+### Start the owner
+
+Stop any previous process owning this database. The Unix socket remains
+available and the WebSocket listener only accepts loopback connections.
+
+```sh
+target/debug/rigged serve --root /absolute/server/checkout \
+  --db "$RIGGED_STATE/state.sqlite3" --socket "$RIGGED_STATE/owner.sock" \
+  --listen 127.0.0.1:8787 --members "$RIGGED_STATE/members.json"
+```
+
+For other machines, terminate TLS on the same host and proxy the WebSocket
+upgrade and Authorization header. A Caddyfile for a public DNS name with
+a trusted certificate can be as short as
+
+```caddyfile
+rigged.example.org {
+    reverse_proxy /rpc 127.0.0.1:8787
+}
+```
+
+Keep Authorization headers out of logs. Use `https://rigged.example.org`
+in the editors. For a local test, `http://127.0.0.1:8787` works directly.
+Plain HTTP to remote hosts is rejected.
+
+### Connect each editor
+
+Install `rigged` with `cargo install --path . --locked` on each editor host.
+Use a secret manager or read the token into the environment in Bash before
+launching the editor. Start a fresh editor process so it inherits the variable.
+
+```sh
+read -rs -p 'Rigged token: ' RIGGED_TOKEN
+export RIGGED_TOKEN
+```
+
+Use the [editor examples](../README.md#remote-access). Configure only
+a trusted server origin. Run **Rigged: Shared Discussions** or
+`:RiggedShared` to choose an item and again to refresh. A reply requires
+an active connection. Check the thread before retrying a lost response.
+
+## Forward the owner socket
+
+Forward a private socket with OpenSSH using the server
 owner account. On the client host choose a private directory and run
 
 ```sh
@@ -47,8 +132,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
 
 Verify the SSH host key and restrict access to both sockets. The SSH server
 must allow stream-local forwarding. Point the editor at the local forwarded
-socket. SSH supplies authentication and encryption. There is no TCP listener
-or TLS library in either plugin. Keep SSH running or restart the tunnel at
+socket. SSH supplies authentication and encryption. This mode needs no WebSocket listener. Keep SSH running or restart the tunnel at
 the same path. A stale forwarding socket may require cleanup after checking
 that the old SSH process has stopped.
 
@@ -187,5 +271,4 @@ expensive. Journal rewrites are synchronous. Individual annotation responses
 must fit a frame. VS Code falls back to pinned ID pages for large lists.
 Neovim still needs its filtered thread list to fit a frame. Undo keeps up to
 100 steps per scope for up to 128 scopes and resets on restart or rollback
-recovery. There is no background service installer, multi-account permission
-model or coordination of physical file writes.
+recovery. There is no background service installer or coordination of physical file writes.

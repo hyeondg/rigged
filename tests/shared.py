@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import select
 import socket
 import subprocess
 import sys
@@ -48,6 +50,41 @@ class Client:
         self.sock.close()
 
 
+class Remote(Client):
+    def __init__(self, server, token):
+        self.process = subprocess.Popen(
+            [BIN, "connect", "--server", server],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            env=dict(os.environ, RIGGED_TOKEN=token),
+        )
+        self.io = self
+        self.seq = 0
+        try:
+            self.hello = self.call("hello", client_instance_id="same-client")
+        except Exception:
+            self.close()
+            raise
+
+    def write(self, data):
+        self.process.stdin.write(data)
+
+    def flush(self):
+        self.process.stdin.flush()
+
+    def readline(self):
+        if not select.select([self.process.stdout], [], [], 5)[0]:
+            raise TimeoutError("WebSocket bridge timed out")
+        return self.process.stdout.readline()
+
+    def close(self):
+        self.process.terminate()
+        self.process.wait(timeout=5)
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
 class Shared(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -56,7 +93,7 @@ class Shared(unittest.TestCase):
         self.path = self.root / "socket"
         self.start()
 
-    def start(self):
+    def start(self, *extra):
         self.server = subprocess.Popen(
             [
                 BIN,
@@ -67,6 +104,7 @@ class Shared(unittest.TestCase):
                 self.root,
                 "--socket",
                 self.path,
+                *extra,
             ]
         )
         self.addCleanup(self.stop)
@@ -90,6 +128,107 @@ class Shared(unittest.TestCase):
         self.doc = view["document_id"]
         self.assertEqual(view["text"], "abc\n")
         return view
+
+    def test_websocket_members(self):
+        view = self.open()
+
+        def thread(op):
+            return self.a.call(
+                "annotation.create",
+                document_id=self.doc,
+                version=view["version"],
+                start=0,
+                end=1,
+                op_id=op,
+                body="Why " + op + "?",
+            )["annotation_id"]
+
+        key, private = thread("public"), thread("private")
+        session = self.a.call("session.open", title="Design")["id"]
+        secret = self.a.call("session.open", title="Private")["id"]
+        self.stop()
+        members = self.root / "members.json"
+        members.write_text(
+            json.dumps(
+                {
+                    "alice": dict(
+                        token_sha256=sha("a" * 64),
+                        sessions=[session],
+                        threads=[key],
+                        reply=True,
+                    ),
+                    "bob": dict(token_sha256=sha("b" * 64), threads=[key]),
+                }
+            )
+        )
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{listener.getsockname()[1]}"
+        self.start("--listen", address, "--members", members)
+        server = "http://" + address
+        for url, token in [(server, "x" * 64), ("http://example.org", "a" * 64)]:
+            denied = subprocess.run(
+                [BIN, "connect", "--server", url],
+                env=dict(os.environ, RIGGED_TOKEN=token),
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertNotIn(token.encode(), denied.stderr)
+        alice = Remote(server, "a" * 64)
+        self.addCleanup(alice.close)
+        bob = Remote(server, "b" * 64)
+        self.addCleanup(bob.close)
+        self.assertEqual(alice.hello["principal_id"], "member:alice")
+        self.assertEqual(bob.hello["capabilities"], ["shared_discussions"])
+        self.assertEqual(
+            [i["id"] for i in alice.call("shared.list")["items"]], [session, key]
+        )
+        self.assertEqual([i["id"] for i in bob.call("shared.list")["items"]], [key])
+        self.assertTrue(alice.call("shared.read", kind="session", id=session)["done"])
+        for method in [
+            "session.list",
+            "document.read",
+            "document.edit_local",
+            "annotation.list",
+            "annotation.reply",
+            "workspace.changes",
+            "run.start",
+            "permission.grant",
+        ]:
+            with self.assertRaisesRegex(ValueError, "permission_denied"):
+                alice.call(method)
+        for client, kind, hidden in [
+            (alice, "session", secret),
+            (alice, "thread", private),
+            (bob, "session", session),
+        ]:
+            with self.assertRaisesRegex(ValueError, "permission_denied"):
+                client.call("shared.read", kind=kind, id=hidden)
+        for client, forbidden in [(bob, key), (alice, private)]:
+            with self.assertRaisesRegex(ValueError, "permission_denied"):
+                client.call("shared.reply", id=forbidden, body="Denied", op_id="post")
+        for _ in range(2):
+            alice.call(
+                "shared.reply",
+                id=key,
+                body="For compatibility.",
+                op_id="post",
+                author="forged",
+            )
+        note = self.a.call("annotation.read", annotation_id=key)
+        self.assertEqual(len(note["replies"]), 1)
+        self.assertEqual(note["replies"][0]["author"], "member:alice")
+        text = bob.call("shared.read", kind="thread", id=key)["text"]
+        self.assertIn("Why public?", text)
+        self.assertIn("For compatibility.", text)
+        self.assertNotIn("Why private?", text)
+        self.assertNotIn("abc", text)
+        again = Remote(server, "a" * 64)
+        self.addCleanup(again.close)
+        with self.assertRaisesRegex(ValueError, "fenced"):
+            alice.call("shared.list")
+        bob.call("shared.list")
 
     def test_context_skill(self):
         def context(*args):

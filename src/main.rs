@@ -18,6 +18,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Bridge editor JSONL over WebSocket using RIGGED_TOKEN.
+    Connect {
+        #[arg(long)]
+        server: String,
+    },
     /// Expose the supported Agent Client Protocol v1 session/review interface.
     Acp {
         #[arg(long, required_unless_present = "socket", conflicts_with = "socket")]
@@ -36,6 +41,12 @@ enum Command {
     },
     /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
     Serve {
+        /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
+        #[arg(long, requires_all = ["socket", "members"])]
+        listen: Option<std::net::SocketAddr>,
+        /// JSON member file with token digests and specific session and thread IDs.
+        #[arg(long, requires = "listen")]
+        members: Option<PathBuf>,
         #[arg(long)]
         socket: Option<PathBuf>,
         /// SQLite state file. Keep this outside the source repository.
@@ -54,10 +65,11 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
+        Command::Connect { server } => service::shared::websocket::connect(&server).await?,
         Command::Acp { socket, db, root, provider, model, treesitter_config } => {
             acp::serve(socket, db, root, provider, model, treesitter_config).await?
         }
-        Command::Serve { socket, db, root, treesitter_config } => {
+        Command::Serve { listen, members, socket, db, root, treesitter_config } => {
             let semantics = SemanticIndex::from_config(treesitter_config.as_deref())?;
             let root = root.canonicalize().context("project root does not exist")?;
             anyhow::ensure!(root.is_dir(), "project root must be a directory");
@@ -83,7 +95,11 @@ async fn main() -> Result<()> {
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;
             if let Some(path) = socket {
-                service::shared::listen(path, store, workspace, assignments, root, semantics).await?;
+                let remote = match listen.zip(members) {
+                    Some((address, file)) => Some(service::shared::websocket::Endpoint::bind(address, &file).await?),
+                    None => None,
+                };
+                service::shared::listen(path, store, workspace, assignments, root, semantics, remote).await?;
             } else {
                 service::serve(store, workspace, assignments, root, semantics).await?;
             }

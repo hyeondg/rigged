@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import * as path from "node:path";
@@ -580,6 +581,64 @@ export async function activate(context: v.ExtensionContext) {
       }),
     );
   }
+  command("shared", async () => {
+    const server = config().get<string>("server");
+    if (!server) throw Error("Configure rigged.server in user settings");
+    const wire = new Wire(
+      { server },
+      () => {},
+      () => {},
+    );
+    try {
+      const hello = await wire.request("hello", {
+        client_instance_id: randomUUID(),
+      });
+      if (!hello.capabilities?.includes("shared_discussions"))
+        throw Error("Incompatible server");
+      type Item = { kind: string; id: string; title: string; reply?: boolean };
+      const { items }: { items: Item[] } = await wire.request("shared.list");
+      const choice = await v.window.showQuickPick(
+        items.map((item) => ({
+          label: item.title,
+          description: item.kind + " · " + item.id,
+          item,
+        })),
+        { title: "Shared with " + hello.principal_id },
+      );
+      if (!choice) return;
+      const { id, kind, reply } = choice.item;
+      let after = "0",
+        content = "";
+      for (;;) {
+        const page = await wire.request("shared.read", { kind, id, after });
+        content += page.text;
+        if (page.done) break;
+        after = page.next;
+      }
+      const doc = await v.workspace.openTextDocument({
+        language: "plaintext",
+        content: content || "No messages yet.",
+      });
+      await v.window.showTextDocument(doc, { preview: true });
+      if (
+        reply &&
+        (await v.window.showInformationMessage(
+          "Reply to this shared thread?",
+          "Reply",
+        )) === "Reply"
+      ) {
+        const body = await v.window.showInputBox({
+          prompt: "Reply to " + choice.label,
+        });
+        if (body?.trim()) {
+          await wire.request("shared.reply", { id, body, op_id: randomUUID() });
+          void v.window.showInformationMessage("Reply posted");
+        }
+      }
+    } finally {
+      wire.close();
+    }
+  });
   command("add", async (uri?: v.Uri) => {
     const f = await capture(uri),
       t = controller.createCommentThread(f.doc.uri, f.selection, []);
