@@ -82,6 +82,7 @@ pub struct CaptureParams {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartParams {
+    pub selection: Option<RunSelection>,
     pub session_id: String,
     pub snapshot_id: String,
     pub prompt: String,
@@ -92,6 +93,15 @@ pub struct StartParams {
     pub mock_replacement_lines: Option<Vec<String>>,
     #[serde(default)]
     pub mock_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSelection {
+    pub document_id: String,
+    pub version: String,
+    pub start: usize,
+    pub end: usize,
 }
 
 fn default_provider() -> String {

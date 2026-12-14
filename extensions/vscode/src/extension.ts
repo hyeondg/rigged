@@ -162,7 +162,35 @@ async function capture(uri?: v.Uri) {
   return { ...f, capture };
 }
 
+async function frozenSelection() {
+  const { root, capture: source, epoch, doc } = await capture();
+  const wire = root.wire;
+  if (!root.ready || !wire)
+    throw Error("Selection context requires a connected owner");
+  if (source.dependency && !root.j.state.receipts[source.dependency]) {
+    root.refresh();
+    let pending = root.syncing;
+    while (pending && !root.j.state.receipts[source.dependency]) {
+      await pending;
+      if (pending === root.syncing) break;
+      pending = root.syncing;
+    }
+  }
+  if (
+    root.epoch !== epoch ||
+    doc.isClosed ||
+    root.stopped ||
+    root.fenced ||
+    root.wire !== wire
+  )
+    throw Error("Attachment changed");
+  return { root, wire, source, selection: root.j.selection(source) };
+}
+
 class Root {
+  syncing?: Promise<void>;
+  prompts = new Set<string>();
+  selectionRuns = false;
   j: Journal;
   wire?: Wire;
   ready = false;
@@ -232,6 +260,40 @@ class Root {
         this.show("Offline");
         this.timer = setTimeout(() => this.connect(), this.delay);
         this.delay = Math.min(15000, this.delay * 2);
+        if (this.prompts.size) {
+          message(
+            Error(
+              "Connection lost. Resume Rigged sessions " +
+                [...this.prompts].join(", "),
+            ),
+          );
+          this.prompts.clear();
+        }
+      },
+      (name, data) => {
+        if (!this.prompts.has(data?.session_id)) return;
+        if (
+          name === "run.completed" ||
+          name === "run.failed" ||
+          name === "run.cancelled"
+        ) {
+          this.prompts.delete(data.session_id);
+          this.show(data.status || "Run finished");
+          void v.workspace
+            .openTextDocument({
+              language: "plaintext",
+              content:
+                "Rigged session " +
+                data.session_id +
+                "\nRun " +
+                (data.id || data.run_id) +
+                "\n\n" +
+                (data.answer || data.message || data.status),
+            })
+            .then((document) =>
+              v.window.showTextDocument(document, v.ViewColumn.Beside),
+            );
+        }
       },
     ));
     const s = this.j.state;
@@ -247,6 +309,7 @@ class Root {
           this.fence();
           throw Error("Wrong workspace or incompatible service");
         }
+        this.selectionRuns = h.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;
         s.stream = h.stream_id;
         this.j.save();
@@ -338,7 +401,7 @@ class Root {
     this.dirty = true;
     if (this.busy || !this.ready || this.stopped || this.fenced) return;
     this.busy = true;
-    this.sync(this.wire!)
+    this.syncing = this.sync(this.wire!)
       .catch((e) => {
         this.show(String(e.message).slice(0, 70));
         if (e.message !== "Disconnected") message(e);
@@ -637,6 +700,57 @@ export async function activate(context: v.ExtensionContext) {
       }
     } finally {
       wire.close();
+    }
+  });
+  command("context", async () => {
+    const { wire, selection, source } = await frozenSelection();
+    const page = await wire.request("context.selection", selection);
+    if (
+      page.root?.document_hash !== source.source_hash ||
+      page.root.text !== source.quote
+    )
+      throw Error("Selection differs from the registered version");
+    const view = await v.workspace.openTextDocument({
+      language: "json",
+      content: JSON.stringify(page, null, 2),
+    });
+    await v.window.showTextDocument(view, v.ViewColumn.Beside);
+    return page;
+  });
+  command("askSelection", async () => {
+    const { root, wire, selection, source } = await frozenSelection();
+    if (!root.selectionRuns)
+      throw Error("The owner does not support selection runs");
+    const prompt = await v.window.showInputBox({
+      prompt: "Ask Rigged about the captured selection",
+    });
+    if (!prompt?.trim()) return;
+    if (root.stopped || root.fenced || wire !== root.wire)
+      throw Error("Attachment changed");
+    const session = await wire.request("session.open", {
+      title: "Selection in " + source.path.slice(0, 100),
+    });
+    const snapshot = await wire.request("document.capture", {
+      session_id: session.id,
+      document_id: selection.document_id,
+      version: selection.version,
+    });
+    if (snapshot.content_hash !== source.source_hash)
+      throw Error("Captured source differs from the registered version");
+    root.prompts.add(session.id);
+    try {
+      const run = await wire.request("run.start", {
+        session_id: session.id,
+        snapshot_id: snapshot.id,
+        selection,
+        prompt,
+        provider: config().get("provider"),
+      });
+      if (root.prompts.has(session.id)) root.show("Running · " + session.id);
+      return run;
+    } catch (error) {
+      root.prompts.delete(session.id);
+      throw error;
     }
   });
   command("add", async (uri?: v.Uri) => {

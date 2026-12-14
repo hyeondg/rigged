@@ -58,6 +58,7 @@ enum Stage {
 struct Turn {
     request_id: String,
     prompt: String,
+    selection: Option<crate::protocol::RunSelection>,
     run_id: Option<String>,
     stage: Stage,
     cancelled: bool,
@@ -126,6 +127,7 @@ struct Adapter {
     model: String,
     initialized: bool,
     client_can_read: bool,
+    owner_selection: bool,
     connection: String,
     next_id: u64,
     sessions: HashSet<String>,
@@ -183,6 +185,7 @@ pub async fn serve(
         legacy = Some(child);
         (Box::new(child_stdin), Box::new(child_stdout))
     };
+    let owner_selection = legacy.is_some();
     let (callbacks, mut inbox) = mpsc::channel(64);
     let incoming = callbacks.clone();
     let input = FramedRead::new(tokio::io::stdin(), LinesCodec::new_with_max_length(MAX_FRAME_BYTES))
@@ -225,6 +228,7 @@ pub async fn serve(
                 model,
                 initialized: false,
                 client_can_read: false,
+                owner_selection,
                 connection: uuid::Uuid::new_v4().to_string(),
                 next_id: 0,
                 sessions: HashSet::new(),
@@ -484,7 +488,29 @@ impl Adapter {
         {
             return self.error(id, -32602, "Mock options require --provider mock");
         }
+        let mut read = json!({});
+        let selection = if let Some(value) = meta.get("selection") {
+            if !self.owner_selection {
+                return self.error(id, -32602, "The owner does not support selection runs");
+            }
+            let Target::Workspace(document) = &target else {
+                return self.error(id, -32602, "A selection requires a canonical document_id");
+            };
+            let mut value = value.clone();
+            if !value.is_object() || value.get("document_id").is_some_and(|id| id != document) {
+                return self.error(id, -32602, "Selection must refer to the attached document");
+            }
+            value["document_id"] = json!(document);
+            let Ok(selection) = serde_json::from_value::<crate::protocol::RunSelection>(value) else {
+                return self.error(id, -32602, "Selection requires version, start and end");
+            };
+            read["version"] = json!(selection.version);
+            Some(selection)
+        } else {
+            None
+        };
         self.turns.insert(session.clone(), Turn {
+            selection,
             request_id: id,
             prompt,
             run_id: None,
@@ -500,8 +526,8 @@ impl Adapter {
         });
         match target {
             Target::Workspace(document_id) => {
-                self.request_owner("document.read", json!({"document_id":document_id}), Pending::ReadDocument(session))
-                    .await
+                read["document_id"] = document_id.into();
+                self.request_owner("document.read", read, Pending::ReadDocument(session)).await
             }
             Target::ClientFile { path } => {
                 let key = self.fresh_id();
@@ -542,6 +568,12 @@ impl Adapter {
 
     async fn owner_message(&mut self, message: Value) -> Result<()> {
         if let Some(id) = message["id"].as_str() {
+            if id == "enroll" {
+                self.owner_selection = message["result"]["capabilities"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "run_selection_context"));
+                return Ok(());
+            }
             let Some(pending) = self.pending.remove(id) else {
                 return Ok(());
             };
@@ -622,6 +654,9 @@ impl Adapter {
                 let turn = self.turns.get_mut(&session).context("missing active turn")?;
                 turn.stage = Stage::Starting;
                 let mut args = json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt,"provider":self.provider,"model":self.model});
+                if let Some(selection) = &turn.selection {
+                    args["selection"] = serde_json::to_value(selection)?;
+                }
                 if let Some(value) = &turn.mock_replacement {
                     args["mock_replacement_lines"] = value.clone();
                 }
@@ -969,6 +1004,7 @@ impl Adapter {
 fn initialize_result() -> schema::InitializeResponse {
     let mut meta = schema::Meta::new();
     meta.insert("rigged/workspace".into(), json!(true));
+    meta.insert("rigged/selectionContext".into(), json!(true));
     meta.insert(
         "rigged/review".into(),
         json!({"canonicalApply":"_rigged/proposal.commit","clientFilesystemWrites":false}),

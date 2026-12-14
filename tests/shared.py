@@ -5,6 +5,7 @@ import json
 import os
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -230,6 +231,115 @@ class Shared(unittest.TestCase):
             alice.call("shared.list")
         bob.call("shared.list")
 
+    def test_selection_run_survives_restart_and_excludes_unrelated_discussions(self):
+        view = self.open()
+
+        def post(op, start, body):
+            return self.a.call(
+                "annotation.create",
+                document_id=self.doc,
+                version=view["version"],
+                start=start,
+                end=start + 1,
+                body=body,
+                op_id=op,
+            )
+
+        note = post("included", 0, "why a")
+        for index in range(33):
+            outside = post(f"outside-{index}", 2, "z" * 64000)
+        version = outside["version"]
+        seed = dict(version=version, document_id=self.doc, start=0, end=1)
+        page = self.b.call("context.selection", **seed)
+        session = self.a.call("session.open", title="selection")["id"]
+        snapshot = self.a.call(
+            "document.capture",
+            session_id=session,
+            document_id=self.doc,
+            version=version,
+        )
+        args = dict(
+            session_id=session,
+            snapshot_id=snapshot["id"],
+            provider="mock",
+            prompt="explain",
+        )
+        with self.assertRaisesRegex(ValueError, "source_mismatch"):
+            self.a.call(
+                "run.start", **args, selection={**seed, "version": view["version"]}
+            )
+        run = self.a.call("run.start", **args, selection=seed)
+        pinned = self.a.call("run.context", run_id=run["id"])
+        self.assertEqual(pinned["selection"], page)
+        self.assertEqual(
+            [item["annotation_id"] for item in pinned["annotations"]],
+            [note["annotation_id"]],
+        )
+        self.assertLess(len(json.dumps(pinned)), 16384)
+        with sqlite3.connect(self.root / "state.sqlite3") as db:
+            manifest, payload_hash, raw = db.execute(
+                "SELECT m.bytes,e.payload_hash,p.bytes FROM runs r "
+                "JOIN blobs m ON r.request_manifest_hash=m.hash JOIN events e ON e.run_id=r.id "
+                "JOIN blobs p ON e.payload_hash=p.hash WHERE r.id=? AND e.kind='run.context_pinned'",
+                (run["id"],),
+            ).fetchone()
+        self.assertEqual(json.loads(manifest)["context_hash"], payload_hash)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), payload_hash)
+        self.b.call(
+            "document.edit",
+            document_id=self.doc,
+            base_version=version,
+            edits=[dict(start=0, end=1, text="X")],
+            op_id="change",
+        )
+        self.stop()
+        self.start()
+        self.assertEqual(self.a.call("run.context", run_id=run["id"]), pinned)
+
+    def test_acp_and_owner_share_selection_and_replay(self):
+        from acp import Client as AcpClient
+
+        view = self.open()
+        seed = dict(document_id=self.doc, version=view["version"], start=1, end=3)
+        page = self.a.call("context.selection", **seed)
+        self.b.call(
+            "document.edit",
+            document_id=self.doc,
+            base_version=view["version"],
+            edits=[dict(start=0, end=3, text="xyz")],
+            op_id="changed",
+        )
+        acp = AcpClient(self.root, self.root / "state.sqlite3", socket_path=self.path)
+        self.addCleanup(acp.close)
+        self.assertTrue(
+            acp.initialize()["agentCapabilities"]["_meta"]["rigged/selectionContext"]
+        )
+        session = acp.new_session(self.root)
+        self.assertEqual(acp.request("_rigged/context.selection", seed), page)
+        turn = acp.start(
+            "session/prompt",
+            {
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "Explain"}],
+                "_meta": {
+                    "rigged": {
+                        "document_id": self.doc,
+                        "selection": {"version": view["version"], "start": 1, "end": 3},
+                    }
+                },
+            },
+        )
+        permission = acp.permission()
+        acp.decide(permission, "reject-once")
+        self.assertIn("result", acp.response(turn))
+        events = self.a.call("session.events", session_id=session)["events"]
+        event = next(event for event in events if event["kind"] == "run.context_pinned")
+        self.assertEqual(event["payload"]["selection"], page)
+        self.assertEqual(
+            acp.request("_rigged/run.context", {"run_id": event["run_id"]}),
+            event["payload"],
+        )
+
     def test_context_skill(self):
         def context(*args):
             script = BIN.parents[2] / ".agents/skills/rigged-context/scripts/context.py"
@@ -264,6 +374,24 @@ class Shared(unittest.TestCase):
             "--version", page["version"], "--offset", str(page["next_offset"])
         )
         self.assertEqual(more["threads"], [])
+        selection = context(
+            "--selection", self.doc, "0", "1", "--version", page["version"]
+        )["selection"]
+        self.assertEqual(selection["root"]["text"], "a")
+        self.assertEqual(selection["threads"][0]["annotation_id"], key)
+        self.assertEqual(
+            context("--focus", key)["selection"]["focus"]["annotation_id"], key
+        )
+        self.assertEqual(
+            context("--thread", key, "--version", post["version"])["thread"]["replies"],
+            [],
+        )
+        self.assertEqual(
+            context("--thread", key, "--handle", json.dumps(selection["context"]))[
+                "thread"
+            ],
+            context("--thread", key)["thread"],
+        )
         thread = context("--thread", key)["thread"]
         self.assertEqual(thread["original"]["quote"], "a")
         self.assertEqual(thread["original"]["version"], view["version"])

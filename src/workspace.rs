@@ -221,7 +221,7 @@ impl Workspace {
         &self.snapshot.version
     }
 
-    pub(crate) fn language_documents(&self) -> impl Iterator<Item = (&str, &str, &str, &ropey::Rope)> {
+    pub(crate) fn unambiguous_documents(&self) -> impl Iterator<Item = (&str, &str, &str, &ropey::Rope)> {
         let mut claimed = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
         for document in self.snapshot.documents.values().filter(|doc| !doc.retired) {
@@ -252,6 +252,14 @@ impl Workspace {
     pub fn document(&self, id: &str, version: Option<&str>) -> Result<DocumentView> {
         let doc = self.observed_version(version)?;
         self.document_view(&doc, id)
+    }
+
+    pub(crate) fn visit_annotations(&self, version: &str, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        let doc = self.at_version(version)?;
+        for id in read_map(&doc, "annotations")?.keys() {
+            visit(self.annotation_view(&doc, id)?)?;
+        }
+        Ok(())
     }
 
     pub fn annotation(&self, id: &str, version: Option<&str>) -> Result<Value> {

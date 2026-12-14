@@ -319,6 +319,7 @@ local function service(callback)
       client:stop()
       return
     end
+    state.selection_runs = vim.tbl_contains(hello.capabilities or {}, 'run_selection_context')
     state.ready = true
     state.opts.delay = nil
     if state.opts.socket then
@@ -354,23 +355,17 @@ function M.open()
   ui.open()
 end
 
-function M.ask(prompt)
-  ensure_setup()
+local function start_prompt(prompt, capture, selection)
   if type(prompt) ~= 'string' or prompt:match('^%s*$') then
     vim.ui.input({ prompt = 'Rigged prompt: ' }, function(value)
       if value and not value:match('^%s*$') then
-        M.ask(value)
+        start_prompt(value, capture, selection)
       end
     end)
     return
   end
   if state.starting or state.active_run then
     ui.error('A run is active; cancel it or wait before starting another')
-    return
-  end
-  local buf = source_buffer()
-  if not buf then
-    ui.error('Select a named file buffer before asking Rigged')
     return
   end
   local start = { cancelled = false }
@@ -390,11 +385,6 @@ function M.ask(prompt)
       end
       return
     end
-    local capture, capture_error = buffers.capture(buf, state.opts.root)
-    if not capture then
-      fail(capture_error)
-      return
-    end
     capture.session_id = session.id
     request('buffer.capture', capture, function(err, snapshot)
       if err then
@@ -407,10 +397,15 @@ function M.ask(prompt)
         end
         return
       end
+      if selection and not state.selection_runs then
+        fail('The owner does not support selection runs')
+        return
+      end
       local params = {
         session_id = session.id,
         snapshot_id = snapshot.id,
         prompt = prompt,
+        selection = selection,
         provider = state.opts.provider,
         model = state.opts.model,
       }
@@ -453,6 +448,86 @@ function M.ask(prompt)
       begin(session)
     end)
   end
+end
+
+local function with_selection(buf, range, callback)
+  local workspace = state.workspace
+  local text = require('rigged.text').from_buffer(buf)
+  local first, last = Workspace.selected_range(buf, range)
+  local entry = workspace.entries[buf]
+  local frozen = state.opts.socket and entry and workspace:freeze(buf, range)
+  if state.opts.socket and entry and not frozen then
+    return
+  end
+  local observed = entry and entry.ack and entry.ack.text == text and entry.ack.version
+  workspace:flush(buf, function(err, current)
+    if err then
+      ui.error(error_text(err))
+      return
+    end
+    if workspace ~= state.workspace or (entry and entry ~= current) then
+      ui.error('Attachment changed')
+      return
+    end
+    local receipt = frozen and frozen.dependency and workspace.shared.receipts[frozen.dependency]
+    local version = receipt and (receipt.authored_version or receipt.version) or (frozen and frozen.version) or observed
+    if not version and current.ack.text == text then
+      version = current.ack.version
+    end
+    if not version then
+      ui.error('Selection changed before synchronization. Select again.')
+      return
+    end
+    callback({ document_id = current.document_id, version = version, start = first, ['end'] = last }, text)
+  end)
+end
+
+function M.ask(prompt, range)
+  ensure_setup()
+  local buf = source_buffer()
+  if not buf then
+    ui.error('Select a named file buffer before asking Rigged')
+    return
+  end
+  local capture, err = buffers.capture(buf, state.opts.root)
+  if not capture then
+    ui.error(error_text(err))
+    return
+  end
+  if range then
+    with_selection(buf, range, function(selection)
+      start_prompt(prompt, capture, selection)
+    end)
+  else
+    start_prompt(prompt, capture)
+  end
+end
+
+function M.context(range, callback)
+  ensure_setup()
+  local buf = source_buffer()
+  if not buf then
+    ui.error('Select a named file buffer for context')
+    return
+  end
+  with_selection(buf, range, function(selection, text)
+    request('context.selection', selection, function(err, page)
+      if err then
+        ui.error(error_text(err))
+        return
+      end
+      if page.root.document_hash ~= vim.fn.sha256(text) or page.root.text ~= text:sub(selection.start + 1, selection['end']) then
+        ui.error('Selection differs from the registered version')
+        return
+      end
+      if callback then
+        callback(page)
+        return
+      end
+      ui.open()
+      ui.message('Selection context', vim.inspect(page))
+    end)
+  end)
 end
 
 function M.shared()

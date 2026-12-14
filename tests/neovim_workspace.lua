@@ -380,6 +380,9 @@ local function service()
   rigged.setup({ root = project, db = database, binary = binary, provider = 'mock', mock_replacement_lines = agent_lines, mock_delay_ms = 30 })
   for _, command in ipairs({
     'RiggedAttach',
+    'RiggedContext',
+    'RiggedAskSelection',
+    'RiggedContextSelection',
     'RiggedComment',
     'RiggedThreads',
     'RiggedReply',
@@ -445,6 +448,16 @@ local function service()
     end
     return false
   end, 'real thread reply is rendered from durable state')
+  local selection
+  rigged.context({ line1 = 2, line2 = 2 }, function(page)
+    selection = page
+  end)
+  await(function()
+    return selection ~= nil
+  end, 'selection context received')
+  same(selection.root.text, vim.api.nvim_buf_get_lines(buf, 1, 2, true)[1], 'context contains only the selected line')
+  same(selection.threads[1].annotation_id, annotation, 'selection finds paired discussion')
+  same(selection, rpc('context.selection', selection.context.seed), 'editor and native API use the same selection')
   local packet = root .. '/replica-packet.json'
   rigged.sync_export(packet)
   await(function()
@@ -488,16 +501,13 @@ local function service()
   await(function()
     return flushed
   end, 'first replica records its disconnected local edit')
-  peer_rpc(
-    'document.edit',
-    {
-      op_id = Workspace.operation_id(),
-      document_id = document_id,
-      base_version = peer_base.version,
-      edits = { { start = #peer_base.text, ['end'] = #peer_base.text, text = '// remote\n' } },
-      origin = 'editor:peer',
-    }
-  )
+  peer_rpc('document.edit', {
+    op_id = Workspace.operation_id(),
+    document_id = document_id,
+    base_version = peer_base.version,
+    edits = { { start = #peer_base.text, ['end'] = #peer_base.text, text = '// remote\n' } },
+    origin = 'editor:peer',
+  })
   local remote_packet = root .. '/remote-packet.json'
   vim.fn.writefile({ vim.json.encode(peer_rpc('workspace.export', {})) }, remote_packet)
   rigged.sync_import(remote_packet)

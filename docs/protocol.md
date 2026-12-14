@@ -152,7 +152,8 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
 | `session.events` | `{session_id,after_sequence?:string,limit?:1..100,conversation_only?:bool}` | `{events,next_sequence,done}`; oldest-first, untruncated selected events |
 | `buffer.capture` | `{session_id,path,lines,endofline,fileformat,lease}` | Snapshot |
-| `run.start` | `{session_id,snapshot_id,prompt,provider?:"openai"|"mock",model?:string,mock_replacement_lines?:[string],mock_delay_ms?:integer}` | Run; execution continues asynchronously |
+| `run.start` | `{session_id,snapshot_id,prompt,selection?,provider?:"openai"|"mock",model?:string,mock_replacement_lines?:[string],mock_delay_ms?:integer}` | Run; execution continues asynchronously |
+| `run.context` | `{run_id}` | Exact stored context at run admission, including the selection page when available |
 | `run.cancel` | `{run_id}` | Run, with incremented generation and durable cancellation |
 | `proposal.get` | `{proposal_id}` | Proposal |
 | `proposal.prepare` | `{proposal_id}` | Proposal, with persisted `applying` state and fresh apply_token |
@@ -165,6 +166,25 @@ separately. A model request identifies its actual snapshot, prompt and prior mes
 subject to a byte budget), with `events_truncated` and `proposals_truncated` flags.
 Very large event payloads are summarized in that view. Original records remain in
 SQLite. `proposal.get` retrieves the exact proposal, including its captured base.
+
+Check private `hello` for `run_selection_context` before a selected run.
+For `run.start`, pass `selection` as `{document_id,version,start,end}` with
+half-open UTF-8 byte offsets in the canonical document. The owner checks
+the complete captured path and materialized text, including the final LF.
+A `document.capture` also fixes the document ID and version. A conflicting
+selection fails with `source_mismatch`. Without an explicit selection the
+owner uses the whole bound document or an unambiguous current path and text
+match. Unmatched buffers retain `captured_buffer_only` scope.
+
+The owner pins the first `context.selection` page and its continuation handles
+at admission. The request manifest and stored `run.started` event carry `context_hash`,
+the SHA-256 digest of the stored `run.context_pinned` event payload. SQLite
+commits the run, manifest, evidence and events together. The context limit
+is 2 MiB. Use a narrower selection if it exceeds that limit. `run.context`
+returns the stored payload even after an edit, cancellation or restart.
+The `selection` field holds the native page, and `annotations` mirrors its first
+page of direct thread summaries. Additional tool results are available in
+`session.events`. Replaying evidence makes no new language server requests.
 
 `run.start` never chooses the mock provider implicitly. `openai` is default and
 requires OPENAI_API_KEY. Mock is an explicit offline fixture: the replacement is
@@ -381,7 +401,23 @@ The adapter advertises its supported subset and rejects nonempty `mcpServers`.
 
 `_rigged/<local.method>` forwards workspace requests using their local params.
 `session/prompt` accepts `_meta.rigged.document_id` as a registered-document
-target. Allowing a document-bound edit invokes the canonical broker. An external
+target. For a versioned range, set `_meta.rigged.selection` alongside it.
+
+```json
+{
+  "_meta": {
+    "rigged": {
+      "document_id": "<document-id>",
+      "selection": { "version": "<workspace-version>", "start": 12, "end": 24 }
+    }
+  }
+}
+```
+
+The adapter advertises `rigged/selectionContext` and reads that document at
+the requested version before capture. Use `_rigged/context.selection`,
+`_rigged/context.page`, `_rigged/context.read` and `_rigged/run.context` with
+their native parameters. Allowing a document-bound edit invokes the canonical broker. An external
 file attachment without a document binding yields a retained reviewed proposal;
 it does not cause a non-atomic `fs/write_text_file` call. Session replay never
 requests permissions or replays edits.

@@ -42,6 +42,42 @@ local ok, err = pcall(function()
   assert(d.annotations[1].original.quote == '한😀', vim.inspect(d))
   assert(vim.api.nvim_get_current_line() == 'later한😀hello')
   assert(vim.fn.readfile(root .. '/sample')[1] == 'hello')
+  local prompt
+  vim.ui.input = function(_, cb)
+    prompt = cb
+  end
+  rig.ask(nil, { start = 5, ['end'] = 12 })
+  assert(
+    vim.wait(5000, function()
+      return prompt ~= nil
+    end, 10),
+    'selection prompt did not open'
+  )
+  vim.ui.input = input
+  insert('new')
+  prompt('Explain the original prefix')
+  assert(
+    vim.wait(5000, function()
+      return rig.status().latest_proposal ~= nil
+    end, 10),
+    'mock did not finish'
+  )
+  local status = rig.status()
+  local proposal = status.proposals[status.latest_proposal]
+  local pinned
+  rig.request('run.context', { run_id = proposal.run_id }, function(failure, result)
+    assert(not failure, vim.inspect(failure))
+    pinned = result
+  end)
+  assert(
+    vim.wait(5000, function()
+      return pinned ~= nil
+    end, 10),
+    'missing run context'
+  )
+  assert(pinned.selection.root.text == '한😀', vim.inspect(pinned))
+  assert(pinned.selection.threads[1].annotation_id == d.annotations[1].annotation_id)
+  assert(proposal.base.lines[1] == 'later한😀hello')
 end)
 rig.stop()
 server:kill(15)

@@ -115,7 +115,20 @@ exports.run = async () => {
     await v.commands.executeCommand("rigged.assign", moved());
     await until(() => !r.j.state.queue.length, "explicit assignment");
     assert.equal((await r.wire.request("task.list")).tasks.length, 1);
-    console.log("Relocation, reply and single mock assignment verified");
+    const active = await v.window.showTextDocument(target);
+    active.selection = new v.Selection(0, 0, 0, 3);
+    const page = await v.commands.executeCommand("rigged.context");
+    assert.equal(page.root.text, "new");
+    assert.ok(
+      page.threads.some((thread) => thread.annotation_id === a.annotation_id),
+    );
+    assert.deepEqual(
+      page,
+      await r.wire.request("context.selection", page.context.seed),
+    );
+    console.log(
+      "Selection, relocation, reply and single mock assignment verified",
+    );
   } finally {
     nv.kill();
   }

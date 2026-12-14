@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -231,6 +231,10 @@ impl Store {
     }
 
     pub fn start_run(&mut self, input: &StartParams) -> Result<Run> {
+        self.start_with_context(input, &Value::Null)
+    }
+
+    pub(crate) fn start_with_context(&mut self, input: &StartParams, context: &Value) -> Result<Run> {
         validate_text(&input.prompt, MAX_BUFFER_BYTES, "prompt")?;
         if input.prompt.trim().is_empty() {
             bail!("invalid_params: prompt must not be empty");
@@ -261,6 +265,11 @@ impl Store {
         }
         let history = load_history(&tx, &input.session_id)?;
         let history_hash = put_blob(&tx, &serde_json::to_vec(&history)?)?;
+        let context_bytes = serde_json::to_vec(context)?;
+        if context_bytes.len() > 2 * 1024 * 1024 {
+            bail!("context_too_large: pinned context exceeds 2 MiB, narrow the selection");
+        }
+        let context_hash = put_blob(&tx, &context_bytes)?;
         // This is a logical input manifest, not an invented provider HTTP body.
         let manifest = json!({
             "schema_version": 1, "representation": "neovim-lines-lf-joined",
@@ -269,7 +278,8 @@ impl Store {
             "fileformat": snapshot.fileformat, "lease": snapshot.lease,
             "prompt": input.prompt, "history_hash": history_hash,
             "provider": input.provider, "model": input.model,
-            "scope": "logical input before provider translation"
+            "scope": "logical input before provider translation",
+            "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
         });
         let manifest_hash = put_blob(&tx, &serde_json::to_vec(&manifest)?)?;
         let run = Run {
@@ -315,14 +325,30 @@ impl Store {
             Some(&run.id),
             "run.started",
             &json!({
-                "generation": run.generation, "request_manifest_hash": manifest_hash,
+                "generation": run.generation, "request_manifest_hash": manifest_hash, "context_hash":context_hash,
                 "snapshot_id": snapshot.id, "prompt": input.prompt,
                 "provider": input.provider, "model": input.model, "history_hash": history_hash
             }),
             &parents,
         )?;
+        if !context.is_null() {
+            let pinned =
+                append_event(&tx, &new_id(), &run.session_id, Some(&run.id), "run.context_pinned", context, &[
+                    event_id,
+                ])?;
+            tx.execute("UPDATE runs SET last_event_id=? WHERE id=?", params![pinned.id, run.id])?;
+        }
         tx.commit()?;
         Ok(run)
+    }
+
+    pub(crate) fn run_context(&self, id: &str) -> Result<Value> {
+        let (hash, bytes): (String, Vec<u8>) = self.connection.query_row(
+            "SELECT e.payload_hash,b.bytes FROM events e JOIN blobs b ON b.hash=e.payload_hash WHERE e.run_id=? AND e.kind='run.context_pinned'",
+            [id], |row| Ok((row.get(0)?,row.get(1)?))
+        ).optional()?.context("not_found: missing run context")?;
+        ensure!(hash_bytes(&bytes) == hash, "storage: corrupted run context");
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub fn get_run(&self, id: &str) -> Result<Run> {
@@ -1132,6 +1158,7 @@ mod tests {
     fn start(store: &mut Store, session: &Session, snapshot: &Snapshot, prompt: &str) -> Run {
         store
             .start_run(&StartParams {
+                selection: None,
                 session_id: session.id.clone(),
                 snapshot_id: snapshot.id.clone(),
                 prompt: prompt.to_owned(),
@@ -1149,6 +1176,31 @@ mod tests {
         store
             .create_proposal(&run.id, &run.generation, vec!["fn main() { improved(); }".to_owned()], "Improve code")
             .unwrap()
+    }
+
+    #[test]
+    fn failed_context_write_rolls_back_run_manifest_and_events() -> Result<()> {
+        let project = Project::new();
+        let mut store = project.open();
+        let (session, snapshot) = setup(&mut store);
+        let input: StartParams = serde_json::from_value(
+            json!({"session_id":session.id,"snapshot_id":snapshot.id,"provider":"mock","prompt":"explain"}),
+        )?;
+        let count = store.events(&session.id)?.len();
+        store.connection.execute_batch(
+            "CREATE TEMP TRIGGER reject_context BEFORE INSERT ON events
+             WHEN NEW.kind='run.context_pinned'
+             BEGIN SELECT RAISE(ABORT,'injected context failure'); END;",
+        )?;
+        let context = json!({"version":"view","selection":{"threads":[]}});
+        let error = store.start_with_context(&input, &context).expect_err("context trigger must abort");
+        assert!(error.to_string().contains("injected context failure"));
+        assert_eq!(store.events(&session.id)?.len(), count);
+        assert_eq!(store.connection.query_row("SELECT COUNT(*) FROM runs", [], |row| row.get::<_, i64>(0))?, 0);
+        store.connection.execute_batch("DROP TRIGGER reject_context")?;
+        let run = store.start_with_context(&input, &context)?;
+        assert_eq!(store.run_context(&run.id)?, context);
+        Ok(())
     }
 
     #[test]
@@ -1248,6 +1300,7 @@ mod tests {
         store.fail_run(&run.id, &run.generation, "provider failed").unwrap();
         assert_eq!(store.history(&a.id).unwrap(), messages());
         let bad = StartParams {
+            selection: None,
             session_id: a.id.clone(),
             snapshot_id: sb.id,
             prompt: "wrong snapshot".into(),
@@ -1266,6 +1319,7 @@ mod tests {
         let (session, snapshot) = setup(&mut store);
         let run = start(&mut store, &session, &snapshot, "first");
         let duplicate = StartParams {
+            selection: None,
             session_id: session.id.clone(),
             snapshot_id: snapshot.id.clone(),
             prompt: "second".into(),

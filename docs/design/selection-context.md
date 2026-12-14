@@ -1,8 +1,9 @@
 # Selection context for Rigged threads
 
-Stages 1–5 implement versioned Rope projections, native discussion lookup,
+Stages 1–6 implement versioned Rope projections, native discussion lookup,
 same-document Tree-sitter context and opt-in language server lookups.
-Stages 6–7 cover agent and editor integration and further hardening.
+Both editors, ACP, the context skill and agent runs use the selection API.
+Stage 7 covers hardening and performance measurements.
 
 A Rigged thread pairs a discussion with code in a replicated workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
@@ -250,27 +251,33 @@ Current indexes are built on first lookup per document. A cold lookup
 reads the annotation and binding maps. Only matching document ranges need
 native origin resolution. Replies and status updates keep cached spans.
 Imports and rebindings invalidate all positional indexes conservatively.
-Historical reads rebuild from retained history. Existing `annotation.list`
-and agent runs retain their previous behavior.
+Historical reads rebuild from retained history. Explicit `annotation.list`
+requests retain their previous behavior.
 
-### Planned consumers
+### Agent runs and editors
 
-Preserve the protocol frame limit and 2 MiB run limit. Never silently discard
-direct matches.
+VS Code and Neovim capture the source and byte range before awaiting
+synchronization or a prompt. For an outstanding edit, the client can use its
+authored version from the journal receipt. Both clients verify paired code
+against the captured text. The [run API](../protocol.md) validates the full
+buffer before admitting a selected run. Assignments use the focal thread at
+the workspace frontier preceding the assignment record. If the workspace
+changes during an assignment lookup, the owner rejects stale admission.
 
-Freeze the selection before either editor awaits synchronization. Carry its
-document version or the focal assignment ID into StartParams before recording
-assignment metadata advances the frontier. Verify the source matches the
-captured snapshot. Retain captured-buffer-only behavior for unmatched buffers.
-Persist the context manifest, digest and evidence atomically with the run.
-Record tool reads for replay without rerunning live providers.
+SQLite stores the initial selection page, its content digest and the logical
+request manifest with the run. The 2 MiB limit applies to this context.
+An unrelated thread body stays out of the initial page. Direct matches beyond
+the first page remain reachable via the recorded handle. The agent can
+read the saved selection and expand its recorded target seeds at depth zero.
+Explicit workspace searches run on demand against the retained version.
+Tool result events preserve retrieved evidence for replay. An unmatched buffer
+has no workspace lookup authority.
 
-Offer selection_context, read_context_region and expand_symbol alongside
-query_threads, read_thread and find_symbols. Keep explicit workspace searches
-available. Expose the same owner contract through ACP and
-`.agents/skills/rigged-context/scripts/context.py`. Keep the public WebSocket
-discussion allowlist unchanged. Access to one thread does not grant visibility
-into adjacent threads, counts, private paths or related source.
+Use `run.context` to inspect the initial evidence and `session.events` to
+review subsequent reads. The [context skill](../../.agents/skills/rigged-context/SKILL.md)
+and ACP use the same private owner methods. Public WebSocket members retain
+the discussion allowlist. Sharing one thread grants no access to adjacent
+threads, counts, private paths or related source.
 
 ## Implementation sequence and acceptance criteria
 

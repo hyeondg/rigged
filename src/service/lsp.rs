@@ -20,7 +20,7 @@ use transport::Server;
 use url::Url;
 
 use super::{Service, validate_source_path};
-use crate::protocol::{MAX_FRAME_BYTES, Request};
+use crate::protocol::MAX_FRAME_BYTES;
 use crate::semantic::ByteRange;
 
 #[derive(Deserialize)]
@@ -113,23 +113,18 @@ impl Manager {
         self.by_extension.get(Path::new(path).extension()?.to_str()?)
     }
 
-    pub(super) fn prepare(&self, service: &Service, request: &Request, answer: &mut Value) -> Option<Job> {
-        if self.by_extension.is_empty() {
-            return None;
-        }
-        if request.method == "hello"
-            && let Some(capabilities) = answer.pointer_mut("/result/capabilities").and_then(Value::as_array_mut)
+    pub(super) fn advertise(&self, result: &mut Value) {
+        if !self.by_extension.is_empty()
+            && let Some(capabilities) = result.get_mut("capabilities").and_then(Value::as_array_mut)
         {
             capabilities.push("lsp_selection_context".into());
+        }
+    }
+
+    pub(super) fn prepare(&self, service: &Service, page: &mut Value) -> Option<Job> {
+        if self.by_extension.is_empty() || !page["root"].is_object() {
             return None;
         }
-        if request.method != "context.selection"
-            || !answer["result"]["root"].is_object()
-            || request.params["max_depth"] == 0
-        {
-            return None;
-        }
-        let page = &mut answer["result"];
         let source = &page["root"];
         let Some(provider) = self.provider(source["path"].as_str()?) else {
             page["coverage"]["lsp"] = "unconfigured".into();
@@ -147,7 +142,7 @@ impl Manager {
         let mut documents = BTreeMap::new();
         let mut source_uri = None;
         let mut bytes = 0;
-        for (id, path, hash, rope) in service.workspace.language_documents() {
+        for (id, path, hash, rope) in service.workspace.unambiguous_documents() {
             if !self.provider(path).is_some_and(|other| Arc::ptr_eq(other, provider))
                 || validate_source_path(&service.root, path).is_err()
             {
@@ -241,11 +236,11 @@ impl Completion {
                 Ok(report) => match report.expand(service, snapshot) {
                     Ok(value) => {
                         let status = if value["partial"] == true { "partial" } else { "ready" };
-                        self.answer["result"]["lsp"] = value;
+                        self.answer["lsp"] = value;
                         if serde_json::to_vec(&self.answer).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES - 1024) {
                             status
                         } else {
-                            self.answer["result"]["lsp"] = Value::Null;
+                            self.answer["lsp"] = Value::Null;
                             "frame_limit"
                         }
                     }
@@ -253,7 +248,7 @@ impl Completion {
                 },
             }
         };
-        self.answer["result"]["coverage"]["lsp"] = json!(status);
+        self.answer["coverage"]["lsp"] = json!(status);
         self.answer
     }
 }

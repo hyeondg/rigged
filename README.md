@@ -140,6 +140,8 @@ still write them. Use separate checkouts if both editors may save at once.
 
 | Action | How to use it |
 | --- | --- |
+| Show Selection Context | Inspect the selected code, intersecting discussions and linked symbol regions in a JSON editor beside the source. |
+| Ask About Selection | Enter a prompt for the captured range. The response opens beside the source and includes the session and run IDs. |
 | Add Comment | Select one nonempty contiguous range in a tracked working-tree file and use the editor context menu. |
 | Post | Submit the frozen selection and body, or reply to an existing thread. Draft keystrokes stay in VS Code until submission. |
 | Resolve / Reopen | Change the discussion state. A reply the resolver had not seen can reopen the thread. |
@@ -167,6 +169,8 @@ retarget the comment.
 | Command | Purpose |
 | --- | --- |
 | `:RiggedAttach` | Connect the current named source buffer. |
+| `:RiggedContextSelection` / `:10,15RiggedContext` | Inspect the last characterwise visual selection or a line range. |
+| `:RiggedAskSelection [prompt]` / `:10,15RiggedAsk [prompt]` | Ask about the selected code and discussions. |
 | `:RiggedCommentSelection [text]` | Use the last characterwise visual selection. Omit the text to open the prompt. |
 | `:10,15RiggedComment [text]` | Comment on lines 10 through 15. Without a range, use the current line. |
 | `:RiggedThreads` | Read discussions, replies, IDs, and attachment status. |
@@ -230,8 +234,15 @@ project. With Python 3.9+ you can also inspect the same JSON directly.
 ```sh
 export RIGGED_SOCKET="$HOME/.local/state/rigged/demo/owner.sock"
 python3 .agents/skills/rigged-context/scripts/context.py --path src/workspace.rs
-python3 .agents/skills/rigged-context/scripts/context.py --thread '<id-from-list>'
+python3 .agents/skills/rigged-context/scripts/context.py --focus '<id-from-list>'
+python3 .agents/skills/rigged-context/scripts/context.py --selection '<document-id>' 12 24
+python3 .agents/skills/rigged-context/scripts/context.py --run '<run-id>'
 ```
+
+Selections use UTF-8 byte offsets with an exclusive end. Pass `--version` to
+inspect the same version as an earlier result. Follow `selection.next` with
+`--page` and read a thread with `--thread ID --handle` followed by its page's
+JSON `context`. Use `--run` to retrieve the evidence saved when a run started.
 
 The helper only reads shared state. It needs no provider key or assignment.
 Threads may include unsaved code and private comments. Only supply them to
@@ -440,8 +451,11 @@ to inspect diagnostics and `:RiggedRebind` to confirm a target.
 
 When you select a call, Rigged can ask a language server for its definition
 and return the code and discussions at that location. Register both documents
-with the workspace first. The private owner's `context.selection` API supports
-this lookup. Editor commands and agent runs still use their existing context.
+with the workspace first. Both editors, ACP, the skill and agent runs use
+the private owner's `context.selection` API. A selection pins discussion
+and symbol context. The model can still read the complete captured buffer
+and explicitly search registered documents at that version. The original
+proposal review and direct grant rules still apply.
 
 To opt in, save a local manifest such as `$RIGGED_STATE/lsp.json`. Replace
 the example command with the absolute path to your language server.
@@ -502,7 +516,7 @@ from changes already projected into its editor. Slow clients can reconnect
 and catch up without blocking other writers.
 
 The initial limits are **1 MiB per document**, **64 KiB per quotation or
-body**, **2 MiB of pinned annotation context** and **8 MiB per JSONL frame**.
+body**, **2 MiB of pinned run context** and **8 MiB per JSONL frame**.
 Full-history checkpoints and synchronous journal writes can be expensive
 for large projects or long offline queues. Neovim's filtered thread list
 must fit a frame. VS Code can page through annotation IDs. See the
