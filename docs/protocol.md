@@ -7,12 +7,29 @@ and `rigged acp --socket PATH --root DIR` connect to this one owner. See
 [deployment and recovery](shared-server.md). All use UTF-8 JSONL, with the
 same v1 envelope and 8 MiB limit as the compatibility transport below.
 
-The listener requires a private owner directory and a matching Linux peer
-UID. This account is the sole workspace principal. Every authenticated
-connection has the principal's session, review, cancellation, assignment
+The Unix listener requires a private owner directory and a matching Linux peer
+UID. Each local connection has the owner's session, review, cancellation, assignment
 and permission rights. The server supplies author and origin. Native
 import, export, service records and executable configuration are unavailable
 on the endpoint. SSH stream-local forwarding preserves the wire protocol.
+
+With [WebSocket access](shared-server.md#websocket-access), upgrade
+`GET /rpc` using `Authorization: Bearer <token>`. The server rejects
+browser Origin headers, credentials in URLs and unknown tokens. Exchange
+one v1 JSON object per UTF-8 text message without newlines, up to 8 MiB.
+Clients must answer ping frames. Send the same hello as on the Unix socket.
+
+WebSocket hello returns `principal_id` as `member:<name>` and the
+`shared_discussions` capability. These connections receive no workspace
+notifications. The server checks the member's allowlist on every request.
+
+| Method | Parameters and result |
+| --- | --- |
+| `shared.list` | Returns `items` with `id`, `kind`, `title` and optional `reply`. |
+| `shared.read` | Send `kind` (`session` or `thread`) and `id`. Append the returned `text`. Until `done` is true, pass `next` as `after`. |
+| `shared.reply` | Send a shared thread's `id`, `body` and stable `op_id`. Requires explicit reply permission. Returns `posted`. |
+
+The owner socket methods below are unavailable on WebSocket connections.
 
 Send a fresh request ID per connection. The first frame is
 

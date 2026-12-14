@@ -1,5 +1,4 @@
-//! One trusted OS account, one actor. SSH stream-local forwarding terminates
-//! as that same account. No network-facing plaintext port.
+pub mod websocket;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
@@ -10,6 +9,7 @@ use uuid::Uuid;
 use super::*;
 
 struct Call {
+    member: Option<std::sync::Arc<websocket::Member>>,
     connection: std::sync::Arc<String>,
     client: String,
     request: Request,
@@ -23,6 +23,7 @@ pub async fn listen(
     assignments: Assignments,
     root: PathBuf,
     semantics: SemanticIndex,
+    remote: Option<websocket::Endpoint>,
 ) -> Result<()> {
     let directory = path.parent().context("socket needs a private parent directory")?;
     let metadata = fs::metadata(directory)?;
@@ -65,14 +66,21 @@ pub async fn listen(
             let mailbox = tx.clone();
             let subscriber = events.subscribe();
             tokio::spawn(async move {
-                let _ = connection(stream, mailbox, subscriber).await;
+                let _ = connection(stream, mailbox, subscriber, None).await;
             });
+        }
+    };
+    let network = async {
+        match remote {
+            Some(endpoint) => endpoint.serve(tx.clone(), events.clone()).await,
+            None => std::future::pending().await,
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut actor = Actor { service, uid, connections: HashMap::new() };
     let result = tokio::select! {
         result=accept=>result,
+        result=network=>result,
         result=actor.run(&mut calls,&mut runtime)=>result,
         _=term.recv()=>Ok(()),
         _=tokio::signal::ctrl_c()=>Ok(()),
@@ -112,19 +120,29 @@ impl Actor {
 
     async fn handle(&mut self, mut call: Call, head: &Value) -> Result<()> {
         let req = &mut call.request;
+        let principal = call
+            .member
+            .as_ref()
+            .map_or_else(|| format!("uid:{}", self.uid), |member| format!("member:{}", member.name));
         let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
         let result = if req.method == "hello" && req.v == 1 {
             self.connections.retain(|_, weak| weak.strong_count() > 0);
             self.connections.insert(call.client.clone(), std::sync::Arc::downgrade(&call.connection));
-            Ok(json!({
-                "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
-                "principal_id":format!("uid:{}",self.uid),"connection_id":*call.connection,
-                "capabilities":["automatic_sync","edit_local","normalized_lf_v1"],"undo":"session_only"
-            }))
+            if call.member.is_some() {
+                Ok(json!({"protocol_version":1,"principal_id":principal,"capabilities":["shared_discussions"]}))
+            } else {
+                Ok(json!({
+                    "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
+                    "principal_id":principal,"connection_id":*call.connection,
+                    "capabilities":["automatic_sync","edit_local","normalized_lf_v1"],"undo":"session_only"
+                }))
+            }
         } else if active.as_deref() != Some(&call.connection) {
             Err(anyhow::anyhow!("fenced: reconnect with hello"))
+        } else if let Some(member) = &call.member {
+            member.request(&mut self.service, &call.client, self.uid, req).await
         } else {
-            dispatch(&mut self.service, &call.client, self.uid, req).await
+            dispatch(&mut self.service, &call.client, self.uid, &principal, req).await
         };
         let answer = match result {
             Ok(value) => protocol::response(&req.id, value),
@@ -144,7 +162,7 @@ impl Actor {
     }
 }
 
-async fn dispatch(service: &mut Service, client: &str, uid: u32, req: &mut Request) -> Result<Value> {
+async fn dispatch(service: &mut Service, client: &str, uid: u32, principal: &str, req: &mut Request) -> Result<Value> {
     let p = &mut req.params;
     if p.is_null() {
         *p = json!({});
@@ -191,20 +209,25 @@ async fn dispatch(service: &mut Service, client: &str, uid: u32, req: &mut Reque
         p["op_id"] = format!("shared:{:x}", Sha256::digest(serde_json::to_vec(&issuer)?)).into();
         p["_external"] = external.into();
         p["_client"] = client.into();
-        p["author"] = format!("uid:{uid}").into();
+        p["author"] = principal.into();
         p["origin"] = format!("editor/{client}").into();
     }
     service.request(req).await
 }
 
-async fn connection(stream: UnixStream, tx: mpsc::Sender<Call>, mut events: broadcast::Receiver<Value>) -> Result<()> {
+async fn connection(
+    stream: UnixStream,
+    tx: mpsc::Sender<Call>,
+    mut events: broadcast::Receiver<Value>,
+    member: Option<std::sync::Arc<websocket::Member>>,
+) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut frames = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
     let connection = std::sync::Arc::new(Uuid::new_v4().to_string());
-    let mut session = Session::default();
+    let mut session = Session { member, ..Session::default() };
     loop {
         let value = tokio::select! {
-            event=events.recv(),if !session.client.is_empty()=>event?,
+            event=events.recv(),if session.member.is_none() && !session.client.is_empty()=>event?,
             frame=frames.next()=>{
                 let Some(line)=frame else{return Ok(())};
                 session.answer(&line?,&connection,&tx).await?
@@ -219,6 +242,7 @@ async fn connection(stream: UnixStream, tx: mpsc::Sender<Call>, mut events: broa
 
 #[derive(Default)]
 struct Session {
+    member: Option<std::sync::Arc<websocket::Member>>,
     client: String,
     seen: HashMap<String, String>,
     cached: HashMap<String, Value>,
@@ -252,13 +276,24 @@ impl Session {
                 ensure!(request.method == "hello" && request.v == 1, "hello required");
                 self.client = string(&request.params, "client_instance_id")?.into();
                 ensure!(!self.client.is_empty() && self.client.len() <= 128, "invalid client");
+                if let Some(member) = &self.member {
+                    self.client = format!("member:{}:{}", member.name, self.client);
+                } else {
+                    ensure!(!self.client.starts_with("member:"), "reserved client prefix");
+                }
             } else {
                 ensure!(request.method != "hello", "already enrolled");
             }
             let (reply, rx) = oneshot::channel();
-            tx.send(Call { connection: connection.clone(), client: self.client.clone(), request, reply })
-                .await
-                .map_err(|_| anyhow::anyhow!("server stopped"))?;
+            tx.send(Call {
+                member: self.member.clone(),
+                connection: connection.clone(),
+                client: self.client.clone(),
+                request,
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("server stopped"))?;
             let mut answer = rx.await?;
             let size = serde_json::to_vec(&answer)?.len();
             if size > MAX_FRAME_BYTES {

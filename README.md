@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Rigged
 
 Rigged keeps the reasoning behind code in **threads**. Each thread pairs a
@@ -20,8 +23,9 @@ you can review.
 [Remote access](#remote-access) · [Development](#development)
 
 > [!IMPORTANT]
-> Shared mode targets **Linux and one trusted OS account**. Anyone who can
-> connect as that account can read sessions and manage tasks and edit grants.
+> The private Linux socket gives the owner full access. WebSocket members
+> can read only the sessions and threads shared with them. The owner can
+> also allow replies to the selected threads.
 > VS Code automatically shares open tracked text files in configured worktrees,
 > including unsaved changes. Use a private socket and configure only repositories
 > you intend to share.
@@ -77,6 +81,7 @@ SIGTERM. To resume, start it with the same root, database, and socket.
 
 Open **Preferences: Open User Settings (JSON)** on the workspace host.
 Replace the example path with the absolute socket path from step 2.
+To join another user's server, use [rigged.server](#remote-access) instead.
 
 ```json
 {
@@ -301,7 +306,7 @@ without repeating the effect.
 
 | Symptom | What to do |
 | --- | --- |
-| Offline or connection refused | Check the owner, absolute socket path, private parent directory and any SSH tunnel. Reconnect with the same journal. |
+| Offline or connection refused | Check the owner, absolute socket path, private parent directory and any SSH tunnel. For WebSocket, check the URL, token, TLS proxy and executable on PATH. Reconnect with the same journal. |
 | Journal locked | Close the other writer. Use a separate outbox for another active Neovim instance. |
 | Registration conflict | Preserve the local copy. Compare versions with `:RiggedRecover` before `:RiggedReconcile`, or use **Rigged: Accept Shared File** to choose the server copy. |
 | Wrong workspace, changed checkout or unavailable history | Stop editing, preserve dirty buffers and journals, and restore the original checkout or database. A blocked request can hold up later work. |
@@ -329,6 +334,43 @@ a document. See `document.retire` in the [protocol](docs/protocol.md).
   source associations and durable publications.
 
 ## Remote access
+
+### Join with a server address
+
+Use the same HTTPS address in either editor. Install the matching `rigged`
+executable on the editor host and set `RIGGED_TOKEN` in the editor's
+environment to the credential issued to you by the workspace owner.
+See [WebSocket setup](docs/shared-server.md#websocket-access) for issuing
+tokens and hosting a workspace.
+
+In VS Code user settings, replace `rigged.socket` with
+
+```json
+{
+  "rigged.server": "https://rigged.example.org"
+}
+```
+
+In Neovim, use the corresponding setup with your local checkout.
+
+```lua
+require('rigged').setup({
+  root = '/work/app',
+  server = 'https://rigged.example.org',
+})
+```
+
+Run **Rigged: Shared Discussions** in VS Code or `:RiggedShared` in Neovim.
+Pick a session to read its prompts and answers, or a thread to see the
+original code quote and discussion. If the owner permits replies, you can
+respond from either editor. Run the command again to refresh.
+
+Both editors use `rigged connect` to open `wss://rigged.example.org/rpc`.
+For testing on the server machine, use `http://127.0.0.1:8787`. This view
+requires a live connection. It never syncs your local files. Document
+editing, offline queues and agent operations remain on the owner socket.
+
+### Forward the owner socket with SSH
 
 Use OpenSSH stream-local forwarding to reach the same private socket on a
 remote Linux host. Verify the host key and keep both socket directories
@@ -421,7 +463,7 @@ must fit a frame. VS Code can page through annotation IDs. See the
 
 ## Standalone compatibility
 
-For a private Neovim sidecar, install the executable and omit `socket`.
+For a private Neovim sidecar, install the executable and omit both `socket` and `server`.
 
 ```sh
 cargo install --path . --locked

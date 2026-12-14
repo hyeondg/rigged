@@ -138,8 +138,13 @@ function M.setup(opts)
   if provider ~= 'openai' and provider ~= 'mock' then
     error('Rigged provider must be openai or explicitly mock')
   end
+  if opts.server then
+    assert(not opts.socket and not opts.cmd, 'Choose one of server, socket or cmd')
+    assert(opts.server:match('^https?://'), 'Expected an HTTP(S) server origin')
+    opts = vim.tbl_extend('force', opts, { cmd = { opts.binary or 'rigged', 'connect', '--server', opts.server } })
+  end
   local semantic_config = opts.treesitter
-  if opts.socket then
+  if opts.socket or opts.server then
     semantic_config = false
   end
   state.treesitter = Treesitter.new({
@@ -158,6 +163,7 @@ function M.setup(opts)
   end
   state.opts = {
     socket = opts.socket,
+    server = opts.server,
     root = root,
     db = db,
     cmd = cmd,
@@ -297,7 +303,8 @@ local function service(callback)
   if not started then
     return
   end
-  client:request('hello', state.opts.socket and { client_instance_id = state.workspace.shared.client } or {}, function(err, hello)
+  local identity = state.opts.socket and state.workspace.shared.client or (state.opts.server and Workspace.operation_id())
+  client:request('hello', identity and { client_instance_id = identity } or {}, function(err, hello)
     if err then
       finish_connect(err)
       return
@@ -305,7 +312,8 @@ local function service(callback)
     if
       hello.protocol_version ~= 1
       or (state.opts.socket and not state.workspace:enroll(hello))
-      or (not state.opts.socket and vim.fs.normalize(hello.root) ~= state.opts.root)
+      or (state.opts.server and not vim.tbl_contains(hello.capabilities or {}, 'shared_discussions'))
+      or (not state.opts.server and not state.opts.socket and vim.fs.normalize(hello.root) ~= state.opts.root)
     then
       finish_connect({ code = 'wrong_service', message = 'Sidecar protocol or project root does not match this editor' })
       client:stop()
@@ -447,7 +455,62 @@ function M.ask(prompt)
   end
 end
 
+function M.shared()
+  ensure_setup()
+  if not state.opts.server then
+    ui.error('Configure server in Rigged setup')
+    return
+  end
+  request('shared.list', {}, function(err, list)
+    if err then
+      ui.error(error_text(err))
+      return
+    end
+    vim.ui.select(list.items, {
+      prompt = 'Shared discussions',
+      format_item = function(item)
+        return item.kind .. ' · ' .. item.title .. ' [' .. item.id .. ']'
+      end,
+    }, function(choice)
+      if not choice then
+        return
+      end
+      ui.open()
+      ui.reset(choice.title)
+      local function read(after)
+        request('shared.read', { kind = choice.kind, id = choice.id, after = after }, function(failure, page)
+          if failure then
+            ui.error(error_text(failure))
+            return
+          end
+          ui.append(page.text)
+          if not page.done then
+            read(page.next)
+          elseif choice.reply then
+            vim.ui.input({ prompt = 'Reply (Esc to skip): ' }, function(body)
+              if body and not body:match('^%s*$') then
+                request('shared.reply', { id = choice.id, body = body, op_id = Workspace.operation_id() }, function(problem)
+                  if problem then
+                    ui.error(error_text(problem))
+                  else
+                    ui.message('You', body)
+                  end
+                end)
+              end
+            end)
+          end
+        end)
+      end
+      read('0')
+    end)
+  end)
+end
+
 function M.sessions()
+  ensure_setup()
+  if state.opts.server then
+    return M.shared()
+  end
   request('session.list', {}, function(err, result)
     if err then
       ui.error(error_text(err))
@@ -744,6 +807,9 @@ end
 
 function M.threads()
   ensure_setup()
+  if state.opts.server then
+    return M.shared()
+  end
   local buf = source_buffer()
   if not buf then
     ui.error('Select a named file buffer to list its threads')

@@ -3,7 +3,12 @@
 Use a trusted Linux workspace with Git, util-linux flock and VS Code 1.96 or
 later. Configure `rigged.socket` in user settings for a single repository,
 or use `rigged.roots` to map absolute worktree paths to server sockets.
-Reload the window after changing settings. The extension automatically shares
+For [WebSocket access](https://github.com/hyeondg/rigged/blob/main/docs/shared-server.md#websocket-access),
+replace `rigged.socket` with `"rigged.server": "https://rigged.example.org"`.
+Install `rigged` on the workspace host and set `RIGGED_TOKEN` before launching
+VS Code. Run **Rigged: Shared Discussions** to read selected sessions or
+threads and reply when permitted. Only socket mode synchronizes files.
+Reload the window after changing settings. In socket mode the extension shares
 open tracked text files with that server, including dirty contents.
 
 Select text and use **Rigged: Add Comment** in the editor context menu.

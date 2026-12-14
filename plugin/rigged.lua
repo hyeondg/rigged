@@ -11,6 +11,7 @@ end
 
 action('Rigged', 'open')
 action('RiggedAsk', 'ask', { nargs = '*' })
+action('RiggedShared', 'shared')
 action('RiggedSessions', 'sessions')
 action('RiggedResume', 'resume', { nargs = 1 })
 action('RiggedReview', 'review', { nargs = '?' })

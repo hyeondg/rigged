@@ -35,6 +35,11 @@
     "configuration": {
       "title": "Rigged",
       "properties": {
+        "rigged.server": {
+          "type": "string",
+          "scope": "machine",
+          "description": "Rigged HTTPS origin (HTTP on 127.0.0.1 for testing). Requires rigged on PATH and RIGGED_TOKEN. Use Rigged: Shared Discussions to browse invited items."
+        },
         "rigged.socket": {
           "type": "string",
           "scope": "machine",
@@ -58,6 +63,11 @@
       }
     },
     "commands": [
+      {
+        "command": "rigged.shared",
+        "title": "Shared Discussions",
+        "category": "Rigged"
+      },
       {
         "command": "rigged.add",
         "title": "Add Comment",
