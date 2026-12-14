@@ -428,5 +428,6 @@ See [the implemented data model](docs/design/replicated-workspace.md) and
 the distinction between historical evidence and a current semantic projection.
 
 The [VS Code client implementation plan](docs/design/vscode-client.md) specifies
-exact-selection comments and automatic synchronization between VS Code and
-Neovim, including the required backend changes and release gates.
+one centralized Rust server with VS Code and Neovim clients, exact-selection
+comments, automatic synchronization, and durable offline client journals. It
+includes the required backend changes and release gates.
