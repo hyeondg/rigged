@@ -8,7 +8,7 @@ use std::process::Stdio;
 use agent_client_protocol::{self as sdk, Agent, Client, UntypedMessage};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use protocol::MAX_FRAME_BYTES;
+use protocol::{MAX_FRAME_BYTES, Method};
 use sdk::v1::schema::{
     ContentBlock, EmbeddedResourceResource, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind,
@@ -160,7 +160,7 @@ pub async fn serve(
         let (read, mut write) = tokio::net::UnixStream::connect(socket).await?.into_split();
         write_frame(
             &mut write,
-            &json!({"v":1,"method":"hello","id":"enroll","params":{"client_instance_id":uuid::Uuid::new_v4()}}),
+            &json!({"v":1,"method":Method::Hello,"id":"enroll","params":{"client_instance_id":uuid::Uuid::new_v4()}}),
         )
         .await?;
         (Box::new(write), Box::new(read))
@@ -342,7 +342,7 @@ impl Adapter {
         format!("rigged:{}:{}", self.connection, self.next_id)
     }
 
-    async fn request_owner(&mut self, method: &str, params: Value, pending: Pending) -> Result<()> {
+    async fn request_owner(&mut self, method: Method, params: Value, pending: Pending) -> Result<()> {
         let id = self.fresh_id();
         write_frame(&mut self.child, &json!({"v":1,"id":id,"method":method,"params":params})).await?;
         self.pending.insert(id, pending);
@@ -434,19 +434,19 @@ impl Adapter {
                         return self.error(id, -32602, "Session is busy");
                     }
                     self.request_owner(
-                        "session.events",
+                        Method::SessionEvents,
                         json!({"session_id":session,"after_sequence":"0","limit":100,"conversation_only":true}),
                         Pending::Load { id, session },
                     )
                     .await
                 } else {
-                    self.request_owner("session.open", json!({"title":"ACP session"}), Pending::New(id)).await
+                    self.request_owner(Method::SessionOpen, json!({"title":"ACP session"}), Pending::New(id)).await
                 }
             }
             "session/prompt" => self.prompt(id, params).await,
             _ if method.starts_with("_rigged/") => {
-                let native = &method["_rigged/".len()..];
-                if native.is_empty() || native.contains('/') {
+                let native = Method::from_wire(&method["_rigged/".len()..]);
+                if native == Method::Unknown {
                     return self.error(id, -32601, "Unknown Rigged extension");
                 }
                 self.request_owner(native, params, Pending::Forward(id)).await
@@ -526,7 +526,7 @@ impl Adapter {
         match target {
             Target::Workspace(document_id) => {
                 read["document_id"] = document_id.into();
-                self.request_owner("document.read", read, Pending::ReadDocument(session)).await
+                self.request_owner(Method::DocumentRead, read, Pending::ReadDocument(session)).await
             }
             Target::ClientFile { path } => {
                 let key = self.fresh_id();
@@ -550,7 +550,7 @@ impl Adapter {
             turn.stage = Stage::Capturing;
             let binding = turn.binding.as_ref().context("missing document binding")?;
             let params = json!({"session_id":session,"document_id":binding.document_id,"version":binding.version});
-            return self.request_owner("document.capture", params, Pending::Capture(session.to_owned())).await;
+            return self.request_owner(Method::DocumentCapture, params, Pending::Capture(session.to_owned())).await;
         }
         let (lines, endofline, fileformat) = {
             match split_text(text) {
@@ -559,7 +559,7 @@ impl Adapter {
             }
         };
         self.turns.get_mut(session).context("missing turn")?.stage = Stage::Capturing;
-        self.request_owner("buffer.capture", json!({
+        self.request_owner(Method::BufferCapture, json!({
             "session_id":session,"path":path,"lines":lines,"endofline":endofline,"fileformat":fileformat,
             "lease":{"editor_id":format!("acp:{}",self.connection),"bufnr":1,"generation":self.next_id.to_string(),"changedtick":"0"}
         }), Pending::Capture(session.to_owned())).await
@@ -628,7 +628,7 @@ impl Adapter {
                     let cursor = result["next_sequence"].as_str().context("history cursor missing")?;
                     ensure!(!events.is_empty(), "history page made no progress");
                     self.request_owner(
-                        "session.events",
+                        Method::SessionEvents,
                         json!({"session_id":session,"after_sequence":cursor,"limit":100,"conversation_only":true}),
                         Pending::Load { id, session },
                     )
@@ -659,7 +659,7 @@ impl Adapter {
                 if let Some(agent) = &turn.agent_id {
                     args["agent_id"] = json!(agent);
                 }
-                self.request_owner("run.start", args, Pending::Start(session)).await
+                self.request_owner(Method::RunStart, args, Pending::Start(session)).await
             }
             Pending::Start(session) => {
                 let Some(turn) = self.turns.get_mut(&session) else {
@@ -670,7 +670,7 @@ impl Adapter {
                 turn.run_id = Some(run.clone());
                 turn.stage = Stage::Running;
                 if turn.cancelled {
-                    self.request_owner("run.cancel", json!({"run_id":run}), Pending::Cancel(session)).await?;
+                    self.request_owner(Method::RunCancel, json!({"run_id":run}), Pending::Cancel(session)).await?;
                 }
                 Ok(())
             }
@@ -794,7 +794,7 @@ impl Adapter {
         if cancelled {
             return self
                 .request_owner(
-                    "proposal.reject",
+                    Method::ProposalReject,
                     json!({"proposal_id":proposal["id"]}),
                     Pending::Reject(session.to_owned()),
                 )
@@ -839,7 +839,7 @@ impl Adapter {
                     "expected_version":binding.version,
                     "op_id":protocol::stable_uuid("acp-commit",proposal["id"].as_str().context("missing proposal id")?)
                 });
-                self.request_owner("proposal.commit", commit, Pending::Commit(session)).await
+                self.request_owner(Method::ProposalCommit, commit, Pending::Commit(session)).await
             } else {
                 turn.stage = Stage::Reviewed;
                 let output = json!({
@@ -858,7 +858,8 @@ impl Adapter {
             }
         } else {
             turn.stage = Stage::Rejecting;
-            self.request_owner("proposal.reject", json!({"proposal_id":proposal["id"]}), Pending::Reject(session)).await
+            self.request_owner(Method::ProposalReject, json!({"proposal_id":proposal["id"]}), Pending::Reject(session))
+                .await
         }
     }
 
@@ -879,7 +880,7 @@ impl Adapter {
                 turn.stage = Stage::Rejecting;
                 let proposal = turn.proposal.as_ref().context("missing proposal")?["id"].clone();
                 self.request_owner(
-                    "proposal.reject",
+                    Method::ProposalReject,
                     json!({"proposal_id":proposal}),
                     Pending::Reject(session.to_owned()),
                 )
@@ -887,7 +888,7 @@ impl Adapter {
             }
             Stage::Running => {
                 let run = turn.run_id.clone().context("missing running id")?;
-                self.request_owner("run.cancel", json!({"run_id":run}), Pending::Cancel(session.to_owned())).await
+                self.request_owner(Method::RunCancel, json!({"run_id":run}), Pending::Cancel(session.to_owned())).await
             }
             Stage::Reading | Stage::Reviewed => self.finish(session, StopReason::Cancelled).await,
         }

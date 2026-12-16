@@ -1,6 +1,8 @@
 mod actor;
+mod method;
 
 pub use actor::{Actor, Grants, Permission, Role};
+pub use method::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -128,7 +130,7 @@ pub struct RunSelection {
 pub struct Request {
     pub v: u32,
     pub id: String,
-    pub method: String,
+    pub method: Method,
     #[serde(default)]
     pub params: Value,
 }

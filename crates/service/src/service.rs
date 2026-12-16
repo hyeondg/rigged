@@ -2,6 +2,7 @@ mod identity;
 mod lsp;
 mod native;
 mod selection;
+use protocol::Method;
 use selection::Preparation;
 pub mod shared;
 use std::collections::HashMap;
@@ -103,7 +104,7 @@ fn params<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T> {
 fn response(request: &Request, result: Result<Value>, languages: &lsp::Manager) -> Value {
     match result {
         Ok(mut value) => {
-            if request.method == "hello" && value.get("thread_id").is_none() {
+            if request.method == Method::Hello && value.get("thread_id").is_none() {
                 languages.advertise(&mut value);
             }
             protocol::response(&request.id, value)
@@ -155,7 +156,7 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
-        if request.method == "hello" || request.params.get("op_id").is_some() {
+        if request.method == Method::Hello || request.params.get("op_id").is_some() {
             workspace::validate_ids(&request.params)?;
         }
         // Only authenticated editor channels reach this entry point. Shared sessions
@@ -165,15 +166,15 @@ impl Service {
             role.allows(Permission::Control, protocol::Grants::default()),
             "permission_denied: human access required"
         );
-        if request.method.starts_with("responsibility.") {
+        if request.method.is_responsibility() {
             ensure!(remote_actor.is_none(), "permission_denied: responsibilities require the private owner");
             return self.responsibility_request(request).await;
         }
-        if request.method.starts_with("integration.") {
+        if request.method.is_integration() {
             ensure!(remote_actor.is_none(), "permission_denied: integration requires the owner");
             let thread = string(&request.params, "thread_id")?;
-            let result = self.workspace.integration(&request.method, &request.params, &mut self.store)?;
-            if request.method == "integration.commit" {
+            let result = self.workspace.integration(request.method, &request.params, &mut self.store)?;
+            if request.method == Method::IntegrationCommit {
                 if thread == self.workspace.default_thread_id() {
                     self.workspace_changed().await?;
                 } else {
@@ -184,21 +185,21 @@ impl Service {
             return Ok(result);
         }
         if matches!(
-            request.method.as_str(),
-            "actor.list"
-                | "agent.start"
-                | "agent.get"
-                | "agent.events"
-                | "agent.cancel"
-                | "task.handoff"
-                | "task.accept"
+            request.method,
+            Method::ActorList
+                | Method::AgentStart
+                | Method::AgentGet
+                | Method::AgentEvents
+                | Method::AgentCancel
+                | Method::TaskHandoff
+                | Method::TaskAccept
         ) {
             ensure!(remote_actor.is_none(), "permission_denied: native agents require the owner");
             return self.native_request(request).await;
         }
-        if matches!(request.method.as_str(), "memory.for_file" | "memory.for_thread" | "memory.related") {
+        if matches!(request.method, Method::MemoryForFile | Method::MemoryForThread | Method::MemoryRelated) {
             ensure!(remote_actor.is_none(), "permission_denied: Memory requires the owner");
-            return self.workspace.memory(&request.method, &request.params, &self.semantics);
+            return self.workspace.memory(request.method, &request.params, &self.semantics);
         }
         if self.workspace.is_child_request(&request.params)? {
             ensure!(remote_actor.is_none(), "permission_denied: child access requires the owner");
@@ -206,7 +207,7 @@ impl Service {
             let child = self.workspace.branch_mut(id)?;
             let before = child.cursor()?;
             let name = child.local_name().to_owned();
-            let result = child.branch_request(&request.method, request.params.clone(), Some(&name))?;
+            let result = child.branch_request(request.method, request.params.clone(), Some(&name))?;
             let after = child.cursor()?;
             if before != after {
                 self.emit("thread.available", after).await?;
@@ -214,47 +215,49 @@ impl Service {
             return Ok(result);
         }
         self.workspace.check_thread_scope(&request.params)?;
-        match request.method.as_str() {
-            "thread.read" | "thread.history" | "thread.fork" | "thread.children" | "worktree.list" => {
-                self.workspace.request(&request.method, request.params.clone())
-            }
-            "agent.list" => Ok(self.agents.info_for(&self.workspace.replica_id())),
-            "hello" => Ok(json!({
+        match request.method {
+            Method::ThreadRead
+            | Method::ThreadHistory
+            | Method::ThreadFork
+            | Method::ThreadChildren
+            | Method::WorktreeList => self.workspace.request(request.method, request.params.clone()),
+            Method::AgentList => Ok(self.agents.info_for(&self.workspace.replica_id())),
+            Method::Hello => Ok(json!({
                 "acp":self.agents.info_for(&self.workspace.replica_id()),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
-            "session.open" => {
+            Method::SessionOpen => {
                 let p: OpenSession = params(&request.params)?;
                 Ok(serde_json::to_value(self.store.create_session(p.title.as_deref().unwrap_or("New session"))?)?)
             }
-            "session.list" => Ok(json!({"sessions": self.store.list_sessions()?})),
-            "session.resume" => {
+            Method::SessionList => Ok(json!({"sessions": self.store.list_sessions()?})),
+            Method::SessionResume => {
                 let p: SessionRef = params(&request.params)?;
                 self.resume_view(&p.session_id)
             }
-            "session.events" => self.store.event_page(
+            Method::SessionEvents => self.store.event_page(
                 string(&request.params, "session_id")?,
                 request.params["after_sequence"].as_str().unwrap_or("0"),
                 request.params["limit"].as_u64().unwrap_or(100) as usize,
                 request.params["conversation_only"].as_bool().unwrap_or(false),
             ),
-            "document.capture" => {
+            Method::DocumentCapture => {
                 let doc = self
                     .workspace
                     .document(string(&request.params, "document_id")?, Some(string(&request.params, "version")?))?;
                 let snapshot = self.capture_document(string(&request.params, "session_id")?.into(), &doc)?;
                 Ok(json!({"id":snapshot.id,"document_id":doc.id,"version":doc.version,"content_hash":doc.content_hash}))
             }
-            "buffer.capture" => {
+            Method::BufferCapture => {
                 let p: CaptureParams = params(&request.params)?;
                 validate_source_path(&self.root, &p.path)?;
                 Ok(serde_json::to_value(self.store.capture(p)?)?)
             }
-            "run.start" => self.start_run(params(&request.params)?, page),
-            "run.context" => self.store.run_context(string(&request.params, "run_id")?),
-            "run.cancel" => {
+            Method::RunStart => self.start_run(params(&request.params)?, page),
+            Method::RunContext => self.store.run_context(string(&request.params, "run_id")?),
+            Method::RunCancel => {
                 let p: RunRef = params(&request.params)?;
                 ensure!(
                     !self.store.get_run(&p.run_id)?.agent_id.starts_with("native:"),
@@ -268,16 +271,16 @@ impl Service {
                 self.emit("run.cancelled", &run).await?;
                 Ok(serde_json::to_value(run)?)
             }
-            "proposal.get" => {
+            Method::ProposalGet => {
                 let p: ProposalRef = params(&request.params)?;
                 self.proposal_view(&self.store.get_proposal(&p.proposal_id)?)
             }
-            "proposal.commit" => {
+            Method::ProposalCommit => {
                 let result = self.commit_proposal(&request.params)?;
                 self.workspace_changed().await?;
                 Ok(result)
             }
-            "proposal.prepare" => {
+            Method::ProposalPrepare => {
                 let p: ProposalRef = params(&request.params)?;
                 let proposal = self.store.get_proposal(&p.proposal_id)?;
                 ensure!(
@@ -286,7 +289,7 @@ impl Service {
                 );
                 Ok(serde_json::to_value(self.store.prepare_proposal(&p.proposal_id)?)?)
             }
-            "proposal.record" => {
+            Method::ProposalRecord => {
                 let p: Receipt = params(&request.params)?;
                 Ok(serde_json::to_value(self.store.record_proposal(
                     &p.proposal_id,
@@ -296,23 +299,23 @@ impl Service {
                     p.detail.as_deref(),
                 )?)?)
             }
-            "proposal.reject" => {
+            Method::ProposalReject => {
                 let p: ProposalRef = params(&request.params)?;
                 Ok(serde_json::to_value(self.store.reject_proposal(&p.proposal_id)?)?)
             }
-            "memory.search" => {
+            Method::MemorySearch => {
                 let p: Search = params(&request.params)?;
                 let limit = p.limit.unwrap_or(20).clamp(1, 100);
                 Ok(json!({"events": self.store.search(&p.query, limit)?}))
             }
-            "permission.grant" => {
+            Method::PermissionGrant => {
                 self.workspace.document(string(&request.params, "document_id")?, None)?;
                 let mut args = request.params.clone();
                 args["agent_id"] = json!(self.selected_agent(&args, &["document_id", "ttl_seconds"])?.0);
                 self.assignments.grant(&args)
             }
-            "permission.revoke" => self.assignments.revoke(string(&request.params, "grant_id")?),
-            "annotation.assign" => {
+            Method::PermissionRevoke => self.assignments.revoke(string(&request.params, "grant_id")?),
+            Method::AnnotationAssign => {
                 if let Some(saved) = self.assignments.previous(string(&request.params, "op_id")?, &request.params)? {
                     return Ok(serde_json::to_value(saved)?);
                 }
@@ -323,14 +326,14 @@ impl Service {
                 self.emit("task.updated", &result).await?;
                 Ok(serde_json::to_value(result)?)
             }
-            "task.get" => Ok(serde_json::to_value(self.assignments.get(string(&request.params, "task_id")?)?)?),
-            "task.list" => Ok(
+            Method::TaskGet => Ok(serde_json::to_value(self.assignments.get(string(&request.params, "task_id")?)?)?),
+            Method::TaskList => Ok(
                 json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
             ),
-            "context.selection" => page.context("missing prepared selection"),
-            "context.page" | "context.read" => self.workspace.request(&request.method, request.params.clone()),
-            "semantic.status" => Ok(self.semantics.status()),
-            "semantic.bind" => {
+            Method::ContextSelection => page.context("missing prepared selection"),
+            Method::ContextPage | Method::ContextRead => self.workspace.request(request.method, request.params.clone()),
+            Method::SemanticStatus => Ok(self.semantics.status()),
+            Method::SemanticBind => {
                 let document_id = string(&request.params, "document_id")?;
                 let language = match &request.params["language"] {
                     Value::String(language) => Some(language.as_str()),
@@ -361,36 +364,37 @@ impl Service {
                 profile["hint_accepted"] = (language == profile["language"].as_str()).into();
                 Ok(profile)
             }
-            "semantic.symbols" => {
+            Method::SemanticSymbols => {
                 let filter = request.params["document_id"].as_str();
                 let docs = self.parsed_documents()?;
                 Ok(
                     json!({"documents":docs.into_iter().filter(|d|filter.is_none_or(|id|id==d.document_id)).collect::<Vec<_>>(),"scope":"registered_documents"}),
                 )
             }
-            method
-                if method.starts_with("document.")
-                    || method.starts_with("workspace.")
-                    || method.starts_with("annotation.") =>
-            {
+            method if method.is_document() || method.is_workspace() || method.is_annotation() => {
                 ensure!(
-                    method != "workspace.record",
+                    method != Method::WorkspaceRecord,
                     "permission_denied: service records are not a public mutation method"
                 );
                 let mut input = request.params.clone();
-                if matches!(self.output, Output::Single(_)) && matches!(method, "document.open" | "document.rename") {
+                if matches!(self.output, Output::Single(_))
+                    && matches!(method, Method::DocumentOpen | Method::DocumentRename)
+                {
                     validate_source_path(&self.root, string(&input, "path")?)?;
                 }
-                if method == "annotation.create" {
+                if method == Method::AnnotationCreate {
                     input.as_object_mut().context("invalid_params: object expected")?.remove("semantic");
                     if let Some(saved) = self.workspace.retry_annotation(&input)? {
                         return Ok(saved);
                     }
                     self.attach_semantic_selector(&mut input)?;
                 }
-                let annotation_document_filter =
-                    if method == "annotation.list" { input["document_id"].as_str().map(str::to_owned) } else { None };
-                if method == "annotation.list"
+                let annotation_document_filter = if method == Method::AnnotationList {
+                    input["document_id"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
+                if method == Method::AnnotationList
                     && let Some(object) = input.as_object_mut()
                 {
                     object.remove("document_id");
@@ -403,7 +407,7 @@ impl Service {
                 let actor = remote_actor.unwrap_or_else(|| self.workspace.local_actor());
                 let local_name = local.then(|| actor.name.clone());
                 let author = remote_author.or(local_name.as_deref());
-                let mut result = if method == "annotation.create" {
+                let mut result = if method == Method::AnnotationCreate {
                     let mut documents = if input["semantic"].is_null() { Vec::new() } else { self.parsed_documents()? };
                     self.workspace.request_with_receipt(method, input, author, Some(actor), None, |value| {
                         for d in &mut documents {
@@ -416,14 +420,14 @@ impl Service {
                 };
                 if matches!(
                     method,
-                    "annotation.read"
-                        | "annotation.resolve"
-                        | "annotation.reply"
-                        | "annotation.rebind"
-                        | "annotation.set_status"
+                    Method::AnnotationRead
+                        | Method::AnnotationResolve
+                        | Method::AnnotationReply
+                        | Method::AnnotationRebind
+                        | Method::AnnotationSetStatus
                 ) {
                     self.enrich_annotation(&mut result)?;
-                } else if method == "annotation.list"
+                } else if method == Method::AnnotationList
                     && let Some(items) = result["annotations"].as_array_mut()
                 {
                     let documents =
@@ -442,26 +446,12 @@ impl Service {
                         });
                     }
                 }
-                if matches!(
-                    method,
-                    "document.open"
-                        | "document.edit_local"
-                        | "document.edit"
-                        | "document.replace"
-                        | "document.rename"
-                        | "document.undo"
-                        | "document.redo"
-                        | "workspace.import"
-                        | "annotation.create"
-                        | "annotation.reply"
-                        | "annotation.rebind"
-                        | "annotation.set_status"
-                ) {
+                if method.is_workspace_mutation() {
                     self.workspace_changed().await?;
                 }
                 Ok(result)
             }
-            _ => bail!("unknown_method: {}", request.method),
+            _ => bail!("unknown_method: unsupported request method"),
         }
     }
 
@@ -599,7 +589,7 @@ impl Service {
     }
 
     async fn workspace_changed(&mut self) -> Result<()> {
-        let status = self.workspace.request("workspace.status", json!({}))?;
+        let status = self.workspace.request(Method::WorkspaceStatus, json!({}))?;
         self.emit("workspace.changed", json!({"version":status["version"]})).await
     }
 
@@ -1184,14 +1174,14 @@ pub async fn serve(
                         Err(error) => Err(error),
                     };
                     let answer = response(&request, result, &languages);
-                    (request.id, answer, request.method == "run.start", 1)
+                    (request.id, answer, request.method == Method::RunStart, 1)
                 }
                 Some((request, done)) = pending.next(), if !pending.is_empty() => {
                     let page = done.finish(&mut service);
                     let result = service.request(&request, Some(page)).await;
                     let answer = response(&request, result, &languages);
                     let repeats = waiting.remove(&request.id).context("missing context request")?;
-                    (request.id, answer, request.method == "run.start", repeats)
+                    (request.id, answer, request.method == Method::RunStart, repeats)
                 }
                 Some(message) = runtime_rx.recv() => {
                     service.runtime_message(message).await?;
@@ -1256,11 +1246,11 @@ mod tests {
         let document = service
             .workspace
             .request(
-                "document.open",
+                Method::DocumentOpen,
                 json!({"op_id":protocol::stable_uuid("test","open"),"path":"main.rs","text":"fn main() {}"}),
             )
             .unwrap();
-        let annotation=service.workspace.request("annotation.create",json!({"op_id":protocol::stable_uuid("test","comment"),"document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
+        let annotation=service.workspace.request(Method::AnnotationCreate,json!({"op_id":protocol::stable_uuid("test","comment"),"document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
         let task = service
             .assign(
                 &json!({"op_id":protocol::stable_uuid("test","assignment"),"annotation_id":annotation["annotation_id"],"agent_id":"rigged"}),

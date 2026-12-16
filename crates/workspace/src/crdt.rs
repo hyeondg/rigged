@@ -1,3 +1,5 @@
+use protocol::Method;
+
 use super::*;
 
 impl Workspace {
@@ -211,13 +213,13 @@ impl Workspace {
             record["document_id"].as_str() == Some(id)
                 && !before.contains_key(op)
                 && matches!(
-                    record["method"].as_str(),
+                    record["method"].as_str().map(Method::from_wire),
                     Some(
-                        "document.edit_local"
-                            | "document.edit"
-                            | "document.replace"
-                            | "document.undo"
-                            | "document.redo"
+                        Method::DocumentEditLocal
+                            | Method::DocumentEdit
+                            | Method::DocumentReplace
+                            | Method::DocumentUndo
+                            | Method::DocumentRedo
                     )
                 )
         });
@@ -361,7 +363,7 @@ mod tests {
         let id = doc["document_id"].as_str().unwrap();
         let before = a.export();
         let bad = a.workspace.request(
-            "document.edit",
+            Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","invalid-boundary"),"document_id":id,
             "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}),
         );
@@ -370,7 +372,7 @@ mod tests {
         a.edit(id, 0, 1, "x");
         let before = a.export();
         let stale = a.workspace.request(
-            "document.edit",
+            Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","stale"),"document_id":id,
             "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"z"}]}),
         );
@@ -401,22 +403,22 @@ mod tests {
         a.edit(first_id, 1, 1, "local");
         a.edit(second_id, 1, 1, "other");
         let annotation = a.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":first_id,
             "version":a.read(first_id).version,"start":0,"end":1,"body":"Keep this"}),
         );
         b.edit(first_id, 0, 0, "remote");
         a.import(b.export());
-        a.request("document.undo", json!({"document_id":first_id}));
+        a.request(Method::DocumentUndo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "remoteA");
         assert_eq!(a.read(second_id).text(), "Bother");
         assert!(a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).is_ok());
-        a.request("document.redo", json!({"document_id":first_id}));
+        a.request(Method::DocumentRedo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "remoteAlocal");
         a.restart();
         assert!(
             a.workspace
-                .request("document.undo", json!({"op_id":uuid(),"document_id":first_id}))
+                .request(Method::DocumentUndo, json!({"op_id":uuid(),"document_id":first_id}))
                 .unwrap_err()
                 .to_string()
                 .starts_with("undo_unavailable:")
@@ -429,23 +431,23 @@ mod tests {
         let doc = a.create("a.txt", "first KEEP last");
         let id = doc["document_id"].as_str().unwrap();
         let annotation = a.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":id,"version":doc["version"],
             "start":6,"end":10,"body":"Preserve identity"}),
         );
         a.edit(id, 0, 0, "local ");
         let current = a.read(id);
         a.request(
-            "document.replace",
+            Method::DocumentReplace,
             json!({"document_id":id,"base_version":current.version,
             "text":"local changed KEEP ending","origin":"agent:run-1"}),
         );
         let resolved = a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).unwrap();
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");
         assert_eq!(resolved["resolution"]["targets"][0]["surviving_original_characters"], 4);
-        a.request("document.undo", json!({"document_id":id}));
+        a.request(Method::DocumentUndo, json!({"document_id":id}));
         assert_eq!(a.read(id).text(), "changed KEEP ending");
-        a.request("document.redo", json!({"document_id":id}));
+        a.request(Method::DocumentRedo, json!({"document_id":id}));
         assert_eq!(a.read(id).text(), "local changed KEEP ending");
     }
 }

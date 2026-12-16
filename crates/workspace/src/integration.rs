@@ -2,6 +2,7 @@
 mod merge;
 
 use anyhow::ensure;
+use protocol::Method;
 use rusqlite::Transaction;
 use store::{Store, native};
 
@@ -55,34 +56,34 @@ impl Workspace {
             .optional()?)
     }
 
-    pub fn integration(&mut self, method: &str, input: &Value, store: &mut Store) -> Result<Value> {
+    pub fn integration(&mut self, method: Method, input: &Value, store: &mut Store) -> Result<Value> {
         validate_ids(input)?;
         let target = string(input, "thread_id")?;
-        if method == "integration.prepare" {
+        if method == Method::IntegrationPrepare {
             return self.prepare_integration(input, store);
         }
         let parent = self.scoped_thread(target)?;
-        if method == "integration.list" {
+        if method == Method::IntegrationList {
             return parent.review_sources(input);
         }
         let id = string(input, "candidate_id")?;
         let mut candidate = parent.load_candidate(id)?;
         match method {
-            "integration.get" => {
+            Method::IntegrationGet => {
                 candidate["receipt"] = parent.receipt(id)?.unwrap_or(Value::Null);
                 if let Some((verification, evidence)) = parent.verification(id)? {
                     candidate["verification"] = json!({"verification_id":verification,"evidence":evidence});
                 }
                 checked(candidate)
             }
-            "integration.reject" => {
+            Method::IntegrationReject => {
                 let proposal = candidate["draft"]["proposal_id"]
                     .as_str()
                     .context("invalid_state: this comparison has no native draft")?;
                 let rejected = store.reject_proposal(proposal)?;
                 Ok(json!({"candidate_id":id,"proposal_id":rejected.id,"status":rejected.status}))
             }
-            "integration.resolve" => {
+            Method::IntegrationResolve => {
                 parent.check_candidate(&candidate)?;
                 ensure!(candidate["status"] == "conflict", "invalid_state: only conflicts can be resolved");
                 let text = string(input, "text")?;
@@ -101,8 +102,8 @@ impl Workspace {
                 candidate["conflicts"] = json!([]);
                 parent.save_candidate(candidate)
             }
-            "integration.verify" => parent.verify_candidate(&candidate),
-            "integration.commit" => parent.commit_candidate(&candidate, input),
+            Method::IntegrationVerify => parent.verify_candidate(&candidate),
+            Method::IntegrationCommit => parent.commit_candidate(&candidate, input),
             _ => bail!("method_not_found: unknown integration request"),
         }
     }
@@ -424,7 +425,7 @@ impl Workspace {
             "base_version":candidate["target_version"],"text":candidate["text"],"origin":"agent/integration",
             "candidate_id":id,"verification_id":verification});
         self.admit(
-            "document.replace",
+            Method::DocumentReplace,
             edit,
             Admission {
                 display_author: Some(&approval.approver.name),

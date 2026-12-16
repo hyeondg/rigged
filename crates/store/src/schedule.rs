@@ -1,5 +1,6 @@
 use chrono::{DateTime, Datelike, Days, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
+use protocol::Method;
 use serde::{Deserialize, Serialize};
 
 use super::native::{Command, NativeInput};
@@ -204,7 +205,7 @@ impl Store {
         &mut self,
         command: &Command<'_>,
         plan: &Plan,
-        action: &str,
+        action: Method,
         now: i64,
     ) -> Result<(Value, Option<String>)> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -215,7 +216,7 @@ impl Store {
         ensure!(current.unwrap_or_default() == prior, "stale_revision: responsibility changed");
         let running = active_run(&tx, id)?;
         if let Some(run) = &running {
-            ensure!(action == "responsibility.pause", "busy: pause the active run before revising");
+            ensure!(action == Method::ResponsibilityPause, "busy: pause the active run before revising");
             Self::cancel_run_in(&tx, run)?;
         }
         let next = plan.trigger.next(now)?.filter(|_| plan.active);
@@ -225,10 +226,10 @@ impl Store {
             plan.revision,
             plan.thread_id,
             serde_json::to_string(plan)?,
-            action,
+            action.as_str(),
             now
         ])?;
-        if action == "responsibility.approve_feedback" {
+        if action == Method::ResponsibilityApproveFeedback {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM responsibility_occurrences o LEFT JOIN runs r ON o.run_id=r.id
                  WHERE o.id=? AND o.responsibility_id=? AND o.revision=? AND (o.denial IS NOT NULL OR r.status<>'running'))",

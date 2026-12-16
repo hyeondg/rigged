@@ -5,7 +5,7 @@ mod schedule;
 
 use std::collections::BTreeMap;
 
-use protocol::{Grants, Run};
+use protocol::{Grants, Method, Run};
 use serde::Serialize;
 use store::native::{Command, Invocation, NativeInput, Outcome, handle};
 use tokio::sync::oneshot;
@@ -186,11 +186,11 @@ fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
 impl Service {
     pub(super) async fn native_request(&mut self, request: &Request) -> Result<Value> {
         let input = &request.params;
-        if request.method == "actor.list" {
+        if request.method == Method::ActorList {
             return self.profiles.actors(&self.workspace);
         }
         let thread = string(input, "thread_id")?;
-        if request.method == "agent.start" {
+        if request.method == Method::AgentStart {
             let command = command(request, thread)?;
             if let Some(receipt) = self.store.native_replay(&command)? {
                 return Ok(receipt);
@@ -200,9 +200,9 @@ impl Service {
         let id = string(input, "run_id")?;
         let (run, context) = self.native_run(id)?;
         ensure!(context["thread_id"] == thread, "thread_mismatch: run belongs to another Thread");
-        match request.method.as_str() {
-            "task.handoff" | "task.accept" => self.handoff(request, &run, &context).await,
-            "agent.get" => {
+        match request.method {
+            Method::TaskHandoff | Method::TaskAccept => self.handoff(request, &run, &context).await,
+            Method::AgentGet => {
                 let mut view = handle(&run, &context);
                 view["answer"] = json!(run.answer);
                 view["limits"] = context["limits"].clone();
@@ -234,7 +234,7 @@ impl Service {
                 }
                 Ok(view)
             }
-            "agent.events" => {
+            Method::AgentEvents => {
                 let after = match input.get("after_sequence") {
                     None => "0",
                     Some(value) => value.as_str().context("invalid_params: expected a sequence string")?,
@@ -248,7 +248,7 @@ impl Service {
                 };
                 self.store.scoped_event_page(&run.session_id, Some(id), after, limit as usize, false)
             }
-            "agent.cancel" => {
+            Method::AgentCancel => {
                 let command = command(request, thread)?;
                 if let Some(receipt) = self.store.native_replay(&command)? {
                     return Ok(receipt);
@@ -415,7 +415,7 @@ impl Service {
             }
             Input::Memory(_) if Role::Agent.allows(Permission::ReadContext, grants) => {
                 let page = self.workspace.memory(
-                    "memory.for_file",
+                    Method::MemoryForFile,
                     &json!({"thread_id":thread,"file_id":file,"version":version}),
                     &self.semantics,
                 )?;
@@ -578,7 +578,7 @@ impl Service {
         if let Some(receipt) = self.store.native_replay(&command)? {
             return Ok(receipt);
         }
-        let accepting = request.method == "task.accept";
+        let accepting = request.method == Method::TaskAccept;
         ensure!(
             input.as_object().is_some_and(|params| params.keys().all(|field| matches!(
                 field.as_str(),

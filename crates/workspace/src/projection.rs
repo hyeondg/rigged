@@ -62,6 +62,8 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use protocol::Method;
+
     use crate::tests::TestWorkspace;
     use crate::*;
 
@@ -81,12 +83,12 @@ mod tests {
         assert!(original.text_in(0, 10).is_err());
         assert_eq!(instance.read(id).line_count(), 2);
         let thread = instance.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({
                 "document_id":id,"version":version,"start":1,"end":8,"body":"unicode"
             }),
         );
-        instance.request("annotation.reply", json!({"annotation_id":thread["annotation_id"],"body":"reply"}));
+        instance.request(Method::AnnotationReply, json!({"annotation_id":thread["annotation_id"],"body":"reply"}));
         assert!(Arc::ptr_eq(&original, &instance.workspace.projected(&instance.workspace.doc, id)?));
         instance.edit(id, 1, 8, "c");
         assert!(Arc::ptr_eq(&unrelated, &instance.workspace.projected(&instance.workspace.doc, other)?));
@@ -112,7 +114,7 @@ mod tests {
         let error = instance
             .workspace
             .request(
-                "document.edit",
+                Method::DocumentEdit,
                 json!({
                     "op_id":protocol::stable_uuid("test","failed-edit"), "document_id":id, "base_version":document["version"],
                     "edits":[{"start":0,"end":6,"text":"after"}]

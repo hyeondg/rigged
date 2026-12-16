@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use loro::LoroDoc;
+use protocol::Method;
 use serde::Serialize;
 use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
@@ -187,11 +188,14 @@ impl Workspace {
         Ok(index)
     }
 
-    pub(super) fn invalidate_threads(&mut self, method: &str, document_id: Option<&str>) {
+    pub(super) fn invalidate_threads(&mut self, method: Method, document_id: Option<&str>) {
         match method {
-            "annotation.reply" | "annotation.set_status" | "workspace.record" | "document.rename" => {}
+            Method::AnnotationReply
+            | Method::AnnotationSetStatus
+            | Method::WorkspaceRecord
+            | Method::DocumentRename => {}
             // A rebind can supersede any number of claims in different documents.
-            "workspace.import" | "annotation.rebind" => self.thread_indexes.clear(),
+            Method::WorkspaceImport | Method::AnnotationRebind => self.thread_indexes.clear(),
             _ => {
                 if let Some(id) = document_id.and_then(|id| Uuid::parse_str(id).ok()) {
                     self.thread_indexes.remove(&id);
@@ -285,7 +289,7 @@ mod history_tests {
     // Derive the oracle from complete discussion views without consulting the
     // interval tree, its summary bounds or the selection pagination code.
     fn exhaustive(workspace: &mut Workspace, version: &str, id: &str) -> Result<Vec<ThreadSpan>> {
-        let result = workspace.request("annotation.list", json!({"version":version}))?;
+        let result = workspace.request(Method::AnnotationList, json!({"version":version}))?;
         let mut spans = Vec::new();
         for note in result["annotations"].as_array().context("missing threads")? {
             let resolution = &note["resolution"];
@@ -326,8 +330,10 @@ mod history_tests {
                 .collect::<Vec<_>>();
             let actual = workspace.threads_in(id, version, start, end)?;
             assert_eq!(actual, expected, "{id} {version} {start}..{end} {text:?}");
-            let mut page = workspace
-                .request("context.selection", json!({"version":version,"document_id":id,"start":start,"end":end}))?;
+            let mut page = workspace.request(
+                Method::ContextSelection,
+                json!({"version":version,"document_id":id,"start":start,"end":end}),
+            )?;
             assert_eq!(page["root"]["text"], text[start..end]);
             let mut ids = BTreeSet::new();
             let mut matches = Vec::new();
@@ -340,7 +346,7 @@ mod history_tests {
                     break;
                 }
                 assert_eq!(page["next"]["offset"], ids.len());
-                page = workspace.request("context.page", page["next"].take())?;
+                page = workspace.request(Method::ContextPage, page["next"].take())?;
             }
             assert_eq!(ids.len(), integer(&page, "total")?);
             let mut expected = expected.iter().map(serde_json::to_value).collect::<std::result::Result<Vec<_>, _>>()?;
@@ -353,7 +359,7 @@ mod history_tests {
 
     fn annotate(instance: &mut TestWorkspace, id: &str, start: usize, end: usize) -> Result<String> {
         let note = instance.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":id,
             "version":instance.workspace.version(),"start":start,"end":end,"body":"reason"}),
         );
@@ -369,7 +375,7 @@ mod history_tests {
         let id = string(&first, "document_id")?;
         let note = annotate(&mut instance, id, 0, 4)?;
         let before = instance.workspace.version();
-        instance.request("document.rename", json!({"document_id":id, "path":renamed}));
+        instance.request(Method::DocumentRename, json!({"document_id":id, "path":renamed}));
         let second = instance.create(original, "code");
         instance.restart();
         let after = instance.workspace.version();
@@ -413,20 +419,20 @@ mod history_tests {
                         let note = instance.workspace.annotation(thread, None)?;
                         let (start, end) = history.range(&instance.read(id).text());
                         instance.request(
-                            "annotation.rebind",
+                            Method::AnnotationRebind,
                             json!({"document_id":id,"annotation_id":thread,"version":note["version"],
                             "start":start,"end":end,"supersedes":note["resolution"]["claim_ids"]}),
                         );
                     }
                     4 => {
-                        instance.request("annotation.reply", json!({"annotation_id":thread,"body":"response"}));
+                        instance.request(Method::AnnotationReply, json!({"annotation_id":thread,"body":"response"}));
                     }
                     6 => {
                         instance.edit(id, 0, 0, "🦀");
-                        instance.request("document.undo", json!({"document_id":id}));
+                        instance.request(Method::DocumentUndo, json!({"document_id":id}));
                         let undone = instance.workspace.version();
                         check(&mut instance.workspace, &undone, id, &[(0, 0)])?;
-                        instance.request("document.redo", json!({"document_id":id}));
+                        instance.request(Method::DocumentRedo, json!({"document_id":id}));
                     }
                     8 => instance.restart(),
                     _ => history.edit(&mut instance, id, step),
@@ -472,9 +478,10 @@ mod history_tests {
                 }
                 instance.edit(ids[0], 0, 0, if side == 0 { "α" } else { "β" });
                 let length = instance.read(id).byte_length();
-                instance.request("annotation.rebind",json!({"document_id":id,"annotation_id":focal,
+                instance.request(Method::AnnotationRebind,json!({"document_id":id,"annotation_id":focal,
                     "version":instance.workspace.version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
-                instance.request("annotation.reply", json!({"annotation_id":focal,"body":format!("{side}-{round}")}));
+                instance
+                    .request(Method::AnnotationReply, json!({"annotation_id":focal,"body":format!("{side}-{round}")}));
             }
             let pending = second.workspace.version();
             assert!(first.workspace.threads_in(ids[0], &pending, 0, 0).is_err());
@@ -499,8 +506,8 @@ mod history_tests {
                 }
                 let seed = json!({"version":version,"document_id":id,"start":0,"end":text.len()});
                 assert_eq!(
-                    first.workspace.request("context.selection", seed.clone())?,
-                    second.workspace.request("context.selection", seed)?
+                    first.workspace.request(Method::ContextSelection, seed.clone())?,
+                    second.workspace.request(Method::ContextSelection, seed)?
                 );
             }
         }

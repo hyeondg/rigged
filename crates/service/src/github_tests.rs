@@ -1,4 +1,5 @@
 use assignment::Assignments;
+use protocol::Method;
 use semantic::SemanticIndex;
 use store::Store;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -43,10 +44,10 @@ async fn provider(listener: TcpListener) -> Result<()> {
     Ok(())
 }
 
-async fn owner(path: &Path, method: &str, params: Value) -> Result<Value> {
+async fn owner(path: &Path, method: Method, params: Value) -> Result<Value> {
     let mut stream = BufReader::new(UnixStream::connect(path).await?);
     for (name, args) in
-        [("hello", json!({"client_instance_id":protocol::stable_uuid("test","owner")})), (method, params)]
+        [(Method::Hello, json!({"client_instance_id":protocol::stable_uuid("test","owner")})), (method, params)]
     {
         let request = json!({"v":1,"id":name,"method":name,"params":args});
         stream.write_all(format!("{request}\n").as_bytes()).await?;
@@ -54,7 +55,7 @@ async fn owner(path: &Path, method: &str, params: Value) -> Result<Value> {
             let mut line = String::new();
             stream.read_line(&mut line).await?;
             let response: Value = serde_json::from_str(&line)?;
-            if response["id"] == name {
+            if response["id"] == name.as_str() {
                 ensure!(response["error"].is_null(), "{response}");
                 if name == method {
                     return Ok(response["result"].clone());
@@ -68,7 +69,7 @@ async fn owner(path: &Path, method: &str, params: Value) -> Result<Value> {
 
 async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-    method: &str,
+    method: Method,
     params: Value,
 ) -> Result<Value> {
     let frame = json!({"v":1,"id":uuid::Uuid::new_v4().to_string(),"method":method,"params":params});
@@ -85,9 +86,11 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
     let db = root.path().join("state");
     let store = Store::open(&db, root.path())?;
     let mut workspace = Workspace::open(&db, root.path())?;
-    let doc = workspace
-        .request("document.open", json!({"op_id":protocol::stable_uuid("test","doc"),"path":"demo","text":"abc"}))?;
-    let note=workspace.request("annotation.create", json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"version":doc["version"],"start":0,"end":1,"body":"why?"}))?;
+    let doc = workspace.request(
+        Method::DocumentOpen,
+        json!({"op_id":protocol::stable_uuid("test","doc"),"path":"demo","text":"abc"}),
+    )?;
+    let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"version":doc["version"],"start":0,"end":1,"body":"why?"}))?;
     let thread = &note["annotation_id"];
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -124,26 +127,32 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         assert_eq!(serde_json::from_str::<Value>(&ready)?["event"], "auth.ready");
         let hello = request(
             &mut socket,
-            "hello",
+            Method::Hello,
             json!({"client_instance_id":protocol::stable_uuid("test","guest"),"username":"fake"}),
         )
         .await?;
         assert_eq!(hello["result"]["principal_id"], "github:42");
         assert_eq!(hello["result"]["username"], "octocat");
-        assert_eq!(request(&mut socket, "shared.list", json!({})).await?["result"]["items"], json!([]));
+        assert_eq!(request(&mut socket, Method::SharedList, json!({})).await?["result"]["items"], json!([]));
         let access = json!({"id":42,"access":{"threads":[thread],"reply":true}});
-        assert_eq!(request(&mut socket, "access.grant", access.clone()).await?["error"]["code"], "permission_denied");
-        assert_eq!(owner(&path, "access.list", json!({})).await?["accounts"][0]["login"], "octocat");
-        owner(&path, "access.grant", json!({"id":42,"access":{"threads":[thread]}})).await?;
+        assert_eq!(
+            request(&mut socket, Method::AccessGrant, access.clone()).await?["error"]["code"],
+            "permission_denied"
+        );
+        assert_eq!(owner(&path, Method::AccessList, json!({})).await?["accounts"][0]["login"], "octocat");
+        owner(&path, Method::AccessGrant, json!({"id":42,"access":{"threads":[thread]}})).await?;
         let unauthorized = json!({"id":thread,"op_id":protocol::stable_uuid("test","denied"),"body":"denied"});
-        assert_eq!(request(&mut socket, "shared.reply", unauthorized).await?["error"]["code"], "permission_denied");
-        owner(&path, "access.grant", access).await?;
-        assert_eq!(request(&mut socket, "shared.list", json!({})).await?["result"]["items"][0]["id"], *thread);
+        assert_eq!(
+            request(&mut socket, Method::SharedReply, unauthorized).await?["error"]["code"],
+            "permission_denied"
+        );
+        owner(&path, Method::AccessGrant, access).await?;
+        assert_eq!(request(&mut socket, Method::SharedList, json!({})).await?["result"]["items"][0]["id"], *thread);
         let reply =
             json!({"id":thread,"body":"new reply","op_id":protocol::stable_uuid("test","reply"),"author":"fake"});
-        assert_eq!(request(&mut socket, "shared.reply", reply).await?["result"]["posted"], true);
-        let head = owner(&path, "thread.read", json!({})).await?;
-        let history = owner(&path, "thread.history", head.clone()).await?;
+        assert_eq!(request(&mut socket, Method::SharedReply, reply).await?["result"]["posted"], true);
+        let head = owner(&path, Method::ThreadRead, json!({})).await?;
+        let history = owner(&path, Method::ThreadHistory, head.clone()).await?;
         let last = history["items"].as_array().and_then(|items| items.last()).context("missing reply Delta")?;
         assert_eq!(last["actor"]["kind"], "human");
         assert_eq!(last["actor"]["id"], "github:42");
@@ -151,18 +160,21 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         let uuid: uuid::Uuid = serde_json::from_value(last["actor"]["uuid"].clone())?;
         assert!(!uuid.is_nil());
         assert_eq!(last["discussion_id"], *thread);
-        assert_eq!(request(&mut socket, "thread.history", head).await?["error"]["code"], "permission_denied");
+        assert_eq!(request(&mut socket, Method::ThreadHistory, head).await?["error"]["code"], "permission_denied");
         let query = json!({"query":"new reply"});
-        let memory = owner(&path, "memory.related", query.clone()).await?;
+        let memory = owner(&path, Method::MemoryRelated, query.clone()).await?;
         assert_eq!(memory["items"][0]["evidence"][0]["actor_id"], "github:42");
         assert_eq!(memory["items"][0]["evidence"][0]["actor"], last["actor"]);
-        assert_eq!(request(&mut socket, "memory.related", query.clone()).await?["error"]["code"], "permission_denied");
+        assert_eq!(
+            request(&mut socket, Method::MemoryRelated, query.clone()).await?["error"]["code"],
+            "permission_denied"
+        );
         let read = json!({"id":thread,"kind":"thread"});
-        let text = request(&mut socket, "shared.read", read.clone()).await?;
+        let text = request(&mut socket, Method::SharedRead, read.clone()).await?;
         assert!(text["result"]["text"].as_str().is_some_and(|s| s.contains("github:octocat\nnew reply")));
-        owner(&path, "access.revoke", json!({"id":42})).await?;
-        assert_eq!(request(&mut socket, "memory.related", query).await?["error"]["code"], "permission_denied");
-        assert_eq!(request(&mut socket, "shared.read", read).await?["error"]["code"], "permission_denied");
+        owner(&path, Method::AccessRevoke, json!({"id":42})).await?;
+        assert_eq!(request(&mut socket, Method::MemoryRelated, query).await?["error"]["code"], "permission_denied");
+        assert_eq!(request(&mut socket, Method::SharedRead, read).await?["error"]["code"], "permission_denied");
         let mut upgrade = url.into_client_request()?;
         upgrade.headers_mut().insert("authorization", "Rigged-GitHub".parse()?);
         let (mut denied, _) = connect_async_with_config(upgrade, None, true).await?;

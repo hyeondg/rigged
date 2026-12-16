@@ -1,3 +1,5 @@
+use protocol::Method;
+
 use super::*;
 
 pub(super) enum Preparation {
@@ -12,9 +14,9 @@ impl Service {
             // The default LSP process and execution grants belong to the user's checkout.
             return Ok(Preparation::Ready(None));
         }
-        let mut page = match request.method.as_str() {
-            "context.selection" => self.workspace.selection_context(request.params.clone(), &self.semantics)?,
-            "run.start" => {
+        let mut page = match request.method {
+            Method::ContextSelection => self.workspace.selection_context(request.params.clone(), &self.semantics)?,
+            Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
                 let (_, command) = self.agents.resolve(&input.agent_id)?;
                 if !Role::Agent.allows(Permission::ReadContext, command.grants) {
@@ -25,7 +27,7 @@ impl Service {
                 };
                 self.workspace.selection_context(seed, &self.semantics)?
             }
-            "annotation.assign" => {
+            Method::AnnotationAssign => {
                 if self.assignments.previous(string(&request.params, "op_id")?, &request.params)?.is_some() {
                     return Ok(Preparation::Ready(None));
                 }
@@ -33,7 +35,7 @@ impl Service {
             }
             _ => return Ok(Preparation::Ready(None)),
         };
-        if !(request.method == "context.selection" && request.params["max_depth"] == 0)
+        if !(request.method == Method::ContextSelection && request.params["max_depth"] == 0)
             && let Some(job) = languages.prepare(self, &mut page)
         {
             return Ok(Preparation::Waiting(Box::new(job), page));
@@ -126,8 +128,9 @@ impl Service {
                     _ => bail!("invalid_params: expected a provider and region index"),
                 };
                 if offset > 0 {
-                    region =
-                        self.workspace.request("context.page", json!({"context":region["context"],"offset":offset}))?;
+                    region = self
+                        .workspace
+                        .request(Method::ContextPage, json!({"context":region["context"],"offset":offset}))?;
                 }
                 region
             }
@@ -252,11 +255,11 @@ mod tests {
             output: Output::Single(output),
         };
         let doc = service.workspace.request(
-            "document.open",
+            Method::DocumentOpen,
             json!({"op_id":protocol::stable_uuid("test","open"),"path":"source.rs","text":"call()"}),
         )?;
         let note = service.workspace.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"op_id":protocol::stable_uuid("test","first"),"document_id":doc["document_id"],
             "version":doc["version"],"start":0,"end":4,"body":"original decision"}),
         )?;
@@ -271,11 +274,11 @@ mod tests {
             params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":"why","agent_id":"rigged"}))?;
         let run = service.store.start_with_context(&input, &pinned)?;
         service.workspace.request(
-            "annotation.reply",
+            Method::AnnotationReply,
             json!({"op_id":protocol::stable_uuid("test","later"),"annotation_id":note["annotation_id"],"body":"new reply"}),
         )?;
         service.workspace.request(
-            "document.edit",
+            Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","edit"),"document_id":doc["document_id"],
             "base_version":note["version"],"edits":[{"start":0,"end":4,"text":"changed"}]}),
         )?;

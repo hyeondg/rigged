@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
+use protocol::Method;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use store::StagedFork;
@@ -105,39 +106,39 @@ impl Workspace {
         Ok(child)
     }
 
-    pub(super) fn with_branch(&mut self, method: &str, input: Value) -> Result<Value> {
+    pub(super) fn with_branch(&mut self, method: Method, input: Value) -> Result<Value> {
         let child = self.branch_mut(string(&input, "thread_id")?)?;
         child.branch_request(method, input, None)
     }
 
-    pub fn branch_request(&mut self, method: &str, mut input: Value, author: Option<&str>) -> Result<Value> {
+    pub fn branch_request(&mut self, method: Method, mut input: Value, author: Option<&str>) -> Result<Value> {
         ensure!(self.branch.is_some(), "thread_mismatch: explicit child required");
         ensure!(
-            method.starts_with("document.")
-                || method.starts_with("thread.")
+            method.is_document()
+                || method.is_thread()
                 || matches!(
                     method,
-                    "worktree.list"
-                        | "workspace.status"
-                        | "workspace.subscribe"
-                        | "workspace.changes"
-                        | "workspace.page"
-                        | "workspace.export"
-                        | "workspace.import"
-                        | "annotation.create"
-                        | "annotation.list"
-                        | "annotation.read"
-                        | "annotation.resolve"
-                        | "annotation.reply"
-                        | "annotation.rebind"
-                        | "annotation.set_status"
+                    Method::WorktreeList
+                        | Method::WorkspaceStatus
+                        | Method::WorkspaceSubscribe
+                        | Method::WorkspaceChanges
+                        | Method::WorkspacePage
+                        | Method::WorkspaceExport
+                        | Method::WorkspaceImport
+                        | Method::AnnotationCreate
+                        | Method::AnnotationList
+                        | Method::AnnotationRead
+                        | Method::AnnotationResolve
+                        | Method::AnnotationReply
+                        | Method::AnnotationRebind
+                        | Method::AnnotationSetStatus
                 ),
             "permission_denied: this operation is unavailable in child Threads"
         );
-        if method == "document.open" {
+        if method == Method::DocumentOpen {
             string(&input, "text")?;
         }
-        if method == "annotation.create" {
+        if method == Method::AnnotationCreate {
             input.as_object_mut().context("invalid_params: object required")?.remove("semantic");
         }
         self.request_with_receipt(method, input, author, Some(self.local_actor()), None, |_| Ok(()))
@@ -363,18 +364,18 @@ mod tests {
 
     fn fork(owner: &mut Workspace, parent: &Value, operation: &str) -> Result<Value> {
         owner.request(
-            "thread.fork",
+            Method::ThreadFork,
             json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":parent["thread_id"],"version":parent["version"]}),
         )
     }
 
     fn read(owner: &mut Workspace, branch: &Value, file: &Value) -> Result<Value> {
-        owner.request("document.read", json!({"thread_id":branch["thread_id"],"document_id":file["document_id"]}))
+        owner.request(Method::DocumentRead, json!({"thread_id":branch["thread_id"],"document_id":file["document_id"]}))
     }
 
     fn replace(owner: &mut Workspace, branch: &Value, file: &Value, text: &str) -> Result<Value> {
         owner.request(
-            "document.replace",
+            Method::DocumentReplace,
             json!({"thread_id":branch["thread_id"],"op_id":protocol::stable_uuid("test","same-command"),
             "document_id":file["document_id"],"base_version":branch["version"],"text":text}),
         )
@@ -385,11 +386,11 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.rs", "base");
         let note = instance.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"version":file["version"],"document_id":file["document_id"],"start":0,"end":2,"body":"why"}),
         );
         let owner = &mut instance.workspace;
-        let pinned = owner.request("thread.read", json!({}))?;
+        let pinned = owner.request(Method::ThreadRead, json!({}))?;
         replace(owner, &pinned, &file, "parent")?;
         let root_cursor = owner.cursor()?;
         let left = fork(owner, &pinned, "left")?;
@@ -401,16 +402,16 @@ mod tests {
         let left_edit = replace(owner, &left, &file, "left")?;
         let right_edit = replace(owner, &right, &file, "right")?;
         assert_ne!(left_edit["delta_id"], right_edit["delta_id"]);
-        let tip = owner.request("thread.read", json!({"thread_id":left["thread_id"]}))?;
+        let tip = owner.request(Method::ThreadRead, json!({"thread_id":left["thread_id"]}))?;
         let leaf = fork(owner, &tip, "left")?;
         replace(owner, &leaf, &file, "leaf")?;
         let reply = owner.request(
-            "annotation.reply",
+            Method::AnnotationReply,
             json!({"thread_id":left["thread_id"],"annotation_id":note["annotation_id"],"op_id":protocol::stable_uuid("test","late"),"body":"later"}),
         )?;
         assert_eq!(reply["replies"].as_array().context("replies")?.len(), 1);
         let left_renamed = owner.request(
-            "document.rename",
+            Method::DocumentRename,
             json!({"thread_id":left["thread_id"],"document_id":file["document_id"],
             "observed_version":reply["version"],"op_id":protocol::stable_uuid("test","rename"),"path":"b.rs"}),
         )?;
@@ -420,13 +421,16 @@ mod tests {
         let owner = &mut instance.workspace;
         assert_eq!(root_cursor, owner.cursor()?);
         assert_eq!(fork(owner, &pinned, "left")?, left);
-        let latest = owner.request("thread.read", json!({}))?;
+        let latest = owner.request(Method::ThreadRead, json!({}))?;
         assert!(fork(owner, &latest, "left").is_err());
-        let first = owner.request("thread.children", json!({"limit":1}))?;
+        let first = owner.request(Method::ThreadChildren, json!({"limit":1}))?;
         assert_eq!(first["items"], json!([left]));
-        let last = owner.request("thread.children", json!({"after":first["next"],"through":first["through"]}))?;
+        let last = owner.request(Method::ThreadChildren, json!({"after":first["next"],"through":first["through"]}))?;
         assert_eq!(last["items"], json!([right]));
-        assert_eq!(owner.request("thread.children", json!({"thread_id":left["thread_id"]}))?["items"], json!([leaf]));
+        assert_eq!(
+            owner.request(Method::ThreadChildren, json!({"thread_id":left["thread_id"]}))?["items"],
+            json!([leaf])
+        );
         for (branch, text, path) in
             [(&pinned, "parent", "a.rs"), (&left, "left", "b.rs"), (&right, "right", "a.rs"), (&leaf, "leaf", "a.rs")]
         {
@@ -434,15 +438,17 @@ mod tests {
             assert_eq!(view["text"], text);
             assert_eq!(view["path"], path);
         }
-        let manifest = owner.request("worktree.list", left.clone())?;
+        let manifest = owner.request(Method::WorktreeList, left.clone())?;
         assert_eq!(manifest["files"][0]["path"], "a.rs");
         assert_eq!(manifest["files"][0]["content_hash"], file["content_hash"]);
-        let leaf_note = owner
-            .request("annotation.read", json!({"thread_id":leaf["thread_id"],"annotation_id":note["annotation_id"]}))?;
+        let leaf_note = owner.request(
+            Method::AnnotationRead,
+            json!({"thread_id":leaf["thread_id"],"annotation_id":note["annotation_id"]}),
+        )?;
         assert_eq!(leaf_note["replies"], json!([]));
         assert_eq!(leaf_note["original"], note["original"]);
-        let head = owner.request("thread.read", json!({"thread_id":leaf["thread_id"]}))?;
-        let history = owner.request("thread.history", head)?;
+        let head = owner.request(Method::ThreadRead, json!({"thread_id":leaf["thread_id"]}))?;
+        let history = owner.request(Method::ThreadHistory, head)?;
         let items = history["items"].as_array().context("history")?;
         assert_eq!(items.len(), 4);
         assert!(items[..3].iter().all(|d| d["inherited"] == true));
@@ -459,27 +465,30 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("demo", "ab");
         let owner = &mut instance.workspace;
-        let base = owner.request("thread.read", json!({}))?;
+        let base = owner.request(Method::ThreadRead, json!({}))?;
         let a = fork(owner, &base, "a")?;
         let b = fork(owner, &base, "b")?;
-        let cursor = owner.request("workspace.subscribe", a.clone())?;
+        let cursor = owner.request(Method::WorkspaceSubscribe, a.clone())?;
         let first = |branch: &Value, text: &str| {
             json!({"thread_id":branch["thread_id"],"op_id":protocol::stable_uuid("test","edit-1"),"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","one"),
             "base_version":branch["version"],"sequence":1,"document_id":file["document_id"],"before_hash":hash(b"ab"),
             "after_hash":hash(format!("a{text}b").as_bytes()),"edits":[{"start":1,"end":1,"text":text}]})
         };
-        let first_a = owner.request("document.edit_local", first(&a, "A"))?;
-        let other = owner.request("document.edit_local", first(&b, "B"))?;
+        let first_a = owner.request(Method::DocumentEditLocal, first(&a, "A"))?;
+        let other = owner.request(Method::DocumentEditLocal, first(&b, "B"))?;
         let next = json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","edit-2"),"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","two"),"previous_op":protocol::stable_uuid("test","one"),
             "sequence":2,"document_id":file["document_id"],"before_hash":hash(b"aAb"),"after_hash":hash(b"aA!b"),
             "edits":[{"start":2,"end":2,"text":"!"}]});
-        let second = owner.request("document.edit_local", next.clone())?;
+        let second = owner.request(Method::DocumentEditLocal, next.clone())?;
         assert_eq!(second["text"], "aA!b");
-        assert_eq!(owner.request("document.edit_local", first(&b, "B"))?, other);
-        let history = owner.request("thread.read", a.clone())?;
-        assert_eq!(owner.request("thread.history", history)?["items"][2]["base_version"], first_a["authored_version"]);
+        assert_eq!(owner.request(Method::DocumentEditLocal, first(&b, "B"))?, other);
+        let history = owner.request(Method::ThreadRead, a.clone())?;
+        assert_eq!(
+            owner.request(Method::ThreadHistory, history)?["items"][2]["base_version"],
+            first_a["authored_version"]
+        );
         let events = owner.request(
-            "workspace.changes",
+            Method::WorkspaceChanges,
             json!({"thread_id":a["thread_id"],"after":0,"stream_id":cursor["stream_id"]}),
         )?;
         assert_eq!(events["sequence"], 2);
@@ -488,20 +497,20 @@ mod tests {
         assert!(
             owner
                 .request(
-                    "workspace.changes",
+                    Method::WorkspaceChanges,
                     json!({"thread_id":b["thread_id"],"after":0,"stream_id":cursor["stream_id"]})
                 )
                 .is_err()
         );
-        owner.request("document.undo",json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","undo"),"document_id":file["document_id"],"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","undo")}))?;
+        owner.request(Method::DocumentUndo,json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","undo"),"document_id":file["document_id"],"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","undo")}))?;
         assert_eq!(read(owner, &a, &file)?["text"], "aAb");
         assert_eq!(read(owner, &b, &file)?["text"], "aBb");
         instance.restart();
         let owner = &mut instance.workspace;
-        assert_eq!(owner.request("document.edit_local", next)?, second);
+        assert_eq!(owner.request(Method::DocumentEditLocal, next)?, second);
         assert_eq!(read(owner, &base, &file)?["text"], "ab");
         assert_eq!(owner.cursor()?["sequence"], 1);
-        assert_eq!(owner.request("workspace.subscribe", a)?["sequence"], 3);
+        assert_eq!(owner.request(Method::WorkspaceSubscribe, a)?["sequence"], 3);
         Ok(())
     }
 
@@ -510,7 +519,7 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("doc", "abc");
         let owner = &mut instance.workspace;
-        let root = owner.request("thread.read", json!({}))?;
+        let root = owner.request(Method::ThreadRead, json!({}))?;
         let child = fork(owner, &root, "child")?;
         let sibling = fork(owner, &root, "sibling")?;
         let copy = |label: &str| -> Result<Workspace> {
@@ -523,22 +532,22 @@ mod tests {
         let mut reversed = copy("reversed")?;
         let writer = |replica: &mut Workspace, operation: &str, position: usize| -> Result<Value> {
             replica.request(
-                "document.edit",
+                Method::DocumentEdit,
                 json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":child["thread_id"],"base_version":child["version"],
                 "document_id":file["document_id"],"edits":[{"start":position,"end":position,"text":operation}]}),
             )?;
-            replica.request("workspace.export", json!({"thread_id":child["thread_id"]}))
+            replica.request(Method::WorkspaceExport, json!({"thread_id":child["thread_id"]}))
         };
         let a = writer(&mut first, "A", 1)?;
         let b = writer(&mut second, "B", 2)?;
         for (target, packets) in [(owner, [&a, &b, &a]), (&mut reversed, [&b, &a, &b])] {
             for (index, packet) in packets.into_iter().enumerate() {
                 target.request(
-                    "workspace.import",
+                    Method::WorkspaceImport,
                     json!({"thread_id":child["thread_id"],"op_id":protocol::stable_uuid("import",index.to_string()),"envelope":packet}),
                 )?;
             }
-            let head = target.request("thread.read", child.clone())?;
+            let head = target.request(Method::ThreadRead, child.clone())?;
             assert_eq!(head["through"], 3);
             assert_eq!(read(target, &child, &file)?["text"], "aAbBc");
             for wrong in [&root, &sibling] {
@@ -551,12 +560,12 @@ mod tests {
                 assert!(
                     target
                         .request(
-                            "workspace.import",
+                            Method::WorkspaceImport,
                             json!({"thread_id":wrong["thread_id"],"op_id":protocol::stable_uuid("test","forged"),"envelope":packet})
                         )
                         .is_err()
                 );
-                assert!(target.request("document.read",json!({"thread_id":wrong["thread_id"],"document_id":file["document_id"],"version":child["version"]})).is_err());
+                assert!(target.request(Method::DocumentRead,json!({"thread_id":wrong["thread_id"],"document_id":file["document_id"],"version":child["version"]})).is_err());
                 assert_eq!(read(target, wrong, &file)?["text"], "abc");
             }
         }
@@ -568,17 +577,17 @@ mod tests {
         let mut instance = TestWorkspace::new();
         instance.create("a", "abc");
         let owner = &mut instance.workspace;
-        let root = owner.request("thread.read", json!({}))?;
+        let root = owner.request(Method::ThreadRead, json!({}))?;
         owner.connection.execute_batch(
             "CREATE TEMP TRIGGER abort_fork BEFORE INSERT ON thread_heads
             BEGIN SELECT RAISE(ABORT,'failed fork'); END;",
         )?;
         assert!(fork(owner, &root, "fork").expect_err("fault injection").to_string().contains("failed fork"));
-        assert_eq!(owner.request("thread.children", json!({}))?["items"], json!([]));
+        assert_eq!(owner.request(Method::ThreadChildren, json!({}))?["items"], json!([]));
         owner.connection.execute_batch("DROP TRIGGER abort_fork")?;
         let child = fork(owner, &root, "fork")?;
         assert_eq!(fork(owner, &root, "fork")?, child);
-        assert_eq!(owner.request("thread.read", json!({}))?, root);
+        assert_eq!(owner.request(Method::ThreadRead, json!({}))?, root);
         Ok(())
     }
 
@@ -586,31 +595,36 @@ mod tests {
     fn forks_and_writes_share_operation_identity_and_preserve_the_empty_root() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let owner = &mut instance.workspace;
-        let empty = owner.request("thread.read", json!({}))?;
+        let empty = owner.request(Method::ThreadRead, json!({}))?;
         owner.request(
-            "document.open",
+            Method::DocumentOpen,
             json!({"op_id":protocol::stable_uuid("test","first"),"path":"a","text":"hello"}),
         )?;
         assert!(fork(owner, &empty, "first").is_err());
         let child = fork(owner, &empty, "fork")?;
         assert!(
             owner
-                .request("document.open", json!({"op_id":protocol::stable_uuid("test","fork"),"path":"b","text":"no"}))
+                .request(
+                    Method::DocumentOpen,
+                    json!({"op_id":protocol::stable_uuid("test","fork"),"path":"b","text":"no"})
+                )
                 .is_err()
         );
-        assert_eq!(owner.request("worktree.list", child.clone())?["files"], json!([]));
-        let head = owner.request("thread.read", child.clone())?;
+        assert_eq!(owner.request(Method::WorktreeList, child.clone())?["files"], json!([]));
+        let head = owner.request(Method::ThreadRead, child.clone())?;
         assert_eq!(head["through"], 0);
-        assert!(owner.request("worktree.list", json!({"thread_id":child["thread_id"],"root_id":"absent"})).is_err());
+        assert!(
+            owner.request(Method::WorktreeList, json!({"thread_id":child["thread_id"],"root_id":"absent"})).is_err()
+        );
         assert!(
             owner
                 .request(
-                    "document.open",
+                    Method::DocumentOpen,
                     json!({"thread_id":child["thread_id"],"op_id":protocol::stable_uuid("test","open"),"path":"a"})
                 )
                 .is_err()
         );
-        assert!(owner.request("annotation.assign", child).is_err());
+        assert!(owner.request(Method::AnnotationAssign, child).is_err());
         Ok(())
     }
 }

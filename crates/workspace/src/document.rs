@@ -171,6 +171,7 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use protocol::Method;
     use serde_json::json;
     use text::{Point, PointUtf16};
 
@@ -217,7 +218,7 @@ mod tests {
         assert_eq!(initial.rope().offset_to_point(prefix.len()), Point::new(0, 8000));
         assert_eq!(initial.rope().offset_to_point_utf16(prefix.len()), PointUtf16::new(0, 4000));
         let result = replica.workspace.request(
-            "document.edit",
+            Method::DocumentEdit,
             json!({
                 "op_id":Uuid::new_v4(),"document_id":id,"base_version":file["version"],
                 "edits":[{"start":8001,"end":8005,"text":"마지막"},{"start":1,"end":8,"text":"🙂\n"}]
@@ -249,7 +250,7 @@ mod tests {
         let before = replica.read(id);
         assert_eq!(before.text(), "hello\r");
         let result = replica.workspace.request(
-            "document.edit",
+            Method::DocumentEdit,
             json!({
                 "op_id":Uuid::new_v4(), "document_id":id,"base_version":before.version,
                 "edits":[{"start":6,"end":6,"text":"\n"}]

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
+use protocol::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -64,8 +65,8 @@ impl Member {
             &self.grants
         };
         let id = req.params["id"].as_str().unwrap_or_default();
-        match req.method.as_str() {
-            "shared.list" => {
+        match req.method {
+            Method::SharedList => {
                 let mut items = Vec::new();
                 for id in &access.sessions {
                     let session = service.store.get_session(id)?;
@@ -79,7 +80,7 @@ impl Member {
                 }
                 Ok(json!({"items":items}))
             }
-            "shared.read" if req.params["kind"] == "session" && access.sessions.iter().any(|s| s == id) => {
+            Method::SharedRead if req.params["kind"] == "session" && access.sessions.iter().any(|s| s == id) => {
                 let after = req.params["after"].as_str().unwrap_or("0");
                 let page = service.store.event_page(id, after, 100, true)?;
                 let mut text = String::new();
@@ -102,7 +103,7 @@ impl Member {
                 }
                 Ok(json!({"text":text,"author_lines":author_lines,"done":page["done"],"next":page["next_sequence"]}))
             }
-            "shared.read" if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) => {
+            Method::SharedRead if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) => {
                 let note = service.workspace.annotation(id, None)?;
                 let original = &note["original"];
                 let mut text = format!(
@@ -127,11 +128,11 @@ impl Member {
                 }
                 Ok(json!({"text":text,"author_lines":author_lines,"done":true}))
             }
-            "shared.reply" if access.reply && access.threads.iter().any(|s| s == id) => {
+            Method::SharedReply if access.reply && access.threads.iter().any(|s| s == id) => {
                 let mut reply = super::Request {
                     v: 1,
                     id: req.id.clone(),
-                    method: "annotation.reply".into(),
+                    method: Method::AnnotationReply,
                     params: json!({"annotation_id":id,"op_id":super::string(&req.params,"op_id")?,"body":req.params["body"].as_str().context("invalid_params: body is required")?}),
                 };
                 let principal = self.principal();

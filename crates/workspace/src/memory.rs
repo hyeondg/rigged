@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
+use protocol::Method;
 use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex};
 use serde::Deserialize;
@@ -90,7 +91,7 @@ struct Hit {
 type Hits = BTreeMap<Uuid, Hit>;
 
 impl Workspace {
-    pub fn memory(&mut self, method: &str, input: &Value, semantics: &SemanticIndex) -> Result<Value> {
+    pub fn memory(&mut self, method: Method, input: &Value, semantics: &SemanticIndex) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input.clone() };
         super::validate_ids(&input)?;
         for pin in input["threads"].as_array().into_iter().flatten() {
@@ -112,12 +113,12 @@ impl Workspace {
             "invalid_params: select active or supply 1-3 additional pinned Threads with selected"
         );
         match (method, &request.file_id, &request.path, &request.query) {
-            ("memory.for_file", Some(_), None, None) => {}
-            ("memory.for_file", None, Some(path), None) => {
+            (Method::MemoryForFile, Some(_), None, None) => {}
+            (Method::MemoryForFile, None, Some(path), None) => {
                 validate_path(path)?;
             }
-            ("memory.for_thread", None, None, None) => {}
-            ("memory.related", None, None, Some(text)) if !text.trim().is_empty() => {
+            (Method::MemoryForThread, None, None, None) => {}
+            (Method::MemoryRelated, None, None, Some(text)) if !text.trim().is_empty() => {
                 validate_text(text, 4096, "query")?;
             }
             _ => bail!("invalid_params: expected file_id or path for file lookup, query for related search"),
@@ -140,14 +141,14 @@ impl Workspace {
         let mut ambiguous = false;
         for pin in std::iter::once(primary).chain(request.threads) {
             ensure!(selected.insert(pin.thread_id), "invalid_params: duplicate Thread");
-            let view = self.memory_view(pin, (method == "memory.related").then_some((semantics, &revision)))?;
+            let view = self.memory_view(pin, (method == Method::MemoryRelated).then_some((semantics, &revision)))?;
             let mut report = json!({"thread_id":view.pin.thread_id, "version":view.pin.version,"through":view.through});
             let hits = match method {
-                "memory.for_thread" => view.files.keys().map(|id| (*id, Hit::exact("binding"))).collect(),
-                "memory.for_file" => view.exact(request.file_id, request.path.as_deref()),
+                Method::MemoryForThread => view.files.keys().map(|id| (*id, Hit::exact("binding"))).collect(),
+                Method::MemoryForFile => view.exact(request.file_id, request.path.as_deref()),
                 _ => view.related(request.query.as_deref().context("missing search query")?.trim(), &mut report)?,
             };
-            if method == "memory.for_file" {
+            if method == Method::MemoryForFile {
                 ambiguous |=
                     hits.len() > 1 || hits.keys().any(|id| view.files.get(id).is_some_and(|file| file.paths.len() > 1));
             }
@@ -337,7 +338,7 @@ impl View {
             let id = parse_uuid(&id, "file_id")?;
             let Some(file) = view.files.get_mut(&id) else { continue };
             let delta = parse_uuid(row.get_ref(0)?.as_str()?, "delta_id")?;
-            let method = row.get_ref(1)?.as_str()?;
+            let method = Method::from_wire(row.get_ref(1)?.as_str()?);
             if let Some((target, path)) = renames.remove(&delta)
                 && target == id
             {
@@ -345,19 +346,19 @@ impl View {
             }
             if let Some(discussion) = row.get::<_, Option<String>>(4)? {
                 let discussion = parse_uuid(&discussion, "discussion_id")?;
-                if method == "annotation.create" {
+                if method == Method::AnnotationCreate {
                     view.discussion_origins.insert(discussion, delta);
-                } else if method == "annotation.reply"
+                } else if method == Method::AnnotationReply
                     && let Some((reply, target)) = replies.remove(&delta)
                     && target == discussion
                 {
                     view.reply_origins.insert(reply, delta);
                 }
             }
-            if method == "document.open" && file.created.is_none() {
+            if method == Method::DocumentOpen && file.created.is_none() {
                 file.created = Some(delta);
             }
-            if method.starts_with("document.") {
+            if method.is_document() {
                 file.last_edit = Some(delta);
             }
             if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
@@ -671,7 +672,7 @@ mod tests {
     use crate::tests::TestWorkspace;
     use crate::*;
 
-    fn lookup(instance: &mut TestWorkspace, method: &str, params: Value) -> Result<Value> {
+    fn lookup(instance: &mut TestWorkspace, method: Method, params: Value) -> Result<Value> {
         instance.workspace.memory(method, &params, &SemanticIndex::default())
     }
 
@@ -691,11 +692,11 @@ mod tests {
         for path in ["src//main.rs", "src/./main.rs", "src/main.rs/", "../src/main.rs", "/src/main.rs"] {
             let result = instance
                 .workspace
-                .request("document.open", json!({"op_id":Uuid::new_v4(), "path":path, "text":"code"}));
+                .request(Method::DocumentOpen, json!({"op_id":Uuid::new_v4(), "path":path, "text":"code"}));
             assert!(result.is_err(), "{path}");
-            assert!(lookup(&mut instance, "memory.for_file", json!({"path":path})).is_err(), "{path}");
+            assert!(lookup(&mut instance, Method::MemoryForFile, json!({"path":path})).is_err(), "{path}");
         }
-        let page = lookup(&mut instance, "memory.related", json!({"query":"main.rs"}))?;
+        let page = lookup(&mut instance, Method::MemoryRelated, json!({"query":"main.rs"}))?;
         assert!(
             item(&page, &file)?["match"].as_array().context("match reasons")?.iter().any(|reason| reason == "filename")
         );
@@ -707,43 +708,49 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("src/client.rs", "café λ");
         let old = json!({"path":"src/client.rs"});
-        let original = lookup(&mut instance, "memory.for_file", old.clone())?;
-        let renamed =
-            instance.request("document.rename", json!({"document_id":file["document_id"],"path":"src/transport.rs"}));
-        let by_old = lookup(&mut instance, "memory.for_file", old.clone())?;
+        let original = lookup(&mut instance, Method::MemoryForFile, old.clone())?;
+        let renamed = instance
+            .request(Method::DocumentRename, json!({"document_id":file["document_id"],"path":"src/transport.rs"}));
+        let by_old = lookup(&mut instance, Method::MemoryForFile, old.clone())?;
         assert_eq!(item(&by_old, &file)?["match"], json!(["historical_path"]));
         assert_eq!(item(&by_old, &file)?["path"], "src/transport.rs");
-        let by_new = lookup(&mut instance, "memory.for_file", json!({"path":"src/transport.rs"}))?;
+        let by_new = lookup(&mut instance, Method::MemoryForFile, json!({"path":"src/transport.rs"}))?;
         let result = item(&by_new, &file)?;
         assert_eq!(result["match"], json!(["current_path"]));
         assert_eq!(result["evidence"][0]["delta_id"], renamed["delta_id"]);
         assert_eq!(result["evidence"][1]["path"], "src/client.rs");
         assert_eq!(result["evidence"][1]["version"], file["version"]);
         let other = instance.create("src/client.rs", "another file");
-        let both = lookup(&mut instance, "memory.for_file", old.clone())?;
+        let both = lookup(&mut instance, Method::MemoryForFile, old.clone())?;
         assert_eq!(both["ambiguous"], true);
         assert_eq!(item(&both, &other)?["match"], json!(["current_path"]));
         assert_eq!(item(&both, &file)?["match"], json!(["historical_path"]));
         let query = json!({"query":"café"});
-        let hit = lookup(&mut instance, "memory.related", query.clone())?;
+        let hit = lookup(&mut instance, Method::MemoryRelated, query.clone())?;
         assert_eq!(hit["items"].as_array().context("items")?.len(), 1);
         assert_eq!(item(&hit, &file)?["path"], "src/transport.rs");
         for _ in 0..2 {
             instance.restart();
-            assert_eq!(lookup(&mut instance, "memory.for_file", old.clone())?, both);
-            assert_eq!(lookup(&mut instance, "memory.related", query.clone())?, hit);
+            assert_eq!(lookup(&mut instance, Method::MemoryForFile, old.clone())?, both);
+            assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?, hit);
             assert_eq!(
-                lookup(&mut instance, "memory.for_file", json!({"path":"src/client.rs","version":file["version"]}))?,
+                lookup(
+                    &mut instance,
+                    Method::MemoryForFile,
+                    json!({"path":"src/client.rs","version":file["version"]})
+                )?,
                 original
             );
         }
-        instance
-            .request("document.retire", json!({"document_id":other["document_id"],"base_version":other["version"]}));
+        instance.request(
+            Method::DocumentRetire,
+            json!({"document_id":other["document_id"],"base_version":other["version"]}),
+        );
         let fresh = instance.create("src/client.rs", "new incarnation");
-        let all = lookup(&mut instance, "memory.for_file", old)?;
+        let all = lookup(&mut instance, Method::MemoryForFile, old)?;
         assert_eq!(item(&all, &fresh)?["retired"], false);
         assert_eq!(item(&all, &other)?["match"], json!(["retired_path"]));
-        assert_eq!(lookup(&mut instance, "memory.related", json!({"query":"another"}))?["items"], json!([]));
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, json!({"query":"another"}))?["items"], json!([]));
         Ok(())
     }
 
@@ -752,18 +759,18 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.txt", "🙂 구문");
         let note = instance.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":file["document_id"],"version":file["version"],
             "start":0,"end":4,"body":"cancel watchdog"}),
         );
-        let root = instance.request("thread.read", json!({}));
-        let child = instance.request("thread.fork", json!({"version":root["version"]}));
-        let other = instance.request("thread.fork", json!({"version":root["version"]}));
+        let root = instance.request(Method::ThreadRead, json!({}));
+        let child = instance.request(Method::ThreadFork, json!({"version":root["version"]}));
+        let other = instance.request(Method::ThreadFork, json!({"version":root["version"]}));
         let search = json!({"query":"watchdog"});
-        let before = lookup(&mut instance, "memory.related", search.clone())?;
+        let before = lookup(&mut instance, Method::MemoryRelated, search.clone())?;
         let inherited = lookup(
             &mut instance,
-            "memory.for_file",
+            Method::MemoryForFile,
             json!({"thread_id":child["thread_id"],"file_id":file["document_id"]}),
         )?;
         let hit = item(&inherited, &file)?;
@@ -772,21 +779,21 @@ mod tests {
         assert_eq!(hit["evidence"][0]["delta_id"], note["delta_id"]);
         assert_eq!(hit["spans"][0]["end"], 4);
         let reply = instance.request(
-            "annotation.reply",
+            Method::AnnotationReply,
             json!({"thread_id":child["thread_id"],"annotation_id":note["annotation_id"],
             "body":"재시도 guardrail"}),
         );
         instance.request(
-            "document.replace",
+            Method::DocumentReplace,
             json!({"thread_id":other["thread_id"],"document_id":file["document_id"],
             "base_version":other["version"],"text":"siblingprivate"}),
         );
-        assert_eq!(lookup(&mut instance, "memory.related", search.clone())?, before);
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, search.clone())?, before);
         let mut query = json!({"query":"재시도"});
-        assert_eq!(lookup(&mut instance, "memory.related", query.clone())?["items"], json!([]));
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"], json!([]));
         query["scope"] = "selected".into();
         query["threads"] = json!([{"thread_id":child["thread_id"],"version":reply["version"]}]);
-        let page = lookup(&mut instance, "memory.related", query.clone())?;
+        let page = lookup(&mut instance, Method::MemoryRelated, query.clone())?;
         let hit = item(&page, &file)?;
         assert_eq!(hit["thread_id"], child["thread_id"]);
         assert_eq!(hit["excerpt"]["discussion_id"], note["annotation_id"]);
@@ -794,29 +801,31 @@ mod tests {
         assert_eq!(hit["evidence"][0]["delta_id"], reply["delta_id"]);
         assert!(!page.to_string().contains(string(&other, "thread_id")?));
         let later = instance.request(
-            "annotation.reply",
+            Method::AnnotationReply,
             json!({"thread_id":child["thread_id"],
             "annotation_id":note["annotation_id"],"body":"something else"}),
         );
         let current =
-            lookup(&mut instance, "memory.related", json!({"thread_id":child["thread_id"],"query":"guardrail"}))?;
+            lookup(&mut instance, Method::MemoryRelated, json!({"thread_id":child["thread_id"],"query":"guardrail"}))?;
         let evidence = &item(&current, &file)?["evidence"];
         assert_eq!(evidence[0]["delta_id"], reply["delta_id"]);
         assert_eq!(evidence[1]["delta_id"], later["delta_id"]);
         let actor = hit["evidence"][0]["actor_id"].clone();
-        let actors = lookup(&mut instance, "memory.related", json!({"query":actor,"thread_id":child["thread_id"]}))?;
+        let actors =
+            lookup(&mut instance, Method::MemoryRelated, json!({"query":actor,"thread_id":child["thread_id"]}))?;
         assert_eq!(item(&actors, &file)?["match"], json!(["actor_id"]));
         let uuid = &hit["evidence"][0]["actor"]["uuid"];
-        let by_uuid = lookup(&mut instance, "memory.related", json!({"query":uuid,"thread_id":child["thread_id"]}))?;
+        let by_uuid =
+            lookup(&mut instance, Method::MemoryRelated, json!({"query":uuid,"thread_id":child["thread_id"]}))?;
         assert_eq!(item(&by_uuid, &file)?["evidence"], item(&actors, &file)?["evidence"]);
         instance.restart();
-        assert_eq!(lookup(&mut instance, "memory.related", query.clone())?, page);
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?, page);
         query["threads"][0]["version"] = child["version"].clone();
-        assert_eq!(lookup(&mut instance, "memory.related", query.clone())?["items"], json!([]));
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"], json!([]));
         query["threads"][0]["version"] = root["version"].clone();
-        assert!(lookup(&mut instance, "memory.related", query).is_err());
+        assert!(lookup(&mut instance, Method::MemoryRelated, query).is_err());
         assert_eq!(
-            lookup(&mut instance, "memory.related", json!({"query":"watchdog","version":file["version"]}))?["items"],
+            lookup(&mut instance, Method::MemoryRelated, json!({"query":"watchdog","version":file["version"]}))?["items"],
             json!([])
         );
         Ok(())
@@ -828,12 +837,12 @@ mod tests {
         let file = instance.create("api.rs", "fn retry() {}");
         let caller = instance.create("consumer.rs", "fn work() { retry(); }");
         let note = instance.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":file["document_id"],"version":file["version"],
             "start":3,"end":8,"body":"backpressure"}),
         );
         let params = json!({"query":"backpressure"});
-        let lexical = lookup(&mut instance, "memory.related", params.clone())?;
+        let lexical = lookup(&mut instance, Method::MemoryRelated, params.clone())?;
         assert_eq!(lexical["coverage"][0]["search"]["definition_coverage"], 0);
         assert_eq!(lexical["items"].as_array().context("items")?.len(), 1);
         let syntax = SemanticIndex::fixture(
@@ -844,7 +853,7 @@ mod tests {
             (call_expression function: (identifier) @reference.call)",
             ),
         )?;
-        let results = instance.workspace.memory("memory.related", &params, &syntax)?;
+        let results = instance.workspace.memory(Method::MemoryRelated, &params, &syntax)?;
         assert_eq!(results["coverage"][0]["search"]["reference_coverage"], 2);
         assert_eq!(results["items"][0]["excerpt"]["discussion_id"], note["annotation_id"]);
         let via = item(&results, &caller)?;
@@ -853,10 +862,10 @@ mod tests {
         assert_eq!(via["symbol"]["via_file_id"], file["document_id"]);
         assert_eq!(via["symbol"]["range"], json!({"start":12,"end":17}));
         assert_eq!(via["version"], note["version"]);
-        let symbols = instance.workspace.memory("memory.related", &json!({"query":"retry"}), &syntax)?;
+        let symbols = instance.workspace.memory(Method::MemoryRelated, &json!({"query":"retry"}), &syntax)?;
         assert_eq!(item(&symbols, &file)?["symbol"]["confidence"], "syntax");
         assert_eq!(item(&symbols, &caller)?["symbol"]["confidence"], "name_only");
-        assert_eq!(lookup(&mut instance, "memory.related", params)?, lexical);
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, params)?, lexical);
         Ok(())
     }
 
@@ -865,10 +874,10 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let first = instance.create("a", "one");
         instance.create("b", "two");
-        let page = lookup(&mut instance, "memory.for_thread", json!({"limit":1}))?;
+        let page = lookup(&mut instance, Method::MemoryForThread, json!({"limit":1}))?;
         instance.create("c", "three");
         let next =
-            lookup(&mut instance, "memory.for_thread", json!({"offset":page["next"],"version":page["version"]}))?;
+            lookup(&mut instance, Method::MemoryForThread, json!({"offset":page["next"],"version":page["version"]}))?;
         assert_eq!(next["done"], true);
         assert_eq!(next["next"], 2);
         assert_ne!(next["items"][0]["file_id"], page["items"][0]["file_id"]);
@@ -883,11 +892,13 @@ mod tests {
             json!({"version":"bad"}),
             json!({"thread_id":"unknown"}),
         ] {
-            assert!(lookup(&mut instance, "memory.for_thread", params).is_err());
+            assert!(lookup(&mut instance, Method::MemoryForThread, params).is_err());
         }
-        assert!(lookup(&mut instance, "memory.for_file", json!({"file_id":first["document_id"],"path":"b"})).is_err());
-        assert!(lookup(&mut instance, "memory.related", json!({"query":" "})).is_err());
-        assert_eq!(lookup(&mut instance, "memory.related", json!({"query":"\"* -:()"}))?["items"], json!([]));
+        assert!(
+            lookup(&mut instance, Method::MemoryForFile, json!({"file_id":first["document_id"],"path":"b"})).is_err()
+        );
+        assert!(lookup(&mut instance, Method::MemoryRelated, json!({"query":" "})).is_err());
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, json!({"query":"\"* -:()"}))?["items"], json!([]));
         Ok(())
     }
 
@@ -897,25 +908,26 @@ mod tests {
         let file = peer.create("old", "initial");
         let target = peer.create("other", "new");
         let note = peer.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":file["document_id"],"version":file["version"],
             "start":0,"end":3,"body":"reconsider"}),
         );
         let mut instance = TestWorkspace::new();
         instance.import(peer.export());
         let rebound = instance.request(
-            "annotation.rebind",
+            Method::AnnotationRebind,
             json!({"annotation_id":note["annotation_id"],"document_id":target["document_id"],
             "version":target["version"],"start":0,"end":2,"supersedes":[]}),
         );
-        let alias = instance.request("document.rename", json!({"document_id":file["document_id"],"path":"middle"}));
-        instance.request("document.rename", json!({"document_id":file["document_id"],"path":"new"}));
+        let alias =
+            instance.request(Method::DocumentRename, json!({"document_id":file["document_id"],"path":"middle"}));
+        instance.request(Method::DocumentRename, json!({"document_id":file["document_id"],"path":"new"}));
         instance.edit(string(&file, "document_id")?, 0, 0, "!");
-        let hit = lookup(&mut instance, "memory.for_file", json!({"path":"middle"}))?;
+        let hit = lookup(&mut instance, Method::MemoryForFile, json!({"path":"middle"}))?;
         let proof = &item(&hit, &file)?["evidence"][0];
         assert_eq!(proof["delta_id"], alias["delta_id"]);
         assert_eq!(proof["path"], "middle");
-        let results = lookup(&mut instance, "memory.related", json!({"query":"reconsider"}))?;
+        let results = lookup(&mut instance, Method::MemoryRelated, json!({"query":"reconsider"}))?;
         assert_eq!(item(&results, &file)?["spans"], json!([]));
         let moved = item(&results, &target)?;
         assert_eq!(moved["spans"][0]["annotation_id"], note["annotation_id"]);
@@ -924,7 +936,7 @@ mod tests {
         assert_eq!(moved["evidence"][0]["delta_id"], note["delta_id"]);
         assert_eq!(moved["evidence"][1]["delta_id"], rebound["delta_id"]);
         instance.restart();
-        assert_eq!(lookup(&mut instance, "memory.related", json!({"query":"reconsider"}))?, results);
+        assert_eq!(lookup(&mut instance, Method::MemoryRelated, json!({"query":"reconsider"}))?, results);
         Ok(())
     }
 }

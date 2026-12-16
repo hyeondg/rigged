@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
+use protocol::Method;
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,8 +55,8 @@ struct Discussion {
 }
 
 impl Handle {
-    fn from_request(method: &str, input: &Value) -> Result<Self> {
-        if method == "context.selection" {
+    fn from_request(method: Method, input: &Value) -> Result<Self> {
+        if method == Method::ContextSelection {
             super::validate_ids(input)?;
             let seed: Seed = serde_json::from_value(input.clone())
                 .context("invalid_params: expected version and either document_id/start/end or annotation_id")?;
@@ -110,10 +111,10 @@ impl Workspace {
             Some(value) if value == 0 => None,
             _ => bail!("invalid_params: max_depth must be zero or one"),
         };
-        self.context("context.selection", &input, provider)
+        self.context(Method::ContextSelection, &input, provider)
     }
 
-    pub(super) fn context(&mut self, method: &str, input: &Value, provider: Option<&SemanticIndex>) -> Result<Value> {
+    pub(super) fn context(&mut self, method: Method, input: &Value, provider: Option<&SemanticIndex>) -> Result<Value> {
         let handle = Handle::from_request(method, input)?;
         let version = handle.seed.version();
         let doc = self.at_version(version)?;
@@ -161,7 +162,7 @@ impl Workspace {
                 let scope = Scope { doc: &doc, version, view: &view, threads: &threads };
                 semantic = Some(scope.expand(provider, &region)?);
             }
-            if method == "context.selection" {
+            if method == Method::ContextSelection {
                 Some(json!({"document_id":id,"path":view.path,"start":region.start,"end":region.end,
                     "text":text,"document_hash":view.content_hash}))
             } else {
@@ -171,7 +172,7 @@ impl Workspace {
             None
         };
 
-        if method == "context.read" {
+        if method == Method::ContextRead {
             let id = string(input, "annotation_id")?;
             ensure!(
                 discussions.items.iter().any(|item| item.id.to_string() == id),
@@ -180,8 +181,8 @@ impl Workspace {
             return checked(self.annotation_view(&doc, id)?);
         }
         let offset = match method {
-            "context.selection" => 0,
-            "context.page" => integer(input, "offset")?,
+            Method::ContextSelection => 0,
+            Method::ContextPage => integer(input, "offset")?,
             _ => bail!("unknown_method: {method}"),
         };
         let mut page = discussions.page(&doc, &handle, offset)?;
@@ -299,11 +300,11 @@ mod tests {
         let doc = instance.create("a", "code");
         let id = Uuid::parse_str(string(&doc, "document_id")?)?;
         let seed = json!({"version":doc["version"],"document_id":id,"start":0,"end":1});
-        let page = instance.workspace.request("context.selection", seed)?;
+        let page = instance.workspace.request(Method::ContextSelection, seed)?;
         let mut handle = page["context"].clone();
         parse_uuid(string(&handle, "context_id")?, "context_id")?;
         handle["seed"]["document_id"] = id.simple().to_string().into();
-        assert!(instance.workspace.request("context.page", json!({"context":handle,"offset":0})).is_err());
+        assert!(instance.workspace.request(Method::ContextPage, json!({"context":handle,"offset":0})).is_err());
         for invalid in [
             json!({"version":doc["version"],"annotation_id":"note"}),
             json!({"version":doc["version"],"document_id":"file","start":0,"end":1}),
@@ -321,7 +322,7 @@ mod tests {
         let mut ids = Vec::new();
         for (start, end) in [(0, 9), (2, 6), (3, 7), (6, 9)] {
             let note = instance.request(
-                "annotation.create",
+                Method::AnnotationCreate,
                 json!({
                     "document_id":id,"version":document["version"],"start":start,"end":end,
                     "body":"x".repeat(50_000)
@@ -331,30 +332,30 @@ mod tests {
         }
         let version = instance.workspace.version();
         let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
-        let first = instance.workspace.request("context.selection", seed.clone())?;
+        let first = instance.workspace.request(Method::ContextSelection, seed.clone())?;
         assert_eq!(first["root"]["text"], "한");
         assert_eq!(first["total"], 3);
         assert_eq!(first["threads"][0]["annotation_id"], ids[0]);
         assert_eq!(first["threads"][1]["annotation_id"], ids[1]);
         assert_eq!(first["next"]["offset"], 2);
-        instance.request("annotation.reply", json!({"annotation_id":ids[0],"body":"later"}));
+        instance.request(Method::AnnotationReply, json!({"annotation_id":ids[0],"body":"later"}));
         instance.edit(id, 0, 9, "new");
         instance.restart();
-        let page = instance.workspace.request("context.page", first["next"].clone())?;
+        let page = instance.workspace.request(Method::ContextPage, first["next"].clone())?;
         assert_eq!(page["threads"][0]["annotation_id"], ids[2]);
         assert!(page["next"].is_null());
         assert_eq!(page["context"], first["context"]);
-        assert_eq!(instance.workspace.request("context.selection", seed)?, first);
+        assert_eq!(instance.workspace.request(Method::ContextSelection, seed)?, first);
         let read = |id: &Value| json!({"context":first["context"],"annotation_id":id});
-        let detail = instance.workspace.request("context.read", read(&ids[0]))?;
+        let detail = instance.workspace.request(Method::ContextRead, read(&ids[0]))?;
         assert_eq!(detail["version"], version);
         assert_eq!(detail["replies"], json!([]));
-        assert!(instance.workspace.request("context.read", read(&ids[3])).is_err());
+        assert!(instance.workspace.request(Method::ContextRead, read(&ids[3])).is_err());
         let mut bad = first["next"].clone();
         bad["context"]["seed"]["end"] = 9.into();
-        assert!(instance.workspace.request("context.page", bad).is_err());
+        assert!(instance.workspace.request(Method::ContextPage, bad).is_err());
         let focal = instance.workspace.request(
-            "context.selection",
+            Method::ContextSelection,
             json!({
                 "version":instance.workspace.version(),"annotation_id":ids[0]
             }),
@@ -374,21 +375,21 @@ mod tests {
         let mut thread = Value::Null;
         for (start, end) in [(0, 3), (1, 2)] {
             thread = instance.request(
-                "annotation.create",
+                Method::AnnotationCreate,
                 json!({
                     "version":doc["version"],"document_id":id,"start":start,"end":end,"body":"hello"
                 }),
             );
         }
         let seed = json!({"version":thread["version"],"annotation_id":thread["annotation_id"]});
-        let result = instance.workspace.request("context.selection", seed.clone())?;
+        let result = instance.workspace.request(Method::ContextSelection, seed.clone())?;
         assert_eq!(result["total"], 2);
         assert_eq!(result["root"]["text"], "b");
         assert_eq!(result["threads"][0]["annotation_id"], thread["annotation_id"]);
         assert_eq!(result["threads"][0]["matches"][0]["start"], 1);
         let mut invalid = seed;
         invalid["document_id"] = id.into();
-        assert!(instance.workspace.request("context.selection", invalid).is_err());
+        assert!(instance.workspace.request(Method::ContextSelection, invalid).is_err());
         Ok(())
     }
 
@@ -415,7 +416,7 @@ mod tests {
         let mut notes = Vec::new();
         for (pos, label) in [(call, "selected"), (body, "implementation")] {
             let note = instance.request(
-                "annotation.create",
+                Method::AnnotationCreate,
                 json!({
                     "document_id":id,"version":doc["version"],"start":pos,"end":pos+4,"body":label
                 }),
@@ -446,7 +447,7 @@ mod tests {
         assert_eq!(direct["context"], preview["context"]);
         assert_eq!(direct["threads"], preview["threads"]);
         assert!(direct.get("semantic").is_none());
-        instance.request("annotation.reply", json!({"annotation_id":notes[1],"body":"later"}));
+        instance.request(Method::AnnotationReply, json!({"annotation_id":notes[1],"body":"later"}));
         instance.edit(id, 0, 0, "fn retry() {}\n");
         let current = instance
             .workspace
@@ -455,7 +456,7 @@ mod tests {
         assert_eq!(current["semantic"]["references"][0]["targets"].as_array().map(Vec::len), Some(2));
         let read = instance
             .workspace
-            .request("context.read", json!({"context":preview["context"],"annotation_id":notes[1]}))?;
+            .request(Method::ContextRead, json!({"context":preview["context"],"annotation_id":notes[1]}))?;
         assert_eq!(read["replies"], json!([]));
         assert_eq!(instance.workspace.selection_context(seed.clone(), &provider)?, result);
         instance.restart();
@@ -471,7 +472,7 @@ mod tests {
         let doc = instance.create("large.rs", &code);
         let start = code.rfind("big").context("missing call")?;
         let note = instance.request(
-            "annotation.create",
+            Method::AnnotationCreate,
             json!({"document_id":doc["document_id"],"version":doc["version"],
             "start":start,"end":start+3,"body":"why?"}),
         );
@@ -627,11 +628,12 @@ mod benchmark {
                 }
                 assert!(!threads.is_empty());
                 assert_eq!(page["next"]["offset"], seen.len());
-                page = workspace.request("context.page", page["next"].take())?;
+                page = workspace.request(Method::ContextPage, page["next"].take())?;
             }
             assert!(seen.iter().eq(spans.iter().map(|span| &span.annotation_id)));
             let last = seen.last().context("missing final thread")?;
-            let detail = workspace.request("context.read", json!({"context":page["context"],"annotation_id":last}))?;
+            let detail =
+                workspace.request(Method::ContextRead, json!({"context":page["context"],"annotation_id":last}))?;
             assert_eq!(detail["annotation_id"], last.to_string());
             let cold = Instant::now();
             let page = workspace.selection_context(seed.clone(), &provider)?;
