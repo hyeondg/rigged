@@ -216,6 +216,10 @@ impl Workspace {
         if schema != "3" {
             tx.execute_batch(include_str!("../migrations/008_thread_tree.sql"))?;
         }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS monitored_file_deltas
+             ON thread_deltas(thread_id, json_extract(metadata,'$.file_id'), sequence) WHERE source='local';",
+        )?;
         tx.commit()?;
         let mut this = Self {
             memory: memory::Cache::default(),

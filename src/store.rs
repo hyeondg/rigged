@@ -4,6 +4,7 @@
 
 pub(crate) mod github;
 pub(crate) mod native;
+pub(crate) mod schedule;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -63,7 +64,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../migrations/001_initial.sql"))?;
             }
-            1..=5 => {}
+            1..=6 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -92,6 +93,9 @@ impl Store {
         }
         if version < 5 {
             connection.execute_batch(include_str!("../migrations/011_coordination.sql"))?;
+        }
+        if version < 6 {
+            connection.execute_batch(include_str!("../migrations/012_responsibilities.sql"))?;
         }
         connection.execute_batch(include_str!("../migrations/005_github.sql"))?;
         let mut store = Self { connection, root };

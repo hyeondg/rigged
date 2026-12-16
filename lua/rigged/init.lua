@@ -53,6 +53,20 @@ local cancel_run
 local request
 
 local function notification(event, data)
+  if event == 'responsibility.progress' then
+    if data.status ~= 'running' then
+      local file = data.file_id
+      for _, entry in pairs(state.workspace and state.workspace.entries or {}) do
+        if entry.document_id == file then
+          file = entry.path
+          break
+        end
+      end
+      local status = type(data.denial) == 'string' and data.denial or data.status
+      vim.notify('Rigged · ' .. data.actor_id .. ' · ' .. file .. ' · ' .. status .. '. Open :RiggedResponsibilities to inspect.')
+    end
+    return
+  end
   if (event == 'workspace.available' or event == 'thread.available') and state.opts.socket then
     state.workspace:available(data)
     return
@@ -913,6 +927,11 @@ function M.comment(body, range)
   else
     submit(body)
   end
+end
+
+function M.responsibilities()
+  ensure_setup()
+  require('rigged.review').open(state, source_buffer(), nil, true)
 end
 
 function M.native_review(prompt)

@@ -8,7 +8,7 @@ pub(crate) struct Command<'a> {
 }
 
 impl Command<'_> {
-    fn save(&self, transaction: &Transaction<'_>, receipt: &Value) -> Result<()> {
+    pub(super) fn save(&self, transaction: &Transaction<'_>, receipt: &Value) -> Result<()> {
         transaction.execute("INSERT INTO native_commands VALUES (?,?,?,?)", params![
             self.thread,
             self.operation,
@@ -55,7 +55,7 @@ impl Store {
         Ok(Some(serde_json::from_str(&receipt)?))
     }
 
-    fn create_native_in(transaction: &Transaction<'_>, root: &Path, input: NativeInput) -> Result<Run> {
+    pub(super) fn create_native_in(transaction: &Transaction<'_>, root: &Path, input: NativeInput) -> Result<Run> {
         let NativeInput { mut capture, actor, prompt, context } = input;
         let session = Self::create_session_in(transaction, root, &actor)?;
         capture.session_id = session.id.clone();

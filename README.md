@@ -336,6 +336,33 @@ finishes. Each draft requires separate human approval.
 The [coordination protocol](docs/protocol.md#native-coordination) also
 supports explicit transfers of active work between configured profiles.
 
+### Recurring responsibilities
+
+Before enabling automatic reviews, choose a provider authorized to receive
+the synchronized file and its edit history. Set `"allow_schedules": true`
+on that native profile and restart the owner. The default is off.
+
+1. In a synchronized file on the default Thread, open **Manage Responsibilities**
+   in VS Code or `:RiggedResponsibilities` in Neovim.
+2. Choose **New responsibility**, a provider, read-only access or child
+   drafts, and a template. Save a manual check, a check after 30 seconds
+   without a file change, a 24-hour interval or a Friday check at 09:00
+   in your chosen time zone. Saving leaves the responsibility inactive.
+3. Reopen the command and select **Run once** to evaluate a sample.
+   Inspect the result and approve revised instructions if necessary.
+   Select **Activate** separately to start an automatic rule.
+4. Keep the owner running for timely checks. The editors may disconnect.
+   Reopen the command to see the last result, any blocker or the next
+   scheduled time. **Pause** cancels a running check and stops recurrence.
+   Review each proposed patch with the child review workflow below.
+
+After downtime, the owner combines missed checks into one run. It records
+interrupted work and avoids resending the same provider request. A denied
+automatic check blocks further dispatch. Resolve the cause, pause and
+reactivate. If the provider profile changed, review and save a new
+definition first. The [owner protocol](docs/protocol.md#recurring-responsibilities)
+also supports custom prompts, intervals, weekly times and debounce windows.
+
 ### Review a child Thread
 
 Open a synchronized file in the default Thread. Ask a native teammate to
@@ -555,7 +582,9 @@ existing session search continues to use `memory.search`.
   [Migration 010](migrations/010_integration.sql) advances the store to
   version 4 for reviewed candidates, verification evidence and approvals.
   [Migration 011](migrations/011_coordination.sql) advances the store to
-  version 5 for coordinated runs. Earlier servers cannot open version 5.
+  version 5 for coordinated runs. [Migration 012](migrations/012_responsibilities.sql)
+  advances the store to version 6 for responsibilities, occurrences and
+  notifications. Earlier servers cannot open version 6.
   Restoring only the backup loses subsequent writes.
 
 ## Remote access

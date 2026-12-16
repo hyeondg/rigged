@@ -376,7 +376,29 @@ local function native_review_choices()
     local responses = {
       ['thread.read'] = { thread_id = 'root', version = 'base' },
       ['document.read'] = { path = entry.path, text = entry.ack.text },
-      ['actor.list'] = { actors = { { actor_id = 'native:a', model = 'fixture', peers = { 'native:b' }, subagents = { 'native:b' } } } },
+      ['actor.list'] = {
+        actors = {
+          { actor_id = 'native:a', model = 'fixture', allow_schedules = true, allow_drafts = true, peers = { 'native:b' }, subagents = { 'native:b' } },
+        },
+      },
+      ['responsibility.list'] = {
+        items = {
+          {
+            responsibility_id = 'plan',
+            actor_id = 'native:a',
+            revision = 2,
+            prompt = 'Review',
+            trigger = { kind = 'on_change' },
+            active = false,
+            running_run_id = vim.NIL,
+            blocked = vim.NIL,
+          },
+        },
+        done = true,
+      },
+      ['responsibility.templates'] = { items = { { template_id = 'reliability', prompt = 'Review' } } },
+      ['responsibility.set'] = { active = false },
+      ['responsibility.activate'] = { active = true },
       ['thread.fork'] = { thread_id = 'child', version = 'initial' },
       ['agent.start'] = { thread_id = params.thread_id, run_id = 'run' },
       ['agent.get'] = { status = 'completed', actor_id = 'native:a', answer = 'Done', dependents = {} },
@@ -394,6 +416,32 @@ local function native_review_choices()
   check(not requests['agent.start'].limits, 'single reviewer does not enable delegation')
   requests, selection = {}, 2
   require('rigged.review').open(state, buf, 'Review')
+  local choices = { 1, 1, 1, 2 }
+  vim.ui.select = function(items, _, done)
+    done(items[table.remove(choices, 1)])
+  end
+  require('rigged.review').open(state, buf, nil, true)
+  local plan = requests['responsibility.set']
+  same(
+    { plan.thread_id, plan.file_id, plan.allow_drafts, plan.expected_revision, plan.trigger.kind },
+    { 'root', 'file', false, 0, 'on_change' },
+    'schedule defaults to read only and inactive'
+  )
+  check(not requests['responsibility.activate'], 'creation does not activate')
+  local confirm = vim.fn.confirm
+  for decision = 1, 2 do
+    choices = { 2, 2 }
+    vim.fn.confirm = function(_, _, default)
+      same(default, 1, 'decline by default')
+      return decision
+    end
+    require('rigged.review').open(state, buf, nil, true)
+    if decision == 1 then
+      check(not requests['responsibility.activate'], 'declined activation is inert')
+    end
+  end
+  vim.fn.confirm = confirm
+  same(requests['responsibility.activate'].expected_revision, 2, 'activation requires the inspected revision')
   vim.ui.select, require('rigged.ui').message, vim.notify = select, message, notify
   check(not requests['thread.fork'], 'the owner forks only for scoped subagents')
   local start = requests['agent.start']

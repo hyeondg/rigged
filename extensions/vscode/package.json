@@ -143,6 +143,11 @@
         "category": "Rigged"
       },
       {
+        "command": "rigged.responsibilities",
+        "title": "Manage Responsibilities",
+        "category": "Rigged"
+      },
+      {
         "command": "rigged.nativeReview",
         "title": "Ask Native Teammate",
         "category": "Rigged"

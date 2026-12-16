@@ -243,6 +243,7 @@ class NativeTeammateTests(unittest.TestCase):
                         "review": dict(
                             profile,
                             allow_drafts=True,
+                            allow_schedules=True,
                             peers=["native:reader", "native:writer"],
                             subagents=["native:writer"],
                         ),
@@ -763,11 +764,423 @@ class NativeTeammateTests(unittest.TestCase):
             "stale_approval",
         )
 
+    def schedule(self, **options):
+        self.parent = dict(thread_id=self.start["thread_id"])
+        params = dict(
+            self.parent,
+            op_id="schedule",
+            actor_id="native:review",
+            file_id=self.file,
+            template_id="reliability",
+            trigger=dict(kind="interval", every_seconds=3600),
+            expected_revision=0,
+        )
+        params.update(options)
+        plan = self.client.request("responsibility.set", params)
+        self.assertFalse(plan["active"])
+        self.assertEqual(self.client.request("responsibility.set", params), plan)
+        self.identity = dict(self.parent, responsibility_id=plan["responsibility_id"])
+        return plan
+
+    def control(self, action, plan, **options):
+        params = dict(
+            self.identity,
+            op_id=action + str(plan["revision"]),
+            expected_revision=plan["revision"],
+        )
+        params.update(options)
+        return self.client.request("responsibility." + action, params)
+
+    def schedule_events(self, after=0):
+        return self.client.request(
+            "responsibility.events", dict(self.identity, after=after)
+        )["items"]
+
+    def make_overdue(self):
+        self.client.close(kill=True)
+        at = int(time.time()) - 10
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute(
+                "UPDATE responsibilities SET next_at=? WHERE id=?",
+                (at - 7200, self.identity["responsibility_id"]),
+            )
+        self.connect()
+        return at
+
+    def test_schedule_restart_coalesces_once_and_interrupts_without_retry(self):
+        inactive = self.schedule()
+        plan = self.control("activate", inactive)
+        self.assertGreater(plan["next_at"], int(time.time()))
+        at = self.make_overdue()
+        model = self.receive()
+        self.assertFalse(
+            {"message", "spawn_agent", "propose_patch"}
+            & {t["function"]["name"] for t in model["tools"]}
+        )
+        (event,) = self.schedule_events()
+        self.assertEqual(
+            (event["scheduled_at"], event["coalesced"], event["status"]),
+            (at, 2, "running"),
+        )
+        self.assertEqual(event["run_thread_id"], self.parent["thread_id"])
+        self.assertEqual(
+            self.client.request("responsibility.get", self.identity)["next_at"],
+            at + 3600,
+        )
+        self.client.close(kill=True)
+        self.connect()
+        (final,) = self.schedule_events(event["sequence"])
+        self.assertEqual(
+            (final["task_id"], final["status"]), (event["task_id"], "interrupted")
+        )
+        self.assertEqual(
+            self.client.request("responsibility.get", self.identity)["last"], final
+        )
+        self.listener.settimeout(0.15)
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_schedule_denial_blocks_and_feedback_is_revision_bound(self):
+        plan = self.control("activate", self.schedule(allow_drafts=True))
+        original = self.config.read_text()
+        profiles = json.loads(original)
+        profiles["profiles"]["review"]["allow_schedules"] = False
+        self.config.write_text(json.dumps(profiles))
+        self.make_overdue()
+        denial = self.client.wait_for(
+            lambda m: m.get("event") == "responsibility.progress"
+        )["data"]
+        self.assertEqual(
+            (denial["status"], denial["denial"], denial["run_id"]),
+            ("denied", "permission_denied", None),
+        )
+        self.assertEqual(self.client.request("thread.children")["items"], [])
+        self.config.write_text(original)
+        self.make_overdue()
+        correction = dict(
+            occurrence_id=denial["occurrence_id"],
+            prompt="Only check cancellation on the pinned branch.",
+        )
+        revised = self.control("approve_feedback", plan, **correction)
+        self.assertEqual(revised["blocked"], "permission_denied")
+        self.assertEqual(revised["feedback_from"], denial["occurrence_id"])
+        historical = self.client.request(
+            "responsibility.get", dict(self.identity, revision=plan["revision"])
+        )
+        self.assertEqual(historical["prompt"], plan["prompt"])
+        self.assertEqual(len(self.schedule_events()), 1)
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "responsibility.approve_feedback",
+                dict(
+                    self.identity,
+                    op_id="replay",
+                    expected_revision=revised["revision"],
+                    **correction,
+                ),
+            ),
+        )
+        active = self.control("activate", self.control("pause", revised))
+        self.assertIsNone(active["blocked"])
+        self.make_overdue()
+        model = self.receive()
+        self.assertIn(correction["prompt"], json.dumps(model["messages"]))
+        event = self.schedule_events()[-1]
+        self.assertEqual(event["revision"], active["revision"])
+        self.assertNotEqual(event["run_thread_id"], self.parent["thread_id"])
+        self.scope = dict(thread_id=event["run_thread_id"], run_id=event["run_id"])
+        self.respond(self.read)
+        self.respond(self.draft(self.results()["r"]["receipt_id"]))
+        self.results()
+        self.respond()
+        result = self.finish()
+        self.assertEqual(
+            result["responsibility"]["occurrence_id"], event["occurrence_id"]
+        )
+        self.client.close()
+        self.connect()
+        self.assertEqual(
+            self.client.request("thread.read")["version"], self.start["version"]
+        )
+        target = dict(self.parent, file_id=self.file)
+        (item,) = self.client.request("integration.list", target)["items"]
+        self.assertEqual(item["proposal_id"], result["draft"]["id"])
+        candidate = self.client.request(
+            "integration.prepare",
+            dict(
+                target,
+                proposal_id=item["proposal_id"],
+                source_thread_id=event["run_thread_id"],
+            ),
+        )
+        self.assertEqual(candidate["text"], "fixed\n")
+        self.client.request("integration.commit", self.verify(candidate))
+        self.assertEqual(
+            [e["status"] for e in self.schedule_events()],
+            ["denied", "running", "completed"],
+        )
+
+    def test_schedule_file_monitor_follows_rename_and_coalesces_while_busy(self):
+        plan = self.schedule(trigger=dict(kind="on_change", debounce_seconds=0))
+        renamed = self.client.request(
+            "document.rename",
+            dict(
+                document_id=self.file,
+                observed_version=self.start["version"],
+                op_id="rename-before",
+                path="before.rs",
+            ),
+        )
+        self.control("activate", plan)
+        child = self.client.request(
+            "thread.fork", dict(op_id="fork", version=renamed["version"])
+        )
+        self.client.request(
+            "document.replace",
+            dict(
+                thread_id=child["thread_id"],
+                document_id=self.file,
+                base_version=child["version"],
+                op_id="sibling",
+                text="private",
+            ),
+        )
+        other = self.client.request(
+            "document.open", dict(op_id="other", path="other.rs", text="test")
+        )
+        changed = self.client.request(
+            "document.replace",
+            dict(
+                document_id=other["document_id"],
+                base_version=other["version"],
+                op_id="other-edit",
+                text="other",
+            ),
+        )
+        rename = dict(
+            document_id=self.file,
+            observed_version=changed["version"],
+            op_id="rename",
+            path="after.rs",
+        )
+        pinned = self.client.request("document.rename", rename)
+        self.assertEqual(self.client.request("document.rename", rename), pinned)
+        self.receive()
+        (event,) = self.schedule_events()
+        self.assertEqual(
+            (event["source_version"], event["coalesced"]), (pinned["version"], 0)
+        )
+        self.assertTrue(event["delta_id"])
+        self.scope = dict(self.parent, run_id=event["run_id"])
+        for content in ["one", "two"]:
+            pinned = self.client.request(
+                "document.replace",
+                dict(
+                    document_id=self.file,
+                    base_version=pinned["version"],
+                    op_id=content,
+                    text=content,
+                ),
+            )
+        self.respond(self.read)
+        self.assertEqual(self.results()["r"]["text"], "pinned\n")
+        self.respond()
+        self.finish()
+        self.receive()
+        latest = self.schedule_events()[-1]
+        self.assertEqual(
+            (latest["source_version"], latest["coalesced"]), (pinned["version"], 1)
+        )
+        self.scope = dict(self.parent, run_id=latest["run_id"])
+        self.respond(self.read)
+        self.assertEqual(self.results()["r"]["text"], "two")
+        self.respond()
+        self.finish()
+        self.assertEqual(
+            [e["status"] for e in self.schedule_events()], ["running", "completed"] * 2
+        )
+
+    def test_schedule_ignores_imports_and_stops_at_file_retirement(self):
+        self.control(
+            "activate",
+            self.schedule(trigger=dict(kind="on_change", debounce_seconds=0)),
+        )
+        replica = Client(self.root, self.root / "replica")
+        self.addCleanup(replica.close)
+        replica.request(
+            "workspace.import",
+            dict(op_id="import", envelope=self.client.request("workspace.export")),
+        )
+        replica.request(
+            "document.replace",
+            dict(
+                op_id="external",
+                document_id=self.file,
+                base_version=replica.request("thread.read")["version"],
+                text="imported",
+            ),
+        )
+        packet = replica.request("workspace.export")
+        for operation in ["incoming", "duplicate"]:
+            self.client.request(
+                "workspace.import", dict(op_id=operation, envelope=packet)
+            )
+        self.client.close(kill=True)
+        self.connect()
+        self.client.request(
+            "document.retire",
+            dict(
+                op_id="retire",
+                document_id=self.file,
+                base_version=self.client.request("thread.read")["version"],
+            ),
+        )
+        replacement = self.client.request(
+            "document.open", dict(op_id="replacement", path="demo.rs", text="new")
+        )
+        self.assertNotEqual(replacement["document_id"], self.file)
+        event = self.client.wait_for(
+            lambda item: item.get("event") == "responsibility.progress"
+        )["data"]
+        self.assertEqual(
+            (event["status"], event["coalesced"], event["denial"]),
+            ("denied", 0, "file_unavailable"),
+        )
+        self.assertEqual(
+            self.client.request(
+                "responsibility.list",
+                dict(self.parent, file_id=replacement["document_id"]),
+            )["items"],
+            [],
+        )
+        self.listener.settimeout(0.15)
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_schedule_worker_limit_and_paged_recovery(self):
+        identities = []
+        for index in range(17):
+            self.schedule(op_id=str(index), trigger=dict(kind="manual"))
+            identities.append(self.identity)
+        page = self.client.request("responsibility.list", self.parent)
+        self.assertFalse(page["done"])
+        tail = self.client.request(
+            "responsibility.list", dict(self.parent, after=page["next"])
+        )
+        self.assertTrue(tail["done"])
+        self.assertEqual(
+            [p["responsibility_id"] for p in page["items"] + tail["items"]],
+            [p["responsibility_id"] for p in identities],
+        )
+        for index, identity in enumerate(identities[:4]):
+            self.client.request(
+                "responsibility.run",
+                dict(identity, op_id="run" + str(index), expected_revision=1),
+            )
+            self.receive()
+        fifth = dict(identities[4], op_id="fifth", expected_revision=1)
+        self.assertEqual(
+            self.client.request_raw("responsibility.run", fifth)["error"]["code"],
+            "busy",
+        )
+        self.client.request(
+            "responsibility.pause",
+            dict(identities[0], op_id="free", expected_revision=1),
+        )
+        self.client.request("responsibility.run", fifth)
+        self.receive()
+        self.client.close(kill=True)
+        self.connect()
+        self.assertEqual(
+            len(self.client.request("responsibility.events", self.parent)["items"]), 10
+        )
+
+    def test_schedule_manual_atomicity_pause_and_policy(self):
+        self.assertIn("responsibilities", self.client.request("hello")["capabilities"])
+        template = self.client.request("responsibility.templates")["items"][0]
+        for override in [
+            dict(actor_id="native:reader"),
+            dict(trigger=dict(kind="interval", every_seconds=0)),
+            dict(
+                trigger=dict(
+                    kind="weekly", timezone="bogus", weekday=1, hour=9, minute=0
+                )
+            ),
+            dict(prompt="ambiguous"),
+            dict(expected_revision=7),
+        ]:
+            params = dict(
+                self.start,
+                expected_revision=0,
+                template_id=template["template_id"],
+                trigger=dict(kind="manual"),
+            )
+            del params["version"], params["prompt"]
+            params.update(override)
+            self.assertIn(
+                "error", self.client.request_raw("responsibility.set", params)
+            )
+        plan = self.schedule(trigger=dict(kind="manual"), allow_drafts=True)
+        self.assertEqual(template["prompt"], plan["prompt"])
+        self.assertEqual(
+            self.client.request(
+                "responsibility.list", dict(self.parent, file_id=self.file)
+            )["items"],
+            [plan],
+        )
+        command = dict(self.identity, op_id="run1", expected_revision=1)
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute(
+                "CREATE TRIGGER fail_occurrence BEFORE INSERT ON responsibility_occurrences BEGIN SELECT RAISE(ABORT,'rollback'); END"
+            )
+        self.assertIn("error", self.client.request_raw("responsibility.run", command))
+        self.assertEqual(self.client.request("thread.children")["items"], [])
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute("DROP TRIGGER fail_occurrence")
+            self.assertEqual(
+                database.execute("SELECT count(*) FROM runs").fetchone()[0], 0
+            )
+        event = self.control("run", plan)
+        self.assertEqual(event, self.control("run", plan))
+        self.receive()
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "responsibility.run", dict(command, op_id="overlap")
+            ),
+        )
+        self.respond(self.read)
+        self.respond(self.draft(self.results()["r"]["receipt_id"]))
+        self.results()
+        paused = self.control("pause", plan)
+        self.assertIsNone(paused["running_run_id"])
+        self.assertEqual(paused["last"]["status"], "cancelled")
+        self.assertIn(
+            "error",
+            self.client.request_raw("responsibility.run", dict(command, op_id="stale")),
+        )
+        self.assertEqual(
+            self.client.request(
+                "integration.list", dict(self.parent, file_id=self.file)
+            )["items"],
+            [],
+        )
+        self.assertEqual(
+            [event["status"] for event in self.schedule_events()],
+            ["running", "cancelled"],
+        )
+
     def test_version_four_upgrade_preserves_earlier_review_receipts(self):
         draft = self.prepare_draft()
         self.client.close()
         with sqlite3.connect(self.root / "state") as database:
             database.executescript("""
+                DROP TRIGGER notify_occurrence_result;
+                DROP TABLE responsibility_notifications;
+                DROP TABLE responsibility_occurrences;
+                DROP TABLE responsibilities;
+                DROP TABLE responsibility_revisions;
                 DROP VIEW reviewable_native_drafts;
                 DROP TABLE native_links;
                 DROP INDEX native_event_lookup;
@@ -786,7 +1199,7 @@ class NativeTeammateTests(unittest.TestCase):
             )
             self.client.close()
         with sqlite3.connect(self.root / "state") as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertEqual(
                 database.execute("PRAGMA foreign_key_check").fetchall(), []
             )

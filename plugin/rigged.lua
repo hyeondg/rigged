@@ -27,6 +27,7 @@ action('RiggedSearch', 'search', { nargs = '*' })
 action('RiggedAttach', 'attach')
 action('RiggedThreads', 'threads')
 action('RiggedForkThread', 'fork_thread')
+action('RiggedResponsibilities', 'responsibilities')
 action('RiggedNativeReview', 'native_review', { nargs = '+' })
 action('RiggedReviewIntegration', 'review_integration')
 for _, decision in ipairs({ 'Resolve', 'Approve', 'Reject' }) do

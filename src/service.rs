@@ -157,6 +157,10 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
+        if request.method.starts_with("responsibility.") {
+            ensure!(remote_principal.is_none(), "permission_denied: responsibilities require the private owner");
+            return self.responsibility_request(request).await;
+        }
         if request.method.starts_with("integration.") {
             ensure!(remote_principal.is_none(), "permission_denied: integration requires the owner");
             let thread = string(&request.params, "thread_id")?;
@@ -211,7 +215,7 @@ impl Service {
                 "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -1105,10 +1109,15 @@ pub async fn serve(
     let pending = FuturesUnordered::new();
     tokio::pin!(pending);
     let mut waiting = HashMap::<String, usize>::new();
+    let mut schedule = service.schedule_timer()?;
     let mut eof = false;
     let loop_result: Result<()> = async {
         while !eof || !pending.is_empty() {
             let (id, answer, started, repeats) = tokio::select! {
+                _ = schedule.0.tick(), if !eof => {
+                    service.poll_schedule(&mut schedule.1).await?;
+                    continue;
+                }
                 frame = input.next(), if !eof => {
                     let Some(frame) = frame else {
                         eof = true;

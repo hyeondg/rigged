@@ -49,6 +49,16 @@ to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
 `@editor` in one submitted comment or reply to request separate reviews.
 Review proposed edits in Neovim or an ACP client.
 
+## Recurring reviews
+
+Enable `allow_schedules` on a trusted native profile. Open a synchronized
+default Thread file and choose **Rigged: Manage Responsibilities**. Save
+a template, run it once and inspect the result before activating automatic
+checks. The owner can send file contents and history while editors are
+closed. Use the same command to pause or approve revised instructions.
+[Scheduling and recovery](https://github.com/hyeondg/rigged#recurring-responsibilities)
+explains missed checks, blocked profiles and notification history.
+
 ## Review child changes
 
 [Configure native teammates](https://github.com/hyeondg/rigged#native-teammates)

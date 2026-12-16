@@ -333,6 +333,15 @@ Track mailbox delivery, acknowledgement and reply separately. Deduplicate by eve
 
 ### Scheduling, supervision and failures
 
+**Implemented in milestone 7.** The [owner protocol](../protocol.md#recurring-responsibilities)
+supports manual checks, fixed intervals, weekly local times and monitored
+file changes. An owner transaction admits one Task for the latest due
+slot, then starts a generation-fenced native Run. The owner lock provides
+exclusive dispatch. The current implementation records interrupted Runs
+without redispatch and keeps notifications in the owner database. Both
+editors expose activation, pause, results and explicit prompt revisions.
+Distributed leases, external delivery and connector execution remain open.
+
 A responsibility can be manual, calendar-based or triggered by an admitted event. Record timezone, next occurrence, missed-run policy, debounce window, overlap policy and trigger revision. Use a unique occurrence key such as `(responsibility_id, revision, scheduled_utc)` or `(subscription_id, source_delta_id)`. Coalesce missed intervals by default and show skipped occurrences. Handle daylight-saving folds and gaps with explicit tests. A durable rule evaluates new eligible events only after activation. Reindexing, importing history and replaying editor notifications must never dispatch work.
 
 Store ready Tasks in the owner database. A short transaction claims one using a generation and lease. The owner resumes scheduling after restart. Provider I/O, indexing and tests happen away from the serialized writer. Late completions must match the active generation. A lost lease blocks further writes. The scheduler can run with both editors closed as long as the owner service is alive.

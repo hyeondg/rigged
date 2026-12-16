@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import * as path from "node:path";
+import { responsibilities } from "./responsibilities";
 import { Reviews, Target } from "./review";
 import { Sidebar } from "./sidebar";
 import { avatarUri } from "./avatar";
@@ -309,6 +310,23 @@ class Root {
         }
       },
       (name, data) => {
+        if (name === "responsibility.progress") {
+          if (data.status !== "running") {
+            const path = Object.keys(this.j.state.docs).find(
+              (key) => this.j.state.docs[key].id === data.file_id,
+            );
+            void v.window.showInformationMessage(
+              "Rigged · " +
+                data.actor_id +
+                " · " +
+                (path ?? data.file_id) +
+                " · " +
+                (data.denial ?? data.status) +
+                ". Open Manage Responsibilities to inspect.",
+            );
+          }
+          return;
+        }
         if (!this.prompts.has(data?.session_id)) return;
         if (
           name === "run.completed" ||
@@ -742,6 +760,7 @@ export async function activate(context: v.ExtensionContext) {
       path: binding.key,
     };
   }
+  command("responsibilities", () => responsibilities(reviewTarget(true)));
   command("nativeReview", () => reviews.start(reviewTarget(true)));
   command("reviewIntegration", () => reviews.choose(reviewTarget()));
   command("resolveIntegration", () => reviews.resolve());

@@ -463,6 +463,91 @@ nor WebSocket guests can authorize a transfer.
    `predecessor` on the successor. Dependent runs cannot transfer tasks.
    Retry either command with its original operation ID for the saved receipt.
 
+### Recurring responsibilities
+
+The private owner advertises `responsibilities` over JSONL and its local
+socket. WebSocket members cannot create, inspect or activate rules. A rule
+belongs to one Thread, one File ID and one configured native Actor. Forking
+a Thread or exporting a workspace carries no schedule or credential.
+Set `allow_schedules` on the owner profile to opt in. It defaults to false.
+`actor.list` reports this permission, `allow_drafts` and the profile revision.
+
+Save a definition with `expected_revision: 0`. This example uses Friday
+at 09:00 in Seoul. Substitute the IDs from `thread.read` and `document.read`.
+
+```json
+{
+  "v": 1,
+  "id": "save-1",
+  "method": "responsibility.set",
+  "params": {
+    "op_id": "save-friday",
+    "expected_revision": 0,
+    "thread_id": "<thread_id>",
+    "file_id": "<document_id>",
+    "actor_id": "native:review",
+    "template_id": "reliability",
+    "trigger": { "kind": "weekly", "timezone": "Asia/Seoul", "weekday": 5, "hour": 9, "minute": 0 },
+    "allow_drafts": false
+  }
+}
+```
+
+Use the returned `responsibility_id`, `thread_id` and current revision
+for subsequent commands. Each mutation needs a fresh `op_id` and
+`expected_revision`. An identical retry in the same client journal returns
+its original receipt. A conflicting reuse fails. An outdated revision
+fails with `stale_revision`. All times are Unix seconds unless noted.
+
+| Method | Input and effect |
+| --- | --- |
+| `responsibility.templates` | Returns `items` with `template_id` and `prompt` for `reliability` and `explain_change`. |
+| `responsibility.set` | Save an inactive revision. Include `responsibility_id` to replace an existing definition. Supply exactly one template ID or a nonblank `prompt` of at most 64 KiB. The file must be live, unambiguous and at most 256 KiB. Drafts default to disabled. |
+| `responsibility.run` | Run once at the current head, including while inactive. Returns the admission or denial receipt. Leaves the automatic cursor and activation unchanged. |
+| `responsibility.activate` | Activate an inactive interval, weekly or change rule. Sets its next time or begins observing future committed edits. |
+| `responsibility.pause` | Create an inactive revision. Atomically cancel any active run and fence late completions, including manual runs. |
+| `responsibility.approve_feedback` | Supply a finished or denied `occurrence_id` of the current revision and the full replacement `prompt`. Records `feedback_from` and preserves activation, next time, cursor and any blocker. The model cannot approve feedback. |
+| `responsibility.get` | Supply Thread and responsibility IDs. The current definition includes `next_at`, `running_run_id`, `blocked` and the latest notification when available. Add `revision` to read an immutable definition with action and change time. |
+| `responsibility.list` | Supply `thread_id` and optional `file_id`. Returns up to 16 current definitions. |
+| `responsibility.events` | Supply `thread_id` and optional `responsibility_id`. Returns up to 32 durable notifications. |
+
+For either list, start with `after: 0` and pass `next` as `after` until `done`.
+Retain the event cursor for the same filter after reconnecting. Use
+`responsibility.progress` as a live hint on the source Thread. A notification
+identifies the occurrence, Task, revision, slot, scheduled and admission
+times, pinned `source_version`, optional `delta_id` and `coalesced` count.
+It also includes `sequence`, `status`, and either `denial` or a Run handle.
+For the answer, use `agent.get` with `run_id` and `run_thread_id` as its
+`thread_id`. Its `responsibility` field links back to the source Thread.
+
+| Trigger kind | Policy |
+| --- | --- |
+| `manual` | Only supervised runs. |
+| `interval` | Positive integer `every_seconds` up to 4,294,967,295. First due one interval after activation. Later times stay aligned to that anchor. |
+| `weekly` | IANA `timezone`, ISO `weekday` from Monday 1 to Sunday 7, `hour` 0–23, `minute` 0–59. Skip a nonexistent local time and use the first instant of a repeated one. |
+| `on_change` | `debounce_seconds` from 0 to 86,400. Observe local edits, replacements, renames, undo, redo and retirement on the selected Thread and File ID. The newest matching Delta pins the input. Ignore imports, historical indexing, other files, forks and duplicate deliveries. Retirement blocks dispatch, even if a replacement uses the old path. |
+
+The owner checks once a second while serving. It allows one active Run per
+responsibility and four concurrent responsibility Runs overall. Each uses
+at most eight model calls and sixteen tool calls. Delegation and handoff
+are disabled. Drafting requires explicit permission in both the definition
+and profile. Every draft-capable Run uses a fresh child of the source
+Thread. Only human approval through reviewed integration can apply it.
+
+After downtime or overlap, admit only the latest eligible slot. `coalesced`
+counts earlier slots or edits combined into it. A single SQLite transaction
+records the unique occurrence, Task ID, notification, cursor advance and
+any child, session, snapshot and Run before provider I/O. A crash after
+admission interrupts the Run on startup. Recovery never retries that slot.
+This guarantees unique local admission. A provider may have processed an
+interrupted request.
+
+Automatic denial consumes the slot, records a reason and blocks automatic
+dispatch without creating a child or contacting a model. Check the profile,
+credential, file and path. Restore authorization, pause and reactivate.
+Changed profiles require a newly saved definition or restoration of the
+original profile. A manual check leaves any automatic blocker in place.
+
 ### Reviewed Thread integration
 
 The owner advertises `thread_integration` over local JSONL and its private

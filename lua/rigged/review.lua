@@ -213,8 +213,185 @@ local function start(target, prompt)
   end)
 end
 
-function M.open(state, buf, prompt)
-  if state.opts.server or not buf or (prompt and state.opts.thread_id) then
+local function select_item(title, items, done)
+  vim.ui.select(items, {
+    prompt = title,
+    format_item = function(item)
+      return item.label
+    end,
+  }, function(item)
+    if item then
+      done(item)
+    end
+  end)
+end
+
+local function create_plan(target)
+  request(target, 'actor.list', {}, function(profiles)
+    local choices = {}
+    for _, actor in ipairs(profiles.actors) do
+      if actor.allow_schedules then
+        local name = actor.actor_id .. ' · ' .. actor.model
+        table.insert(choices, { label = name .. ' · read only', actor = actor.actor_id, draft = false })
+        if actor.allow_drafts then
+          table.insert(choices, { label = name .. ' · draft in a child Thread', actor = actor.actor_id, draft = true })
+        end
+      end
+    end
+    if #choices == 0 then
+      return ui.error('Set allow_schedules on a native profile on the owner first.')
+    end
+    select_item('Choose the provider and permissions', choices, function(actor)
+      request(target, 'responsibility.templates', {}, function(templates)
+        for _, item in ipairs(templates.items) do
+          item.label = item.template_id .. ' · ' .. item.prompt
+        end
+        select_item('Choose a responsibility template', templates.items, function(template)
+          local options = {
+            { label = 'Manual only', trigger = { kind = 'manual' } },
+            { label = 'After file changes · 30 seconds quiet', trigger = { kind = 'on_change', debounce_seconds = 30 } },
+            { label = 'Every 24 hours', trigger = { kind = 'interval', every_seconds = 86400 } },
+            { label = 'Friday at 09:00 · choose time zone', trigger = { kind = 'weekly', weekday = 5, hour = 9, minute = 0 } },
+          }
+          select_item('Save an inactive responsibility', options, function(option)
+            local function save()
+              if not current(target) then
+                return
+              end
+              request(target, 'responsibility.set', {
+                op_id = operation(),
+                thread_id = target.thread,
+                file_id = target.file,
+                actor_id = actor.actor,
+                allow_drafts = actor.draft,
+                template_id = template.template_id,
+                trigger = option.trigger,
+                expected_revision = 0,
+              }, function()
+                vim.notify('Saved inactive. Reopen :RiggedResponsibilities to run once or activate.')
+              end)
+            end
+            if option.trigger.kind == 'weekly' then
+              vim.ui.input({ prompt = 'IANA time zone: ', default = 'UTC' }, function(zone)
+                if not zone or not zone:find('%S') then
+                  return
+                end
+                option.trigger.timezone = vim.trim(zone)
+                save()
+              end)
+            else
+              save()
+            end
+          end)
+        end)
+      end)
+    end)
+  end)
+end
+
+local function inspect_result(target, plan)
+  local last = plan.last
+  local function show(answer, draft)
+    local label = plan.actor_id .. ' · ' .. last.status .. ' · revision ' .. last.revision
+    local detail = 'Earlier triggers combined: ' .. last.coalesced .. '\n' .. answer
+    if type(draft) == 'table' then
+      detail = detail .. '\nInspect the draft with :RiggedReviewIntegration.'
+    end
+    ui.message(label, detail)
+    ui.open()
+  end
+  if type(last.run_id) ~= 'string' then
+    return show(last.denial)
+  end
+  request(target, 'agent.get', { thread_id = last.run_thread_id, run_id = last.run_id }, function(run)
+    show(type(run.answer) == 'string' and run.answer or '', run.draft)
+  end)
+end
+
+local function manage_plan(target, plan)
+  local actions = {}
+  if plan.last then
+    table.insert(actions, { label = 'Inspect latest result', method = 'inspect' })
+  end
+  local running = type(plan.running_run_id) == 'string'
+  if plan.active or running then
+    table.insert(actions, { label = 'Pause and cancel any active run', method = 'pause' })
+  end
+  if not running then
+    table.insert(actions, { label = 'Run once', method = 'run' })
+    if not plan.active and plan.trigger.kind ~= 'manual' then
+      table.insert(actions, { label = 'Activate', method = 'activate' })
+    end
+    if plan.last and plan.last.revision == plan.revision then
+      table.insert(actions, { label = 'Approve revised instructions', method = 'approve_feedback' })
+    end
+  end
+  local rule = vim.json.encode(plan.trigger)
+  select_item(plan.actor_id .. ' · ' .. rule, actions, function(action)
+    if action.method == 'inspect' then
+      return inspect_result(target, plan)
+    end
+    local params = { op_id = operation(), thread_id = target.thread, responsibility_id = plan.responsibility_id, expected_revision = plan.revision }
+    local function submit()
+      if not current(target) then
+        return
+      end
+      request(target, 'responsibility.' .. action.method, params, function(result)
+        local status = type(result.blocked) == 'string' and result.blocked or result.status or (result.active and 'active' or 'inactive')
+        vim.notify('Rigged · ' .. (type(result.denial) == 'string' and result.denial or status))
+      end)
+    end
+    if action.method == 'pause' then
+      return submit()
+    end
+    local function confirm()
+      local detail = table.concat({
+        action.label .. ' for ' .. target.entry.path .. '?',
+        plan.actor_id .. ' may receive this file and its history.',
+        plan.allow_drafts and 'Drafts require human review.' or 'Read only.',
+        action.method == 'run' and 'One run' or rule,
+        params.prompt or plan.prompt,
+      }, '\n')
+      if vim.fn.confirm(detail, '&Cancel\n&Confirm', 1) == 2 then
+        submit()
+      end
+    end
+    if action.method == 'approve_feedback' then
+      vim.ui.input({ prompt = 'Replace the instructions for future runs: ', default = plan.prompt }, function(value)
+        if not value or not value:find('%S') or value == plan.prompt then
+          return
+        end
+        params.occurrence_id, params.prompt = plan.last.occurrence_id, value
+        confirm()
+      end)
+    else
+      confirm()
+    end
+  end)
+end
+
+local function responsibilities(target, items, after)
+  request(target, 'responsibility.list', { thread_id = target.thread, file_id = target.file, after = after }, function(page)
+    for _, plan in ipairs(page.items) do
+      local status = type(plan.blocked) == 'string' and plan.blocked or (plan.active and 'active' or 'inactive')
+      local next_at = type(plan.next_at) == 'number' and type(plan.blocked) ~= 'string' and ' · next ' .. os.date('%c', plan.next_at) or ''
+      local label = table.concat({ plan.actor_id, plan.trigger.kind, status .. next_at, plan.last and plan.last.status or 'never run', plan.prompt }, ' · ')
+      table.insert(items, { label = label, plan = plan })
+    end
+    if not page.done then
+      return responsibilities(target, items, page.next)
+    end
+    select_item('Responsibilities for ' .. target.entry.path, items, function(item)
+      if item.plan then
+        return manage_plan(target, item.plan)
+      end
+      create_plan(target)
+    end)
+  end)
+end
+
+function M.open(state, buf, prompt, manage)
+  if state.opts.server or not buf or ((prompt or manage) and state.opts.thread_id) then
     return ui.error('Open a source file on the private owner. Start teammates from the default Thread.')
   end
   if prompt and not prompt:find('%S') then
@@ -230,7 +407,9 @@ function M.open(state, buf, prompt)
     end
     request(target, 'thread.read', {}, function(head)
       target.thread, target.version = head.thread_id, head.version
-      if prompt then
+      if manage then
+        responsibilities(target, { { label = 'New responsibility' } }, 0)
+      elseif prompt then
         request(target, 'document.read', { document_id = target.file, version = head.version }, function(pinned)
           if not current(target) then
             return

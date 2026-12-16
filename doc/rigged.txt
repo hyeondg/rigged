@@ -57,6 +57,11 @@ SHARED DOCUMENTS                                            *rigged-workspace*
                             Coordinate for up to three additional runs.
                             Check the providers listed before submitting.
                             Review Subagent drafts from the parent file.
+:RiggedResponsibilities     Save a manual, scheduled or file-change review
+                            on a synchronized default Thread file. Set
+                            allow_schedules on the owner profile. Run once,
+                            activate, inspect results, approve instructions
+                            or pause. Child drafts require human approval.
 :RiggedReviewIntegration    Compare a child edit or draft with its parent.
 :RiggedResolveIntegration   Submit the right pane as a new resolution.
 :RiggedApproveIntegration   Confirm the verified diff from the right pane.

@@ -21,6 +21,7 @@ const hooks = registerHooks({
   },
 });
 const { Reviews } = require("../dist/review");
+const { responsibilities } = require("../dist/responsibilities");
 hooks.deregister();
 
 test("coordination requires a separate choice and keeps draft branches directly reviewable", async () => {
@@ -81,4 +82,67 @@ test("coordination requires a separate choice and keeps draft branches directly 
     assert.equal(start.delegate_drafts_only, coordinated ? true : undefined);
     assert.equal(start.limits?.max_delegations, coordinated ? 3 : undefined);
   }
+});
+
+test("responsibilities require explicit activation and revision-bound approval", async () => {
+  const calls = [];
+  const plan = {
+    responsibility_id: "schedule",
+    revision: 2,
+    actor_id: "native:a",
+    prompt: "Explain",
+    active: false,
+    trigger: { kind: "on_change", debounce_seconds: 30 },
+    last: { revision: 2, occurrence_id: "slot", status: "completed" },
+  };
+  const target = {
+    file: "file",
+    path: "file.rs",
+    check() {},
+    wire: {
+      async request(method, params) {
+        if (method === "thread.read") return { thread_id: "parent" };
+        if (method === "responsibility.list")
+          return { items: [plan], done: true };
+        if (method === "actor.list")
+          return {
+            actors: [
+              { actor_id: "native:b" },
+              {
+                actor_id: "native:a",
+                allow_schedules: true,
+                allow_drafts: true,
+              },
+            ],
+          };
+        if (method === "responsibility.templates")
+          return { items: [{ template_id: "reliability", prompt: "Review" }] };
+        calls.push([method, params]);
+        return {};
+      },
+    },
+  };
+  let choices = [0, 0, 0, 1];
+  exports.window.showQuickPick = async (items) => items[choices.shift()];
+  await responsibilities(target);
+  assert.equal(calls.length, 1);
+  const [method, params] = calls[0];
+  assert.equal(method, "responsibility.set");
+  assert.equal(params.actor_id, "native:a");
+  assert.equal(params.expected_revision, 0);
+  assert.equal(params.allow_drafts, false);
+  assert.deepEqual(params.trigger, plan.trigger);
+  for (const confirm of [undefined, "Confirm"]) {
+    choices = [1, 2];
+    exports.window.showWarningMessage = async () => confirm;
+    await responsibilities(target);
+    assert.equal(calls.length, confirm ? 2 : 1);
+  }
+  assert.equal(calls[1][0], "responsibility.activate");
+  choices = [1, 3];
+  await responsibilities(target);
+  assert.equal(calls[2][0], "responsibility.approve_feedback");
+  assert.equal(calls[2][1].expected_revision, 2);
+  assert.equal(calls[2][1].occurrence_id, "slot");
+  assert.equal(calls[2][1].prompt, "Review this file");
 });

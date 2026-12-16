@@ -195,6 +195,59 @@ class Shared(unittest.TestCase):
         self.assertEqual(view["text"], "abc\n")
         return view
 
+    def test_private_clients_share_responsibility_and_recover_denial(self):
+        self.stop()
+        config = self.root / "native.json"
+        profile = dict(
+            model="fixture",
+            instructions="Read.",
+            base_url="http://127.0.0.1:1/v1",
+            api_key_env="RIGGED_UNSET_CREDENTIAL",
+            allow_schedules=True,
+        )
+        config.write_text(json.dumps(dict(profiles=dict(reviewer=profile))))
+        env = dict(os.environ, RIGGED_NATIVE_CONFIG=str(config))
+        env.pop("RIGGED_UNSET_CREDENTIAL", None)
+        self.start(env=env)
+        view = self.open()
+        thread = self.a.call("thread.read")["thread_id"]
+        plan = self.a.call(
+            "responsibility.set",
+            op_id="set",
+            expected_revision=0,
+            actor_id="native:reviewer",
+            template_id="explain_change",
+            file_id=self.doc,
+            thread_id=thread,
+            trigger=dict(kind="on_change", debounce_seconds=0),
+        )
+        identity = dict(thread_id=thread, responsibility_id=plan["responsibility_id"])
+        self.assertEqual(self.b.call("responsibility.get", **identity), plan)
+        active = self.b.call(
+            "responsibility.activate", **identity, op_id="activate", expected_revision=1
+        )
+        self.a.call(
+            "document.replace",
+            op_id="edit",
+            document_id=self.doc,
+            base_version=view["version"],
+            text="new",
+        )
+        while True:
+            message = json.loads(self.b.io.readline())
+            if message.get("event") == "responsibility.progress":
+                denial = message["data"]
+                break
+        self.assertEqual(denial["denial"], "credential_unavailable")
+        self.assertEqual(denial["revision"], active["revision"])
+        self.stop()
+        self.start(env=env)
+        (item,) = self.a.call("responsibility.events", **identity)["items"]
+        self.assertEqual(item["task_id"], denial["task_id"])
+        self.assertEqual(
+            self.b.call("responsibility.get", **identity)["blocked"], denial["denial"]
+        )
+
     def test_one_client_prepares_another_approves_with_one_publication(self):
         view = self.open()
         parent = self.b.call("thread.read")
@@ -208,6 +261,7 @@ class Shared(unittest.TestCase):
             text="child\n",
         )
         scope = dict(thread_id=parent["thread_id"])
+        self.assertIn("responsibilities", self.b.hello["capabilities"])
         self.assertIn("thread_integration", self.b.hello["capabilities"])
         candidate = self.a.call(
             "integration.prepare",
@@ -504,6 +558,9 @@ echo octo-test
             ("agent.events", {}),
             ("task.handoff", {}),
             ("task.accept", {}),
+            ("responsibility.list", {}),
+            ("responsibility.activate", {}),
+            ("responsibility.events", {}),
             ("memory.for_file", dict(file_id=self.doc)),
             ("memory.for_thread", {}),
             ("memory.related", dict(query="private")),

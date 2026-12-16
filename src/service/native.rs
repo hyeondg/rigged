@@ -1,4 +1,5 @@
 mod model;
+mod schedule;
 
 use std::collections::BTreeMap;
 
@@ -25,6 +26,8 @@ struct Profile {
     instructions: String,
     #[serde(default)]
     allow_drafts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_schedules: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,7 +103,7 @@ impl Profiles {
             .iter()
             .map(|(id, profile)| {
                 Ok(json!({"actor_id":format!("native:{id}"),"model":profile.model,
-                "profile_revision":profile.revision()?,"allow_drafts":profile.allow_drafts,"peers":profile.peers,"subagents":profile.subagents,
+                "profile_revision":profile.revision()?,"allow_drafts":profile.allow_drafts,"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
                 "accept_handoffs_from":profile.accept_handoffs_from}))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -200,6 +203,9 @@ impl Service {
                 }
                 if let Some(predecessor) = context.get("predecessor") {
                     view["predecessor"] = predecessor.clone();
+                }
+                if let Some(origin) = context.get("responsibility") {
+                    view["responsibility"] = origin.clone();
                 }
                 if let Some(parent) = context.get("parent") {
                     view["parent"] = parent.clone();
@@ -553,7 +559,10 @@ impl Service {
             ) || (accepting && field == "offer_id"))),
             "invalid_params: handoff accepts identifiers only"
         );
-        ensure!(context.get("parent").is_none(), "permission_denied: cannot transfer a dependent run");
+        ensure!(
+            context.get("parent").is_none() && context.get("responsibility").is_none(),
+            "permission_denied: cannot transfer a dependent or scheduled run"
+        );
         ensure!(
             run.status == "running"
                 && input["generation"] == run.generation
