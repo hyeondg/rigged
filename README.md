@@ -752,6 +752,9 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Neovim](lua/rigged/) and [help](doc/rigged.txt) | Buffer integration, commands, activity and recovery |
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
+For the proposed Actor, Thread, Memory and native Rig execution model, see the
+[Teammates implementation plan](docs/design/teammates.md).
+
 For further reading, see the [workspace design](docs/design/replicated-workspace.md),
 [selection context design and API](docs/design/selection-context.md),
 [editor implementation plan](docs/design/vscode-client.md) and
