@@ -1,3 +1,6 @@
+mod actor;
+
+pub use actor::Actor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

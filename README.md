@@ -958,7 +958,7 @@ continue to work through re-exports.
 | [`acp`](crates/acp/src/acp.rs) | ACP server adapter for editor sessions and reviews | `protocol` |
 | [`assignment`](crates/assignment/src/assignment.rs) | Local execution grants, assignments and commit journal | None |
 | [`semantic`](crates/semantic/src/semantic.rs) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | None |
-| [`protocol`](crates/protocol/src/protocol.rs) | Shared wire types, limits, responses and notifications | None |
+| [`protocol`](crates/protocol/src/protocol.rs) | Shared [actor identity](crates/protocol/src/actor.rs), wire types, limits, responses and notifications | None |
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the

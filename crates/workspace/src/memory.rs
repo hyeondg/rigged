@@ -263,7 +263,7 @@ impl Workspace {
         let scope = if origin == self.default_thread_id() { &self.workspace_id } else { &origin };
         let checkpoint = doc.fork_at(&version_frontiers(scope, &version)?)?;
         let mut metadata: Value = serde_json::from_str(&metadata)?;
-        super::Actor::upgrade(&mut metadata)?;
+        super::actor::upgrade(&mut metadata)?;
         let file = string(&metadata, "file_id")?;
         let document = super::DocumentSnapshot::project(&checkpoint, file, None)?;
         let integration = self.integration_id(delta)?;

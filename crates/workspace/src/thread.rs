@@ -218,7 +218,7 @@ impl Workspace {
         let mut next = after;
         while let Some(row) = rows.next()? {
             let mut item: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            Actor::upgrade(&mut item)?;
+            super::actor::upgrade(&mut item)?;
             next = row.get(0)?;
             if let Some(id) = self.integration_id(string(&item, "delta_id")?)? {
                 item["candidate_id"] = id.into();

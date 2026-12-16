@@ -38,7 +38,7 @@ mod memory;
 mod projection;
 mod thread;
 mod thread_index;
-pub use actor::Actor;
+pub use protocol::Actor;
 pub use thread_index::ThreadSpan;
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
