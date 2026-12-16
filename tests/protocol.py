@@ -44,10 +44,11 @@ class Client:
         treesitter_config: Path | None = None,
         *,
         native_config: Path | None = None,
+        acp_config: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
         environment["RIGGED_ACP_CONFIG"] = str(
-            Path(__file__).with_name("agents.json").resolve()
+            acp_config or Path(__file__).with_name("agents.json").resolve()
         )
         environment.pop("RIGGED_NATIVE_CONFIG", None)
         if native_config is not None:
@@ -235,6 +236,8 @@ class NativeTeammateTests(unittest.TestCase):
             "base_url": f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1",
             "api_key_env": "RIGGED_TEST_KEY",
             "instructions": "Review edits.",
+            "allow_read_file": True,
+            "allow_read_context": True,
         }
         self.config = self.root / "profiles.json"
         self.config.write_text(
@@ -394,6 +397,56 @@ class NativeTeammateTests(unittest.TestCase):
     def get_children(self):
         return self.client.request("agent.get", self.scope)["dependents"]
 
+    def test_no_grants_denies_fabricated_calls(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        reader = config["profiles"]["reader"]
+        del reader["allow_read_file"], reader["allow_read_context"]
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin(actor_id="native:reader")
+        request = self.receive()
+        self.assertFalse(request.get("tools"))
+        self.assertNotIn(self.file, json.dumps(request))
+        self.assertNotIn("pinned", json.dumps(request))
+        self.respond(
+            self.read, self.memory, self.draft("forged"), self.spawn(), self.ask()
+        )
+        self.assertNotIn("pinned", json.dumps(self.receive()))
+        denied = [
+            event["payload"]["result"]
+            for event in self.events()
+            if event["kind"] == "tool.result"
+        ]
+        self.assertEqual(len(denied), 5)
+        for result in denied:
+            self.assertEqual(result["error"], "permission_denied")
+        self.assertEqual(self.get_children(), [])
+        self.respond()
+        self.assertNotIn("draft", self.finish())
+
+    def test_spawn_cannot_expand_parent_reads(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        del config["profiles"]["review"]["allow_read_context"]
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin(limits={"max_delegations": 1})
+        self.receive()
+        self.respond(self.spawn())
+        tools = self.receive()["tools"]
+        self.assertEqual(
+            [tool["function"]["name"] for tool in tools], ["read_file", "propose_patch"]
+        )
+        self.respond(self.read, self.memory)
+        results = self.results()
+        self.assertEqual(results["r"]["text"], "pinned\n")
+        self.assertEqual(results["m"]["error"], "permission_denied")
+        self.respond()
+        self.results()
+        self.respond()
+        self.finish()
+
     def test_parallel_peers_reply_out_of_order_replay_and_keep_scope(self):
         self.begin(limits={"max_delegations": 2})
         first = self.receive()
@@ -497,7 +550,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertEqual(child["actor_id"], "native:subagent:" + child["actor"]["uuid"])
         self.assertEqual(uuid.UUID(child["actor"]["uuid"]).version, 4)
         self.assertEqual(child["actor"]["parent_id"], "native:review")
-        self.assertEqual(child["actor"]["kind"], "subagent")
+        self.assertEqual(child["actor"]["kind"], "agent")
         self.assertEqual(child["actor"]["id"], child["actor_id"])
         self.assertEqual(
             self.client.request("thread.children")["items"][0]["actor"],
@@ -1449,7 +1502,7 @@ class NativeTeammateTests(unittest.TestCase):
             item for item in evidence if item["delta_id"] == receipt["delta_id"]
         )
         self.assertEqual(citation["candidate_id"], candidate["candidate_id"])
-        self.assertEqual(citation["actor"]["kind"], "ai_agent")
+        self.assertEqual(citation["actor"]["kind"], "agent")
         self.assertEqual(citation["actor"], self.handle["actor"])
         review = self.client.request(
             "integration.get",
@@ -1876,6 +1929,43 @@ class ProtocolTests(unittest.TestCase):
         listed = self.client.request("session.list")
         self.assertEqual(len(listed["sessions"]), 1)
         self.assertEqual(listed["sessions"][0]["id"], first["result"]["id"])
+
+    def test_acp_without_grants_has_only_the_prompt(self):
+        session, snapshot = self.capture()
+        self.complete_agent(session, snapshot)
+        self.client.close()
+        config = self.directory / "restricted.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "restricted": {
+                            "command": str(
+                                Path(__file__).with_name("acp_agent.py").resolve()
+                            ),
+                            "args": ["restricted"],
+                        }
+                    }
+                }
+            )
+        )
+        self.client = Client(self.root, self.database, acp_config=config)
+        self.addCleanup(self.client.close)
+        run = self.client.request(
+            "run.start",
+            dict(
+                session_id=session["id"],
+                snapshot_id=snapshot["id"],
+                agent_id="restricted",
+                prompt="Just answer.",
+            ),
+        )
+        self.assertEqual(run["actor"]["kind"], "agent")
+        result = self.client.event("run.completed", run["id"])
+        self.assertEqual(result["answer"], "restricted: access denied")
+        context = self.client.request("run.context", {"run_id": run["id"]})
+        self.assertFalse(context["available"])
+        self.assertNotIn("selection", context)
 
     def test_switch_agents_within_session(self) -> None:
         listing = self.client.request("agent.list")

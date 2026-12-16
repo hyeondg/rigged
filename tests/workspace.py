@@ -440,7 +440,7 @@ class WorkspaceTests(unittest.TestCase):
         deltas = self.a.request("thread.history", head)["items"]
         edits = [entry for entry in deltas if entry["method"] == "document.replace"]
         self.assertEqual(len(edits), 1)
-        self.assertEqual(edits[0]["actor"]["kind"], "ai_agent")
+        self.assertEqual(edits[0]["actor"]["kind"], "agent")
         self.assertEqual(edits[0]["actor"], task["assignee"])
         self.assertEqual(edits[0]["run_id"], task["run_id"])
         self.assertEqual(edits[0]["base_version"], commit["expected_version"])

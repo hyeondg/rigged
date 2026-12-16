@@ -33,6 +33,9 @@ async function main() {
         edit: {
           command: path.resolve("../../tests/acp_agent.py"),
           args: ["edit"],
+          allow_read_file: true,
+          allow_read_context: true,
+          allow_drafts: true,
         },
       },
     }),

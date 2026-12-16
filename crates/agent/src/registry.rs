@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use protocol::Actor;
+use protocol::{Actor, Grants};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
+    #[serde(flatten)]
+    pub grants: Grants,
     pub name: Option<String>,
     pub command: PathBuf,
     #[serde(default)]
@@ -90,6 +92,7 @@ impl Registry {
         Self {
             default: Some("rigged".into()),
             agents: BTreeMap::from([("rigged".into(), Command {
+                grants: Grants { allow_read_file: true, allow_read_context: true, allow_drafts: true },
                 name: None,
                 command: "false".into(),
                 args: Vec::new(),
@@ -114,6 +117,8 @@ mod tests {
         let single = read(json!({"agents":{"one":agent}}))?;
         assert_eq!(single.resolve("")?.0, "one");
         assert!(single.resolve("one")?.1.command.is_absolute());
+        assert!(!single.resolve("one")?.1.grants.allow_read_file);
+        assert!(read(json!({"agents":{"one":{"command":"runner","role":"human"}}})).is_err());
         let multi = read(json!({"agents":{"one":agent,"two":agent}}))?;
         assert_eq!(multi.info(), json!({"agents":["one","two"],"default":null}));
         let named = read(json!({"agents":{"one":{"name":"Code Reviewer","command":"runner","args":["secret"]}}}))?;

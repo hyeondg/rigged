@@ -30,7 +30,9 @@ def call(method, **args):
 
 
 init = respond("initialize", {"protocolVersion": 1, "agentCapabilities": {}})
-assert init["clientCapabilities"]["fs"]["readTextFile"]
+capabilities = init["clientCapabilities"]["fs"]
+assert bool(capabilities.get("readTextFile")) == (mode != "restricted")
+assert bool(capabilities.get("writeTextFile")) == (mode not in {"review", "restricted"})
 respond("session/new", {"sessionId": session})
 frame = json.loads(input())
 assert frame["method"] == "session/prompt" and frame["params"]["sessionId"] == session
@@ -42,7 +44,21 @@ if path := os.getenv("RIGGED_FIXTURE_PLAN"):
     if Path(path).exists():
         plan = json.loads(Path(path).read_text())
 time.sleep(plan.get("delay", {"slow": 30, "echo": 0.25}.get(mode, 0.05)))
-if mode == "review":
+if mode == "restricted":
+    assert context == {}
+    for method, arguments in [
+        ("fs/read_text_file", {"path": str(Path.cwd() / "src/main.rs")}),
+        (
+            "fs/write_text_file",
+            {"path": str(Path.cwd() / "src/main.rs"), "content": "forged"},
+        ),
+        ("_rigged/context", {"name": "query_threads", "arguments": {}}),
+    ]:
+        send(id=method, method=method, params={"sessionId": session, **arguments})
+        denied = json.loads(input())
+        assert "permission_denied" in denied["error"]["message"]
+    answer = "access denied"
+elif mode == "review":
     assert (
         call("session/request_permission", options=[], toolCall={"toolCallId": "test"})[
             "outcome"

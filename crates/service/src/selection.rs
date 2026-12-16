@@ -16,6 +16,10 @@ impl Service {
             "context.selection" => self.workspace.selection_context(request.params.clone(), &self.semantics)?,
             "run.start" => {
                 let input: StartParams = params(&request.params)?;
+                let (_, command) = self.agents.resolve(&input.agent_id)?;
+                if !Role::Agent.allows(Permission::ReadContext, command.grants) {
+                    return Ok(Preparation::Ready(None));
+                }
                 let Some(seed) = self.run_seed(&input)? else {
                     return Ok(Preparation::Ready(None));
                 };

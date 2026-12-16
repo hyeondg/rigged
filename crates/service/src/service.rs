@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use assignment::{Assignment, Assignments, string};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, StartParams};
+use protocol::{self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Permission, Request, Role, StartParams};
 use semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -154,6 +154,13 @@ impl Service {
         ensure!(
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
+        );
+        // Only authenticated editor channels reach this entry point. Shared sessions
+        // have already been restricted to their permitted resources by the transport.
+        let role = remote_actor.as_ref().map_or(Role::Human, |actor| actor.role);
+        ensure!(
+            role.allows(Permission::Control, protocol::Grants::default()),
+            "permission_denied: human access required"
         );
         if request.method.starts_with("responsibility.") {
             ensure!(remote_actor.is_none(), "permission_denied: responsibilities require the private owner");
@@ -470,8 +477,11 @@ impl Service {
         ensure!(p.prompt.len() <= 256 * 1024, "invalid_params: prompt exceeds 256 KiB");
         let snapshot = self.store.snapshot(&p.snapshot_id)?;
         ensure!(snapshot.session_id == p.session_id, "invalid_params: snapshot belongs to another session");
-        let history = self.store.history(&p.session_id)?;
-        let mut workspace_context = self.pinned_context(&snapshot, page)?;
+        let (history, mut workspace_context) = if Role::Agent.allows(Permission::ReadContext, command.grants) {
+            (self.store.history(&p.session_id)?, self.pinned_context(&snapshot, page)?)
+        } else {
+            (json!([]), json!({"available":false, "reason":"permission_denied"}))
+        };
         workspace_context["actor"] = json!(self.workspace.agent_actor(&p.agent_id, command.name.as_deref()));
         let run = self.store.start_with_context(&p, &workspace_context)?;
         let run_id = run.id.clone();
@@ -642,6 +652,14 @@ impl Service {
             self.selected_agent(input, &["annotation_id", "observed_version", "mode", "grant_id"])?;
         let mode = input["mode"].as_str().unwrap_or("review");
         ensure!(matches!(mode, "review" | "direct"), "invalid_params: mode must be review or direct");
+        ensure!(
+            Role::Agent.allows(Permission::ReadContext, command.grants),
+            "permission_denied: annotation assignment requires context access"
+        );
+        ensure!(
+            mode != "direct" || Role::Agent.allows(Permission::ProposeEdit, command.grants),
+            "permission_denied: direct assignment requires file and draft access"
+        );
         let mut annotation = self.workspace.annotation(string(input, "annotation_id")?, None)?;
         self.enrich_annotation(&mut annotation)?;
         let resolution = if annotation["semantic_resolution"].is_object() {

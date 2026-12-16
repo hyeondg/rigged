@@ -1,6 +1,6 @@
 mod actor;
 
-pub use actor::Actor;
+pub use actor::{Actor, Grants, Permission, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

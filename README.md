@@ -273,6 +273,27 @@ The helper only reads shared state. It needs no agent configuration or assignmen
 Threads may include unsaved code and private comments. Only supply them to
 a model authorized to see that workspace. Offline changes appear after sync.
 
+## Actor permissions
+
+Rigged recognizes two roles. Humans have full access on the private owner
+connection. WebSocket guests remain limited to the resources shared with
+them. Configured and spawned agents share the Agent role. A spawned agent
+records its parent and receives a distinct UUID.
+
+Agents receive the task prompt and have no workspace permissions by default.
+Set these flags on each trusted native profile or ACP command, then restart
+the owner. Existing configurations also need explicit grants.
+
+| Grant | Native agent | ACP agent |
+| --- | --- | --- |
+| `allow_read_file` | Read the pinned file | Read the captured buffer |
+| `allow_read_context` | Read file memory and discussion IDs | Receive session history, use pinned workspace context and accept annotation assignments |
+| `allow_drafts` | Propose a patch | Propose a replacement |
+
+Context can contain source excerpts. Drafting also requires file access
+and a successful read. A draft does not authorize a direct edit. Scheduling,
+delegation and direct edits retain their separate grants and limits.
+
 ## Native teammates
 
 The [native owner API](docs/protocol.md#native-teammates) runs a Rig-backed
@@ -293,6 +314,8 @@ For example, replace the endpoint and model in this profile.
       "model": "your-model",
       "api_key_env": "RIGGED_REVIEW_KEY",
       "instructions": "Explain the last edit. Cite the relevant Delta and suggest a minimal correction if needed.",
+      "allow_read_file": true,
+      "allow_read_context": true,
       "allow_drafts": true
     }
   }
@@ -331,10 +354,10 @@ to permit up to three additional runs. Check the listed recipients first.
 Their providers may receive the file, its path, evidence and questions.
 The ordinary single-reviewer choice leaves delegation disabled.
 
-A peer answers the same question with read-only access. A Subagent receives
+A peer answers the same question with read-only access. A spawned agent receives
 a narrower task in a child Thread forked at the selected version. Both the
 coordinator and the recipient profile must permit drafts. In coordinated
-editor reviews only Subagents can draft. Use **Review Child Changes** or
+editor reviews only spawned agents can draft. Use **Review Child Changes** or
 `:RiggedReviewIntegration` to inspect the results after the coordinator
 finishes. Each draft requires separate human approval.
 
@@ -410,8 +433,18 @@ stdio. Editing, discussion and context lookup work with no agents installed.
    {
      "default": "reviewer",
      "agents": {
-       "reviewer": { "name": "Code Reviewer", "command": "codex-acp", "args": [] },
-       "editor": { "command": "claude-agent-acp" }
+       "reviewer": {
+         "name": "Code Reviewer",
+         "command": "codex-acp",
+         "allow_read_file": true,
+         "allow_read_context": true
+       },
+       "editor": {
+         "command": "claude-agent-acp",
+         "allow_read_file": true,
+         "allow_read_context": true,
+         "allow_drafts": true
+       }
      }
    }
    ```
@@ -458,8 +491,9 @@ can invalidate the proposal even if undo restored the same bytes.
 
 Direct grants expire after one hour by default. Confirm an inferred attachment
 with a rebind before granting direct edits. Proposals affect one document.
-Rigged starts a fresh process per run and supplies the prompt, session history
-and pinned context. ACP file reads return the captured document, including
+Rigged starts a fresh process per run and supplies the prompt. With context
+access, the agent also receives session history and pinned context. Authorized
+ACP file reads return the captured document, including
 unsaved text. A full-file write after a read stages one proposal. Rigged
 declines agent permission requests. **Only register trusted commands.** The
 process runs with the owner's OS permissions and environment in the project
@@ -740,8 +774,8 @@ When you select a call, Rigged can ask a language server for its definition
 and return the code and discussions at that location. Register both documents
 with the workspace first. Both editors, ACP, the skill and agent runs use
 the private owner's `context.selection` API. A selection pins discussion
-and symbol context. The agent can still read the complete captured buffer
-and explicitly search registered documents at that version. The original
+and symbol context. An agent with both read grants can read the complete
+captured buffer and search registered documents at that version. The original
 proposal review and direct grant rules still apply.
 
 To opt in, save a local manifest such as `$RIGGED_STATE/lsp.json`. Replace

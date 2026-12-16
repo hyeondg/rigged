@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::{Actor, Workspace};
 
 pub(super) fn upgrade(metadata: &mut Value) -> Result<()> {
-    if metadata["actor"].is_object() && metadata["actor"].get("uuid").is_none() {
+    if metadata["actor"].is_object() {
         let actor: Actor = serde_json::from_value(metadata["actor"].take())?;
         metadata["actor"] = serde_json::to_value(actor)?;
     }
@@ -41,7 +41,7 @@ impl Workspace {
         let agent = super::string(draft, "actor_id")?;
         if draft["parent"]["kind"] == "spawn_agent" {
             let parent = super::string(&draft["parent"], "actor_id")?;
-            return Ok(serde_json::from_value(json!({"kind":"subagent","id":agent,"parent_id":parent}))?);
+            return Ok(serde_json::from_value(json!({"kind":"agent","id":agent,"parent_id":parent}))?);
         }
         Ok(self.agent_actor(agent, None))
     }

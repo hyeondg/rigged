@@ -153,7 +153,10 @@ impl Service {
             let allow_drafts = input
                 .get("allow_drafts")
                 .map_or(Ok(false), |value| value.as_bool().context("invalid_params: expected boolean"))?;
-            ensure!(!allow_drafts || profile.allow_drafts, "permission_denied: drafts disabled");
+            ensure!(
+                !allow_drafts || Role::Agent.allows(Permission::ProposeEdit, profile.grants),
+                "permission_denied: drafts disabled"
+            );
             let file = string(input, "file_id")?;
             let document = self.workspace.scoped_thread(thread)?.document(file, None)?;
             ensure!(
@@ -281,7 +284,7 @@ impl Service {
         let Some(key) = profile.credential() else { return Ok(Err("credential_unavailable")) };
         let mut profile = profile.clone();
         profile.restrict(0);
-        profile.allow_drafts &= plan.allow_drafts;
+        profile.grants.allow_drafts &= plan.allow_drafts;
         let branch = self.workspace.scoped_thread(&plan.thread_id)?;
         let document = branch.document(&plan.file_id, Some(&occurrence.source_version))?;
         if document.retired || document.path_candidates.len() != 1 || document.byte_length > 256 * 1024 {
@@ -291,7 +294,7 @@ impl Service {
             return Ok(Err("path_unavailable"));
         }
         let actor = branch.agent_actor(&plan.actor_id, profile.name.as_deref());
-        let fork = if profile.allow_drafts {
+        let fork = if Role::Agent.allows(Permission::ProposeEdit, profile.grants) {
             Some(branch.stage_fork(&occurrence.source_version, actor.clone())?)
         } else {
             None
@@ -305,7 +308,7 @@ impl Service {
         };
         let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"version":version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":plan.profile_revision,
-            "model":profile.model,"allow_drafts":profile.allow_drafts,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
+            "model":profile.model,"grants":profile.grants,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
                 "occurrence_id":occurrence.id,"source_version":occurrence.source_version,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});

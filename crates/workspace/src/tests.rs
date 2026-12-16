@@ -922,8 +922,8 @@ fn actor_identity_survives_renames_and_legacy_records() -> Result<()> {
     let renamed = instance.workspace.agent_actor("native:review", Some("Second name"));
     assert_eq!(reviewer.uuid, renamed.uuid);
     assert_ne!(reviewer.name, renamed.name);
-    let first = Actor::subagent("Reviewer", "native:review");
-    let second = Actor::subagent("Reviewer", "native:review");
+    let first = Actor::delegated_agent("Reviewer", "native:review");
+    let second = Actor::delegated_agent("Reviewer", "native:review");
     assert_ne!(first.uuid, second.uuid);
     let mut forged = json!(first);
     forged["uuid"] = json!(second.uuid);

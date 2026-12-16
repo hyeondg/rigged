@@ -126,16 +126,28 @@ discussion grants and cannot enumerate the owner's history.
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
-| `actor` | A Human, AI Agent or Subagent with `kind`, `id`, `name` and `uuid`. A Subagent also has `parent_id`. Unknown authorship and server status events use null. |
+| `actor` | An identity with `kind` (role), `id`, `name` and `uuid`. A spawned agent also has `parent_id`. Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
 | `before_version`, `after_version` | The owner's versions around local integration. Multiple imported Deltas can share this pair. |
 | `sequence`, `source` | Local admission order and provenance (`local`, `imported` or `legacy`). Use the native versions for causal relationships. |
 
+The `kind` field carries one of two roles, `human` or `agent`. Readers accept
+legacy `ai_agent` and `subagent` values as `agent` and preserve their UUIDs.
+The parent link describes delegation. It grants no permissions. Imported
+identities and historical records cannot confer local authority.
+
+The private human owner has all permissions. Shared connections retain
+their resource scopes. The owner configures [agent grants](../README.md#actor-permissions)
+per native profile or ACP command. All grants default to false. The owner
+checks tool requests independently of advertised capabilities. A forwarded
+task, peer question or spawned run can use only the read grants common to
+the source and destination profiles.
+
 An Actor's `name` records its display name at the time of the operation.
 Use `uuid` for identity across renames. The owner derives a stable UUID from
-the actor kind and scoped ID for humans and configured agents. Each spawned
+the original identity namespace and scoped ID for humans and configured agents. Each spawned
 subagent gets a fresh UUID. History and Memory derive missing fields for
 older identified actors without rewriting the original records.
 
@@ -297,8 +309,8 @@ HTTPS or a loopback IP over HTTP. Redirects are disabled. The owner reads
 the credential by environment variable name. Requests cannot select a
 different endpoint, model, credential, instructions or tool policy.
 
-1. Call `actor.list` to get `actors` with `actor_id`, `name`, `uuid`, `model`, `profile_revision`
-   and `allow_drafts`. The revision hashes the profile without the secret.
+1. Call `actor.list` to get `actors` with `actor_id`, `name`, `uuid`, `model`, `profile_revision`,
+   `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
 2. Use `thread.read` to get `thread_id` and `version`. Take the `file_id`
    from `memory.for_thread` or the `document_id` of a known document.
 3. Send one task as a prompt. Replace the example IDs with the returned values.
@@ -356,7 +368,8 @@ provider order. A batch over the remaining tool budget fails before dispatch.
 | `memory_for_file` | `file_id` | Pinned edit evidence and discussion IDs for the assigned file |
 | `propose_patch` | `read_receipt`, `text`, `reason` | A single review proposal with full replacement text, at most 256 KiB |
 
-Each tool result carries a `receipt_id`, including denials with an `error`.
+The `read_file` and `memory_for_file` tools require `allow_read_file` and
+`allow_read_context` respectively. Each tool result carries a `receipt_id`, including denials with an `error`.
 Drafts require `allow_drafts: true` and a successful `read_file` receipt
 from an earlier turn of that run and generation. An identical repeated call
 ID returns the saved result. Changed arguments fail the run. The draft,
@@ -415,7 +428,7 @@ does not copy the caller's transcript.
 | Rig tool | Arguments | Scope and result |
 | --- | --- | --- |
 | `message` | `actor_id`, `question` | A read-only peer answers on the same Task, file, Thread and version. The assignee remains unchanged. |
-| `spawn_agent` | `actor_id`, `task`, optional `name` | A new Subagent and Task work on the same file in an isolated direct child. Both profiles must allow drafts. The response may include a `proposal_id`. |
+| `spawn_agent` | `actor_id`, `task`, optional `name` | A newly spawned agent and Task work on the same file in an isolated direct child. Both profiles must allow drafts. The response may include a `proposal_id`. |
 
 The orchestrator can provide a readable `name` such as `Retry reviewer`.
 Omitting it uses the recipient profile's name. Both kinds of display name
@@ -427,7 +440,7 @@ Questions and tasks must be nonempty and at most 16 KiB. The owner supplies
 the Thread, version, file and permissions. The model cannot pass overrides.
 `delegate_drafts_only` disables the coordinating run's own draft tool. Both
 editors use this flag on the default Thread for coordinated reviews, so a
-Subagent's proposal appears in the direct child's usual review path.
+spawned agent's proposal appears in the direct child's usual review path.
 
 `limits.max_delegations` is a lifetime cap of 0–3 additional runs, default
 zero, shared by the two tools. Each recipient gets at most four model calls
@@ -453,7 +466,7 @@ tool error to the caller. Cancelling or failing a coordinator fences every
 running dependent in the same transaction. A restart interrupts active
 runs without repeating provider requests. The owner retains partial
 results. A delegated proposal enters `integration.list` only after both
-runs complete. A clean approval attributes the Delta to the Subagent and
+runs complete. A clean approval attributes the Delta to the spawned agent and
 records the delegator, run and task. A human resolution keeps human authorship.
 
 #### Transfer an active task
@@ -755,7 +768,11 @@ registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
 
 Each run opens one ACP v1 stdio process, initializes it, creates a session and
-sends a prompt with pinned context, earlier completed turns and the user's text.
+sends the user's prompt. The `allow_read_context` grant enables pinned context,
+earlier completed turns, context queries and annotation assignments. This
+can expose source excerpts. The `allow_read_file` grant enables snapshot reads.
+The `allow_drafts` grant also requires file access and a successful read.
+Direct assignments additionally require a live document-specific grant.
 `acp.request_prepared` records the prompt before dispatch. The subsequent
 `acp.request_outcome` records success or failure if a result is available.
 Text chunks from `session/update` form the answer. Only `end_turn` completes

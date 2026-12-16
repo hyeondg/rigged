@@ -28,10 +28,20 @@ Then configure the sidecar as follows.
 Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
 path. `root` and `db` override the project root and local SQLite state file.
 Agent tasks use the owner's ~/.config/rigged/agents.json or RIGGED_ACP_CONFIG.
-Register trusted ACP commands on the owner and restart it. Example:
+Agent permissions default to false. Register trusted ACP commands on the
+owner and restart it. This example allows reading files and discussions.
 >json
-    {"agents":{"reviewer":{"command":"codex-acp"}}}
+    {
+      "agents": {
+        "reviewer": {
+          "command": "codex-acp",
+          "allow_read_file": true,
+          "allow_read_context": true
+        }
+      }
+    }
 <
+Set allow_drafts to true to enable proposals after reading a file.
 Omit agent_id to use the server default. Editing needs no agents.
 
 COMMANDS                                                    *rigged-commands*
