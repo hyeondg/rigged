@@ -16,10 +16,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use protocol::MAX_FRAME_BYTES;
 use query::Report;
-use ropey::Rope;
 use semantic::ByteRange;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use text::Rope;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use transport::Server;
 use url::Url;
@@ -151,7 +151,7 @@ impl Manager {
             {
                 continue;
             }
-            bytes += rope.len_bytes();
+            bytes += rope.len();
             if documents.len() >= 256 || bytes > 16 * 1024 * 1024 {
                 page["coverage"]["lsp"] = "mirror_limit".into();
                 return None;

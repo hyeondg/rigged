@@ -824,10 +824,20 @@ flowchart LR
     S --> R[ACP agent tasks]
 ```
 
-The owner serializes mutations to one project-wide [Loro](https://loro.dev/)
-document. Ropey indexes support byte-oriented source operations. Clients keep
-editor mirrors and send changes against retained versions. Only the Rust
-server performs native CRDT operations.
+Each [Document](crates/workspace/src/document.rs) has a UUID and an immutable
+Zed buffer snapshot. Its Rope uses GPUI SumTree to index UTF-8 bytes, lines
+and UTF-16 positions. Optional Tree-sitter and LSP providers read the same
+snapshot. Editing works without either provider.
+
+The [CRDT layer](crates/workspace/src/crdt.rs) applies validated edits to
+one text container per document in the project’s [LoroDoc](https://loro.dev/).
+Loro owns replication, selective undo and persistent annotation anchors.
+The owner checks that Zed and Loro produce identical text before publishing
+a change. Clients keep editor mirrors and submit edits against retained versions.
+
+The [vendored Zed code](vendor/zed/README.md) includes the GPL-3.0-or-later
+`text`, `rope` and `clock` crates. See the linked provenance and license files
+for the pinned revision and local changes.
 
 SQLite transactions record workspace changes and receipts before publishing
 them. Triggers include task, permission, proposal and session changes from
@@ -988,7 +998,7 @@ continue to work through re-exports.
 | --- | --- | --- |
 | [`rigged`](crates/rigged/src/rigged.rs) | CLI, access commands and public Rust API | All eight libraries below |
 | [`service`](crates/service/src/service.rs) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `protocol`, `semantic`, `store`, `workspace` |
-| [`workspace`](crates/workspace/src/workspace.rs) | Replicated documents, [Thread trees](crates/workspace/src/branch.rs), [Delta history](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
+| [`workspace`](crates/workspace/src/workspace.rs) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees](crates/workspace/src/branch.rs), [Delta history](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
 | [`store`](crates/store/src/store.rs) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
 | [`agent`](crates/agent/src/agent.rs) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
 | [`acp`](crates/acp/src/acp.rs) | ACP server adapter for editor sessions and reviews | `protocol` |

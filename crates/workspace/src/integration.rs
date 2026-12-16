@@ -345,17 +345,17 @@ impl Workspace {
         staged.commit();
         let reopened = LoroDoc::new();
         reopened.import(&staged.export(ExportMode::Snapshot)?)?;
-        let result = DocumentSnapshot::project(&reopened, file, None)?;
+        let result = Document::project(&reopened, file, None)?;
         ensure!(
             !result.retired
                 && result.path_candidates.len() == 1
                 && result.path == path
                 && candidate["result_hash"] == result.content_hash
-                && candidate["text"] == result.text.to_string(),
+                && candidate["text"] == result.snapshot().text(),
             "verification_failed: snapshot round trip changed candidate"
         );
         let evidence = json!({"candidate_id":id,"check":"loro_snapshot_roundtrip_v1","path":path,
-            "content_hash":result.content_hash,"byte_length":result.text.len_bytes()});
+            "content_hash":result.content_hash,"byte_length":result.rope().len()});
         let encoded = serde_json::to_string(&evidence)?;
         let verification = hash(encoded.as_bytes());
         self.connection.execute(

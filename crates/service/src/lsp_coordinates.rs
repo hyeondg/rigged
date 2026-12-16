@@ -1,7 +1,8 @@
 //! LSP columns count negotiated code units. Rigged uses UTF-8 byte offsets.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use semantic::ByteRange;
 use serde_json::{Value, json};
+use text::{Point, PointUtf16, Rope, Unclipped};
 
 #[derive(Clone, Copy)]
 pub(super) enum Encoding {
@@ -28,57 +29,72 @@ impl Encoding {
             _ => anyhow::bail!("unsupported position encoding"),
         }
     }
-
-    fn units(self, c: char) -> usize {
-        match self {
-            Self::Utf8 => c.len_utf8(),
-            Self::Utf16 => c.len_utf16(),
-            Self::Utf32 => 1,
-        }
-    }
 }
 
 pub(super) struct Lines {
-    text: String,
-    starts: Vec<usize>,
+    rope: Rope,
 }
 
 impl Lines {
-    pub fn new(text: String) -> Self {
-        let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        Self { text, starts }
+    pub fn new(rope: Rope) -> Self {
+        Self { rope }
     }
 
     pub fn end(&self, encoding: Encoding) -> Result<Value> {
-        self.position(self.text.len(), encoding)
+        self.position(self.rope.len(), encoding)
+    }
+
+    fn splits_crlf(&self, offset: usize) -> bool {
+        self.rope.chars_at(offset).next() == Some('\n') && self.rope.reversed_chars_at(offset).next() == Some('\r')
     }
 
     pub fn position(&self, offset: usize, encoding: Encoding) -> Result<Value> {
-        let row = self.starts.partition_point(|start| *start <= offset) - 1;
-        let prefix = self.text.get(self.starts[row]..offset).context("invalid UTF-8 boundary")?;
-        ensure!(!(prefix.ends_with('\r') && self.text.as_bytes().get(offset) == Some(&b'\n')), "split CRLF");
-        let column: usize = prefix.chars().map(|c| encoding.units(c)).sum();
-        Ok(json!({"line":row,"character":column}))
+        ensure!(offset <= self.rope.len() && self.rope.is_char_boundary(offset), "invalid UTF-8 boundary");
+        ensure!(!self.splits_crlf(offset), "split CRLF");
+        let point = self.rope.offset_to_point(offset);
+        let column = match encoding {
+            Encoding::Utf8 => point.column as usize,
+            Encoding::Utf16 => self.rope.offset_to_point_utf16(offset).column as usize,
+            Encoding::Utf32 => self
+                .rope
+                .chunks_in_range(offset - point.column as usize..offset)
+                .map(|chunk| chunk.chars().count())
+                .sum(),
+        };
+        Ok(json!({"line":point.row,"character":column}))
     }
 
     fn offset(&self, position: &Value, encoding: Encoding) -> Option<usize> {
-        let row = usize::try_from(position["line"].as_u64()?).ok()?;
-        let wanted = usize::try_from(position["character"].as_u64()?).ok()?;
-        let start = *self.starts.get(row)?;
-        let end = self.starts.get(row + 1).copied().unwrap_or(self.text.len());
-        let line = self.text.get(start..end)?;
-        let line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line);
-        let mut units = 0;
-        for (offset, c) in line.char_indices() {
-            if units == wanted {
-                return Some(start + offset);
-            }
-            units += encoding.units(c);
-            if units > wanted {
-                return None;
-            }
+        let row = u32::try_from(position["line"].as_u64()?).ok()?;
+        let column = u32::try_from(position["character"].as_u64()?).ok()?;
+        if row > self.rope.max_point().row || column > self.rope.line_len(row) {
+            return None;
         }
-        (units == wanted).then_some(start + line.len())
+        let start = self.rope.point_to_offset(Point::new(row, 0));
+        let offset = match encoding {
+            Encoding::Utf8 => start + column as usize,
+            Encoding::Utf16 => {
+                let point = PointUtf16::new(row, column);
+                let offset = self.rope.unclipped_point_utf16_to_offset(Unclipped(point));
+                if self.rope.offset_to_point_utf16(offset) != point {
+                    return None;
+                }
+                offset
+            }
+            Encoding::Utf32 => {
+                let mut chars = self.rope.chars_at(start);
+                let mut offset = start;
+                for _ in 0..column {
+                    let character = chars.next()?;
+                    if character == '\n' {
+                        return None;
+                    }
+                    offset += character.len_utf8();
+                }
+                offset
+            }
+        };
+        (self.rope.is_char_boundary(offset) && !self.splits_crlf(offset)).then_some(offset)
     }
 
     pub fn range(&self, range: &Value, encoding: Encoding) -> Option<ByteRange> {
@@ -105,6 +121,27 @@ mod tests {
         assert!(lines.offset(&json!({"line":0,"character":2}), Encoding::Utf16).is_none());
         assert!(lines.offset(&json!({"line":0,"character":5}), Encoding::Utf8).is_none());
         assert!(lines.position(1, Encoding::Utf8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn positions_across_chunks_match_unicode_code_units() -> Result<()> {
+        let line = "한🙂a\u{301}".repeat(300);
+        let source = format!("{line}\n{line}");
+        let lines = Lines::new(Rope::from(&source));
+        for (offset, _) in line.char_indices().step_by(7) {
+            let prefix = &line[..offset];
+            let absolute = line.len() + 1 + offset;
+            for (encoding, column) in [
+                (Encoding::Utf8, offset),
+                (Encoding::Utf16, prefix.encode_utf16().count()),
+                (Encoding::Utf32, prefix.chars().count()),
+            ] {
+                let position = json!({"line":1,"character":column});
+                assert_eq!(lines.position(absolute, encoding)?, position);
+                assert_eq!(lines.offset(&position, encoding), Some(absolute));
+            }
+        }
         Ok(())
     }
 }

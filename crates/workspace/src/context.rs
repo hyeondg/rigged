@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::thread_index::ThreadIndex;
-use super::{DocumentSnapshot, ThreadSpan, Workspace, checked, hash, integer, require_record, string};
+use super::{Document, ThreadSpan, Workspace, checked, hash, integer, require_record, string};
 
 const PAGE_BYTES: usize = 128 * 1024;
 const PAGE_SIZE: usize = 64;
@@ -159,7 +159,7 @@ impl Workspace {
             }
             if method == "context.selection" {
                 Some(json!({"document_id":id,"path":view.path,"start":region.start,"end":region.end,
-                    "text":text.to_string(),"document_hash":view.content_hash}))
+                    "text":text,"document_hash":view.content_hash}))
             } else {
                 None
             }
@@ -226,7 +226,7 @@ impl Discussions {
 struct Scope<'a> {
     doc: &'a LoroDoc,
     version: &'a str,
-    view: &'a DocumentSnapshot,
+    view: &'a Document,
     threads: &'a ThreadIndex,
 }
 
@@ -234,7 +234,7 @@ impl Scope<'_> {
     fn expand(&self, provider: &SemanticIndex, region: &Region) -> Result<Value> {
         let id = &region.document_id;
         let parsed =
-            provider.for_selection(id, &self.view.path, self.version, &self.view.text, &self.view.content_hash)?;
+            provider.for_selection(id, &self.view.path, self.version, self.view.rope(), &self.view.content_hash)?;
         let selection = parsed.selection(&ByteRange { start: region.start, end: region.end });
         let mut regions = Vec::new();
         let mut remaining = PAGE_BYTES;
@@ -254,7 +254,7 @@ impl Scope<'_> {
                 let mut discussions = Discussions::default();
                 discussions.extend(self.threads.intersecting(start, end))?;
                 let mut preview = discussions.page(self.doc, &handle, 0)?;
-                preview["text"] = self.view.text_in(start, end)?.to_string().into();
+                preview["text"] = self.view.text_in(start, end)?.into();
                 let size = serde_json::to_vec(&preview)?.len();
                 if size <= remaining {
                     remaining -= size;
@@ -273,5 +273,408 @@ impl Scope<'_> {
             "references":selection.references,"enclosing":selection.enclosing,
             "regions":regions,"truncated":truncated
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::TestWorkspace;
+    use crate::*;
+
+    #[test]
+    fn context_pages_and_detail_reads_survive_edits_and_restart() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let document = instance.create("example.rs", "abc한def");
+        let id = string(&document, "document_id")?;
+        let mut ids = Vec::new();
+        for (start, end) in [(0, 9), (2, 6), (3, 7), (6, 9)] {
+            let note = instance.request(
+                "annotation.create",
+                json!({
+                    "document_id":id,"version":document["version"],"start":start,"end":end,
+                    "body":"x".repeat(50_000)
+                }),
+            );
+            ids.push(note["annotation_id"].clone());
+        }
+        let version = instance.workspace.version();
+        let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
+        let first = instance.workspace.request("context.selection", seed.clone())?;
+        assert_eq!(first["root"]["text"], "한");
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["threads"][0]["annotation_id"], ids[0]);
+        assert_eq!(first["threads"][1]["annotation_id"], ids[1]);
+        assert_eq!(first["next"]["offset"], 2);
+        instance.request("annotation.reply", json!({"annotation_id":ids[0],"body":"later"}));
+        instance.edit(id, 0, 9, "new");
+        instance.restart();
+        let page = instance.workspace.request("context.page", first["next"].clone())?;
+        assert_eq!(page["threads"][0]["annotation_id"], ids[2]);
+        assert!(page["next"].is_null());
+        assert_eq!(page["context"], first["context"]);
+        assert_eq!(instance.workspace.request("context.selection", seed)?, first);
+        let read = |id: &Value| json!({"context":first["context"],"annotation_id":id});
+        let detail = instance.workspace.request("context.read", read(&ids[0]))?;
+        assert_eq!(detail["version"], version);
+        assert_eq!(detail["replies"], json!([]));
+        assert!(instance.workspace.request("context.read", read(&ids[3])).is_err());
+        let mut bad = first["next"].clone();
+        bad["context"]["seed"]["end"] = 9.into();
+        assert!(instance.workspace.request("context.page", bad).is_err());
+        let focal = instance.workspace.request(
+            "context.selection",
+            json!({
+                "version":instance.workspace.version(),"annotation_id":ids[0]
+            }),
+        )?;
+        assert_eq!(focal["total"], 1);
+        assert_eq!(focal["focus"]["status"], "deleted");
+        assert!(focal["root"].is_null());
+        assert_eq!(focal["threads"][0]["original"]["quote"], "abc한def");
+        Ok(())
+    }
+
+    #[test]
+    fn thread_context_is_focal_first_and_rejects_mixed_seeds() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let doc = instance.create("main.rs", "abc");
+        let id = string(&doc, "document_id")?;
+        let mut thread = Value::Null;
+        for (start, end) in [(0, 3), (1, 2)] {
+            thread = instance.request(
+                "annotation.create",
+                json!({
+                    "version":doc["version"],"document_id":id,"start":start,"end":end,"body":"hello"
+                }),
+            );
+        }
+        let seed = json!({"version":thread["version"],"annotation_id":thread["annotation_id"]});
+        let result = instance.workspace.request("context.selection", seed.clone())?;
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["root"]["text"], "b");
+        assert_eq!(result["threads"][0]["annotation_id"], thread["annotation_id"]);
+        assert_eq!(result["threads"][0]["matches"][0]["start"], 1);
+        let mut invalid = seed;
+        invalid["document_id"] = id.into();
+        assert!(instance.workspace.request("context.selection", invalid).is_err());
+        Ok(())
+    }
+
+    pub(super) fn symbol_provider() -> Result<semantic::SemanticIndex> {
+        semantic::SemanticIndex::fixture(
+            "rust",
+            tree_sitter_rust::LANGUAGE.into(),
+            Some(
+                "(function_item name: (identifier) @name body: (block) @body) @definition.function
+                  (call_expression function: (identifier) @name) @reference.call",
+            ),
+        )
+    }
+
+    #[test]
+    fn local_symbol_context_pairs_each_target_with_its_own_pinned_discussion() -> Result<()> {
+        let provider = symbol_provider()?;
+        let mut instance = TestWorkspace::new();
+        let code = "// 한🙂\nfn retry() { work(); }\nfn caller() { retry(); unrelated(); }\nfn unrelated() {}";
+        let doc = instance.create("source.rs", code);
+        let id = string(&doc, "document_id")?;
+        let call = code.rfind("retry").context("missing call")?;
+        let body = code.find("work").context("missing body")?;
+        let mut notes = Vec::new();
+        for (pos, label) in [(call, "selected"), (body, "implementation")] {
+            let note = instance.request(
+                "annotation.create",
+                json!({
+                    "document_id":id,"version":doc["version"],"start":pos,"end":pos+4,"body":label
+                }),
+            );
+            notes.push(note["annotation_id"].clone());
+        }
+        let version = instance.workspace.version();
+        let seed = json!({"annotation_id":notes[0],"version":version});
+        let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+        assert_eq!(result["root"]["text"], "retr");
+        assert_eq!(result["total"], 1);
+        let semantic = &result["semantic"];
+        assert_eq!(semantic["status"], "ready");
+        assert_eq!(semantic["coverage"]["references_configured"], true);
+        assert_eq!(semantic["regions"][0]["name"], "caller");
+        assert_eq!(semantic["enclosing"], 0);
+        assert_eq!(semantic["references"].as_array().map(Vec::len), Some(1));
+        assert_eq!(semantic["references"][0]["name"], "retry");
+        assert_eq!(semantic["references"][0]["confidence"], "inferred");
+        assert_eq!(semantic["references"][0]["targets"], json!([1]));
+        let target = &semantic["regions"][1];
+        let preview = &target["preview"];
+        assert_eq!(preview["text"], "fn retry() { work(); }");
+        assert_eq!(preview["total"], 1);
+        assert_eq!(preview["threads"][0]["annotation_id"], notes[1]);
+        assert_eq!(preview["threads"][0]["original"]["quote"], "work");
+        let direct = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+        assert_eq!(direct["context"], preview["context"]);
+        assert_eq!(direct["threads"], preview["threads"]);
+        assert!(direct.get("semantic").is_none());
+        instance.request("annotation.reply", json!({"annotation_id":notes[1],"body":"later"}));
+        instance.edit(id, 0, 0, "fn retry() {}\n");
+        let current = instance
+            .workspace
+            .selection_context(json!({"version":instance.workspace.version(),"annotation_id":notes[0]}), &provider)?;
+        assert_eq!(current["semantic"]["references"][0]["confidence"], "ambiguous");
+        assert_eq!(current["semantic"]["references"][0]["targets"].as_array().map(Vec::len), Some(2));
+        let read = instance
+            .workspace
+            .request("context.read", json!({"context":preview["context"],"annotation_id":notes[1]}))?;
+        assert_eq!(read["replies"], json!([]));
+        assert_eq!(instance.workspace.selection_context(seed.clone(), &provider)?, result);
+        instance.restart();
+        assert_eq!(instance.workspace.selection_context(seed, &symbol_provider()?)?, result);
+        Ok(())
+    }
+
+    #[test]
+    fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -> Result<()> {
+        let provider = symbol_provider()?;
+        let mut instance = TestWorkspace::new();
+        let code = format!("fn big() {{ /*{}*/ }}\nfn caller() {{ big(); }}", "x".repeat(140_000));
+        let doc = instance.create("large.rs", &code);
+        let start = code.rfind("big").context("missing call")?;
+        let note = instance.request(
+            "annotation.create",
+            json!({"document_id":doc["document_id"],"version":doc["version"],
+            "start":start,"end":start+3,"body":"why?"}),
+        );
+        let mut seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":start,"end":start});
+        let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+        let target = &result["semantic"]["regions"][1];
+        assert_eq!(target["name"], "big");
+        assert!(target.get("preview").is_none());
+        assert_eq!(result["semantic"]["truncated"], true);
+        let retrieved = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+        assert!(string(&retrieved["root"], "text")?.len() > 140_000);
+        assert_eq!(retrieved["total"], 0);
+        let native = instance.workspace.selection_context(seed.clone(), &semantic::SemanticIndex::default())?;
+        assert_eq!(native["coverage"]["semantic"], "unconfigured");
+        assert_eq!(native["total"], 1);
+        assert_eq!(native["threads"], result["threads"]);
+        seed["max_depth"] = 2.into();
+        assert!(instance.workspace.selection_context(seed, &provider).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod benchmark {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use super::tests::symbol_provider;
+    use crate::tests::TestWorkspace;
+    use crate::*;
+
+    fn fixture_id(number: usize) -> String {
+        Uuid::from_u128(number as u128 + 1).to_string()
+    }
+
+    const SOURCE: &str = "fn retry() { work(); }\nfn caller() { retry(); }\n// ";
+    const DOCUMENTS: usize = 1_000;
+    const THREADS: usize = 100_000;
+    const DENSE: usize = 10_000;
+
+    // Batch directly into Loro. Rewriting a full SQLite checkpoint per record
+    // would measure fixture ingestion instead of selection lookup.
+    fn populate(workspace: &mut Workspace, documents: usize, threads: usize, dense: usize) -> Result<()> {
+        let source = format!("{SOURCE}{}\n", "abcdef".repeat(32));
+        for number in 0..documents {
+            let id = fixture_id(number);
+            insert_record(
+                &workspace.doc,
+                "documents",
+                &id,
+                &json!({
+                    "document_id": id,"path":format!("src/file{number}.rs"),"created_at":"1"
+                }),
+            )?;
+            workspace.doc.get_text(text_root(&id)).insert_utf8(0, &source)?;
+        }
+        workspace.doc.commit();
+        workspace.snapshot = workspace.validate_project_at(&workspace.doc, &workspace.workspace_id, None, |_| true)?;
+        let call = SOURCE.rfind("retry").context("missing call")?;
+        let mut records = Vec::with_capacity(threads);
+        for number in 0..documents {
+            let id = fixture_id(number);
+            let count = if number == 0 {
+                dense
+            } else {
+                (threads - dense) / (documents - 1) + usize::from(number <= (threads - dense) % (documents - 1))
+            };
+            let mut ranges = BTreeMap::new();
+            for index in 0..count {
+                let start = match index {
+                    _ if number == 0 => call,
+                    0 => call,
+                    1 => 3,
+                    _ => SOURCE.len() + index % 180,
+                };
+                if let std::collections::btree_map::Entry::Vacant(slot) = ranges.entry(start) {
+                    slot.insert(workspace.original_range(&workspace.doc, &id, start, start + 5)?);
+                }
+                let original = ranges.get(&start).context("missing fixture range")?;
+                let annotation_id = format!("{number:08x}-0000-4000-8000-{index:012x}");
+                records.push((
+                    annotation_id.clone(),
+                    serde_json::to_string(&json!({
+                        "annotation_id":annotation_id,"author":"benchmark","created_at":"2",
+                        "original":original,"semantic":null,"body":"Keep the original retry behavior."
+                    }))?,
+                ));
+            }
+        }
+        assert_eq!(records.len(), threads);
+        let annotations = workspace.doc.get_map(map_root("annotations"));
+        for (id, record) in records {
+            annotations.insert(&id, record)?;
+        }
+        workspace.doc.commit();
+        let started = Instant::now();
+        workspace.snapshot = workspace.validate_project_at(&workspace.doc, &workspace.workspace_id, None, |_| true)?;
+        println!("projection_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+        Ok(())
+    }
+
+    fn measure<T>(label: &str, samples: usize, mut query: impl FnMut() -> Result<T>) -> Result<()> {
+        let mut times = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let started = Instant::now();
+            black_box(query()?);
+            times.push(started.elapsed());
+        }
+        times.sort_unstable();
+        let percentile = |percent: usize| times[(samples * percent).div_ceil(100) - 1].as_secs_f64() * 1000.;
+        println!(
+            "{label} n={samples} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4}",
+            percentile(50),
+            percentile(95),
+            percentile(99)
+        );
+        Ok(())
+    }
+
+    fn exercise(documents: usize, threads: usize, dense: usize, samples: usize) -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let workspace = &mut instance.workspace;
+        populate(workspace, documents, threads, dense)?;
+        let version = workspace.version();
+        let start = SOURCE.rfind("retry").context("missing call")?;
+        let end = start + 5;
+        let provider = symbol_provider()?;
+        for (number, expected) in [(1, 1), (0, dense)] {
+            let id = fixture_id(number);
+            let id = id.as_str();
+            let seed = json!({"document_id":id,"version":version,"start":start,"end":end});
+            let mut native = seed.clone();
+            native["max_depth"] = 0.into();
+            let cold = Instant::now();
+            let spans = workspace.threads_in(id, &version, start, end)?;
+            println!("{id} cold_interval_ms={:.3} hits={}", cold.elapsed().as_secs_f64() * 1000., spans.len());
+            assert_eq!(spans.len(), expected);
+            measure(&format!("{id} interval"), samples, || workspace.threads_in(id, &version, start, end))?;
+            let mut page = workspace.selection_context(native.clone(), &provider)?;
+            assert_eq!(page["total"], expected);
+            assert_eq!(page["next"].is_object(), expected > 64);
+            measure(&format!("{id} native_page"), samples, || workspace.selection_context(native.clone(), &provider))?;
+            let mut seen = Vec::new();
+            loop {
+                let threads = page["threads"].as_array().context("missing page")?;
+                for thread in threads {
+                    seen.push(string(thread, "annotation_id")?.to_owned());
+                }
+                if page["next"].is_null() {
+                    break;
+                }
+                assert!(!threads.is_empty());
+                assert_eq!(page["next"]["offset"], seen.len());
+                page = workspace.request("context.page", page["next"].take())?;
+            }
+            assert!(seen.iter().eq(spans.iter().map(|span| &span.annotation_id)));
+            let last = seen.last().context("missing final thread")?;
+            let detail = workspace.request("context.read", json!({"context":page["context"],"annotation_id":last}))?;
+            assert_eq!(detail["annotation_id"], *last);
+            let cold = Instant::now();
+            let page = workspace.selection_context(seed.clone(), &provider)?;
+            println!(
+                "{id} cold_syntax_ms={:.3} bytes={}",
+                cold.elapsed().as_secs_f64() * 1000.,
+                serde_json::to_vec(&page)?.len()
+            );
+            assert_eq!(page["semantic"]["references"][0]["targets"], json!([1]));
+            assert_eq!(page["semantic"]["regions"][1]["preview"]["total"], usize::from(number == 1));
+            measure(&format!("{id} syntax_page"), samples, || workspace.selection_context(seed.clone(), &provider))?;
+            let target = page["semantic"]["regions"][1]["seed"].clone();
+            measure(&format!("{id} cached_target"), samples, || {
+                workspace.selection_context(target.clone(), &provider)
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn benchmark_fixture_includes_dense_pagination_and_symbol_edges() -> Result<()> {
+        exercise(4, 100, 70, 3)
+    }
+
+    #[test]
+    #[ignore = "large in-memory workspace, run explicitly with --release"]
+    fn selection_scale() -> Result<()> {
+        exercise(DOCUMENTS, THREADS, DENSE, 200)
+    }
+
+    #[test]
+    fn retained_forks_isolate_text_and_preserve_ancestry() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("demo.rs", "base");
+        let id = string(&file, "document_id")?;
+        let root = text_root(id);
+        let base = instance.workspace.doc.state_frontiers();
+        instance.edit(id, 4, 4, " parent");
+        let parent = &instance.workspace.doc;
+        let child = parent.fork_at(&base)?;
+        let sibling = parent.fork_at(&base)?;
+        child.get_text(root.as_str()).insert_utf8(4, " child")?;
+        child.commit();
+        let grandchild = child.fork_at(&child.state_frontiers())?;
+        child.get_text(root.as_str()).insert_utf8(10, " later")?;
+        child.commit();
+        grandchild.get_text(root.as_str()).insert_utf8(10, " trial")?;
+        grandchild.commit();
+        assert_eq!(parent.get_text(root.as_str()).to_string(), "base parent");
+        assert_eq!(sibling.get_text(root.as_str()).to_string(), "base");
+        assert_eq!(child.get_text(root.as_str()).to_string(), "base child later");
+        assert_eq!(grandchild.get_text(root.as_str()).to_string(), "base child trial");
+        let restored = LoroDoc::new();
+        restored.import(&grandchild.export(ExportMode::Snapshot)?)?;
+        assert_eq!(restored.fork_at(&base)?.get_text(root.as_str()).to_string(), "base");
+        assert_eq!(restored.get_text(root.as_str()).to_string(), "base child trial");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "measure retained history and fork costs on demand"]
+    fn retained_fork_growth() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("demo.rs", "base");
+        let id = string(&file, "document_id")?;
+        let mut count = 0;
+        for edits in [1, 10, 100, 500] {
+            while count < edits {
+                instance.edit(id, 0, 0, "x");
+                count += 1;
+            }
+            let parent = &instance.workspace.doc;
+            let head = parent.state_frontiers();
+            let bytes = parent.export(ExportMode::Snapshot)?.len();
+            println!("edits={edits} snapshot_bytes={bytes}");
+            measure("fork_at", 20, || Ok(parent.fork_at(&head)?))?;
+        }
+        Ok(())
     }
 }

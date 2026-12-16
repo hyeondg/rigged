@@ -46,3 +46,32 @@ impl Workspace {
         Ok(self.agent_actor(agent, None))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::TestWorkspace;
+    use crate::*;
+
+    #[test]
+    fn actor_identity_survives_renames_and_legacy_records() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let reviewer = instance.workspace.agent_actor("native:review", Some("First name"));
+        let legacy: Actor = serde_json::from_value(json!({"kind":"ai_agent","id":reviewer.id}))?;
+        assert_eq!(legacy.uuid, reviewer.uuid);
+        assert_eq!(legacy.name, "review");
+        instance.restart();
+        let renamed = instance.workspace.agent_actor("native:review", Some("Second name"));
+        assert_eq!(reviewer.uuid, renamed.uuid);
+        assert_ne!(reviewer.name, renamed.name);
+        let first = Actor::delegated_agent("Reviewer", "native:review");
+        let second = Actor::delegated_agent("Reviewer", "native:review");
+        assert_ne!(first.uuid, second.uuid);
+        let mut forged = json!(first);
+        forged["uuid"] = json!(second.uuid);
+        assert!(serde_json::from_value::<Actor>(forged).is_err());
+        let mut invalid = json!(reviewer);
+        invalid["name"] = "bad\nname".into();
+        assert!(serde_json::from_value::<Actor>(invalid).is_err());
+        Ok(())
+    }
+}

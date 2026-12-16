@@ -79,7 +79,7 @@ impl Service {
             let Some((id, ..)) = self
                 .workspace
                 .unambiguous_documents()
-                .find(|(_, path, _, rope)| *path == snapshot.path && *rope == text.as_str())
+                .find(|(_, path, _, rope)| *path == snapshot.path && rope.chunks().equals_str(&text))
             else {
                 return Ok(None);
             };

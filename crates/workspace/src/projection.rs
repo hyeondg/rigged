@@ -4,30 +4,22 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use loro::LoroDoc;
 use protocol::MAX_BUFFER_BYTES;
-use ropey::{Rope, RopeSlice};
+use uuid::Uuid;
 
 use super::{
-    DocumentRecord, DocumentView, claim_ids, hash, read_map, read_record, require_record, string, text_root,
-    validate_path, validate_text,
+    Document, DocumentRecord, claim_ids, read_map, read_record, require_record, string, text_root, validate_path,
+    validate_text,
 };
 
 #[derive(Default)]
 pub(super) struct WorkspaceSnapshot {
     pub version: String,
     pub attachments: super::thread_index::ThreadDirectory,
-    pub documents: BTreeMap<String, Arc<DocumentSnapshot>>,
+    pub documents: BTreeMap<String, Arc<Document>>,
 }
 
-pub(super) struct DocumentSnapshot {
-    pub text: Rope,
-    pub path: String,
-    pub path_candidates: Vec<String>,
-    pub retired: bool,
-    pub content_hash: String,
-}
-
-impl DocumentSnapshot {
-    pub fn project(doc: &LoroDoc, id: &str, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
+impl Document {
+    pub(super) fn project(doc: &LoroDoc, id: &str, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         let record: DocumentRecord = serde_json::from_value(require_record(doc, "documents", id)?)?;
         if record.document_id != id {
             bail!("invalid_params: document identity mismatch");
@@ -60,34 +52,88 @@ impl DocumentSnapshot {
 
         // Sharing text is safe across identical replacements. Attachment survival
         // must still be checked against the origin IDs at the requested frontier.
-        let (text, content_hash) = if let Some(old) = previous.filter(|old| old.text == text.as_str()) {
+        if let Some(old) = previous.filter(|old| old.rope().chunks().equals_str(&text)) {
             if old.path_candidates == paths && old.retired == retired {
                 return Ok(Arc::clone(old));
             }
-            (old.text.clone(), old.content_hash.clone())
-        } else {
-            (Rope::from_str(&text), hash(text.as_bytes()))
-        };
-        Ok(Arc::new(Self { text, content_hash, path, path_candidates: paths, retired }))
-    }
-
-    pub fn text_in(&self, start: usize, end: usize) -> Result<RopeSlice<'_>> {
-        self.text
-            .get_byte_slice(start..end)
-            .context("invalid_params: range must be ordered UTF-8 byte boundaries within the document")
-    }
-
-    pub fn view(&self, id: &str, version: String) -> DocumentView {
-        DocumentView {
-            document_id: id.into(),
-            path: self.path.clone(),
-            path_candidates: self.path_candidates.clone(),
-            retired: self.retired,
-            version,
-            content_hash: self.content_hash.clone(),
-            byte_length: self.text.len_bytes(),
-            line_count: self.text.len_lines(),
-            text: self.text.to_string(),
+            let mut document = (**old).clone();
+            document.path = path;
+            document.path_candidates = paths;
+            document.retired = retired;
+            return Ok(Arc::new(document));
         }
+        let uuid = Uuid::parse_str(id).context("invalid_params: invalid document UUID")?;
+        anyhow::ensure!(uuid.to_string() == id, "invalid_params: noncanonical document UUID");
+        Ok(Arc::new(Self::new(uuid, path, paths, retired, &text)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::TestWorkspace;
+    use crate::*;
+
+    #[test]
+    fn projections_share_unchanged_documents_and_keep_historical_unicode_ranges() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let first = instance.create("first.rs", "a한🙂\r\n");
+        let second = instance.create("second.rs", "b");
+        let id = string(&first, "document_id")?;
+        let other = string(&second, "document_id")?;
+        let version = instance.workspace.snapshot.version.clone();
+        let original = instance.workspace.projected(&instance.workspace.doc, id)?;
+        let unrelated = instance.workspace.projected(&instance.workspace.doc, other)?;
+
+        assert_eq!(original.text_in(1, 8)?, "한🙂");
+        assert!(original.text_in(2, 8).is_err());
+        assert!(original.text_in(0, 10).is_err());
+        assert_eq!(instance.read(id).line_count, 2);
+        let thread = instance.request(
+            "annotation.create",
+            json!({
+                "document_id":id,"version":version,"start":1,"end":8,"body":"unicode"
+            }),
+        );
+        instance.request("annotation.reply", json!({"annotation_id":thread["annotation_id"],"body":"reply"}));
+        assert!(Arc::ptr_eq(&original, &instance.workspace.projected(&instance.workspace.doc, id)?));
+        instance.edit(id, 1, 8, "c");
+        assert!(Arc::ptr_eq(&unrelated, &instance.workspace.projected(&instance.workspace.doc, other)?));
+        assert_eq!(instance.read(id).text, "ac\n");
+        assert_eq!(original.text_in(1, 8)?, "한🙂");
+        assert_eq!(instance.workspace.capture_range(id, &version, 1, 8)?["quote"], "한🙂");
+        instance.restart();
+        assert_eq!(instance.workspace.document(id, Some(&version))?.text, "a한🙂\n");
+        assert_eq!(instance.read(id).text, "ac\n");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_checkpoint_keeps_the_published_projection() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let document = instance.create("rollback.rs", "before");
+        let id = string(&document, "document_id")?;
+        let before = instance.workspace.projected(&instance.workspace.doc, id)?;
+        instance.workspace.connection.execute_batch(
+            "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON workspace_receipts
+             BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+        )?;
+        let error = instance
+            .workspace
+            .request(
+                "document.edit",
+                json!({
+                    "op_id":"failed-edit", "document_id":id, "base_version":document["version"],
+                    "edits":[{"start":0,"end":6,"text":"after"}]
+                }),
+            )
+            .expect_err("receipt should fail");
+        assert!(error.to_string().contains("injected receipt failure"));
+        assert_eq!(instance.workspace.snapshot.version, document["version"]);
+        assert_eq!(instance.workspace.version(), instance.workspace.snapshot.version);
+        assert!(Arc::ptr_eq(&before, &instance.workspace.projected(&instance.workspace.doc, id)?));
+        assert_eq!(instance.read(id).text, "before");
+        instance.restart();
+        assert_eq!(instance.read(id).text, "before");
+        Ok(())
     }
 }

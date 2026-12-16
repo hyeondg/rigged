@@ -1,0 +1,19 @@
+[package]
+name = "rope"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/rope.rs"
+doctest = false
+
+[dependencies]
+gpui_util.workspace = true
+heapless.workspace = true
+log.workspace = true
+rayon.workspace = true
+sum_tree.workspace = true
+unicode-segmentation.workspace = true
+ztracing.workspace = true

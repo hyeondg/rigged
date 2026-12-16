@@ -230,7 +230,7 @@ impl Server {
             self.mirrors.insert(uri.clone(), Mirror {
                 id: doc.id.clone(),
                 hash: doc.hash.clone(),
-                lines: Lines::new(text),
+                lines: Lines::new(doc.rope.clone()),
                 version,
             });
         }

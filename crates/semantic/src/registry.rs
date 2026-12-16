@@ -196,7 +196,7 @@ impl SemanticIndex {
         id: &str,
         path: &str,
         version: &str,
-        text: &ropey::Rope,
+        text: &text::Rope,
         content_hash: &str,
     ) -> Result<Arc<ParsedDocument>> {
         // The owner has already hashed this immutable Rope. Avoid flattening it

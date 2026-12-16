@@ -1,0 +1,2 @@
+# Keep the pinned Zed sources in upstream formatting.
+ignore = ["clock", "collections", "rope", "text", "ztracing_macro"]

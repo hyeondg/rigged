@@ -47,7 +47,7 @@ comment intent locally while awaiting coordinated registration.
 
 | Area | Existing implementation | Required work |
 | --- | --- | --- |
-| Text ownership | Rust service, native Loro history, Ropey projections | Add concurrent editor admission against retained source views |
+| Text ownership | Rust service, native Loro history, Zed buffer snapshots | Add concurrent editor admission against retained source views |
 | Annotation identity | Immutable original quote, native cursors, insertion identities | Reuse for exact VS Code selections |
 | Historical capture | `annotation.create` reads its supplied historical version | Pin the editor snapshot represented by that version |
 | Mutation recovery | Durable operation IDs and receipts | Scope receipts to client identity and recover durable client journals |

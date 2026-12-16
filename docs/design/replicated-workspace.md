@@ -87,9 +87,13 @@ struct DocumentView {
 ```
 
 The Loro operation graph establishes insertion identity and causal history.
-Ropey supplies a balanced rope with aggregate text measurements for local
-coordinate work. The rope is rebuilt from authoritative text and is not itself
-a replicated data type. Parser nodes, rope leaves, SQLite sequences, paths, and
+A [Document](../../crates/workspace/src/document.rs) binds the full document
+UUID to a Zed `BufferSnapshot`. Zed’s local buffer ID is a nonzero 64-bit
+handle scoped to that document. Only the UUID addresses the Loro container.
+The snapshot’s Rope shares unchanged SumTree nodes across local edits.
+On restart, import or checkout, the owner projects the visible Loro text
+at the requested frontier. Identical text can reuse the previous snapshot.
+Parser nodes, rope leaves, SQLite sequences, paths, and
 Neovim changedticks never serve as durable annotation identities.
 
 `document.rename` appends a catalog decision. The document ID and its text
@@ -101,7 +105,13 @@ This operation does not rename filesystem materializations.
 
 Mutation ranges are UTF-8 byte offsets with half-open intervals. Every boundary
 must fall between Unicode scalar values. A batch's ranges address its captured
-base text, must not overlap, and are applied in descending coordinate order.
+base text and must not overlap. The owner stages the batch against a shared
+Zed Rope. The [replication layer](../../crates/workspace/src/crdt.rs) applies
+the same ranges in descending order to Loro and verifies the postimage.
+Whole-file replacements use Loro’s refined diff to retain insertion IDs.
+After a detached edit rejoins the head, the merged text determines the
+published snapshot. The owner discards the temporary Zed operation history
+after each edit. Loro frontiers remain the version tokens.
 
 `document.edit` requires a retained base version. Metadata-only operations do
 not invalidate its text base. Intervening text operations do invalidate it,
@@ -343,13 +353,9 @@ implemented in this iteration.
 
 - [Loro 1.20.0 Rust API](https://docs.rs/loro/1.20.0/loro/)
 - [Loro cursor and history model](https://loro.dev/docs/tutorial/cursor)
-- [Ropey 1.6.1](https://docs.rs/ropey/1.6.1/ropey/)
+- [Vendored Zed text and rope sources](../../vendor/zed/README.md)
 - [Tree-sitter Rust binding](https://docs.rs/tree-sitter/0.27.2/tree_sitter/)
 - [ACP stable v1 protocol](https://agentclientprotocol.com/protocol/v1/overview)
 - [ACP extension methods](https://agentclientprotocol.com/protocol/v1/extensibility)
 - [DeltaDB](https://delta.dev/deltadb)
 - [Zed's rope and sum tree design](https://zed.dev/blog/zed-decoded-rope-sumtree)
-
-These sources motivate the separation of replicated identity, derived text
-indexes, versioned evidence, and editor/agent communication. Rigged uses its own
-domain records and Loro/Ropey implementations; it does not vendor Zed's text code.

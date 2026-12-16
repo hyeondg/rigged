@@ -587,7 +587,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 
 | Suite | Cases to add | Required observation |
 | --- | --- | --- |
-| [Workspace tests](../../crates/workspace/src/tests.rs) and [hardening](../../crates/workspace/src/tests_hardening.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
+| [Workspace tests](../../crates/workspace/src/workspace.rs) and [hardening](../../crates/workspace/src/thread_index.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
 | [Upgrade](../../tests/upgrade.py) and [workspace](../../tests/workspace.py) | Legacy imports with unknown authors, process kill before and after commit, duplicate operation with changed body | Stable provenance, one receipt per intent, zero dispatch during replay |
 | [Shared server](../../tests/shared.py) and [protocol](../../tests/protocol.py) | Two clients, stale connection, concurrent branch switch, offline journals and invalidation gaps | No cross-branch writes, duplicate edits or lost acknowledged changes |
 | New native Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |

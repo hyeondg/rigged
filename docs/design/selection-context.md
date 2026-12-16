@@ -16,7 +16,7 @@ see the same evidence for the same selection and workspace version.
 ## Starting point
 
 At revision `8bf14ef`, Loro holds project history and SQLite stores checkpoints
-and operation receipts. Workspace rebuilds a map of Ropey indexes after every
+and operation receipts. Workspace rebuilds a map of text indexes after every
 mutation. Range resolution materializes text again for each thread.
 Service::pinned_context enumerates annotations, parses all registered documents,
 and collects every occurrence before applying a 2 MiB limit. The skill pages
@@ -34,17 +34,15 @@ remains the durability boundary. Indexes are disposable and local. Never sync
 tree nodes, parser handles, language server responses or derived offsets as
 CRDT identities.
 
-Follow the separation of concerns in Zed's
-[Rope](https://github.com/zed-industries/zed/blob/890f6d5bb5294ecccbaa0967872fcda7afa15a80/crates/rope/src/rope.rs),
-[buffer snapshots](https://github.com/zed-industries/zed/blob/890f6d5bb5294ecccbaa0967872fcda7afa15a80/crates/text/src/text.rs)
-and [language service](https://github.com/zed-industries/zed/blob/890f6d5bb5294ecccbaa0967872fcda7afa15a80/crates/project/src/lsp_store.rs).
-Retain Ropey for text. Use the Apache-2.0
-[GPUI SumTree](https://crates.io/crates/gpui_sum_tree) for interval metadata.
-Rigged supplies its own summaries and attachment rules.
+Rigged uses the [vendored Zed text and rope crates](../../vendor/zed/README.md).
+Each immutable buffer shares a Rope with the language-server mirror and
+Tree-sitter selection cache. The [GPUI SumTree](https://crates.io/crates/gpui_sum_tree)
+indexes the rope’s chunks and the separate discussion and symbol intervals.
+Rigged supplies the interval summaries and attachment rules.
 
 ```text
 WorkspaceSnapshot(workspace ID, Loro frontier)
-  document ID -> DocumentSnapshot(path claims, retirement, hash, Rope)
+  document ID -> Document(path claims, retirement, hash, BufferSnapshot)
                    thread SumTree -> thread and binding IDs
                    symbol SumTree -> occurrences, syntax ranges
   thread ID -> original evidence, claims, replies and state
@@ -307,7 +305,7 @@ unavailable history, stale responses and large paginated results.
 
 ## Hardening and measurements
 
-The [history tests](../../crates/workspace/src/tests_hardening.rs) compare interval
+The [history tests](../../crates/workspace/src/thread_index.rs) compare interval
 results and complete context pages with exhaustive discussion reads after
 each step of two seeded edit histories. Two replicas also exchange concurrent
 changes over five rounds, including duplicate deliveries, rebindings to
@@ -335,7 +333,7 @@ CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 \
 cargo test -p workspace --release --locked --lib selection_scale -- --ignored --nocapture --test-threads=1
 ```
 
-The [fixture](../../crates/workspace/src/tests_benchmark.rs) batches 100,000 threads
+The [fixture](../../crates/workspace/src/context.rs) batches 100,000 threads
 into Loro across 1,000 small Rust documents. One call has 10,000 overlapping
 threads. The other 90,000 threads are distributed across the remaining 999
 documents. The sparse query matches one thread in a document with 91.
