@@ -313,7 +313,7 @@ impl Workspace {
     }
 
     pub fn annotation(&self, id: &str, version: Option<&str>) -> Result<Value> {
-        check_identifier(id, "annotation_id")?;
+        parse_uuid(id, "annotation_id")?;
         let doc = self.observed_version(version)?;
         self.annotation_view(&doc, id)
     }
@@ -341,7 +341,7 @@ impl Workspace {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
         }
-        check_identifier(id, "record id")?;
+        parse_uuid(id, "record id")?;
         self.request(
             Method::WorkspaceRecord,
             json!({
@@ -566,9 +566,10 @@ impl Workspace {
             bail!("method_not_found: unsupported workspace method {method}");
         }
         let mut input = input;
-        self.qualify_mutation(&mut input)?;
-        let op_id = string(&input, "op_id")?.to_owned();
-        check_identifier(&op_id, "op_id")?;
+        let op_id = self.qualified_operation_id(&input)?.to_string();
+        if self.branch.is_some() {
+            input["op_id"] = json!(op_id);
+        }
         let used_for_fork = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_forks WHERE parent_id=? AND op_id=?)",
             params![self.thread_id(), op_id],
@@ -1399,7 +1400,7 @@ fn validate_stored_ids(doc: &LoroDoc) -> Result<()> {
 fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> {
     // The sole singleton is a named Loro root, not an entity key.
     if namespace != "identity" || key != "workspace" {
-        check_identifier(key, namespace)?;
+        parse_uuid(key, namespace)?;
     }
     validate_ids(value)?;
     match namespace {
@@ -1407,7 +1408,7 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
         "annotations" => validate_ids(&value["original"])?,
         "bindings" => validate_ids(&value["target"])?,
         "operations" => {
-            check_identifier(string(value, "scope")?, "scope")?;
+            parse_uuid(string(value, "scope")?, "scope")?;
             validate_ids(&value["delta"])?;
         }
         "assignments" | "task_events" => {
@@ -1462,7 +1463,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
             .get(field)
             .filter(|value| field == "op_id" || !value.is_null())
         {
-            check_identifier(
+            parse_uuid(
                 value
                     .as_str()
                     .with_context(|| format!("invalid_params: expected a UUID for {field}"))?,
@@ -1476,7 +1477,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
                 .as_array()
                 .context("invalid_params: expected UUID list")?
             {
-                check_identifier(
+                parse_uuid(
                     value.as_str().context("invalid_params: expected UUID")?,
                     field,
                 )?;
@@ -1486,10 +1487,6 @@ pub fn validate_ids(input: &Value) -> Result<()> {
     Ok(())
 }
 
-fn check_identifier(id: &str, label: &str) -> Result<()> {
-    parse_uuid(id, label)?;
-    Ok(())
-}
 fn validate_path(path: &Path) -> Result<()> {
     let raw = path
         .to_str()

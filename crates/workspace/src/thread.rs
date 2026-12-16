@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Actor, LoroDoc, Workspace, check_identifier, checked, parse_uuid, require_record, stable_uuid,
-    string, version_frontiers,
+    Actor, LoroDoc, Workspace, checked, parse_uuid, require_record, stable_uuid, string,
+    version_frontiers,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ impl Delta {
         operation: &str,
         record: &Value,
     ) -> Result<Self> {
-        check_identifier(operation, "op_id")?;
+        parse_uuid(operation, "op_id")?;
         let id = delta_id(workspace, operation);
         let method = Method::from_wire(string(record, "method")?);
         ensure!(

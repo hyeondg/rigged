@@ -477,9 +477,7 @@ impl Workspace {
             "invalid_params: approval accepts identifiers only"
         );
         let verification = string(input, "verification_id")?;
-        let mut qualified = input.clone();
-        self.qualify_mutation(&mut qualified)?;
-        let operation = string(&qualified, "op_id")?;
+        let operation = self.qualified_operation_id(input)?.to_string();
         if let Some(saved) = self
             .connection
             .query_row(

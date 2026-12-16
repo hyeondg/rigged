@@ -10,8 +10,8 @@ use store::StagedFork;
 use uuid::Uuid;
 
 use super::{
-    Workspace, WorkspaceSnapshot, check_identifier, checked, hash, insert_record, integer,
-    optional_string, read_map, require_record, stable_uuid, string, version_frontiers, version_of,
+    Workspace, WorkspaceSnapshot, checked, hash, insert_record, integer, optional_string,
+    parse_uuid, read_map, require_record, stable_uuid, string, version_frontiers, version_of,
 };
 
 pub(super) struct Branch {
@@ -51,12 +51,11 @@ impl Workspace {
             return Ok(false);
         }
         let id = string(input, "thread_id")?;
-        check_identifier(id, "thread_id")?;
+        parse_uuid(id, "thread_id")?;
         Ok(self.branch.is_none() && id != self.default_thread_id())
     }
 
     pub fn scoped_thread(&mut self, id: &str) -> Result<&mut Self> {
-        check_identifier(id, "thread_id")?;
         if id == self.default_thread_id() {
             Ok(self)
         } else {
@@ -65,9 +64,9 @@ impl Workspace {
     }
 
     pub fn branch_mut(&mut self, id: &str) -> Result<&mut Self> {
-        let key = protocol::parse_uuid(id, "thread_id")?;
+        let key = parse_uuid(id, "thread_id")?;
         if !self.branches.contains_key(&key) {
-            let child = self.load_branch(id)?;
+            let child = self.load_branch(key)?;
             self.branches.insert(key, child);
         }
         self.branches
@@ -75,7 +74,8 @@ impl Workspace {
             .context("thread_mismatch: unavailable child")
     }
 
-    fn load_branch(&self, id: &str) -> Result<Self> {
+    fn load_branch(&self, key: Uuid) -> Result<Self> {
+        let id = key.to_string();
         let (parent, base, initial, head, snapshot): (String, String, String, String, Vec<u8>) = self
             .connection
             .query_row(
@@ -89,7 +89,7 @@ impl Workspace {
         let doc = LoroDoc::new();
         doc.import(&snapshot)?;
         let parent = json!({"thread_id":parent,"version":base});
-        let marker = require_record(&doc, "identity", id)?;
+        let marker = require_record(&doc, "identity", &id)?;
         ensure!(
             marker["parent"] == parent && marker["thread_id"] == id && version_of(id, &doc) == head,
             "storage: inconsistent child checkpoint"
@@ -104,7 +104,7 @@ impl Workspace {
         let mut child = Self {
             memory: super::memory::Cache::default(),
             branch: Some(Branch {
-                id: protocol::parse_uuid(id, "thread_id")?,
+                id: key,
                 parent,
                 initial,
             }),
@@ -184,16 +184,11 @@ impl Workspace {
         )
     }
 
-    pub(super) fn qualify_mutation(&self, input: &mut Value) -> Result<()> {
-        let operation = string(input, "op_id")?;
-        check_identifier(operation, "op_id")?;
-        if let Some(branch) = &self.branch {
-            input["op_id"] = json!(stable_uuid(
-                "branch-operation",
-                format!("{}/{operation}", branch.id)
-            ));
-        }
-        Ok(())
+    pub(super) fn qualified_operation_id(&self, input: &Value) -> Result<Uuid> {
+        parse_uuid(string(input, "op_id")?, "op_id").map(|operation| match &self.branch {
+            None => operation,
+            Some(branch) => stable_uuid("branch-operation", format!("{}/{operation}", branch.id)),
+        })
     }
 
     pub(super) fn check_packet_scope(&self, packet: &Value, workspace: &str) -> Result<()> {
@@ -267,16 +262,14 @@ impl Workspace {
     }
 
     pub(super) fn fork_thread(&mut self, input: &Value) -> Result<Value> {
-        let mut qualified = input.clone();
-        self.qualify_mutation(&mut qualified)?;
-        let operation = string(&qualified, "op_id")?;
+        let operation = self.qualified_operation_id(input)?.to_string();
         let used: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_receipts WHERE op_id=?)",
-            [operation],
+            [&operation],
             |row| row.get(0),
         )?;
         ensure!(
-            !used && super::read_record(&self.doc, "operations", operation)?.is_none(),
+            !used && super::read_record(&self.doc, "operations", &operation)?.is_none(),
             "idempotency_conflict: operation already used for a mutation"
         );
         let parent = self.thread_id();
@@ -301,7 +294,7 @@ impl Workspace {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        fork.persist(&tx, operation, &fingerprint)?;
+        fork.persist(&tx, &operation, &fingerprint)?;
         tx.commit()?;
         Ok(fork.into_receipt())
     }
