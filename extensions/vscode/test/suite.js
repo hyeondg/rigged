@@ -114,7 +114,10 @@ exports.run = async () => {
     const candidateId = await v.commands.executeCommand(
       "teammates.reviewIntegration",
     );
-    assert.match(candidateId, /^[a-f0-9]{64}$/);
+    assert.match(
+      candidateId,
+      /^[a-f0-9]{8}-[a-f0-9]{4}-8[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+    );
     const head = await r.wire.request("thread.read");
     const candidate = await r.wire.request("integration.get", {
       thread_id: head.thread_id,
