@@ -805,8 +805,15 @@ impl Service {
             matches!(run.status.as_str(), "running" | "completed") && run.generation == proposal.run_generation,
             "stale_generation: run authority has been revoked"
         );
-        let context = run.agent_id.starts_with("native:").then(|| self.store.run_context(&run.id)).transpose()?;
-        let name = context.as_ref().and_then(|context| context["actor"]["name"].as_str());
+        // Older native runs pinned the actor only in their context.
+        let context = (run.actor.is_none() && run.agent_id.starts_with("native:"))
+            .then(|| self.store.run_context(&run.id))
+            .transpose()?;
+        let name = run
+            .actor
+            .as_ref()
+            .map(|actor| actor.name.as_str())
+            .or_else(|| context.as_ref()?.get("actor")?.get("name")?.as_str());
         let document = self.workspace.apply_agent_edit(intent["edit"].clone(), &run, name)?;
         let result_hash = format!("{:x}", Sha256::digest(proposal.replacement_lines.join("\n").as_bytes()));
         let recorded = self.store.record_proposal(

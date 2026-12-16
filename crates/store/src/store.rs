@@ -328,7 +328,7 @@ impl Store {
             "content_hash": snapshot.content_hash, "endofline": snapshot.endofline,
             "fileformat": snapshot.fileformat, "lease": snapshot.lease,
             "prompt": input.prompt, "history_hash": history_hash,
-            "agent_id": input.agent_id,
+            "agent_id": input.agent_id, "actor":context["actor"],
             "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
             "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
         });
@@ -339,6 +339,7 @@ impl Store {
             snapshot_id: input.snapshot_id.clone(),
             prompt: input.prompt.clone(),
             agent_id: input.agent_id.clone(),
+            actor: serde_json::from_value(context["actor"].clone())?,
             status: "running".to_owned(),
             generation: "0".to_owned(),
             answer: None,
@@ -376,7 +377,7 @@ impl Store {
             &json!({
                 "generation": run.generation, "request_manifest_hash": manifest_hash, "context_hash":context_hash,
                 "snapshot_id": snapshot.id, "prompt": input.prompt,
-                "agent_id": input.agent_id, "history_hash": history_hash
+                "agent_id": input.agent_id, "actor":run.actor, "history_hash": history_hash
             }),
             &parents,
         )?;
@@ -847,24 +848,24 @@ fn load_session(db: &Connection, id: &str) -> Result<Session> {
 }
 
 fn load_run(db: &Connection, id: &str) -> Result<Run> {
-    db.query_row(
-        "SELECT id,session_id,snapshot_id,prompt,agent_id,status,generation,answer FROM runs WHERE id=?",
-        [id],
-        |r| {
-            Ok(Run {
-                id: r.get(0)?,
-                session_id: r.get(1)?,
-                snapshot_id: r.get(2)?,
-                prompt: r.get(3)?,
-                agent_id: r.get(4)?,
-                status: r.get(5)?,
-                generation: r.get::<_, i64>(6)?.to_string(),
-                answer: r.get(7)?,
-            })
-        },
-    )
-    .optional()?
-    .ok_or_else(|| anyhow!("not_found: run {id}"))
+    let mut statement = db.prepare_cached(
+        "SELECT r.id,r.session_id,r.snapshot_id,r.prompt,r.agent_id,r.status,r.generation,r.answer,
+                json_extract(CAST(m.bytes AS TEXT),'$.actor')
+         FROM runs r JOIN blobs m ON m.hash=r.request_manifest_hash WHERE r.id=?",
+    )?;
+    let mut rows = statement.query([id])?;
+    let row = rows.next()?.with_context(|| format!("not_found: run {id}"))?;
+    Ok(Run {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        snapshot_id: row.get(2)?,
+        prompt: row.get(3)?,
+        agent_id: row.get(4)?,
+        status: row.get(5)?,
+        generation: row.get::<_, i64>(6)?.to_string(),
+        answer: row.get(7)?,
+        actor: row.get_ref(8)?.as_str_or_null()?.map(serde_json::from_str).transpose()?,
+    })
 }
 
 fn load_snapshot(db: &Connection, id: &str) -> Result<Snapshot> {
@@ -1274,13 +1275,24 @@ mod tests {
         store.connection.execute_batch(include_str!("../../../migrations/002_workspace.sql"))?;
         store.connection.execute_batch(include_str!("../../../migrations/003_shared.sql"))?;
         let command = Command { thread: "thread", operation: "start", fingerprint: "one".into() };
-        let context = json!({"file_id":"file","thread_id":"thread","version":"base"});
+        let actor = protocol::Actor::agent("owner", "native:review", Some("Reviewer"));
+        let context = json!({"file_id":"file","thread_id":"thread","version":"base","actor":actor});
         let (run, _) = store.start_native(&command, NativeInput {
             capture: input(""),
-            actor: "native:review".into(),
+            actor_id: "native:review".into(),
             prompt: "review".into(),
             context: &context,
         })?;
+        assert_eq!(json!(store.get_run(&run.id)?.actor), json!(actor));
+        assert_eq!(
+            store
+                .events(&run.session_id)?
+                .iter()
+                .find(|event| event.kind == "run.started")
+                .context("missing start")?
+                .payload["actor"],
+            json!(actor)
+        );
         let read =
             Invocation { turn: 1, call_id: "r".into(), name: "read_file".into(), arguments: json!({"file_id":"file"}) };
         let result = store.native_result(&run.id, "0", &read, Outcome::Read(json!({"text":"original"})))?;

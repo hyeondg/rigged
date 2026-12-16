@@ -256,7 +256,7 @@ impl Service {
         };
         let input = NativeInput {
             capture: prepared.capture,
-            actor: plan.actor_id.clone(),
+            actor_id: plan.actor_id.clone(),
             prompt: plan.prompt.clone(),
             context: &prepared.context,
         };

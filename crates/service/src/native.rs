@@ -299,7 +299,7 @@ impl Service {
         let capture = self.workspace_capture(String::new(), &document);
         let (run, receipt) = self.store.start_native(&command, NativeInput {
             capture,
-            actor: input.actor_id,
+            actor_id: input.actor_id,
             prompt: input.prompt,
             context: &context,
         })?;
@@ -519,7 +519,7 @@ impl Service {
         });
         let input = NativeInput {
             capture: self.workspace_capture(String::new(), &document),
-            actor: identity,
+            actor_id: identity,
             prompt,
             context: &child_context,
         };
@@ -624,7 +624,7 @@ impl Service {
         let tools = serde_json::from_value(next["limits"]["max_tool_calls"].clone())?;
         let input = NativeInput {
             capture: self.workspace_capture(String::new(), &document),
-            actor: actor.to_owned(),
+            actor_id: actor.to_owned(),
             prompt: run.prompt.clone(),
             context: &next,
         };

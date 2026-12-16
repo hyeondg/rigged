@@ -55,14 +55,19 @@ impl Store {
     }
 
     pub(super) fn create_native_in(transaction: &Transaction<'_>, root: &Path, input: NativeInput) -> Result<Run> {
-        let NativeInput { mut capture, actor, prompt, context } = input;
-        let session = Self::create_session_in(transaction, root, &actor)?;
+        let NativeInput { mut capture, actor_id, prompt, context } = input;
+        let session = Self::create_session_in(transaction, root, &actor_id)?;
         capture.session_id = session.id.clone();
         let file = context["file_id"].as_str().context("missing file id")?;
         let version = context["version"].as_str().context("missing version")?;
         let snapshot = Self::capture_bound_in(transaction, root, capture, Some((file, version)))?;
-        let input =
-            StartParams { agent_id: actor, session_id: session.id, snapshot_id: snapshot.id, prompt, selection: None };
+        let input = StartParams {
+            agent_id: actor_id,
+            session_id: session.id,
+            snapshot_id: snapshot.id,
+            prompt,
+            selection: None,
+        };
         Self::start_with_context_in(transaction, &input, context)
     }
 
@@ -265,7 +270,7 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
 
 pub struct NativeInput<'a> {
     pub capture: CaptureParams,
-    pub actor: String,
+    pub actor_id: String,
     pub prompt: String,
     pub context: &'a Value,
 }

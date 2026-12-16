@@ -43,6 +43,8 @@ pub struct Run {
     pub snapshot_id: String,
     pub prompt: String,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
     pub status: String,
     pub generation: String,
     pub answer: Option<String>,

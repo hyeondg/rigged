@@ -693,7 +693,7 @@ rejected. These legacy snapshots are captured on demand; attached shared documen
 use the continuous UTF-8 text protocol below.
 
 `Session = {id,title,root,created_at}`.
-`Run = {id,session_id,snapshot_id,prompt,agent_id,status,generation,answer}`;
+`Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,status,generation,answer}`;
 `generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
 base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
 `Event = {sequence,id,session_id,run_id,kind,payload,created_at}`; sequence is a decimal
