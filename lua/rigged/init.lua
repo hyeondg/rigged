@@ -1051,7 +1051,13 @@ function M.agent(id)
     elseif #result.agents == 0 then
       ui.error('Configure ACP agents on the owner')
     else
-      vim.ui.select(result.agents, { prompt = 'Choose an ACP agent' }, select_agent)
+      vim.ui.select(result.agents, {
+        prompt = 'Choose an ACP agent',
+        format_item = function(agent)
+          local actor = result.actors and result.actors[agent]
+          return actor and actor.name .. ' · ' .. agent or agent
+        end,
+      }, select_agent)
     end
   end)
 end

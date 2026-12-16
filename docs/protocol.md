@@ -705,7 +705,7 @@ separately. An agent request identifies its actual snapshot, prompt and prior me
 | Method | Params | Result |
 | --- | --- | --- |
 | `hello` | `{}` | `{name:"rigged",protocol_version:1,version,root,username,acp}` |
-| `agent.list` | `{}` | `{agents:[string],default:string|null}` |
+| `agent.list` | `{}` | `{agents:[string],default:string|null,actors:{[agent_id]:Actor}}` |
 | `session.open` | `{title?:string}` | Session |
 | `session.list` | `{}` | `{sessions:[Session]}` |
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
@@ -746,6 +746,9 @@ page of direct thread summaries. Additional tool results are available in
 `session.events`. Replaying evidence makes no new language server requests.
 
 Private clients receive the same registry through `hello.acp` and `agent.list`.
+The `actors` map associates each configured ID with its display name, UUID
+and scoped identity. Runs capture the actor on admission so a later rename
+leaves prior responses and approved edits attributed to the original name.
 Only the owner loads [executable names and arguments](../README.md#agent-review).
 Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs

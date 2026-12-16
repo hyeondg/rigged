@@ -410,7 +410,7 @@ stdio. Editing, discussion and context lookup work with no agents installed.
    {
      "default": "reviewer",
      "agents": {
-       "reviewer": { "command": "codex-acp", "args": [] },
+       "reviewer": { "name": "Code Reviewer", "command": "codex-acp", "args": [] },
        "editor": { "command": "claude-agent-acp" }
      }
    }
@@ -421,7 +421,9 @@ stdio. Editing, discussion and context lookup work with no agents installed.
    paths such as `./bin/agent` from the configuration directory. Each
    argument is a separate string. IDs accept 1–64 ASCII letters, digits,
    underscores and hyphens. A single agent becomes the default. With several,
-   set `default` or choose an ID for each request.
+   set `default` or choose an ID for each request. The optional display
+   `name` defaults to the ID. Changing the name preserves the UUID and
+   existing assignments. Keep using the ID for mentions and permissions.
 
 Use **Assign to ACP Agent** on a VS Code thread or **Rigged: Ask About
 Selection**. Both offer a picker when multiple agents are available. In

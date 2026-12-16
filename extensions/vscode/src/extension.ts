@@ -66,7 +66,15 @@ async function chooseAgent(root: Root) {
       "Configure ACP agents in ~/.config/rigged/agents.json and restart the owner.",
     );
   if (ids.length === 1) return ids[0];
-  return v.window.showQuickPick(ids, { title: "Choose an ACP agent" });
+  const choice = await v.window.showQuickPick(
+    ids.map((id) => ({
+      id,
+      label: root.actors[id]?.name ?? id,
+      description: id,
+    })),
+    { title: "Choose an ACP agent" },
+  );
+  return choice?.id;
 }
 let storage: string;
 let status: v.StatusBarItem;
@@ -225,6 +233,7 @@ class Root {
   prompts = new Set<string>();
   selectionRuns = false;
   username?: string;
+  actors: Record<string, { name: string }> = {};
   j: Journal;
   wire?: Wire;
   ready = false;
@@ -370,6 +379,7 @@ class Root {
         }
         this.username = h.username;
         s.agents = h.acp?.agents ?? [];
+        this.actors = h.acp?.actors ?? {};
         debugSidebar?.showAgents(s.agents ?? []);
         this.selectionRuns = h.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;

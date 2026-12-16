@@ -230,7 +230,7 @@ impl Owner {
                 })
             } else {
                 Ok(json!({
-                    "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
+                    "acp": self.service.agents.info_for(&self.service.workspace.replica_id()), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.workspace.local_name(),"connection_id":*call.connection,
                     "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))

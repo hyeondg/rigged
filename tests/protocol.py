@@ -1879,10 +1879,12 @@ class ProtocolTests(unittest.TestCase):
 
     def test_switch_agents_within_session(self) -> None:
         listing = self.client.request("agent.list")
-        self.assertEqual(
-            listing,
-            {"agents": ["echo", "review", "rigged", "slow"], "default": "rigged"},
-        )
+        self.assertEqual(listing["agents"], ["echo", "review", "rigged", "slow"])
+        self.assertEqual(listing["default"], "rigged")
+        reviewer = listing["actors"]["review"]
+        self.assertEqual(reviewer["name"], "Code Reviewer")
+        self.assertTrue(uuid.UUID(reviewer["uuid"]).int)
+        self.assertNotEqual(reviewer["uuid"], listing["actors"]["rigged"]["uuid"])
         self.assertEqual(self.client.request("hello")["acp"], listing)
         session, snapshot = self.capture()
         first, _ = self.complete_agent(session, snapshot)
@@ -1898,6 +1900,10 @@ class ProtocolTests(unittest.TestCase):
         )
         result = self.client.event("run.completed", run["id"])
         self.assertEqual(result["agent_id"], "review")
+        self.assertEqual(run["actor"], reviewer)
+        self.assertEqual(result["actor"], reviewer)
+        context = self.client.request("run.context", {"run_id": run["id"]})
+        self.assertEqual(context["actor"], reviewer)
         self.assertEqual(result["answer"], "review: reviewed with 2 prior messages")
         self.assertEqual(self.file.read_text(), self.disk_text)
 

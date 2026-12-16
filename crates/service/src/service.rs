@@ -208,9 +208,9 @@ impl Service {
             "thread.read" | "thread.history" | "thread.fork" | "thread.children" | "worktree.list" => {
                 self.workspace.request(&request.method, request.params.clone())
             }
-            "agent.list" => Ok(self.agents.info()),
+            "agent.list" => Ok(self.agents.info_for(&self.workspace.replica_id())),
             "hello" => Ok(json!({
-                "acp":self.agents.info(),
+                "acp":self.agents.info_for(&self.workspace.replica_id()),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
@@ -471,7 +471,8 @@ impl Service {
         let snapshot = self.store.snapshot(&p.snapshot_id)?;
         ensure!(snapshot.session_id == p.session_id, "invalid_params: snapshot belongs to another session");
         let history = self.store.history(&p.session_id)?;
-        let workspace_context = self.pinned_context(&snapshot, page)?;
+        let mut workspace_context = self.pinned_context(&snapshot, page)?;
+        workspace_context["actor"] = json!(self.workspace.agent_actor(&p.agent_id, command.name.as_deref()));
         let run = self.store.start_with_context(&p, &workspace_context)?;
         let run_id = run.id.clone();
         let generation = run.generation.clone();

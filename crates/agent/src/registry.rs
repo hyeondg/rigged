@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use protocol::Actor;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
+    pub name: Option<String>,
     pub command: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
@@ -40,6 +42,7 @@ impl Registry {
                 (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
                 "invalid ACP agent id {id}"
             );
+            ensure!(agent.name.as_deref().is_none_or(Actor::valid_name), "invalid ACP agent name for {id}");
             ensure!(!agent.command.as_os_str().is_empty(), "empty command for {id}");
             if agent.command.is_relative() && agent.command.components().count() > 1 {
                 agent.command = path.parent().context("invalid configuration path")?.join(&agent.command);
@@ -55,6 +58,17 @@ impl Registry {
 
     pub fn info(&self) -> Value {
         json!({"agents":self.agents.keys().collect::<Vec<_>>(),"default":self.default})
+    }
+
+    pub fn info_for(&self, replica: &str) -> Value {
+        let actors = self
+            .agents
+            .iter()
+            .map(|(id, command)| (id, Actor::agent(replica, id, command.name.as_deref())))
+            .collect::<BTreeMap<_, _>>();
+        let mut info = self.info();
+        info["actors"] = json!(actors);
+        info
     }
 
     pub fn resolve(&self, id: &str) -> Result<(String, Command)> {
@@ -75,7 +89,11 @@ impl Registry {
     pub fn fixture() -> Self {
         Self {
             default: Some("rigged".into()),
-            agents: BTreeMap::from([("rigged".into(), Command { command: "false".into(), args: Vec::new() })]),
+            agents: BTreeMap::from([("rigged".into(), Command {
+                name: None,
+                command: "false".into(),
+                args: Vec::new(),
+            })]),
         }
     }
 }
@@ -98,6 +116,12 @@ mod tests {
         assert!(single.resolve("one")?.1.command.is_absolute());
         let multi = read(json!({"agents":{"one":agent,"two":agent}}))?;
         assert_eq!(multi.info(), json!({"agents":["one","two"],"default":null}));
+        let named = read(json!({"agents":{"one":{"name":"Code Reviewer","command":"runner","args":["secret"]}}}))?;
+        let info = named.info_for("owner");
+        assert_eq!(info["actors"]["one"]["name"], "Code Reviewer");
+        assert_eq!(info["actors"]["one"]["uuid"], single.info_for("owner")["actors"]["one"]["uuid"]);
+        assert!(!info.to_string().contains("secret"));
+        assert!(read(json!({"agents":{"one":{"name":" ","command":"runner"}}})).is_err());
         assert!(multi.resolve("").is_err());
         assert!(multi.resolve("three").is_err());
         assert!(read(json!({"agents":{"bad id":agent}})).is_err());
