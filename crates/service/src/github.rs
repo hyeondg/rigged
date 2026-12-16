@@ -35,10 +35,17 @@ struct Account {
 }
 
 async fn response<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    let mut response = request.header("Accept", "application/json").send().await?.error_for_status()?;
+    let mut response = request
+        .header("Accept", "application/json")
+        .send()
+        .await?
+        .error_for_status()?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        ensure!(body.len() + chunk.len() <= 64 * 1024, "oversized GitHub response");
+        ensure!(
+            body.len() + chunk.len() <= 64 * 1024,
+            "oversized GitHub response"
+        );
         body.extend_from_slice(&chunk);
     }
     Ok(serde_json::from_slice(&body)?)
@@ -49,11 +56,17 @@ impl GitHub {
         ensure!(
             !client_id.is_empty()
                 && client_id.len() <= 128
-                && client_id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                && client_id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
             "invalid TEAMMATES_GITHUB_CLIENT_ID"
         );
         Ok(Self {
-            client: Client::builder().user_agent("Teammates").redirect(Policy::none()).timeout(TIMEOUT).build()?,
+            client: Client::builder()
+                .user_agent("Teammates")
+                .redirect(Policy::none())
+                .timeout(TIMEOUT)
+                .build()?,
             client_id,
             device_url: "https://github.com/login/device/code".into(),
             token_url: "https://github.com/login/oauth/access_token".into(),
@@ -76,7 +89,9 @@ impl GitHub {
             match token["error"].as_str() {
                 Some("authorization_pending") => continue,
                 Some("slow_down") => {
-                    interval = (interval + 5).max(token["interval"].as_u64().unwrap_or_default()).min(900);
+                    interval = (interval + 5)
+                        .max(token["interval"].as_u64().unwrap_or_default())
+                        .min(900);
                     continue;
                 }
                 Some(_) => anyhow::bail!("GitHub authorization failed"),
@@ -84,28 +99,45 @@ impl GitHub {
             }
             // Keep the access token inside this exchange. A client cannot supply
             // a login, a personal access token or an alternative verification URL.
-            let access = token["access_token"].as_str().filter(|s| !s.is_empty()).context("missing access token")?;
-            let user: Account = response(self.client.get(&self.user_url).bearer_auth(access)).await?;
+            let access = token["access_token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("missing access token")?;
+            let user: Account =
+                response(self.client.get(&self.user_url).bearer_auth(access)).await?;
             ensure!(
                 user.id > 0
                     && (1..=100).contains(&user.login.len())
-                    && user.login.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+                    && user
+                        .login
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
                 "invalid GitHub user"
             );
             return Ok(user);
         }
     }
 
-    pub(super) async fn login(&self, socket: &mut WebSocketStream<TcpStream>) -> Result<Arc<Member>> {
+    pub(super) async fn login(
+        &self,
+        socket: &mut WebSocketStream<TcpStream>,
+    ) -> Result<Arc<Member>> {
         let _permit = self.active.try_acquire()?;
         {
-            let mut starts = self.starts.lock().map_err(|_| anyhow::anyhow!("sign-in limit unavailable"))?;
+            let mut starts = self
+                .starts
+                .lock()
+                .map_err(|_| anyhow::anyhow!("sign-in limit unavailable"))?;
             starts.retain(|start| start.elapsed() < Duration::from_secs(60));
             ensure!(starts.len() < 20, "too many sign-in attempts");
             starts.push(Instant::now());
         }
-        let device: Device =
-            response(self.client.post(&self.device_url).form(&[("client_id", &self.client_id)])).await?;
+        let device: Device = response(
+            self.client
+                .post(&self.device_url)
+                .form(&[("client_id", &self.client_id)]),
+        )
+        .await?;
         let expires = DEVICE_LIFETIME.min(Duration::from_secs(device.expires_in));
         let prompt = notification(
             "auth.github",
@@ -127,12 +159,24 @@ impl GitHub {
                 }
             }
         };
-        timeout(TIMEOUT, socket.send(Message::text(notification("auth.ready", json!({})).to_string()))).await??;
-        Ok(Arc::new(Member { github_id: Some(user.id), name: user.login, ..Member::default() }))
+        timeout(
+            TIMEOUT,
+            socket.send(Message::text(
+                notification("auth.ready", json!({})).to_string(),
+            )),
+        )
+        .await??;
+        Ok(Arc::new(Member {
+            github_id: Some(user.id),
+            name: user.login,
+            ..Member::default()
+        }))
     }
 }
 
-pub(super) async fn wait_for_login<S: AsyncRead + AsyncWrite + Unpin>(socket: &mut WebSocketStream<S>) -> Result<()> {
+pub(super) async fn wait_for_login<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Result<()> {
     let mut prompted = false;
     while let Some(message) = socket.next().await {
         match message? {
@@ -142,17 +186,21 @@ pub(super) async fn wait_for_login<S: AsyncRead + AsyncWrite + Unpin>(socket: &m
                 let frame: Value = serde_json::from_str(&text)?;
                 match frame["event"].as_str() {
                     Some("auth.github") if !prompted => {
-                        let code = frame["data"]["user_code"].as_str().context("missing user code")?;
+                        let code = frame["data"]["user_code"]
+                            .as_str()
+                            .context("missing user code")?;
                         ensure!(
                             code.len() == 9
                                 && code.as_bytes().get(4) == Some(&b'-')
-                                && code
-                                    .bytes()
-                                    .enumerate()
-                                    .all(|(i, b)| i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit()),
+                                && code.bytes().enumerate().all(|(i, b)| i == 4
+                                    || b.is_ascii_uppercase()
+                                    || b.is_ascii_digit()),
                             "invalid GitHub code"
                         );
-                        let event = notification("auth.github", json!({"verification_uri":SIGN_IN,"user_code":code}));
+                        let event = notification(
+                            "auth.github",
+                            json!({"verification_uri":SIGN_IN,"user_code":code}),
+                        );
                         let mut stdout = tokio::io::stdout();
                         stdout.write_all(format!("{event}\n").as_bytes()).await?;
                         stdout.flush().await?;

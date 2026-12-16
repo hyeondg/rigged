@@ -20,11 +20,15 @@ const TEMPLATES: [(&str, &str); 2] = [
 ];
 
 fn clock() -> Result<i64> {
-    Ok(i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?)
+    Ok(i64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    )?)
 }
 
 fn prompt(input: &Value) -> Result<String> {
-    let text = input["prompt"].as_str().context("invalid_params: prompt required")?;
+    let text = input["prompt"]
+        .as_str()
+        .context("invalid_params: prompt required")?;
     ensure!(
         !text.trim().is_empty() && text.len() <= 65536 && !text.contains('\0'),
         "invalid_params: invalid responsibility prompt"
@@ -34,10 +38,12 @@ fn prompt(input: &Value) -> Result<String> {
 
 fn fields(input: &Value, extra: &[&str]) -> Result<()> {
     ensure!(
-        input.as_object().is_some_and(|map| map
-            .keys()
-            .all(|field| matches!(field.as_str(), "op_id" | "thread_id" | "responsibility_id" | "expected_revision")
-                || extra.contains(&field.as_str()))),
+        input
+            .as_object()
+            .is_some_and(|map| map.keys().all(|field| matches!(
+                field.as_str(),
+                "op_id" | "thread_id" | "responsibility_id" | "expected_revision"
+            ) || extra.contains(&field.as_str()))),
         "invalid_params: unexpected responsibility parameters"
     );
     Ok(())
@@ -71,7 +77,10 @@ impl Service {
                         }
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("could not admit responsibility {}: {error:#}", plan.responsibility_id),
+                    Err(error) => eprintln!(
+                        "could not admit responsibility {}: {error:#}",
+                        plan.responsibility_id
+                    ),
                 }
             }
         }
@@ -79,10 +88,13 @@ impl Service {
             let page = self.store.schedule_events(None, None, *cursor)?;
             for event in page["items"].as_array().context("missing notifications")? {
                 let mut event = event.clone();
-                event["default_thread"] = json!(event["thread_id"] == self.workspace.default_thread_id());
+                event["default_thread"] =
+                    json!(event["thread_id"] == self.workspace.default_thread_id());
                 self.emit("responsibility.progress", event).await?;
             }
-            *cursor = page["next"].as_i64().context("missing notification cursor")?;
+            *cursor = page["next"]
+                .as_i64()
+                .context("missing notification cursor")?;
         }
         Ok(())
     }
@@ -104,19 +116,29 @@ impl Service {
             );
         }
         let thread = string(input, "thread_id")?;
-        let id = input.get("responsibility_id").map(|_| string(input, "responsibility_id")).transpose()?;
-        let after = input
-            .get("after")
-            .map_or(Ok(0), |v| v.as_i64().filter(|n| *n >= 0).context("invalid_params: invalid cursor"))?;
+        let id = input
+            .get("responsibility_id")
+            .map(|_| string(input, "responsibility_id"))
+            .transpose()?;
+        let after = input.get("after").map_or(Ok(0), |v| {
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .context("invalid_params: invalid cursor")
+        })?;
         match method {
             Method::ResponsibilityList => {
                 return self.store.plans(
                     thread,
-                    input.get("file_id").map(|_| string(input, "file_id")).transpose()?,
+                    input
+                        .get("file_id")
+                        .map(|_| string(input, "file_id"))
+                        .transpose()?,
                     after,
                 );
             }
-            Method::ResponsibilityEvents => return self.store.schedule_events(Some(thread), id, after),
+            Method::ResponsibilityEvents => {
+                return self.store.schedule_events(Some(thread), id, after);
+            }
             Method::ResponsibilityGet => {
                 let id = id.context("invalid_params: missing responsibility_id")?;
                 if let Some(rev) = input.get("revision") {
@@ -139,7 +161,9 @@ impl Service {
         if let Some(saved) = self.store.native_replay(&command)? {
             return Ok(saved);
         }
-        let expected = input["expected_revision"].as_i64().context("invalid_params: expected_revision required")?;
+        let expected = input["expected_revision"]
+            .as_i64()
+            .context("invalid_params: expected_revision required")?;
         let existing = id.map(|id| self.store.plan(thread, id)).transpose()?;
         ensure!(
             existing.as_ref().map_or(0, |plan| plan.revision) == expected,
@@ -147,13 +171,23 @@ impl Service {
         );
         let now = clock()?;
         let mut plan = if method == Method::ResponsibilitySet {
-            fields(input, &["file_id", "actor_id", "prompt", "template_id", "trigger", "allow_drafts"])?;
+            fields(
+                input,
+                &[
+                    "file_id",
+                    "actor_id",
+                    "prompt",
+                    "template_id",
+                    "trigger",
+                    "allow_drafts",
+                ],
+            )?;
             let actor = string(input, "actor_id")?;
             let profile = self.scheduled_profile(actor)?;
             let revision = profile.revision()?;
-            let allow_drafts = input
-                .get("allow_drafts")
-                .map_or(Ok(false), |value| value.as_bool().context("invalid_params: expected boolean"))?;
+            let allow_drafts = input.get("allow_drafts").map_or(Ok(false), |value| {
+                value.as_bool().context("invalid_params: expected boolean")
+            })?;
             ensure!(
                 !allow_drafts || Role::Agent.allows(Permission::ProposeEdit, profile.grants),
                 "permission_denied: drafts disabled"
@@ -161,18 +195,33 @@ impl Service {
             let file = string(input, "file_id")?;
             let document = self.workspace.scoped_thread(thread)?.document(file, None)?;
             ensure!(
-                document.path_candidates.len() == 1 && !document.retired && document.byte_length() <= 256 * 1024,
+                document.path_candidates.len() == 1
+                    && !document.retired
+                    && document.byte_length() <= 256 * 1024,
                 "invalid_params: expected a live unambiguous file of up to 256 KiB"
             );
-            let template = input.get("template_id").map(|_| string(input, "template_id")).transpose()?;
+            let template = input
+                .get("template_id")
+                .map(|_| string(input, "template_id"))
+                .transpose()?;
             let text = if let Some(name) = template {
-                ensure!(input.get("prompt").is_none(), "invalid_params: use one template or prompt");
-                TEMPLATES.iter().find(|(id, _)| *id == name).context("invalid_params: unknown template")?.1.to_owned()
+                ensure!(
+                    input.get("prompt").is_none(),
+                    "invalid_params: use one template or prompt"
+                );
+                TEMPLATES
+                    .iter()
+                    .find(|(id, _)| *id == name)
+                    .context("invalid_params: unknown template")?
+                    .1
+                    .to_owned()
             } else {
                 prompt(input)?
             };
             Plan {
-                responsibility_id: id.map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string()),
+                responsibility_id: id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
                 revision: expected,
                 thread_id: thread.to_owned(),
                 file_id: file.to_owned(),
@@ -197,7 +246,10 @@ impl Service {
                 fields(input, &[])?;
                 match method {
                     Method::ResponsibilityRun => {
-                        ensure!(self.store.schedule_capacity()? > 0, "busy: scheduled worker capacity reached");
+                        ensure!(
+                            self.store.schedule_capacity()? > 0,
+                            "busy: scheduled worker capacity reached"
+                        );
                         return self.dispatch_occurrence(
                             &plan,
                             Slot::manual(&command.fingerprint, now),
@@ -211,7 +263,8 @@ impl Service {
                             "invalid_state: expected an inactive automatic schedule"
                         );
                         ensure!(
-                            self.scheduled_profile(&plan.actor_id)?.revision()? == plan.profile_revision,
+                            self.scheduled_profile(&plan.actor_id)?.revision()?
+                                == plan.profile_revision,
                             "stale_revision: profile changed, review the definition"
                         );
                         plan.active = true;
@@ -230,7 +283,8 @@ impl Service {
                 worker.abort();
             }
             let context = self.store.run_context(&id)?;
-            self.progress(&id, string(&context, "thread_id")?, "run.cancelled").await?;
+            self.progress(&id, string(&context, "thread_id")?, "run.cancelled")
+                .await?;
         }
         Ok(receipt)
     }
@@ -244,7 +298,11 @@ impl Service {
     ) -> Result<Value> {
         let source_version = match &slot.version {
             Some(version) => version.clone(),
-            None => self.workspace.scoped_thread(&plan.thread_id)?.head_version().to_owned(),
+            None => self
+                .workspace
+                .scoped_thread(&plan.thread_id)?
+                .head_version()
+                .to_owned(),
         };
         let occurrence = Occurrence {
             id: Uuid::new_v4().to_string(),
@@ -256,7 +314,12 @@ impl Service {
         };
         let prepared = match self.prepare_occurrence(&occurrence)? {
             Ok(prepared) => prepared,
-            Err(code) => return Ok(self.store.admit_occurrence(&occurrence, command, Err(code))?.0),
+            Err(code) => {
+                return Ok(self
+                    .store
+                    .admit_occurrence(&occurrence, command, Err(code))?
+                    .0);
+            }
         };
         let input = NativeInput {
             capture: prepared.capture,
@@ -264,7 +327,9 @@ impl Service {
             prompt: plan.prompt.clone(),
             context: &prepared.context,
         };
-        let (receipt, run) = self.store.admit_occurrence(&occurrence, command, Ok((input, prepared.fork)))?;
+        let (receipt, run) =
+            self.store
+                .admit_occurrence(&occurrence, command, Ok((input, prepared.fork)))?;
         self.launch_native(
             run.context("missing scheduled run")?,
             prepared.profile,
@@ -276,19 +341,29 @@ impl Service {
         Ok(receipt)
     }
 
-    fn prepare_occurrence(&mut self, occurrence: &Occurrence<'_>) -> Result<Result<Prepared, &'static str>> {
+    fn prepare_occurrence(
+        &mut self,
+        occurrence: &Occurrence<'_>,
+    ) -> Result<Result<Prepared, &'static str>> {
         let plan = occurrence.plan;
-        let Ok(profile) = self.scheduled_profile(&plan.actor_id) else { return Ok(Err("permission_denied")) };
+        let Ok(profile) = self.scheduled_profile(&plan.actor_id) else {
+            return Ok(Err("permission_denied"));
+        };
         if profile.revision()? != plan.profile_revision {
             return Ok(Err("profile_changed"));
         }
-        let Some(key) = profile.credential() else { return Ok(Err("credential_unavailable")) };
+        let Some(key) = profile.credential() else {
+            return Ok(Err("credential_unavailable"));
+        };
         let mut profile = profile.clone();
         profile.restrict(0);
         profile.grants.allow_drafts &= plan.allow_drafts;
         let branch = self.workspace.scoped_thread(&plan.thread_id)?;
         let document = branch.document(&plan.file_id, Some(&occurrence.source_version))?;
-        if document.retired || document.path_candidates.len() != 1 || document.byte_length() > 256 * 1024 {
+        if document.retired
+            || document.path_candidates.len() != 1
+            || document.byte_length() > 256 * 1024
+        {
             return Ok(Err("file_unavailable"));
         }
         if validate_source_path(&self.root, document.path_str()?).is_err() {
@@ -303,7 +378,9 @@ impl Service {
         let (thread, version) = match &fork {
             Some(child) => (
                 string(child.receipt(), "thread_id")?,
-                child.receipt()["version"].as_str().context("missing child version")?,
+                child.receipt()["version"]
+                    .as_str()
+                    .context("missing child version")?,
             ),
             None => (plan.thread_id.as_str(), occurrence.source_version.as_str()),
         };
@@ -313,6 +390,12 @@ impl Service {
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
                 "occurrence_id":occurrence.id,"source_version":occurrence.source_version,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});
-        Ok(Ok(Prepared { profile, key, context, capture: self.workspace_capture(String::new(), &document)?, fork }))
+        Ok(Ok(Prepared {
+            profile,
+            key,
+            context,
+            capture: self.workspace_capture(String::new(), &document)?,
+            fork,
+        }))
     }
 }

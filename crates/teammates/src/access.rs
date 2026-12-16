@@ -31,13 +31,21 @@ impl Access {
     pub async fn run(self, socket: &Path) -> Result<()> {
         let (method, params) = match self {
             Self::List => ("access.list", json!({})),
-            Self::Grant { id, threads, sessions, reply } => {
-                ("access.grant", json!({"id":id,"access":{"threads":threads,"sessions":sessions,"reply":reply}}))
-            }
+            Self::Grant {
+                id,
+                threads,
+                sessions,
+                reply,
+            } => (
+                "access.grant",
+                json!({"id":id,"access":{"threads":threads,"sessions":sessions,"reply":reply}}),
+            ),
             Self::Revoke { id } => ("access.revoke", json!({"id":id})),
         };
-        let (reader, mut writer) =
-            UnixStream::connect(socket).await.context("connect to the running owner socket")?.into_split();
+        let (reader, mut writer) = UnixStream::connect(socket)
+            .await
+            .context("connect to the running owner socket")?
+            .into_split();
         let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
         let hello = json!({"client_instance_id":uuid::Uuid::new_v4().to_string()});
         for (method, params) in [("hello", hello), (method, params)] {

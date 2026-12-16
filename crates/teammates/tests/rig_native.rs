@@ -61,10 +61,11 @@ async fn model_reply(listener: &TcpListener, message: Value, stop: &str) -> Resu
     ensure!(length < 64 * 1024);
     let mut body = vec![0; length];
     request.read_exact(&mut body).await?;
-    let response = json!({"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"fixture",
+    let response =
+        json!({"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"fixture",
         "choices":[{"index":0,"message":message,"finish_reason":stop}],
         "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}})
-    .to_string();
+        .to_string();
     let wire = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
         response.len()
@@ -88,10 +89,19 @@ async fn model_and_typed_tool_round_trip_use_only_the_pinned_file() -> Result<()
         protocol::Method::DocumentReplace,
         json!({"op_id":protocol::stable_uuid("test","edit"),"document_id":id,"base_version":file["version"],"text":"newer"}),
     )?;
-    let tool = ReadFile(workspace.document(id, Some(file["version"].as_str().context("version")?))?);
+    let tool =
+        ReadFile(workspace.document(id, Some(file["version"].as_str().context("version")?))?);
     let mut context = ToolContext::new();
     assert_eq!(
-        tool.call(&mut context, ReadArgs { file_id: "other".into() }).await.expect_err("outside scope").kind(),
+        tool.call(
+            &mut context,
+            ReadArgs {
+                file_id: "other".into()
+            }
+        )
+        .await
+        .expect_err("outside scope")
+        .kind(),
         std::io::ErrorKind::PermissionDenied
     );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -104,22 +114,35 @@ async fn model_and_typed_tool_round_trip_use_only_the_pinned_file() -> Result<()
             {"id":"read-1","type":"function","function":{"name":"read_file","arguments":json!({"file_id":id}).to_string()}}
         ]}),"tool_calls").await?;
         assert_eq!(first["tools"][0]["function"]["name"], "read_file");
-        let second =
-            model_reply(&listener, json!({"role":"assistant","content":"Read the assigned version."}), "stop").await?;
+        let second = model_reply(
+            &listener,
+            json!({"role":"assistant","content":"Read the assigned version."}),
+            "stop",
+        )
+        .await?;
         let history = second["messages"].as_array().context("messages")?;
         assert_eq!(history.len(), 3);
         let result = history.last().context("tool result")?;
         assert_eq!(result["role"], "tool");
         assert_eq!(result["tool_call_id"], "read-1");
-        let content: Value = serde_json::from_str(result["content"].as_str().context("tool text")?)?;
-        assert_eq!(content, json!({"file_id":id,"version":file["version"],"text":"pinned"}));
+        let content: Value =
+            serde_json::from_str(result["content"].as_str().context("tool text")?)?;
+        assert_eq!(
+            content,
+            json!({"file_id":id,"version":file["version"],"text":"pinned"})
+        );
         Ok::<_, anyhow::Error>(())
     };
     let coordinator = async {
         let prompt = Message::user(format!("Read file {id}"));
-        let response = model.call(CompletionRequest::new(prompt.clone()).tool(tool_definition(&tool))).await?;
+        let response = model
+            .call(CompletionRequest::new(prompt.clone()).tool(tool_definition(&tool)))
+            .await?;
         let call = response.tool_calls().next().context("tool call")?;
-        ensure!(call.function.name.as_str() == ReadFile::NAME && call.function.invalid_arguments.is_none());
+        ensure!(
+            call.function.name.as_str() == ReadFile::NAME
+                && call.function.invalid_arguments.is_none()
+        );
         let args = serde_json::from_value(Value::Object(call.function.arguments.clone()))?;
         let value = tool.call(&mut context, args).await?;
         let result = call.result(vec![ToolResultContent::text(value.to_string())]);
@@ -130,6 +153,9 @@ async fn model_and_typed_tool_round_trip_use_only_the_pinned_file() -> Result<()
         assert_eq!(model.call(next).await?.text(), "Read the assigned version.");
         Ok::<_, anyhow::Error>(())
     };
-    tokio::time::timeout(Duration::from_secs(10), async { tokio::try_join!(provider, coordinator) }).await??;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(provider, coordinator)
+    })
+    .await??;
     Ok(())
 }

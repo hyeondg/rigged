@@ -26,10 +26,9 @@ pub(super) enum Lookup {
 
 impl SyntaxCache {
     pub fn hit(&mut self, id: &str, path: &str, content_hash: &str) -> Option<Arc<ParsedDocument>> {
-        let position = self
-            .entries
-            .iter()
-            .position(|(doc, _)| doc.document_id == id && doc.path == path && doc.content_hash == content_hash)?;
+        let position = self.entries.iter().position(|(doc, _)| {
+            doc.document_id == id && doc.path == path && doc.content_hash == content_hash
+        })?;
         let entry = self.entries.remove(position)?;
         let parsed = Arc::clone(&entry.0);
         self.entries.push_front(entry);
@@ -37,7 +36,11 @@ impl SyntaxCache {
     }
 
     pub fn lookup(&mut self, id: &str, path: &str, text: &str) -> Lookup {
-        let Some(position) = self.entries.iter().position(|(doc, _)| doc.document_id == id && doc.path == path) else {
+        let Some(position) = self
+            .entries
+            .iter()
+            .position(|(doc, _)| doc.document_id == id && doc.path == path)
+        else {
             return Lookup::Miss;
         };
         let Some((doc, tree)) = self.entries.remove(position) else {
@@ -56,7 +59,8 @@ impl SyntaxCache {
     }
 
     pub fn insert(&mut self, parsed: Arc<ParsedDocument>, tree: Tree) {
-        self.entries.retain(|(doc, _)| doc.document_id != parsed.document_id);
+        self.entries
+            .retain(|(doc, _)| doc.document_id != parsed.document_id);
         self.entries.push_front((parsed, tree));
         let mut bytes = 0;
         let mut occurrences = 0;
@@ -77,8 +81,12 @@ impl SyntaxCache {
 // A single replacement between exact common boundaries covers disjoint edits,
 // merged CRDT changes, undo and reads moving backwards through history.
 fn replacement(before: &str, after: &str) -> InputEdit {
-    let start =
-        before.chars().zip(after.chars()).take_while(|(a, b)| a == b).map(|(ch, _)| ch.len_utf8()).sum::<usize>();
+    let start = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
     let suffix = before[start..]
         .chars()
         .rev()
@@ -102,7 +110,9 @@ fn point(prefix: &str) -> Point {
     // Tree-sitter counts LF rows and byte columns, including multibyte text.
     Point::new(
         prefix.bytes().filter(|b| *b == b'\n').count(),
-        prefix.rsplit_once('\n').map_or(prefix.len(), |(_, tail)| tail.len()),
+        prefix
+            .rsplit_once('\n')
+            .map_or(prefix.len(), |(_, tail)| tail.len()),
     )
 }
 
@@ -116,6 +126,9 @@ mod tests {
         assert_eq!(edit.start_position, Point::new(1, 4));
         assert_eq!(edit.old_end_position, Point::new(1, 6));
         assert_eq!(edit.new_end_position, Point::new(2, 3));
-        assert_eq!((edit.start_byte, edit.old_end_byte, edit.new_end_byte), (8, 10, 14));
+        assert_eq!(
+            (edit.start_byte, edit.old_end_byte, edit.new_end_byte),
+            (8, 10, 14)
+        );
     }
 }

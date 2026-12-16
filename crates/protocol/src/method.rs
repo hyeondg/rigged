@@ -223,7 +223,8 @@ mod tests {
 
     #[test]
     fn unknown_methods_can_be_rejected_with_the_request_id() -> anyhow::Result<()> {
-        let request: crate::Request = serde_json::from_str(r#"{"v":1,"id":"42","method":"document.unsupported"}"#)?;
+        let request: crate::Request =
+            serde_json::from_str(r#"{"v":1,"id":"42","method":"document.unsupported"}"#)?;
         assert_eq!(request.id, "42");
         assert_eq!(request.method, Method::Unknown);
         assert!(!request.method.is_workspace_mutation());

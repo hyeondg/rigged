@@ -7,8 +7,9 @@ use std::sync::Mutex;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, ContentBlock, FileSystemCapabilities, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, StopReason, TextContent,
+    ClientCapabilities, ContentBlock, FileSystemCapabilities, InitializeRequest,
+    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    StopReason, TextContent,
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
@@ -48,19 +49,40 @@ pub struct AgentOutput {
 
 #[derive(Debug)]
 pub enum AgentEvent {
-    Lookup { query: ContextRead, reply: oneshot::Sender<std::result::Result<Value, String>> },
-    ToolCalled { name: String, arguments: Value },
-    Durable { kind: String, payload: Value, acknowledgement: oneshot::Sender<std::result::Result<String, String>> },
+    Lookup {
+        query: ContextRead,
+        reply: oneshot::Sender<std::result::Result<Value, String>>,
+    },
+    ToolCalled {
+        name: String,
+        arguments: Value,
+    },
+    Durable {
+        kind: String,
+        payload: Value,
+        acknowledgement: oneshot::Sender<std::result::Result<String, String>>,
+    },
 }
 
 /// Wait for a durable receipt before returning tool output to the agent.
-pub async fn record(events: &mpsc::Sender<AgentEvent>, kind: &str, payload: Value) -> Result<String> {
+pub async fn record(
+    events: &mpsc::Sender<AgentEvent>,
+    kind: &str,
+    payload: Value,
+) -> Result<String> {
     let (acknowledgement, receiver) = oneshot::channel();
     events
-        .send(AgentEvent::Durable { kind: kind.into(), payload, acknowledgement })
+        .send(AgentEvent::Durable {
+            kind: kind.into(),
+            payload,
+            acknowledgement,
+        })
         .await
         .context("agent event receiver closed")?;
-    receiver.await.context("durable event acknowledgement lost")?.map_err(anyhow::Error::msg)
+    receiver
+        .await
+        .context("durable event acknowledgement lost")?
+        .map_err(anyhow::Error::msg)
 }
 
 #[derive(Debug)]
@@ -93,16 +115,22 @@ impl RunTools {
         if Role::Agent.allows(permission, self.grants) {
             Ok(())
         } else {
-            Err(ToolError("permission_denied: agent lacks permission for this tool".into()))
+            Err(ToolError(
+                "permission_denied: agent lacks permission for this tool".into(),
+            ))
         }
     }
 
     fn validate_target(&self, path: &str, base_hash: &str) -> Result<(), ToolError> {
         if path != self.snapshot.path {
-            return Err(ToolError("path does not match the one captured buffer for this run".into()));
+            return Err(ToolError(
+                "path does not match the one captured buffer for this run".into(),
+            ));
         }
         if base_hash != self.snapshot.content_hash {
-            return Err(ToolError("base_hash does not match the immutable snapshot for this run".into()));
+            return Err(ToolError(
+                "base_hash does not match the immutable snapshot for this run".into(),
+            ));
         }
         Ok(())
     }
@@ -110,7 +138,10 @@ impl RunTools {
     fn read(&self, args: &ReadArgs) -> Result<Value, ToolError> {
         self.require(Permission::ReadFile)?;
         self.validate_target(&args.path, &args.base_hash)?;
-        self.state.lock().map_err(|_| ToolError("snapshot state lock was poisoned".into()))?.read = true;
+        self.state
+            .lock()
+            .map_err(|_| ToolError("snapshot state lock was poisoned".into()))?
+            .read = true;
         Ok(json!({
             "snapshot_id": self.snapshot.id,
             "path": self.snapshot.path,
@@ -128,15 +159,25 @@ impl RunTools {
         if args.reason.trim().is_empty() {
             return Err(ToolError("an edit proposal needs a nonempty reason".into()));
         }
-        let mut state = self.state.lock().map_err(|_| ToolError("proposal state lock was poisoned".into()))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ToolError("proposal state lock was poisoned".into()))?;
         if !state.read {
-            return Err(ToolError("read_buffer must successfully inspect this snapshot before propose_edit".into()));
+            return Err(ToolError(
+                "read_buffer must successfully inspect this snapshot before propose_edit".into(),
+            ));
         }
         if state.proposal.is_some() {
-            return Err(ToolError("this run already has a proposal; it cannot be replaced by a later call".into()));
+            return Err(ToolError(
+                "this run already has a proposal; it cannot be replaced by a later call".into(),
+            ));
         }
         let line_count = args.replacement_lines.len();
-        state.proposal = Some(Draft { replacement_lines: args.replacement_lines, reason: args.reason });
+        state.proposal = Some(Draft {
+            replacement_lines: args.replacement_lines,
+            reason: args.reason,
+        });
         Ok(json!({
             "status": "pending_review",
             "path": self.snapshot.path,
@@ -146,7 +187,12 @@ impl RunTools {
         }))
     }
 
-    async fn lookup(&self, name: &str, args: Value, query: ContextRead) -> Result<Value, ToolError> {
+    async fn lookup(
+        &self,
+        name: &str,
+        args: Value,
+        query: ContextRead,
+    ) -> Result<Value, ToolError> {
         self.require(Permission::ReadContext)?;
         self.called(name, args).await?;
         let (reply, receiver) = oneshot::channel();
@@ -154,18 +200,28 @@ impl RunTools {
             .send(AgentEvent::Lookup { query, reply })
             .await
             .map_err(|_| ToolError("owner disconnected".into()))?;
-        let result = receiver.await.map_err(|_| ToolError("owner disconnected".into()))?.map_err(ToolError);
+        let result = receiver
+            .await
+            .map_err(|_| ToolError("owner disconnected".into()))?
+            .map_err(ToolError);
         self.finished(name, result).await
     }
 
     async fn called(&self, name: &str, arguments: Value) -> Result<(), ToolError> {
         self.events
-            .send(AgentEvent::ToolCalled { name: name.into(), arguments })
+            .send(AgentEvent::ToolCalled {
+                name: name.into(),
+                arguments,
+            })
             .await
             .map_err(|_| ToolError("the agent event receiver closed".into()))
     }
 
-    async fn finished(&self, name: &str, result: Result<Value, ToolError>) -> Result<Value, ToolError> {
+    async fn finished(
+        &self,
+        name: &str,
+        result: Result<Value, ToolError>,
+    ) -> Result<Value, ToolError> {
         let recorded = match &result {
             Ok(value) => json!({"ok": true, "output": value}),
             Err(error) => json!({"ok": false, "error": error.to_string()}),
@@ -203,21 +259,33 @@ pub enum ContextRead {
     Threads(QueryArgs),
     Symbols(QueryArgs),
     Thread(String),
-    Region { provider: Option<String>, index: Option<usize>, offset: usize },
+    Region {
+        provider: Option<String>,
+        index: Option<usize>,
+        offset: usize,
+    },
 }
 
 fn validate_lines(lines: &[String]) -> Result<(), ToolError> {
     if lines.is_empty() {
-        return Err(ToolError("replacement_lines must be nonempty; use [\"\"] for an empty buffer".into()));
+        return Err(ToolError(
+            "replacement_lines must be nonempty; use [\"\"] for an empty buffer".into(),
+        ));
     }
     let mut bytes = lines.len() - 1;
     for line in lines {
         if line.contains(['\n', '\0']) {
-            return Err(ToolError("buffer lines must not contain embedded LF or NUL characters".into()));
+            return Err(ToolError(
+                "buffer lines must not contain embedded LF or NUL characters".into(),
+            ));
         }
-        bytes = bytes.checked_add(line.len()).ok_or_else(|| ToolError("buffer exceeds the size limit".into()))?;
+        bytes = bytes
+            .checked_add(line.len())
+            .ok_or_else(|| ToolError("buffer exceeds the size limit".into()))?;
         if bytes > MAX_BUFFER_BYTES {
-            return Err(ToolError(format!("buffer exceeds the {MAX_BUFFER_BYTES}-byte UTF-8 size limit")));
+            return Err(ToolError(format!(
+                "buffer exceeds the {MAX_BUFFER_BYTES}-byte UTF-8 size limit"
+            )));
         }
     }
     Ok(())
@@ -251,7 +319,10 @@ struct Connection {
 impl Connection {
     async fn send(&mut self, frame: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&frame)?;
-        ensure!(bytes.len() <= MAX_FRAME_BYTES, "ACP request exceeds frame limit");
+        ensure!(
+            bytes.len() <= MAX_FRAME_BYTES,
+            "ACP request exceeds frame limit"
+        );
         bytes.push(b'\n');
         self.writer.write_all(&bytes).await?;
         Ok(())
@@ -263,13 +334,17 @@ impl Connection {
         method: &str,
         params: impl Serialize,
     ) -> Result<T> {
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
         while let Some(line) = self.reader.next().await {
             let mut frame: Value = serde_json::from_str(&line?)?;
             ensure!(frame["jsonrpc"] == "2.0", "invalid ACP message");
             if let Some(name) = frame["method"].as_str() {
                 let args = &frame["params"];
-                let active = self.session.as_ref().is_some_and(|s| s == &args["sessionId"]);
+                let active = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s == &args["sessionId"]);
                 if let Some(key) = frame.get("id") {
                     let reply = if !active {
                         Err(anyhow::anyhow!("inactive session"))
@@ -283,20 +358,28 @@ impl Connection {
                         }
                     };
                     self.send(result).await?;
-                } else if active && name == "session/update" && args["update"]["sessionUpdate"] == "agent_message_chunk"
+                } else if active
+                    && name == "session/update"
+                    && args["update"]["sessionUpdate"] == "agent_message_chunk"
                 {
                     let content = &args["update"]["content"];
                     if content["type"] == "text"
                         && let Some(text) = content["text"].as_str()
                     {
-                        ensure!(self.answer.len() + text.len() <= MAX_BUFFER_BYTES, "ACP answer exceeds limit");
+                        ensure!(
+                            self.answer.len() + text.len() <= MAX_BUFFER_BYTES,
+                            "ACP answer exceeds limit"
+                        );
                         self.answer.push_str(text);
                     }
                 }
             } else {
                 ensure!(frame["id"] == id, "unexpected ACP response id");
                 if let Some(error) = frame.get("error") {
-                    bail!("ACP {method} failed: {}", error["message"].as_str().unwrap_or("agent error"))
+                    bail!(
+                        "ACP {method} failed: {}",
+                        error["message"].as_str().unwrap_or("agent error")
+                    )
                 }
                 return Ok(serde_json::from_value(frame["result"].take())?);
             }
@@ -323,26 +406,40 @@ impl Connection {
                 let base_hash = snapshot.content_hash.clone();
                 if method == "fs/read_text_file" {
                     ensure!(
-                        (params["line"].is_null() || params["line"] == 1) && params["limit"].is_null(),
+                        (params["line"].is_null() || params["line"] == 1)
+                            && params["limit"].is_null(),
                         "request the full captured file"
                     );
-                    tools.called("read_buffer", json!({"path":path,"base_hash":base_hash})).await?;
-                    tools.finished("read_buffer", tools.read(&ReadArgs { path, base_hash })).await?;
+                    tools
+                        .called("read_buffer", json!({"path":path,"base_hash":base_hash}))
+                        .await?;
+                    tools
+                        .finished("read_buffer", tools.read(&ReadArgs { path, base_hash }))
+                        .await?;
                     let mut text = snapshot.lines.join("\n");
                     if snapshot.endofline {
                         text.push('\n');
                     }
                     Ok(json!({"content":text}))
                 } else {
-                    let text = params["content"].as_str().context("missing replacement")?.replace("\r\n", "\n");
-                    let text = if snapshot.endofline { text.strip_suffix('\n').unwrap_or(&text) } else { &text };
+                    let text = params["content"]
+                        .as_str()
+                        .context("missing replacement")?
+                        .replace("\r\n", "\n");
+                    let text = if snapshot.endofline {
+                        text.strip_suffix('\n').unwrap_or(&text)
+                    } else {
+                        &text
+                    };
                     let args = ProposeArgs {
                         path,
                         base_hash,
                         replacement_lines: text.split('\n').map(str::to_owned).collect(),
                         reason: "ACP agent proposed a replacement".into(),
                     };
-                    tools.called("propose_edit", serde_json::to_value(&args)?).await?;
+                    tools
+                        .called("propose_edit", serde_json::to_value(&args)?)
+                        .await?;
                     tools.finished("propose_edit", tools.propose(args)).await?;
                     Ok(json!({}))
                 }
@@ -353,12 +450,19 @@ impl Connection {
                 let query = match name {
                     "query_threads" => ContextRead::Threads(serde_json::from_value(args.clone())?),
                     "find_symbols" => ContextRead::Symbols(serde_json::from_value(args.clone())?),
-                    "read_thread" => {
-                        ContextRead::Thread(args["annotation_id"].as_str().context("missing annotation id")?.into())
-                    }
+                    "read_thread" => ContextRead::Thread(
+                        args["annotation_id"]
+                            .as_str()
+                            .context("missing annotation id")?
+                            .into(),
+                    ),
                     "read_context_region" | "expand_symbol" => {
                         let region: RegionArgs = serde_json::from_value(args.clone())?;
-                        ContextRead::Region { provider: region.provider, index: region.index, offset: region.offset }
+                        ContextRead::Region {
+                            provider: region.provider,
+                            index: region.index,
+                            offset: region.offset,
+                        }
                     }
                     _ => bail!("unknown context query"),
                 };
@@ -417,14 +521,24 @@ pub async fn run(
             events: events.clone(),
         },
     };
-    let caps = ClientCapabilities::default()
-        .fs(FileSystemCapabilities::default().read_text_file(read).write_text_file(propose));
+    let caps = ClientCapabilities::default().fs(FileSystemCapabilities::default()
+        .read_text_file(read)
+        .write_text_file(propose));
     let new = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let init: InitializeResponse = connection
-            .request(1, "initialize", InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps))
+            .request(
+                1,
+                "initialize",
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps),
+            )
             .await?;
-        ensure!(init.protocol_version == ProtocolVersion::V1, "agent does not support ACP v1");
-        let new: NewSessionResponse = connection.request(2, "session/new", NewSessionRequest::new(root)).await?;
+        ensure!(
+            init.protocol_version == ProtocolVersion::V1,
+            "agent does not support ACP v1"
+        );
+        let new: NewSessionResponse = connection
+            .request(2, "session/new", NewSessionRequest::new(root))
+            .await?;
         Ok::<_, anyhow::Error>(new)
     })
     .await
@@ -446,17 +560,35 @@ pub async fn run(
         ContentBlock::Text(TextContent::new(input.prompt.clone())),
     ];
     let prompt = PromptRequest::new(new.session_id, blocks);
-    record(&events, "acp.request_prepared", json!({"agent_id":input.agent_id,"request":prompt})).await?;
+    record(
+        &events,
+        "acp.request_prepared",
+        json!({"agent_id":input.agent_id,"request":prompt}),
+    )
+    .await?;
     let result: Result<PromptResponse> = connection.request(3, "session/prompt", prompt).await;
-    let success = result.as_ref().is_ok_and(|response| matches!(response.stop_reason, StopReason::EndTurn));
+    let success = result
+        .as_ref()
+        .is_ok_and(|response| matches!(response.stop_reason, StopReason::EndTurn));
     record(&events, "acp.request_outcome", json!({"success":success})).await?;
     let stop = result?.stop_reason;
-    ensure!(matches!(stop, StopReason::EndTurn), "agent stopped: {stop:?}");
-    let proposal = connection.tools.state.into_inner().map_err(|_| anyhow::anyhow!("proposal lock poisoned"))?.proposal;
+    ensure!(
+        matches!(stop, StopReason::EndTurn),
+        "agent stopped: {stop:?}"
+    );
+    let proposal = connection
+        .tools
+        .state
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("proposal lock poisoned"))?
+        .proposal;
     let answer = connection.answer;
-    let messages =
-        json!([{"role":"user","content":input.prompt},{"role":"assistant","agent_id":input.agent_id,"content":answer}]);
-    Ok(AgentOutput { answer, proposal, messages })
+    let messages = json!([{"role":"user","content":input.prompt},{"role":"assistant","agent_id":input.agent_id,"content":answer}]);
+    Ok(AgentOutput {
+        answer,
+        proposal,
+        messages,
+    })
 }
 
 #[derive(Deserialize)]
@@ -496,7 +628,11 @@ mod tests {
         let (events, receiver) = mpsc::channel(16);
         (
             Arc::new(RunTools {
-                grants: Grants { allow_read_file: true, allow_read_context: true, allow_drafts: true },
+                grants: Grants {
+                    allow_read_file: true,
+                    allow_read_context: true,
+                    allow_drafts: true,
+                },
                 snapshot,
                 workspace_context: json!({"available":true,"version":"test-view","annotations":[],"symbols":[],"scope":"registered_documents"}),
                 state: Mutex::new(ToolState::default()),
@@ -507,7 +643,10 @@ mod tests {
     }
 
     fn read_args() -> ReadArgs {
-        ReadArgs { path: "src/main.rs".into(), base_hash: "captured-hash".into() }
+        ReadArgs {
+            path: "src/main.rs".into(),
+            base_hash: "captured-hash".into(),
+        }
     }
 
     fn proposal(lines: Vec<String>) -> ProposeArgs {
@@ -557,7 +696,17 @@ mod tests {
         let result = shared.propose(proposal(changed.clone())).unwrap();
         assert_eq!(result["applied"], false);
         assert!(shared.propose(proposal(vec!["different".into()])).is_err());
-        assert_eq!(shared.state.lock().unwrap().proposal.as_ref().unwrap().replacement_lines, changed);
+        assert_eq!(
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .proposal
+                .as_ref()
+                .unwrap()
+                .replacement_lines,
+            changed
+        );
         assert_eq!(shared.snapshot.lines, vec!["fn main() {}"]);
     }
 

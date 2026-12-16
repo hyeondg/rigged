@@ -29,7 +29,11 @@ impl Deref for DocumentView {
 
 impl fmt::Debug for DocumentView {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("DocumentView").field("id", &self.id).field("version", &self.version).finish()
+        formatter
+            .debug_struct("DocumentView")
+            .field("id", &self.id)
+            .field("version", &self.version)
+            .finish()
     }
 }
 
@@ -60,12 +64,23 @@ pub struct Document {
 }
 
 impl Document {
-    pub(super) fn new(id: Uuid, path: PathBuf, paths: Vec<PathBuf>, retired: bool, text: &str) -> Result<Self> {
+    pub(super) fn new(
+        id: Uuid,
+        path: PathBuf,
+        paths: Vec<PathBuf>,
+        retired: bool,
+        text: &str,
+    ) -> Result<Self> {
         validate_text(text, MAX_BUFFER_BYTES, "document text")?;
         // Zed requires a nonzero u64 for local anchors. The full UUID remains
         // the only key used for persistence, replication and external requests.
         let local_id = BufferId::new(id.as_u64_pair().1.max(1))?;
-        let buffer = Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, Rope::from(text));
+        let buffer = Buffer::new_normalized(
+            ReplicaId::LOCAL,
+            local_id,
+            LineEnding::Unix,
+            Rope::from(text),
+        );
         Ok(Self {
             id,
             path,
@@ -81,7 +96,9 @@ impl Document {
     }
 
     pub fn path_str(&self) -> Result<&str> {
-        self.path.to_str().context("invalid_params: document path must be UTF-8")
+        self.path
+            .to_str()
+            .context("invalid_params: document path must be UTF-8")
     }
 
     pub fn rope(&self) -> &Rope {
@@ -117,7 +134,10 @@ impl Document {
     }
 
     pub(super) fn edited(&self, edits: &mut [(Range<usize>, &str)]) -> Result<Arc<Self>> {
-        ensure!((1..=1024).contains(&edits.len()), "invalid_params: expected between 1 and 1024 edits");
+        ensure!(
+            (1..=1024).contains(&edits.len()),
+            "invalid_params: expected between 1 and 1024 edits"
+        );
         edits.sort_by_key(|(range, _)| (range.start, range.end));
         let mut length = self.buffer.len();
         let mut previous = None;
@@ -133,24 +153,35 @@ impl Document {
             length = length - range.len() + replacement.len();
             previous = Some((range.start, range.end));
         }
-        ensure!(length <= MAX_BUFFER_BYTES, "invalid_params: resulting document exceeds 1 MiB");
+        ensure!(
+            length <= MAX_BUFFER_BYTES,
+            "invalid_params: resulting document exceeds 1 MiB"
+        );
 
         // Loro owns the history. Start each edit transaction from the shared
         // visible rope so Zed's local operation log never becomes a second replica.
         let mut rope = self.rope().clone();
         let local_id = self.buffer.remote_id();
-        let buffer = if edits.iter().any(|(_, replacement)| replacement.contains('\r')) {
+        let buffer = if edits
+            .iter()
+            .any(|(_, replacement)| replacement.contains('\r'))
+        {
             // Zed normalizes lone CR characters, which would change
             // the byte offsets of an existing Teammates document.
             for (range, replacement) in edits.iter().rev() {
                 rope.replace(range.clone(), replacement);
             }
-            Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope).into_snapshot()
+            Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope)
+                .into_snapshot()
         } else {
-            let mut buffer = Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope);
+            let mut buffer =
+                Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope);
             buffer.snapshot_with_edits(edits.iter().cloned()).snapshot
         };
-        ensure!(buffer.len() == length, "postimage: unexpected document length");
+        ensure!(
+            buffer.len() == length,
+            "postimage: unexpected document length"
+        );
         let mut digest = Sha256::new();
         let mut carriage_return = false;
         for chunk in buffer.as_rope().chunks() {
@@ -161,11 +192,18 @@ impl Document {
             carriage_return = chunk.ends_with('\r');
             digest.update(chunk.as_bytes());
         }
-        Ok(Arc::new(Self { buffer, content_hash: format!("{:x}", digest.finalize()), ..self.clone() }))
+        Ok(Arc::new(Self {
+            buffer,
+            content_hash: format!("{:x}", digest.finalize()),
+            ..self.clone()
+        }))
     }
 
     pub(super) fn view(self: &Arc<Self>, version: String) -> DocumentView {
-        DocumentView { document: Arc::clone(self), version }
+        DocumentView {
+            document: Arc::clone(self),
+            version,
+        }
     }
 }
 
@@ -215,8 +253,14 @@ mod tests {
         let initial = replica.workspace.document_snapshot(id, None)?;
         assert_eq!(initial.id, Uuid::parse_str(id)?);
         assert!(initial.rope().chunks().count() > 1);
-        assert_eq!(initial.rope().offset_to_point(prefix.len()), Point::new(0, 8000));
-        assert_eq!(initial.rope().offset_to_point_utf16(prefix.len()), PointUtf16::new(0, 4000));
+        assert_eq!(
+            initial.rope().offset_to_point(prefix.len()),
+            Point::new(0, 8000)
+        );
+        assert_eq!(
+            initial.rope().offset_to_point_utf16(prefix.len()),
+            PointUtf16::new(0, 4000)
+        );
         let result = replica.workspace.request(
             Method::DocumentEdit,
             json!({

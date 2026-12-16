@@ -28,7 +28,12 @@ impl Approval<'_> {
         Ok(())
     }
 
-    pub(super) fn record(&self, transaction: &Transaction<'_>, operation: &str, result: &Value) -> Result<()> {
+    pub(super) fn record(
+        &self,
+        transaction: &Transaction<'_>,
+        operation: &str,
+        result: &Value,
+    ) -> Result<()> {
         let candidate = self.candidate;
         let source = string(candidate, "source_thread_id")?;
         let id = string(candidate, "candidate_id")?;
@@ -52,11 +57,20 @@ impl Workspace {
     pub(super) fn integration_id(&self, delta: &str) -> Result<Option<String>> {
         Ok(self
             .connection
-            .query_row("SELECT candidate_id FROM integrations WHERE delta_id=?", [delta], |row| row.get(0))
+            .query_row(
+                "SELECT candidate_id FROM integrations WHERE delta_id=?",
+                [delta],
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
-    pub fn integration(&mut self, method: Method, input: &Value, store: &mut Store) -> Result<Value> {
+    pub fn integration(
+        &mut self,
+        method: Method,
+        input: &Value,
+        store: &mut Store,
+    ) -> Result<Value> {
         validate_ids(input)?;
         let target = string(input, "thread_id")?;
         if method == Method::IntegrationPrepare {
@@ -72,7 +86,8 @@ impl Workspace {
             Method::IntegrationGet => {
                 candidate["receipt"] = parent.receipt(id)?.unwrap_or(Value::Null);
                 if let Some((verification, evidence)) = parent.verification(id)? {
-                    candidate["verification"] = json!({"verification_id":verification,"evidence":evidence});
+                    candidate["verification"] =
+                        json!({"verification_id":verification,"evidence":evidence});
                 }
                 checked(candidate)
             }
@@ -85,7 +100,10 @@ impl Workspace {
             }
             Method::IntegrationResolve => {
                 parent.check_candidate(&candidate)?;
-                ensure!(candidate["status"] == "conflict", "invalid_state: only conflicts can be resolved");
+                ensure!(
+                    candidate["status"] == "conflict",
+                    "invalid_state: only conflicts can be resolved"
+                );
                 let text = string(input, "text")?;
                 validate_text(text, MAX_FILE, "resolution")?;
                 ensure!(
@@ -111,7 +129,9 @@ impl Workspace {
 
     fn review_sources(&self, input: &Value) -> Result<Value> {
         let file = string(input, "file_id")?;
-        let after = input.get("after").map_or(Ok(0), |_| integer(input, "after"))?;
+        let after = input
+            .get("after")
+            .map_or(Ok(0), |_| integer(input, "after"))?;
         let mut statement = self.connection.prepare(
             "WITH drafts AS (
                 SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor_id,
@@ -132,7 +152,11 @@ impl Workspace {
         let mut rows = statement.query(params![file, self.thread_id(), i64::try_from(after)?])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
-            let actor = row.get_ref(4)?.as_str_or_null()?.map(serde_json::from_str::<Actor>).transpose()?;
+            let actor = row
+                .get_ref(4)?
+                .as_str_or_null()?
+                .map(serde_json::from_str::<Actor>)
+                .transpose()?;
             items
                 .push(json!({"source_thread_id":row.get::<_,String>(0)?,"proposal_id":row.get::<_,Option<String>>(1)?,
                 "run_id":row.get::<_,Option<String>>(2)?,"actor_id":row.get::<_,Option<String>>(3)?,"actor":actor}));
@@ -148,7 +172,10 @@ impl Workspace {
         let file = string(input, "file_id")?;
         let child = self.branch_mut(source)?;
         let link = &child.branch.as_ref().context("missing child")?.parent;
-        ensure!(link["thread_id"] == target, "thread_mismatch: select a direct child of this target");
+        ensure!(
+            link["thread_id"] == target,
+            "thread_mismatch: select a direct child of this target"
+        );
         let fork = string(link, "version")?.to_owned();
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
@@ -170,7 +197,10 @@ impl Workspace {
             child.validate_text_base(file, string(&context, "version")?)?;
             ensure!(
                 proposal.base.path == incoming.path_str()?
-                    && incoming.rope().chunks().equals_str(&proposal.base.lines.join("\n")),
+                    && incoming
+                        .rope()
+                        .chunks()
+                        .equals_str(&proposal.base.lines.join("\n")),
                 "stale_version: draft no longer matches the child"
             );
             draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
@@ -198,7 +228,10 @@ impl Workspace {
             )?
             .query_map(params![source, file], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(source_deltas.len() <= 1024, "budget_exceeded: too many source edits");
+        ensure!(
+            source_deltas.len() <= 1024,
+            "budget_exceeded: too many source edits"
+        );
         let parent = self.scoped_thread(target)?;
         let base = parent.document(file, Some(&fork))?;
         let current = parent.live_file(file)?;
@@ -231,18 +264,28 @@ impl Workspace {
 
     fn live_file(&self, file: &str) -> Result<DocumentView> {
         let document = self.document(file, None)?;
-        ensure!(!document.retired && document.path_candidates.len() == 1, "path_conflict: retired or ambiguous file");
+        ensure!(
+            !document.retired && document.path_candidates.len() == 1,
+            "path_conflict: retired or ambiguous file"
+        );
         self.check_destination(file, &document.path)?;
-        ensure!(document.byte_length() <= MAX_FILE, "budget_exceeded: integration file exceeds 256 KiB");
+        ensure!(
+            document.byte_length() <= MAX_FILE,
+            "budget_exceeded: integration file exceeds 256 KiB"
+        );
         Ok(document)
     }
 
     fn check_destination(&self, file: &str, path: &Path) -> Result<()> {
         validate_path(path)?;
         ensure!(
-            !self.snapshot.documents.iter().any(|(id, other)| id.to_string() != file
-                && !other.retired
-                && other.path_candidates.iter().any(|claim| claim == path)),
+            !self
+                .snapshot
+                .documents
+                .iter()
+                .any(|(id, other)| id.to_string() != file
+                    && !other.retired
+                    && other.path_candidates.iter().any(|claim| claim == path)),
             "path_conflict: destination already occupied"
         );
         Ok(())
@@ -258,7 +301,9 @@ impl Workspace {
             );
         }
         body["result_hash"] = hash(text.as_bytes()).into();
-        body.as_object_mut().context("malformed candidate")?.remove("candidate_id");
+        body.as_object_mut()
+            .context("malformed candidate")?
+            .remove("candidate_id");
         let encoded = serde_json::to_string(&body)?;
         let id = stable_uuid("candidate", &encoded).to_string();
         body["candidate_id"] = id.clone().into();
@@ -287,9 +332,15 @@ impl Workspace {
             )
             .optional()?
             .context("not_found: no candidate in this target")?;
-        ensure!(stable_uuid("candidate", &bytes).to_string() == id, "storage: invalid integration digest");
+        ensure!(
+            stable_uuid("candidate", &bytes).to_string() == id,
+            "storage: invalid integration digest"
+        );
         let mut body: Value = serde_json::from_str(&bytes)?;
-        ensure!(body["thread_id"] == self.thread_id(), "storage: wrong target");
+        ensure!(
+            body["thread_id"] == self.thread_id(),
+            "storage: wrong target"
+        );
         body["candidate_id"] = id.into();
         Ok(body)
     }
@@ -302,7 +353,10 @@ impl Workspace {
             params![source, self.thread_id()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        ensure!(!closed, "already_integrated: fork again for further changes");
+        ensure!(
+            !closed,
+            "already_integrated: fork again for further changes"
+        );
         ensure!(
             candidate["source_version"] == head && candidate["target_version"] == self.version(),
             "stale_approval: Thread advanced, prepare another comparison"
@@ -321,23 +375,33 @@ impl Workspace {
     fn verification(&self, id: &str) -> Result<Option<(String, Value)>> {
         let saved: Option<(String, String)> = self
             .connection
-            .query_row("SELECT id,evidence FROM integration_checks WHERE candidate_id=?", [id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(
+                "SELECT id,evidence FROM integration_checks WHERE candidate_id=?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
-        let Some((verification, evidence)) = saved else { return Ok(None) };
+        let Some((verification, evidence)) = saved else {
+            return Ok(None);
+        };
         ensure!(
             stable_uuid("verification", &evidence).to_string() == verification,
             "storage: invalid verification digest"
         );
         let evidence: Value = serde_json::from_str(&evidence)?;
-        ensure!(evidence["candidate_id"] == id, "storage: wrong verification record");
+        ensure!(
+            evidence["candidate_id"] == id,
+            "storage: wrong verification record"
+        );
         Ok(Some((verification, evidence)))
     }
 
     fn verify_candidate(&self, candidate: &Value) -> Result<Value> {
         self.check_candidate(candidate)?;
-        ensure!(candidate["status"] != "conflict", "unresolved_conflict: submit a resolution before verification");
+        ensure!(
+            candidate["status"] != "conflict",
+            "unresolved_conflict: submit a resolution before verification"
+        );
         let file = string(candidate, "file_id")?;
         let id = string(candidate, "candidate_id")?;
         let path = Path::new(string(candidate, "path")?);
@@ -345,13 +409,23 @@ impl Workspace {
         let staged = self.doc.fork();
         staged
             .get_text(text_root(file))
-            .update(string(candidate, "text")?, loro::UpdateOptions {
-                timeout_ms: Some(2000.0),
-                use_refined_diff: true,
-            })
+            .update(
+                string(candidate, "text")?,
+                loro::UpdateOptions {
+                    timeout_ms: Some(2000.0),
+                    use_refined_diff: true,
+                },
+            )
             .map_err(|_| anyhow!("verification_failed: candidate cannot be applied"))?;
         if candidate["target_path"] != candidate["path"] {
-            self.write_rename(&staged, &self.doc, file, path, &stable_uuid("preview", id).to_string(), "review")?;
+            self.write_rename(
+                &staged,
+                &self.doc,
+                file,
+                path,
+                &stable_uuid("preview", id).to_string(),
+                "review",
+            )?;
         }
         staged.commit();
         let reopened = LoroDoc::new();
@@ -380,18 +454,26 @@ impl Workspace {
     fn receipt(&self, id: &str) -> Result<Option<Value>> {
         let saved: Option<String> = self
             .connection
-            .query_row("SELECT receipt FROM integrations WHERE candidate_id=?", [id], |row| row.get(0))
+            .query_row(
+                "SELECT receipt FROM integrations WHERE candidate_id=?",
+                [id],
+                |row| row.get(0),
+            )
             .optional()?;
-        saved.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
+        saved
+            .map(|body| serde_json::from_str(&body).map_err(Into::into))
+            .transpose()
     }
 
     fn commit_candidate(&mut self, candidate: &Value, input: &Value) -> Result<Value> {
         let id = string(candidate, "candidate_id")?;
         ensure!(
-            input.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(
-                key.as_str(),
-                "thread_id" | "candidate_id" | "verification_id" | "op_id" | "workspace_id"
-            ))),
+            input
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|key| matches!(
+                    key.as_str(),
+                    "thread_id" | "candidate_id" | "verification_id" | "op_id" | "workspace_id"
+                ))),
             "invalid_params: approval accepts identifiers only"
         );
         let verification = string(input, "verification_id")?;
@@ -400,7 +482,11 @@ impl Workspace {
         let operation = string(&qualified, "op_id")?;
         if let Some(saved) = self
             .connection
-            .query_row("SELECT receipt FROM integrations WHERE op_id=?", [operation], |row| row.get::<_, String>(0))
+            .query_row(
+                "SELECT receipt FROM integrations WHERE op_id=?",
+                [operation],
+                |row| row.get::<_, String>(0),
+            )
             .optional()?
         {
             let receipt: Value = serde_json::from_str(&saved)?;
@@ -412,12 +498,20 @@ impl Workspace {
         }
         self.check_candidate(candidate)?;
         ensure!(
-            candidate["status"] != "conflict" && self.verification(id)?.is_some_and(|(saved, _)| saved == verification),
+            candidate["status"] != "conflict"
+                && self
+                    .verification(id)?
+                    .is_some_and(|(saved, _)| saved == verification),
             "verification_required: verify the exact candidate before approving"
         );
-        let approval = Approval { candidate, verification, approver: self.local_actor() };
+        let approval = Approval {
+            candidate,
+            verification,
+            approver: self.local_actor(),
+        };
         let run = candidate["draft"]["run_id"].as_str();
-        let actor = if candidate["status"] == "clean" && candidate["draft"]["actor_id"].is_string() {
+        let actor = if candidate["status"] == "clean" && candidate["draft"]["actor_id"].is_string()
+        {
             self.draft_actor(&candidate["draft"])?
         } else {
             self.local_actor()
@@ -436,6 +530,7 @@ impl Workspace {
             },
             |_| Ok(()),
         )?;
-        self.receipt(id)?.context("storage: missing committed integration receipt")
+        self.receipt(id)?
+            .context("storage: missing committed integration receipt")
     }
 }

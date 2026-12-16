@@ -8,8 +8,8 @@ use protocol::MAX_BUFFER_BYTES;
 use uuid::Uuid;
 
 use super::{
-    Document, DocumentRecord, read_map, read_record, require_record, string, text_root, unsuperseded, validate_path,
-    validate_text,
+    Document, DocumentRecord, read_map, read_record, require_record, string, text_root,
+    unsuperseded, validate_path, validate_text,
 };
 
 #[derive(Default)]
@@ -20,15 +20,23 @@ pub(super) struct WorkspaceSnapshot {
 }
 
 impl Document {
-    pub(super) fn project(doc: &LoroDoc, id: &str, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
+    pub(super) fn project(
+        doc: &LoroDoc,
+        id: &str,
+        previous: Option<&Arc<Self>>,
+    ) -> Result<Arc<Self>> {
         let record: DocumentRecord = serde_json::from_value(require_record(doc, "documents", id)?)?;
         if record.document_id.to_string() != id {
             bail!("invalid_params: document identity mismatch");
         }
-        let renames: Vec<_> =
-            read_map(doc, "renames")?.into_iter().filter(|(_, r)| r["document_id"].as_str() == Some(id)).collect();
-        let mut paths: Vec<PathBuf> =
-            unsuperseded(renames)?.iter().map(|(_, v)| string(v, "path").map(PathBuf::from)).collect::<Result<_>>()?;
+        let renames: Vec<_> = read_map(doc, "renames")?
+            .into_iter()
+            .filter(|(_, r)| r["document_id"].as_str() == Some(id))
+            .collect();
+        let mut paths: Vec<PathBuf> = unsuperseded(renames)?
+            .iter()
+            .map(|(_, v)| string(v, "path").map(PathBuf::from))
+            .collect::<Result<_>>()?;
         if paths.is_empty() {
             paths.push(record.path);
         }
@@ -39,7 +47,10 @@ impl Document {
         paths.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
         paths.dedup();
 
-        let path = paths.first().context("invalid_params: missing document path")?.clone();
+        let path = paths
+            .first()
+            .context("invalid_params: missing document path")?
+            .clone();
         let retired = read_record(doc, "retired", id)?.is_some();
         let text = doc.get_text(text_root(id)).to_string();
         validate_text(&text, MAX_BUFFER_BYTES, "replicated document")?;
@@ -56,7 +67,13 @@ impl Document {
             document.retired = retired;
             return Ok(Arc::new(document));
         }
-        Ok(Arc::new(Self::new(record.document_id, path, paths, retired, &text)?))
+        Ok(Arc::new(Self::new(
+            record.document_id,
+            path,
+            paths,
+            retired,
+            &text,
+        )?))
     }
 }
 
@@ -76,7 +93,9 @@ mod tests {
         let other = string(&second, "document_id")?;
         let version = instance.workspace.snapshot.version.clone();
         let original = instance.workspace.projected(&instance.workspace.doc, id)?;
-        let unrelated = instance.workspace.projected(&instance.workspace.doc, other)?;
+        let unrelated = instance
+            .workspace
+            .projected(&instance.workspace.doc, other)?;
 
         assert_eq!(original.text_in(1, 8)?, "한🙂");
         assert!(original.text_in(2, 8).is_err());
@@ -88,15 +107,32 @@ mod tests {
                 "document_id":id,"version":version,"start":1,"end":8,"body":"unicode"
             }),
         );
-        instance.request(Method::AnnotationReply, json!({"annotation_id":thread["annotation_id"],"body":"reply"}));
-        assert!(Arc::ptr_eq(&original, &instance.workspace.projected(&instance.workspace.doc, id)?));
+        instance.request(
+            Method::AnnotationReply,
+            json!({"annotation_id":thread["annotation_id"],"body":"reply"}),
+        );
+        assert!(Arc::ptr_eq(
+            &original,
+            &instance.workspace.projected(&instance.workspace.doc, id)?
+        ));
         instance.edit(id, 1, 8, "c");
-        assert!(Arc::ptr_eq(&unrelated, &instance.workspace.projected(&instance.workspace.doc, other)?));
+        assert!(Arc::ptr_eq(
+            &unrelated,
+            &instance
+                .workspace
+                .projected(&instance.workspace.doc, other)?
+        ));
         assert_eq!(instance.read(id).text(), "ac\n");
         assert_eq!(original.text_in(1, 8)?, "한🙂");
-        assert_eq!(instance.workspace.capture_range(id, &version, 1, 8)?["quote"], "한🙂");
+        assert_eq!(
+            instance.workspace.capture_range(id, &version, 1, 8)?["quote"],
+            "한🙂"
+        );
         instance.restart();
-        assert_eq!(instance.workspace.document(id, Some(&version))?.text(), "a한🙂\n");
+        assert_eq!(
+            instance.workspace.document(id, Some(&version))?.text(),
+            "a한🙂\n"
+        );
         assert_eq!(instance.read(id).text(), "ac\n");
         Ok(())
     }
@@ -123,8 +159,14 @@ mod tests {
             .expect_err("receipt should fail");
         assert!(error.to_string().contains("injected receipt failure"));
         assert_eq!(instance.workspace.snapshot.version, document["version"]);
-        assert_eq!(instance.workspace.version(), instance.workspace.snapshot.version);
-        assert!(Arc::ptr_eq(&before, &instance.workspace.projected(&instance.workspace.doc, id)?));
+        assert_eq!(
+            instance.workspace.version(),
+            instance.workspace.snapshot.version
+        );
+        assert!(Arc::ptr_eq(
+            &before,
+            &instance.workspace.projected(&instance.workspace.doc, id)?
+        ));
         assert_eq!(instance.read(id).text(), "before");
         instance.restart();
         assert_eq!(instance.read(id).text(), "before");

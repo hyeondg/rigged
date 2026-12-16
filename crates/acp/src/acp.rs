@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use protocol::{MAX_FRAME_BYTES, Method};
 use sdk::v1::schema::{
-    ContentBlock, EmbeddedResourceResource, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    ContentBlock, EmbeddedResourceResource, SessionUpdate, StopReason, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use sdk::v1::{ConnectionTo, Dispatch, Responder, schema};
 use serde_json::{Value, json};
@@ -111,8 +111,14 @@ struct ReplayTools {
 
 impl ReplayTools {
     fn started(&mut self, session: &str, run: &str, name: String, call: String) {
-        self.session_runs.entry(session.to_owned()).or_default().insert(run.to_owned());
-        self.calls.entry(run.to_owned()).or_default().push_back((name, call));
+        self.session_runs
+            .entry(session.to_owned())
+            .or_default()
+            .insert(run.to_owned());
+        self.calls
+            .entry(run.to_owned())
+            .or_default()
+            .push_back((name, call));
     }
 
     fn completed(&mut self, run: &str, name: &str) -> Option<String> {
@@ -164,7 +170,9 @@ pub async fn serve(
     treesitter_config: Option<PathBuf>,
     lsp_config: Option<PathBuf>,
 ) -> Result<()> {
-    let root = root.canonicalize().context("cannot resolve ACP project root")?;
+    let root = root
+        .canonicalize()
+        .context("cannot resolve ACP project root")?;
     ensure!(root.is_dir(), "ACP project root must be a directory");
     let mut legacy = None;
     let (child_stdin, child_stdout): (
@@ -180,7 +188,12 @@ pub async fn serve(
         (Box::new(write), Box::new(read))
     } else {
         let mut command = Command::new(std::env::current_exe()?);
-        command.arg("serve").arg("--db").arg(db.context("missing database")?).arg("--root").arg(&root);
+        command
+            .arg("serve")
+            .arg("--db")
+            .arg(db.context("missing database")?)
+            .arg("--root")
+            .arg(&root);
         if let Some(path) = treesitter_config {
             command.arg("--treesitter-config").arg(path);
         }
@@ -202,17 +215,21 @@ pub async fn serve(
     let owner_selection = legacy.is_some();
     let (callbacks, mut inbox) = mpsc::channel(64);
     let incoming = callbacks.clone();
-    let input = FramedRead::new(tokio::io::stdin(), LinesCodec::new_with_max_length(MAX_FRAME_BYTES))
-        .map(|line| line.map_err(std::io::Error::other));
-    let output = futures_util::sink::unfold(tokio::io::stdout(), async |mut writer, line: String| {
-        if line.len() > MAX_FRAME_BYTES {
-            return Err(std::io::Error::other("ACP frame exceeds the size limit"));
-        }
-        writer.write_all(line.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
-        Ok(writer)
-    });
+    let input = FramedRead::new(
+        tokio::io::stdin(),
+        LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
+    )
+    .map(|line| line.map_err(std::io::Error::other));
+    let output =
+        futures_util::sink::unfold(tokio::io::stdout(), async |mut writer, line: String| {
+            if line.len() > MAX_FRAME_BYTES {
+                return Err(std::io::Error::other("ACP frame exceeds the size limit"));
+            }
+            writer.write_all(line.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+            Ok(writer)
+        });
     let agent = Agent.v1().name("teammates").on_receive_dispatch(
         async move |message: Dispatch, _| {
             // Never wait for a turn in the dispatch loop. The client can cancel it
@@ -220,13 +237,18 @@ pub async fn serve(
             let input = match message {
                 Dispatch::Request(request, responder) => Input::Request(request, responder),
                 Dispatch::Notification(notification) if notification.method == "session/cancel" => {
-                    let Ok(cancel) = serde_json::from_value(notification.params) else { return Ok(()) };
+                    let Ok(cancel) = serde_json::from_value(notification.params) else {
+                        return Ok(());
+                    };
                     Input::Cancel(cancel)
                 }
                 Dispatch::Notification(_) => return Ok(()),
                 Dispatch::Response(result, router) => return router.route_with_result(result),
             };
-            incoming.send(input).await.map_err(|_| sdk::Error::internal_error())
+            incoming
+                .send(input)
+                .await
+                .map_err(|_| sdk::Error::internal_error())
         },
         sdk::on_receive_dispatch!(),
     );
@@ -277,9 +299,14 @@ pub async fn serve(
         .await;
     // Closing the pipe lets the owner durably fence and abort its active runs.
     if let Some(mut child) = legacy
-        && tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.is_err()
+        && tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
     {
-        child.kill().await.context("cannot stop the standalone owner")?;
+        child
+            .kill()
+            .await
+            .context("cannot stop the standalone owner")?;
     }
     match outcome {
         Ok(result) => result,
@@ -306,32 +333,54 @@ impl Adapter {
         self.completed_ids.insert(id.clone());
         self.reply_bytes += size;
         self.replies.insert(id.clone(), result.clone());
-        for responder in self.responders.remove(&id).context("missing ACP responder")? {
+        for responder in self
+            .responders
+            .remove(&id)
+            .context("missing ACP responder")?
+        {
             responder.respond_with_result(result.clone())?;
         }
         Ok(())
     }
 
     fn update(&self, session: &str, update: SessionUpdate) -> Result<()> {
-        self.client.send_notification(schema::SessionNotification::new(session.to_owned(), update))?;
+        self.client
+            .send_notification(schema::SessionNotification::new(session.to_owned(), update))?;
         Ok(())
     }
 
-    fn text(&self, session: &str, kind: fn(schema::ContentChunk) -> SessionUpdate, text: &str) -> Result<()> {
+    fn text(
+        &self,
+        session: &str,
+        kind: fn(schema::ContentChunk) -> SessionUpdate,
+        text: &str,
+    ) -> Result<()> {
         // Bound JSON expansion while preserving every character of the message.
         for chunk in text.chars().collect::<Vec<_>>().chunks(16_000) {
             let text: String = chunk.iter().collect();
-            self.update(session, kind(schema::ContentChunk::new(ContentBlock::Text(schema::TextContent::new(text)))))?;
+            self.update(
+                session,
+                kind(schema::ContentChunk::new(ContentBlock::Text(
+                    schema::TextContent::new(text),
+                ))),
+            )?;
         }
         Ok(())
     }
 
     fn tool_started(&self, session: &str, call: String, name: String, input: &Value) -> Result<()> {
-        let kind = if name == "read_buffer" { ToolKind::Read } else { ToolKind::Other };
+        let kind = if name == "read_buffer" {
+            ToolKind::Read
+        } else {
+            ToolKind::Other
+        };
         self.update(
             session,
             SessionUpdate::ToolCall(
-                ToolCall::new(call, name).kind(kind).status(ToolCallStatus::InProgress).raw_input(bounded_value(input)),
+                ToolCall::new(call, name)
+                    .kind(kind)
+                    .status(ToolCallStatus::InProgress)
+                    .raw_input(bounded_value(input)),
             ),
         )
     }
@@ -344,11 +393,16 @@ impl Adapter {
         output: Option<Value>,
         message: Option<&str>,
     ) -> Result<()> {
-        let mut fields = ToolCallUpdateFields::new().status(status).raw_output(output);
+        let mut fields = ToolCallUpdateFields::new()
+            .status(status)
+            .raw_output(output);
         if let Some(text) = message {
             fields = fields.content(vec![text_content(text)]);
         }
-        self.update(session, SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call, fields)))
+        self.update(
+            session,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call, fields)),
+        )
     }
 
     fn fresh_id(&mut self) -> String {
@@ -356,19 +410,31 @@ impl Adapter {
         format!("teammates:{}:{}", self.connection, self.next_id)
     }
 
-    async fn request_owner(&mut self, method: Method, params: Value, pending: Pending) -> Result<()> {
+    async fn request_owner(
+        &mut self,
+        method: Method,
+        params: Value,
+        pending: Pending,
+    ) -> Result<()> {
         let id = self.fresh_id();
-        write_frame(&mut self.child, &json!({"v":1,"id":id,"method":method,"params":params})).await?;
+        write_frame(
+            &mut self.child,
+            &json!({"v":1,"id":id,"method":method,"params":params}),
+        )
+        .await?;
         self.pending.insert(id, pending);
         Ok(())
     }
 
     async fn incoming(&mut self, input: Input) -> Result<()> {
         let (request, responder) = match input {
-            Input::Cancel(cancel) if self.initialized => return self.cancel(&cancel.session_id.0).await,
+            Input::Cancel(cancel) if self.initialized => {
+                return self.cancel(&cancel.session_id.0).await;
+            }
             Input::Cancel(_) => return Ok(()),
             Input::Read(id, result) => {
-                let Some(ClientRequest::Read { session, path }) = self.client_pending.remove(&id) else {
+                let Some(ClientRequest::Read { session, path }) = self.client_pending.remove(&id)
+                else {
                     return Ok(());
                 };
                 if self.cancelled_or_missing(&session).await? {
@@ -376,13 +442,18 @@ impl Adapter {
                 }
                 let Ok(file) = result else {
                     return self
-                        .turn_error(&session, -32603, "Client could not provide the requested file content")
+                        .turn_error(
+                            &session,
+                            -32603,
+                            "Client could not provide the requested file content",
+                        )
                         .await;
                 };
                 return self.capture(&session, &path, &file.content, false).await;
             }
             Input::Permission(id, result) => {
-                let Some(ClientRequest::Permission { session }) = self.client_pending.remove(&id) else {
+                let Some(ClientRequest::Permission { session }) = self.client_pending.remove(&id)
+                else {
                     return Ok(());
                 };
                 return self.permission(session, result).await;
@@ -396,25 +467,34 @@ impl Adapter {
         let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&request)?));
         if let Some(previous) = self.seen.get(&id) {
             if previous != &fingerprint {
-                return Ok(
-                    responder.respond_with_error(sdk::Error::new(-32600, "Request id belongs to different content"))?
-                );
+                return Ok(responder.respond_with_error(sdk::Error::new(
+                    -32600,
+                    "Request id belongs to different content",
+                ))?);
             }
             if let Some(reply) = self.replies.get(&id) {
                 return Ok(responder.respond_with_result(reply.clone())?);
             }
             if self.completed_ids.contains(&id) {
-                return Ok(responder.respond_with_error(sdk::Error::new(-32600, "Previous response expired"))?);
+                return Ok(responder
+                    .respond_with_error(sdk::Error::new(-32600, "Previous response expired"))?);
             }
-            let waiting = self.responders.get_mut(&id).context("missing outstanding request")?;
+            let waiting = self
+                .responders
+                .get_mut(&id)
+                .context("missing outstanding request")?;
             if waiting.len() >= 64 {
-                return Ok(responder.respond_with_error(sdk::Error::new(-32600, "Too many duplicate requests"))?);
+                return Ok(responder
+                    .respond_with_error(sdk::Error::new(-32600, "Too many duplicate requests"))?);
             }
             waiting.push(responder);
             return Ok(());
         }
         if self.seen.len() >= 100_000 {
-            return Ok(responder.respond_with_error(sdk::Error::new(-32600, "Connection request limit reached"))?);
+            return Ok(responder.respond_with_error(sdk::Error::new(
+                -32600,
+                "Connection request limit reached",
+            ))?);
         }
         self.seen.insert(id.clone(), fingerprint);
         self.responders.insert(id.clone(), vec![responder]);
@@ -431,7 +511,8 @@ impl Adapter {
                 if self.initialized {
                     return self.error(id, -32600, "Connection is already initialized");
                 }
-                let Ok(initialize) = serde_json::from_value::<schema::InitializeRequest>(params) else {
+                let Ok(initialize) = serde_json::from_value::<schema::InitializeRequest>(params)
+                else {
                     return self.error(id, -32602, "Invalid initialize parameters");
                 };
                 self.client_can_read = initialize.client_capabilities.fs.read_text_file;
@@ -454,7 +535,12 @@ impl Adapter {
                     )
                     .await
                 } else {
-                    self.request_owner(Method::SessionOpen, json!({"title":"ACP session"}), Pending::New(id)).await
+                    self.request_owner(
+                        Method::SessionOpen,
+                        json!({"title":"ACP session"}),
+                        Pending::New(id),
+                    )
+                    .await
                 }
             }
             "session/prompt" => self.prompt(id, params).await,
@@ -463,7 +549,8 @@ impl Adapter {
                 if native == Method::Unknown {
                     return self.error(id, -32601, "Unknown Teammates extension");
                 }
-                self.request_owner(native, params, Pending::Forward(id)).await
+                self.request_owner(native, params, Pending::Forward(id))
+                    .await
             }
             _ => self.error(id, -32601, "Method not found"),
         }
@@ -495,7 +582,11 @@ impl Adapter {
         if self.turns.len() >= 64 {
             return self.error(id, -32602, "Too many active turns");
         }
-        let meta = params.meta.as_ref().and_then(|m| m.get("teammates")).unwrap_or(&Value::Null);
+        let meta = params
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("teammates"))
+            .unwrap_or(&Value::Null);
         let agent_id = match meta.get("agent_id") {
             Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
             Some(_) => return self.error(id, -32602, "Expected an ACP agent id"),
@@ -522,49 +613,71 @@ impl Adapter {
         } else {
             None
         };
-        self.turns.insert(session.clone(), Turn {
-            selection,
-            request_id: id,
-            prompt,
-            run_id: None,
-            actor: None,
-            stage: Stage::Reading,
-            cancelled: false,
-            completed: false,
-            proposal: None,
-            binding: None,
-            agent_id,
-            open_tools: VecDeque::new(),
-            next_tool: 0,
-        });
+        self.turns.insert(
+            session.clone(),
+            Turn {
+                selection,
+                request_id: id,
+                prompt,
+                run_id: None,
+                actor: None,
+                stage: Stage::Reading,
+                cancelled: false,
+                completed: false,
+                proposal: None,
+                binding: None,
+                agent_id,
+                open_tools: VecDeque::new(),
+                next_tool: 0,
+            },
+        );
         match target {
             Target::Workspace(document_id) => {
                 read["document_id"] = document_id.into();
-                self.request_owner(Method::DocumentRead, read, Pending::ReadDocument(session)).await
+                self.request_owner(Method::DocumentRead, read, Pending::ReadDocument(session))
+                    .await
             }
             Target::ClientFile { path } => {
                 let key = self.fresh_id();
                 let callback = key.clone();
                 let tx = self.callbacks.clone();
                 self.client
-                    .prepare_request(schema::ReadTextFileRequest::new(session.clone(), self.root.join(&path)))
+                    .prepare_request(schema::ReadTextFileRequest::new(
+                        session.clone(),
+                        self.root.join(&path),
+                    ))
                     .on_receiving_result(async move |result| {
-                    tx.send(Input::Read(callback, result)).await.map_err(|_| sdk::Error::internal_error())
-                })?;
-                self.client_pending.insert(key, ClientRequest::Read { session, path });
+                        tx.send(Input::Read(callback, result))
+                            .await
+                            .map_err(|_| sdk::Error::internal_error())
+                    })?;
+                self.client_pending
+                    .insert(key, ClientRequest::Read { session, path });
                 Ok(())
             }
             Target::Embedded { path, text } => self.capture(&session, &path, &text, false).await,
         }
     }
 
-    async fn capture(&mut self, session: &str, path: &str, text: &str, canonical: bool) -> Result<()> {
+    async fn capture(
+        &mut self,
+        session: &str,
+        path: &str,
+        text: &str,
+        canonical: bool,
+    ) -> Result<()> {
         if canonical {
             let turn = self.turns.get_mut(session).context("missing turn")?;
             turn.stage = Stage::Capturing;
             let binding = turn.binding.as_ref().context("missing document binding")?;
             let params = json!({"session_id":session,"document_id":binding.document_id,"version":binding.version});
-            return self.request_owner(Method::DocumentCapture, params, Pending::Capture(session.to_owned())).await;
+            return self
+                .request_owner(
+                    Method::DocumentCapture,
+                    params,
+                    Pending::Capture(session.to_owned()),
+                )
+                .await;
         }
         let (lines, endofline, fileformat) = {
             match split_text(text) {
@@ -591,7 +704,9 @@ impl Adapter {
                 return Ok(());
             };
             if let Some(error) = message.get("error") {
-                let text = error["message"].as_str().unwrap_or("Teammates request failed");
+                let text = error["message"]
+                    .as_str()
+                    .unwrap_or("Teammates request failed");
                 let code = native_error_code(error["code"].as_str().unwrap_or("internal_error"));
                 return match pending {
                     Pending::Forward(id) | Pending::New(id) => self.error(id, code, text),
@@ -600,7 +715,9 @@ impl Adapter {
                         self.replay_tools.finish_session(&session);
                         self.error(id, code, text)
                     }
-                    Pending::Cancel(session) if self.turns.get(&session).is_some_and(|t| t.cancelled) => {
+                    Pending::Cancel(session)
+                        if self.turns.get(&session).is_some_and(|t| t.cancelled) =>
+                    {
                         self.finish(&session, StopReason::Cancelled).await
                     }
                     Pending::ReadDocument(session)
@@ -611,7 +728,10 @@ impl Adapter {
                     | Pending::Reject(session) => self.turn_error(&session, code, text).await,
                 };
             }
-            let result = message.get("result").cloned().context("missing owner result")?;
+            let result = message
+                .get("result")
+                .cloned()
+                .context("missing owner result")?;
             return self.owner_reply(pending, result).await;
         }
         if let Some(event) = message["event"].as_str() {
@@ -624,12 +744,20 @@ impl Adapter {
         match pending {
             Pending::Forward(id) => self.reply(id, result),
             Pending::New(id) => {
-                let session = result["id"].as_str().context("owner returned no session id")?.to_owned();
+                let session = result["id"]
+                    .as_str()
+                    .context("owner returned no session id")?
+                    .to_owned();
                 self.sessions.insert(session.clone());
-                self.reply(id, serde_json::to_value(schema::NewSessionResponse::new(session))?)
+                self.reply(
+                    id,
+                    serde_json::to_value(schema::NewSessionResponse::new(session))?,
+                )
             }
             Pending::Load { id, session } => {
-                let events = result["events"].as_array().context("owner returned no history")?;
+                let events = result["events"]
+                    .as_array()
+                    .context("owner returned no history")?;
                 for event in events {
                     self.replay(&session, event)?;
                 }
@@ -637,9 +765,14 @@ impl Adapter {
                     self.loading.remove(&session);
                     self.replay_tools.finish_session(&session);
                     self.sessions.insert(session);
-                    self.reply(id, serde_json::to_value(schema::LoadSessionResponse::new())?)
+                    self.reply(
+                        id,
+                        serde_json::to_value(schema::LoadSessionResponse::new())?,
+                    )
                 } else {
-                    let cursor = result["next_sequence"].as_str().context("history cursor missing")?;
+                    let cursor = result["next_sequence"]
+                        .as_str()
+                        .context("history cursor missing")?;
                     ensure!(!events.is_empty(), "history page made no progress");
                     self.request_owner(
                         Method::SessionEvents,
@@ -653,27 +786,43 @@ impl Adapter {
                 if self.cancelled_or_missing(&session).await? {
                     return Ok(());
                 }
-                let document_id = result["document_id"].as_str().context("document id missing")?.to_owned();
-                let path = relative_path(&self.root, result["path"].as_str().context("document path missing")?)?;
+                let document_id = result["document_id"]
+                    .as_str()
+                    .context("document id missing")?
+                    .to_owned();
+                let path = relative_path(
+                    &self.root,
+                    result["path"].as_str().context("document path missing")?,
+                )?;
                 let text = result["text"].as_str().context("document text missing")?;
-                self.turns.get_mut(&session).context("missing active turn")?.binding =
-                    Some(Binding { document_id, version: result["version"].clone() });
+                self.turns
+                    .get_mut(&session)
+                    .context("missing active turn")?
+                    .binding = Some(Binding {
+                    document_id,
+                    version: result["version"].clone(),
+                });
                 self.capture(&session, &path, text, true).await
             }
             Pending::Capture(session) => {
                 if self.cancelled_or_missing(&session).await? {
                     return Ok(());
                 }
-                let turn = self.turns.get_mut(&session).context("missing active turn")?;
+                let turn = self
+                    .turns
+                    .get_mut(&session)
+                    .context("missing active turn")?;
                 turn.stage = Stage::Starting;
-                let mut args = json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt});
+                let mut args =
+                    json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt});
                 if let Some(selection) = &turn.selection {
                     args["selection"] = serde_json::to_value(selection)?;
                 }
                 if let Some(agent) = &turn.agent_id {
                     args["agent_id"] = json!(agent);
                 }
-                self.request_owner(Method::RunStart, args, Pending::Start(session)).await
+                self.request_owner(Method::RunStart, args, Pending::Start(session))
+                    .await
             }
             Pending::Start(session) => {
                 let Some(turn) = self.turns.get_mut(&session) else {
@@ -684,7 +833,12 @@ impl Adapter {
                 turn.run_id = Some(run.clone());
                 turn.stage = Stage::Running;
                 if turn.cancelled {
-                    self.request_owner(Method::RunCancel, json!({"run_id":run}), Pending::Cancel(session)).await?;
+                    self.request_owner(
+                        Method::RunCancel,
+                        json!({"run_id":run}),
+                        Pending::Cancel(session),
+                    )
+                    .await?;
                 }
                 Ok(())
             }
@@ -694,7 +848,10 @@ impl Adapter {
                     return Ok(());
                 };
                 turn.stage = Stage::Reviewed;
-                let proposal = turn.proposal.as_ref().context("missing committed proposal")?;
+                let proposal = turn
+                    .proposal
+                    .as_ref()
+                    .context("missing committed proposal")?;
                 let tool = review_tool_id(proposal);
                 self.tool_finished(
                     &session,
@@ -710,7 +867,11 @@ impl Adapter {
                     return Ok(());
                 };
                 turn.stage = Stage::Reviewed;
-                let tool = review_tool_id(turn.proposal.as_ref().context("missing rejected proposal")?);
+                let tool = review_tool_id(
+                    turn.proposal
+                        .as_ref()
+                        .context("missing rejected proposal")?,
+                );
                 self.tool_finished(
                     &session,
                     tool,
@@ -727,8 +888,10 @@ impl Adapter {
         let session = data["session_id"].as_str().unwrap_or("").to_owned();
         if !self.turns.contains_key(&session) {
             if event != "run.started" {
-                self.client
-                    .send_notification(UntypedMessage::new("_teammates/event", json!({"event":event,"data":data}))?)?;
+                self.client.send_notification(UntypedMessage::new(
+                    "_teammates/event",
+                    json!({"event":event,"data":data}),
+                )?)?;
             }
             return Ok(());
         }
@@ -739,22 +902,35 @@ impl Adapter {
         }
         match event {
             "tool.called" => {
-                let turn = self.turns.get_mut(&session).context("missing active turn")?;
+                let turn = self
+                    .turns
+                    .get_mut(&session)
+                    .context("missing active turn")?;
                 if turn.cancelled {
                     return Ok(());
                 }
                 turn.next_tool += 1;
-                let call = format!("{}:tool:{}", turn.run_id.as_deref().unwrap_or("run"), turn.next_tool);
+                let call = format!(
+                    "{}:tool:{}",
+                    turn.run_id.as_deref().unwrap_or("run"),
+                    turn.next_tool
+                );
                 let name = data["name"].as_str().unwrap_or("tool").to_owned();
                 turn.open_tools.push_back((name.clone(), call.clone()));
                 self.tool_started(&session, call, name, &data["arguments"])
             }
             "tool.result" => {
                 let name = data["name"].as_str().unwrap_or("tool");
-                let turn = self.turns.get_mut(&session).context("missing active turn")?;
+                let turn = self
+                    .turns
+                    .get_mut(&session)
+                    .context("missing active turn")?;
                 let position = turn.open_tools.iter().position(|(n, _)| n == name);
                 if let Some(position) = position {
-                    let (_, call) = turn.open_tools.remove(position).context("missing tool call")?;
+                    let (_, call) = turn
+                        .open_tools
+                        .remove(position)
+                        .context("missing tool call")?;
                     self.tool_finished(
                         &session,
                         call,
@@ -767,7 +943,10 @@ impl Adapter {
             }
             "run.proposal" => self.review(&session, data.clone()).await,
             "run.completed" => {
-                self.turns.get_mut(&session).context("missing active turn")?.completed = true;
+                self.turns
+                    .get_mut(&session)
+                    .context("missing active turn")?
+                    .completed = true;
                 if let Some(answer) = data["answer"].as_str() {
                     self.text(&session, SessionUpdate::AgentMessageChunk, answer)?;
                 }
@@ -775,7 +954,12 @@ impl Adapter {
             }
             "run.cancelled" => self.finish(&session, StopReason::Cancelled).await,
             "run.failed" => {
-                self.turn_error(&session, -32603, data["message"].as_str().unwrap_or("Agent run failed")).await
+                self.turn_error(
+                    &session,
+                    -32603,
+                    data["message"].as_str().unwrap_or("Agent run failed"),
+                )
+                .await
             }
             _ => Ok(()),
         }
@@ -814,19 +998,43 @@ impl Adapter {
                 )
                 .await;
         }
-        let name =
-            if canonical { "Apply once to shared document" } else { "Keep draft for explicit checked application" };
-        let permission = schema::RequestPermissionRequest::new(session.to_owned(), tool.into(), vec![
-            schema::PermissionOption::new("allow-once", name, schema::PermissionOptionKind::AllowOnce),
-            schema::PermissionOption::new("reject-once", "Reject proposal", schema::PermissionOptionKind::RejectOnce),
-        ]);
+        let name = if canonical {
+            "Apply once to shared document"
+        } else {
+            "Keep draft for explicit checked application"
+        };
+        let permission = schema::RequestPermissionRequest::new(
+            session.to_owned(),
+            tool.into(),
+            vec![
+                schema::PermissionOption::new(
+                    "allow-once",
+                    name,
+                    schema::PermissionOptionKind::AllowOnce,
+                ),
+                schema::PermissionOption::new(
+                    "reject-once",
+                    "Reject proposal",
+                    schema::PermissionOptionKind::RejectOnce,
+                ),
+            ],
+        );
         let key = self.fresh_id();
         let callback = key.clone();
         let tx = self.callbacks.clone();
-        self.client.prepare_request(permission).on_receiving_result(async move |result| {
-            tx.send(Input::Permission(callback, result)).await.map_err(|_| sdk::Error::internal_error())
-        })?;
-        self.client_pending.insert(key, ClientRequest::Permission { session: session.to_owned() });
+        self.client
+            .prepare_request(permission)
+            .on_receiving_result(async move |result| {
+                tx.send(Input::Permission(callback, result))
+                    .await
+                    .map_err(|_| sdk::Error::internal_error())
+            })?;
+        self.client_pending.insert(
+            key,
+            ClientRequest::Permission {
+                session: session.to_owned(),
+            },
+        );
         Ok(())
     }
 
@@ -838,11 +1046,20 @@ impl Adapter {
         use schema::RequestPermissionOutcome;
         let selected = match result.map(|response| response.outcome) {
             Ok(RequestPermissionOutcome::Cancelled) => return self.cancel(&session).await,
-            Ok(RequestPermissionOutcome::Selected(option)) => option.option_id.0.as_ref() == "allow-once",
+            Ok(RequestPermissionOutcome::Selected(option)) => {
+                option.option_id.0.as_ref() == "allow-once"
+            }
             _ => false,
         };
-        let turn = self.turns.get_mut(&session).context("missing active turn")?;
-        let proposal = turn.proposal.as_ref().context("permission has no proposal")?.clone();
+        let turn = self
+            .turns
+            .get_mut(&session)
+            .context("missing active turn")?;
+        let proposal = turn
+            .proposal
+            .as_ref()
+            .context("permission has no proposal")?
+            .clone();
         let allowed = !turn.cancelled && selected;
         if allowed {
             if let Some(binding) = turn.binding.clone() {
@@ -853,7 +1070,8 @@ impl Adapter {
                     "expected_version":binding.version,
                     "op_id":protocol::stable_uuid("acp-commit",proposal["id"].as_str().context("missing proposal id")?)
                 });
-                self.request_owner(Method::ProposalCommit, commit, Pending::Commit(session)).await
+                self.request_owner(Method::ProposalCommit, commit, Pending::Commit(session))
+                    .await
             } else {
                 turn.stage = Stage::Reviewed;
                 let output = json!({
@@ -872,8 +1090,12 @@ impl Adapter {
             }
         } else {
             turn.stage = Stage::Rejecting;
-            self.request_owner(Method::ProposalReject, json!({"proposal_id":proposal["id"]}), Pending::Reject(session))
-                .await
+            self.request_owner(
+                Method::ProposalReject,
+                json!({"proposal_id":proposal["id"]}),
+                Pending::Reject(session),
+            )
+            .await
         }
     }
 
@@ -886,7 +1108,9 @@ impl Adapter {
         }
         turn.cancelled = true;
         self.client_pending.retain(|_, p| match p {
-            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
+            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => {
+                s != session
+            }
         });
         match turn.stage {
             Stage::Committing | Stage::Rejecting | Stage::Starting | Stage::Capturing => Ok(()),
@@ -902,7 +1126,12 @@ impl Adapter {
             }
             Stage::Running => {
                 let run = turn.run_id.clone().context("missing running id")?;
-                self.request_owner(Method::RunCancel, json!({"run_id":run}), Pending::Cancel(session.to_owned())).await
+                self.request_owner(
+                    Method::RunCancel,
+                    json!({"run_id":run}),
+                    Pending::Cancel(session.to_owned()),
+                )
+                .await
             }
             Stage::Reading | Stage::Reviewed => self.finish(session, StopReason::Cancelled).await,
         }
@@ -924,7 +1153,11 @@ impl Adapter {
             && (turn.completed || turn.cancelled)
             && (turn.proposal.is_none() || turn.stage == Stage::Reviewed)
         {
-            let reason = if turn.cancelled { StopReason::Cancelled } else { StopReason::EndTurn };
+            let reason = if turn.cancelled {
+                StopReason::Cancelled
+            } else {
+                StopReason::EndTurn
+            };
             self.finish(session, reason).await?;
         }
         Ok(())
@@ -933,9 +1166,12 @@ impl Adapter {
     fn clear_turn_requests(&mut self, session: &str) {
         // The owner can publish run.cancelled before replying to run.cancel.
         // A late reply must never finish a subsequent turn in this session.
-        self.pending.retain(|_, request| !request.belongs_to_turn(session));
+        self.pending
+            .retain(|_, request| !request.belongs_to_turn(session));
         self.client_pending.retain(|_, request| match request {
-            ClientRequest::Read { session: id, .. } | ClientRequest::Permission { session: id } => id != session,
+            ClientRequest::Read { session: id, .. } | ClientRequest::Permission { session: id } => {
+                id != session
+            }
         });
     }
 
@@ -969,7 +1205,13 @@ impl Adapter {
         if let Some(turn) = self.turns.remove(session) {
             self.clear_turn_requests(session);
             if let Some(proposal) = &turn.proposal {
-                self.tool_finished(session, review_tool_id(proposal), ToolCallStatus::Failed, None, Some(message))?;
+                self.tool_finished(
+                    session,
+                    review_tool_id(proposal),
+                    ToolCallStatus::Failed,
+                    None,
+                    Some(message),
+                )?;
             }
             self.error(turn.request_id, code, message)?;
         }
@@ -980,26 +1222,36 @@ impl Adapter {
         let payload = &event["payload"];
         let run = event["run_id"].as_str().unwrap_or("").to_owned();
         match event["kind"].as_str().unwrap_or("") {
-            "run.started" => {
-                self.text(session, SessionUpdate::UserMessageChunk, payload["prompt"].as_str().unwrap_or(""))
-            }
-            "run.completed" => {
-                self.text(session, SessionUpdate::AgentMessageChunk, payload["answer"].as_str().unwrap_or(""))
-            }
+            "run.started" => self.text(
+                session,
+                SessionUpdate::UserMessageChunk,
+                payload["prompt"].as_str().unwrap_or(""),
+            ),
+            "run.completed" => self.text(
+                session,
+                SessionUpdate::AgentMessageChunk,
+                payload["answer"].as_str().unwrap_or(""),
+            ),
             "run.failed" | "run.interrupted" | "run.cancelled" => self.text(
                 session,
                 SessionUpdate::AgentMessageChunk,
-                payload["message"].as_str().unwrap_or("The prior run was cancelled or interrupted."),
+                payload["message"]
+                    .as_str()
+                    .unwrap_or("The prior run was cancelled or interrupted."),
             ),
             "tool.called" => {
                 self.replay_counter += 1;
                 let call = format!("replay:{run}:{}", self.replay_counter);
                 let name = payload["name"].as_str().unwrap_or("tool").to_owned();
-                self.replay_tools.started(session, &run, name.clone(), call.clone());
+                self.replay_tools
+                    .started(session, &run, name.clone(), call.clone());
                 self.tool_started(session, call, name, &payload["arguments"])
             }
             "tool.result" => {
-                if let Some(call) = self.replay_tools.completed(&run, payload["name"].as_str().unwrap_or("")) {
+                if let Some(call) = self
+                    .replay_tools
+                    .completed(&run, payload["name"].as_str().unwrap_or(""))
+                {
                     self.tool_finished(
                         session,
                         call,
@@ -1020,7 +1272,9 @@ impl Adapter {
                     .kind(ToolKind::Edit)
                     .status(ToolCallStatus::Completed)
                     .raw_output(payload.clone())
-                    .content(vec![text_content("Stored proposal. Replay never requests permission or applies edits.")]),
+                    .content(vec![text_content(
+                        "Stored proposal. Replay never requests permission or applies edits.",
+                    )]),
                 ),
             ),
             _ => Ok(()),
@@ -1038,7 +1292,10 @@ fn initialize_result() -> schema::InitializeResponse {
     );
     meta.insert("teammates/externalMcp".into(), json!(false));
     schema::InitializeResponse::new(sdk::schema::ProtocolVersion::V1)
-        .agent_info(schema::Implementation::new("teammates", env!("CARGO_PKG_VERSION")).title("Teammates".to_string()))
+        .agent_info(
+            schema::Implementation::new("teammates", env!("CARGO_PKG_VERSION"))
+                .title("Teammates".to_string()),
+        )
         .agent_capabilities(
             schema::AgentCapabilities::new()
                 .load_session(true)
@@ -1050,7 +1307,13 @@ fn initialize_result() -> schema::InitializeResponse {
 fn session_setup(root: &Path, method: &str, params: Value) -> Result<Option<String>> {
     let (cwd, mcp, additional, system_prompt, session) = if method == "session/new" {
         let request: schema::NewSessionRequest = serde_json::from_value(params)?;
-        (request.cwd, request.mcp_servers, request.additional_directories, request.system_prompt, None)
+        (
+            request.cwd,
+            request.mcp_servers,
+            request.additional_directories,
+            request.system_prompt,
+            None,
+        )
     } else {
         let request: schema::LoadSessionRequest = serde_json::from_value(params)?;
         ensure!(!request.session_id.0.is_empty(), "sessionId is required");
@@ -1062,10 +1325,22 @@ fn session_setup(root: &Path, method: &str, params: Value) -> Result<Option<Stri
             Some(request.session_id.to_string()),
         )
     };
-    ensure!(cwd.is_absolute() && cwd.canonicalize()? == root, "cwd must match the configured absolute project root");
-    ensure!(mcp.is_empty(), "This adapter supports mcpServers: [] only; external MCP tools are not enabled");
-    ensure!(additional.is_empty(), "Additional directories are not supported");
-    ensure!(system_prompt.is_none(), "Client system prompts are not supported");
+    ensure!(
+        cwd.is_absolute() && cwd.canonicalize()? == root,
+        "cwd must match the configured absolute project root"
+    );
+    ensure!(
+        mcp.is_empty(),
+        "This adapter supports mcpServers: [] only; external MCP tools are not enabled"
+    );
+    ensure!(
+        additional.is_empty(),
+        "Additional directories are not supported"
+    );
+    ensure!(
+        system_prompt.is_none(),
+        "Client system prompts are not supported"
+    );
     Ok(session)
 }
 
@@ -1075,57 +1350,96 @@ fn parse_prompt(root: &Path, params: &schema::PromptRequest) -> Result<(String, 
     for block in &params.prompt {
         match block {
             ContentBlock::Text(content) => texts.push(content.text.as_str()),
-            ContentBlock::ResourceLink(link) => targets.push(Target::ClientFile { path: uri_path(root, &link.uri)? }),
+            ContentBlock::ResourceLink(link) => targets.push(Target::ClientFile {
+                path: uri_path(root, &link.uri)?,
+            }),
             ContentBlock::Resource(resource) => {
-                let EmbeddedResourceResource::TextResourceContents(content) = &resource.resource else {
+                let EmbeddedResourceResource::TextResourceContents(content) = &resource.resource
+                else {
                     bail!("Only embedded text resources are supported");
                 };
-                targets.push(Target::Embedded { path: uri_path(root, &content.uri)?, text: content.text.clone() });
+                targets.push(Target::Embedded {
+                    path: uri_path(root, &content.uri)?,
+                    text: content.text.clone(),
+                });
             }
             _ => bail!("Unsupported prompt content type"),
         }
     }
-    let meta = params.meta.as_ref().and_then(|m| m.get("teammates")).unwrap_or(&Value::Null);
+    let meta = params
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("teammates"))
+        .unwrap_or(&Value::Null);
     if let Some(document) = meta["document_id"].as_str() {
         targets.push(Target::Workspace(document.to_owned()));
     }
     if let Some(path) = meta["path"].as_str() {
-        targets.push(Target::ClientFile { path: relative_path(root, path)? });
+        targets.push(Target::ClientFile {
+            path: relative_path(root, path)?,
+        });
     }
-    ensure!(targets.len() == 1, "Attach exactly one text document, or provide _meta.teammates.document_id/path");
+    ensure!(
+        targets.len() == 1,
+        "Attach exactly one text document, or provide _meta.teammates.document_id/path"
+    );
     let prompt = texts.join("\n");
-    ensure!(!prompt.trim().is_empty() && prompt.len() <= 256 * 1024, "Prompt text must contain 1..262144 bytes");
+    ensure!(
+        !prompt.trim().is_empty() && prompt.len() <= 256 * 1024,
+        "Prompt text must contain 1..262144 bytes"
+    );
     Ok((prompt, targets.remove(0)))
 }
 
 fn relative_path(root: &Path, input: &str) -> Result<String> {
-    ensure!(!input.contains('\0') && !input.contains('\\'), "Invalid document path");
+    ensure!(
+        !input.contains('\0') && !input.contains('\\'),
+        "Invalid document path"
+    );
     let path = Path::new(input);
     let relative = if path.is_absolute() {
-        path.strip_prefix(root).context("Document is outside the project root")?
+        path.strip_prefix(root)
+            .context("Document is outside the project root")?
     } else {
         path
     };
     ensure!(
-        !relative.as_os_str().is_empty() && relative.components().all(|c| matches!(c, Component::Normal(_))),
+        !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_))),
         "Document path must stay inside the project root"
     );
     let mut current = root.to_owned();
     for component in relative.components() {
         current.push(component);
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure!(!metadata.file_type().is_symlink(), "Symlink document paths are not supported"),
+            Ok(metadata) => ensure!(
+                !metadata.file_type().is_symlink(),
+                "Symlink document paths are not supported"
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Cannot inspect document path"),
         }
     }
-    relative.to_str().map(str::to_owned).context("Document path is not UTF-8")
+    relative
+        .to_str()
+        .map(str::to_owned)
+        .context("Document path is not UTF-8")
 }
 
 fn uri_path(root: &Path, uri: &str) -> Result<String> {
-    let value = uri.strip_prefix("file://").context("Only local file resource URIs are supported")?;
-    let value = value.strip_prefix("localhost/").map(|x| format!("/{x}")).unwrap_or_else(|| value.to_owned());
-    ensure!(value.starts_with('/') && !value.contains('?') && !value.contains('#'), "Invalid local file URI");
+    let value = uri
+        .strip_prefix("file://")
+        .context("Only local file resource URIs are supported")?;
+    let value = value
+        .strip_prefix("localhost/")
+        .map(|x| format!("/{x}"))
+        .unwrap_or_else(|| value.to_owned());
+    ensure!(
+        value.starts_with('/') && !value.contains('?') && !value.contains('#'),
+        "Invalid local file URI"
+    );
     let mut decoded = Vec::new();
     let mut bytes = value.bytes();
     while let Some(byte) = bytes.next() {
@@ -1138,19 +1452,40 @@ fn uri_path(root: &Path, uri: &str) -> Result<String> {
             decoded.push(byte);
         }
     }
-    relative_path(root, &String::from_utf8(decoded).context("URI is not UTF-8")?)
+    relative_path(
+        root,
+        &String::from_utf8(decoded).context("URI is not UTF-8")?,
+    )
 }
 
 fn split_text(text: &str) -> Result<(Vec<String>, bool, &'static str)> {
     let crlf = text.contains("\r\n");
-    let normalized = if crlf { text.replace("\r\n", "\n") } else { text.to_owned() };
-    ensure!(!normalized.contains('\r'), "Mixed or bare-CR line endings are not supported");
+    let normalized = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_owned()
+    };
+    ensure!(
+        !normalized.contains('\r'),
+        "Mixed or bare-CR line endings are not supported"
+    );
     if crlf {
-        ensure!(!text.replace("\r\n", "").contains('\n'), "Mixed line endings are not supported");
+        ensure!(
+            !text.replace("\r\n", "").contains('\n'),
+            "Mixed line endings are not supported"
+        );
     }
     let endofline = normalized.ends_with('\n');
-    let body = if endofline { &normalized[..normalized.len() - 1] } else { &normalized };
-    Ok((body.split('\n').map(str::to_owned).collect(), endofline, if crlf { "dos" } else { "unix" }))
+    let body = if endofline {
+        &normalized[..normalized.len() - 1]
+    } else {
+        &normalized
+    };
+    Ok((
+        body.split('\n').map(str::to_owned).collect(),
+        endofline,
+        if crlf { "dos" } else { "unix" },
+    ))
 }
 
 fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
@@ -1160,7 +1495,11 @@ fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
         .iter()
         .map(|v| v.as_str().context("invalid proposal line"))
         .collect::<Result<Vec<_>>>()?;
-    let separator = if snapshot["fileformat"] == "dos" { "\r\n" } else { "\n" };
+    let separator = if snapshot["fileformat"] == "dos" {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut text = lines.join(separator);
     if snapshot["endofline"] == true {
         text.push_str(separator);
@@ -1170,10 +1509,16 @@ fn snapshot_text(snapshot: &Value, lines: &Value) -> Result<String> {
 
 fn proposal_diff(root: &Path, proposal: &Value) -> Result<ToolCallContent> {
     let base = &proposal["base"];
-    let relative = relative_path(root, base["path"].as_str().context("proposal path missing")?)?;
-    Ok(schema::Diff::new(root.join(relative), snapshot_text(base, &proposal["replacement_lines"])?)
-        .old_text(snapshot_text(base, &base["lines"])?)
-        .into())
+    let relative = relative_path(
+        root,
+        base["path"].as_str().context("proposal path missing")?,
+    )?;
+    Ok(schema::Diff::new(
+        root.join(relative),
+        snapshot_text(base, &proposal["replacement_lines"])?,
+    )
+    .old_text(snapshot_text(base, &base["lines"])?)
+    .into())
 }
 
 fn review_tool_id(proposal: &Value) -> String {
@@ -1181,7 +1526,9 @@ fn review_tool_id(proposal: &Value) -> String {
 }
 
 fn text_content(text: &str) -> ToolCallContent {
-    ToolCallContent::Content(schema::Content::new(ContentBlock::Text(schema::TextContent::new(text))))
+    ToolCallContent::Content(schema::Content::new(ContentBlock::Text(
+        schema::TextContent::new(text),
+    )))
 }
 
 fn bounded_value(value: &Value) -> Value {
@@ -1198,14 +1545,19 @@ fn native_error_code(code: &str) -> i32 {
         "unknown_method" => -32601,
         "not_found" => -32002,
         "unknown_agent" | "agent_configuration" => -32000,
-        "invalid_params" | "busy" | "stale_version" | "stale_generation" | "invalid_state" => -32602,
+        "invalid_params" | "busy" | "stale_version" | "stale_generation" | "invalid_state" => {
+            -32602
+        }
         _ => -32603,
     }
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= MAX_FRAME_BYTES, "ACP frame exceeds the size limit");
+    ensure!(
+        bytes.len() <= MAX_FRAME_BYTES,
+        "ACP frame exceeds the size limit"
+    );
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await?;
@@ -1225,7 +1577,9 @@ mod tests {
             Pending::Forward("first".into()),
         ];
         pending.retain(|request| !request.belongs_to_turn("first"));
-        assert!(matches!(pending.as_slice(), [Pending::Cancel(session), Pending::Forward(_)] if session == "second"));
+        assert!(
+            matches!(pending.as_slice(), [Pending::Cancel(session), Pending::Forward(_)] if session == "second")
+        );
     }
 
     #[test]
@@ -1238,7 +1592,10 @@ mod tests {
         // waiting on its next page. Its call ID must survive that cleanup.
         replay.finish_session("first");
         assert_eq!(replay.completed("run-a", "read_buffer"), None);
-        assert_eq!(replay.completed("run-b", "read_buffer"), Some("call-b".into()));
+        assert_eq!(
+            replay.completed("run-b", "read_buffer"),
+            Some("call-b".into())
+        );
         assert_eq!(replay.completed("run-b", "read_buffer"), None);
         replay.finish_session("second");
         assert!(replay.calls.is_empty());
@@ -1250,15 +1607,24 @@ mod tests {
         let response = serde_json::to_value(initialize_result()).unwrap();
         assert_eq!(response["protocolVersion"], 1);
         assert_eq!(response["agentCapabilities"]["loadSession"], true);
-        assert_eq!(response["agentCapabilities"]["promptCapabilities"]["image"], false);
-        assert_eq!(response["agentCapabilities"]["_meta"]["teammates/review"]["clientFilesystemWrites"], false);
+        assert_eq!(
+            response["agentCapabilities"]["promptCapabilities"]["image"],
+            false
+        );
+        assert_eq!(
+            response["agentCapabilities"]["_meta"]["teammates/review"]["clientFilesystemWrites"],
+            false
+        );
         assert!(response.get("v").is_none());
     }
 
     #[test]
     fn resource_paths_decode_without_allowing_root_escape() {
         let root = Path::new("/project");
-        assert_eq!(uri_path(root, "file:///project/a%20b.rs").unwrap(), "a b.rs");
+        assert_eq!(
+            uri_path(root, "file:///project/a%20b.rs").unwrap(),
+            "a b.rs"
+        );
         assert!(uri_path(root, "file:///project/%2e%2e/private").is_err());
         assert!(uri_path(root, "file://remote/project/a").is_err());
         assert!(uri_path(root, "https://example.com/a").is_err());
@@ -1267,22 +1633,41 @@ mod tests {
 
     #[test]
     fn captures_preserve_empty_lines_and_line_endings() {
-        assert_eq!(split_text("").unwrap(), (vec![String::new()], false, "unix"));
-        assert_eq!(split_text("a\n\n").unwrap(), (vec!["a".into(), "".into()], true, "unix"));
-        assert_eq!(split_text("a\r\n").unwrap(), (vec!["a".into()], true, "dos"));
+        assert_eq!(
+            split_text("").unwrap(),
+            (vec![String::new()], false, "unix")
+        );
+        assert_eq!(
+            split_text("a\n\n").unwrap(),
+            (vec!["a".into(), "".into()], true, "unix")
+        );
+        assert_eq!(
+            split_text("a\r\n").unwrap(),
+            (vec!["a".into()], true, "dos")
+        );
         assert!(split_text("a\r\nb\n").is_err());
     }
 
     #[test]
     fn prompt_requires_explicit_single_document() {
         let root = Path::new("/project");
-        let mut valid =
-            schema::PromptRequest::new("session", vec![ContentBlock::Text(schema::TextContent::new("Change this"))]);
+        let mut valid = schema::PromptRequest::new(
+            "session",
+            vec![ContentBlock::Text(schema::TextContent::new("Change this"))],
+        );
         assert!(parse_prompt(root, &valid).is_err());
-        valid.meta = Some(schema::Meta::from_iter([("teammates".into(), json!({"document_id":"doc"}))]));
-        assert!(matches!(parse_prompt(root, &valid).unwrap().1, Target::Workspace(_)));
-        valid.meta =
-            Some(schema::Meta::from_iter([("teammates".into(), json!({"document_id":"doc","path":"src.rs"}))]));
+        valid.meta = Some(schema::Meta::from_iter([(
+            "teammates".into(),
+            json!({"document_id":"doc"}),
+        )]));
+        assert!(matches!(
+            parse_prompt(root, &valid).unwrap().1,
+            Target::Workspace(_)
+        ));
+        valid.meta = Some(schema::Meta::from_iter([(
+            "teammates".into(),
+            json!({"document_id":"doc","path":"src.rs"}),
+        )]));
         assert!(parse_prompt(root, &valid).is_err());
     }
 

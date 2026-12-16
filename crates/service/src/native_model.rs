@@ -46,7 +46,11 @@ struct Assignment {
 }
 
 pub(super) enum Input {
-    Coordinate { actor: String, prompt: String, name: Option<String> },
+    Coordinate {
+        actor: String,
+        prompt: String,
+        name: Option<String>,
+    },
     Read(String),
     Memory(String),
     Propose(Patch),
@@ -156,7 +160,16 @@ impl Tool for MessagePeer<'_> {
     }
 
     async fn call(&self, context: &mut ToolContext, args: Question) -> io::Result<Value> {
-        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.question, name: None }).await
+        self.0
+            .invoke(
+                context,
+                Input::Coordinate {
+                    actor: args.actor_id,
+                    prompt: args.question,
+                    name: None,
+                },
+            )
+            .await
     }
 }
 
@@ -179,13 +192,26 @@ impl Tool for SpawnAgent<'_> {
     }
 
     async fn call(&self, context: &mut ToolContext, args: Assignment) -> io::Result<Value> {
-        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.task, name: args.name }).await
+        self.0
+            .invoke(
+                context,
+                Input::Coordinate {
+                    actor: args.actor_id,
+                    prompt: args.task,
+                    name: args.name,
+                },
+            )
+            .await
     }
 }
 
 impl Worker {
     pub(super) fn new(sender: mpsc::Sender<RuntimeMessage>, run: &Run) -> Self {
-        Self { sender, run_id: run.id.clone(), generation: run.generation.clone() }
+        Self {
+            sender,
+            run_id: run.id.clone(),
+            generation: run.generation.clone(),
+        }
     }
 
     async fn submit(&self, action: Action) -> io::Result<Value> {
@@ -199,11 +225,16 @@ impl Worker {
             }))
             .await
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        receiver.await.map_err(io::Error::other)?.map_err(io::Error::other)
+        receiver
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)
     }
 
     async fn invoke(&self, context: &ToolContext, input: Input) -> io::Result<Value> {
-        let ToolInvocation(invocation) = context.require::<ToolInvocation>().map_err(io::Error::other)?;
+        let ToolInvocation(invocation) = context
+            .require::<ToolInvocation>()
+            .map_err(io::Error::other)?;
         self.submit(Action::Invoke(invocation, input)).await
     }
 
@@ -213,10 +244,14 @@ impl Worker {
         invocation: Invocation,
     ) -> io::Result<Value> {
         let Ok(args) = serde_json::from_value(invocation.arguments.clone()) else {
-            return self.submit(Action::Invoke(invocation, Input::Invalid)).await;
+            return self
+                .submit(Action::Invoke(invocation, Input::Invalid))
+                .await;
         };
         let mut context = ToolContext::new();
-        context.insert(ToolInvocation(invocation)).map_err(io::Error::other)?;
+        context
+            .insert(ToolInvocation(invocation))
+            .map_err(io::Error::other)?;
         tool.call(&mut context, args).await
     }
 
@@ -229,10 +264,12 @@ impl Worker {
         turns: usize,
         tools: usize,
     ) {
-        let result =
-            tokio::time::timeout(Duration::from_secs(180), self.generate(profile, key, prompt, file, turns, tools))
-                .await
-                .unwrap_or(Err("timeout"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(180),
+            self.generate(profile, key, prompt, file, turns, tools),
+        )
+        .await
+        .unwrap_or(Err("timeout"));
         if let Err(error) = self.submit(Action::Finish(result)).await {
             eprintln!("native run {} could not finalize: {error}", self.run_id);
         }
@@ -289,16 +326,29 @@ impl Worker {
             if !profile.subagents.is_empty() {
                 request = request.tool(tool_definition(&SpawnAgent(self, &profile.subagents)));
             }
-            self.submit(Action::Event("model.requested", json!({"turn":turn}))).await.map_err(|_| "owner_error")?;
+            self.submit(Action::Event("model.requested", json!({"turn":turn})))
+                .await
+                .map_err(|_| "owner_error")?;
             let response = model.call(request).await.map_err(|_| "provider_error")?;
-            if response.error.is_some() || response.aborted.is_some() || response.unfinished_calls().next().is_some() {
+            if response.error.is_some()
+                || response.aborted.is_some()
+                || response.unfinished_calls().next().is_some()
+            {
                 return Err("incomplete_response");
             }
             let mut ids = HashSet::new();
             let mut calls = Vec::new();
             for call in response.tool_calls() {
-                let call_id = call.id.provider().ok_or("missing_call_id")?.as_str().to_owned();
-                if call_id.len() > 256 || !ids.insert(call_id.clone()) || call.function.invalid_arguments.is_some() {
+                let call_id = call
+                    .id
+                    .provider()
+                    .ok_or("missing_call_id")?
+                    .as_str()
+                    .to_owned();
+                if call_id.len() > 256
+                    || !ids.insert(call_id.clone())
+                    || call.function.invalid_arguments.is_some()
+                {
                     return Err("invalid_tool_call");
                 }
                 calls.push(Invocation {
@@ -313,13 +363,19 @@ impl Worker {
             if event.to_string().len() > 1024 * 1024 {
                 return Err("response_too_large");
             }
-            self.submit(Action::Event("model.responded", event)).await.map_err(|_| "owner_error")?;
+            self.submit(Action::Event("model.responded", event))
+                .await
+                .map_err(|_| "owner_error")?;
             match response.finish_reason() {
-                Some(FinishReason::Stop) if calls.is_empty() && !text.trim().is_empty() => return Ok(text),
+                Some(FinishReason::Stop) if calls.is_empty() && !text.trim().is_empty() => {
+                    return Ok(text);
+                }
                 Some(FinishReason::ToolCalls) if !calls.is_empty() => {}
                 _ => return Err("incomplete_response"),
             }
-            remaining = remaining.checked_sub(calls.len()).ok_or("budget_exceeded")?;
+            remaining = remaining
+                .checked_sub(calls.len())
+                .ok_or("budget_exceeded")?;
             // The owner serializes admission. Independent model requests can then finish in any order.
             let replies = join_all(calls.into_iter().map(|invocation| async {
                 match invocation.name.as_str() {
@@ -327,12 +383,17 @@ impl Worker {
                     Memory::NAME if memory => self.dispatch(Memory(self), invocation).await,
                     Propose::NAME if propose => self.dispatch(Propose(self), invocation).await,
                     MessagePeer::NAME if !profile.peers.is_empty() => {
-                        self.dispatch(MessagePeer(self, &profile.peers), invocation).await
+                        self.dispatch(MessagePeer(self, &profile.peers), invocation)
+                            .await
                     }
                     SpawnAgent::NAME if !profile.subagents.is_empty() => {
-                        self.dispatch(SpawnAgent(self, &profile.subagents), invocation).await
+                        self.dispatch(SpawnAgent(self, &profile.subagents), invocation)
+                            .await
                     }
-                    _ => self.submit(Action::Invoke(invocation, Input::Forbidden)).await,
+                    _ => {
+                        self.submit(Action::Invoke(invocation, Input::Forbidden))
+                            .await
+                    }
                 }
             }))
             .await;

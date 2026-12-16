@@ -8,7 +8,9 @@ use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
 use uuid::Uuid;
 
-use super::{Document, OriginalRange, Workspace, integer, read_map, require_record, string, unsuperseded};
+use super::{
+    Document, OriginalRange, Workspace, integer, read_map, require_record, string, unsuperseded,
+};
 
 /// One native attachment at a requested frontier. A concurrent rebind can
 /// yield several candidates for one discussion, even across documents.
@@ -29,7 +31,10 @@ pub struct Bounds {
 
 impl ContextLessSummary for Bounds {
     fn zero() -> Self {
-        Self { min_start: usize::MAX, max_end: 0 }
+        Self {
+            min_start: usize::MAX,
+            max_end: 0,
+        }
     }
 
     fn add_summary(&mut self, other: &Self) {
@@ -41,14 +46,21 @@ impl ContextLessSummary for Bounds {
 // A genuine point occupies one search coordinate, including at EOF.
 // No Rope slice is taken with this synthetic end.
 fn search_end(start: usize, end: usize) -> usize {
-    if start == end { start.saturating_add(1) } else { end }
+    if start == end {
+        start.saturating_add(1)
+    } else {
+        end
+    }
 }
 
 impl Item for ThreadSpan {
     type Summary = Bounds;
 
     fn summary(&self, (): ()) -> Bounds {
-        Bounds { min_start: self.start, max_end: search_end(self.start, self.end) }
+        Bounds {
+            min_start: self.start,
+            max_end: search_end(self.start, self.end),
+        }
     }
 }
 
@@ -64,7 +76,9 @@ impl ThreadIndex {
     pub(super) fn intersecting(&self, start: usize, end: usize) -> Vec<ThreadSpan> {
         let end = search_end(start, end);
         self.0
-            .filter::<_, ()>((), |bounds| bounds.min_start < end && bounds.max_end > start)
+            .filter::<_, ()>((), |bounds| {
+                bounds.min_start < end && bounds.max_end > start
+            })
             .filter(|span| span.start < end && search_end(span.start, span.end) > start)
             .cloned()
             .collect()
@@ -84,7 +98,11 @@ pub(super) struct ThreadDirectory(BTreeMap<Uuid, Vec<Attachment>>);
 
 impl ThreadDirectory {
     pub(super) fn original(&mut self, document: Uuid, annotation_id: Uuid) {
-        self.0.entry(document).or_default().push(Attachment { annotation_id, claim_id: None, ambiguous: false });
+        self.0.entry(document).or_default().push(Attachment {
+            annotation_id,
+            claim_id: None,
+            ambiguous: false,
+        });
     }
 
     pub(super) fn bind(&mut self, records: BTreeMap<Uuid, Value>) -> Result<()> {
@@ -94,7 +112,10 @@ impl ThreadDirectory {
         let mut bindings = BTreeMap::<Uuid, Vec<_>>::new();
         for (key, claim) in records {
             bindings
-                .entry(protocol::parse_uuid(string(&claim, "annotation_id")?, "annotation_id")?)
+                .entry(protocol::parse_uuid(
+                    string(&claim, "annotation_id")?,
+                    "annotation_id",
+                )?)
                 .or_default()
                 .push((key, claim));
         }
@@ -107,20 +128,31 @@ impl ThreadDirectory {
             let ambiguous = active.len() > 1;
             for (key, claim) in active {
                 let document = Uuid::parse_str(string(&claim["target"], "document_id")?)?;
-                self.0.entry(document).or_default().push(Attachment { annotation_id, claim_id: Some(key), ambiguous });
+                self.0.entry(document).or_default().push(Attachment {
+                    annotation_id,
+                    claim_id: Some(key),
+                    ambiguous,
+                });
             }
         }
         Ok(())
     }
 
     pub(super) fn associations(&self) -> impl Iterator<Item = (Uuid, Uuid)> {
-        self.0.iter().flat_map(|(file, entries)| entries.iter().map(move |entry| (*file, entry.annotation_id)))
+        self.0.iter().flat_map(|(file, entries)| {
+            entries
+                .iter()
+                .map(move |entry| (*file, entry.annotation_id))
+        })
     }
 
     pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
         let mut directory = Self::default();
         for (id, annotation) in read_map(doc, "annotations")? {
-            directory.original(Uuid::parse_str(string(&annotation["original"], "document_id")?)?, id);
+            directory.original(
+                Uuid::parse_str(string(&annotation["original"], "document_id")?)?,
+                id,
+            );
         }
         directory.bind(read_map(doc, "bindings")?)?;
         Ok(directory)
@@ -128,7 +160,12 @@ impl ThreadDirectory {
 }
 
 impl Workspace {
-    fn build_thread_index(&self, doc: &LoroDoc, document: &Document, current: bool) -> Result<ThreadIndex> {
+    fn build_thread_index(
+        &self,
+        doc: &LoroDoc,
+        document: &Document,
+        current: bool,
+    ) -> Result<ThreadIndex> {
         let historical;
         let directory = if current {
             &self.snapshot.attachments
@@ -144,8 +181,10 @@ impl Workspace {
             };
             let range: OriginalRange = serde_json::from_value(value)?;
             let target = self.resolve_in(doc, &range, document)?;
-            if matches!(target["status"].as_str(), Some("present_unchanged" | "present_modified" | "partially_deleted"))
-            {
+            if matches!(
+                target["status"].as_str(),
+                Some("present_unchanged" | "present_modified" | "partially_deleted")
+            ) {
                 spans.push(ThreadSpan {
                     annotation_id: entry.annotation_id,
                     claim_id: entry.claim_id,
@@ -176,7 +215,11 @@ impl Workspace {
         Ok(self.thread_index(&doc, &document)?.intersecting(start, end))
     }
 
-    pub(super) fn thread_index(&mut self, doc: &LoroDoc, document: &Document) -> Result<ThreadIndex> {
+    pub(super) fn thread_index(
+        &mut self,
+        doc: &LoroDoc,
+        document: &Document,
+    ) -> Result<ThreadIndex> {
         let current = super::version_of(self.scope(), doc) == self.snapshot.version;
         if current && let Some(index) = self.thread_indexes.get(&document.id) {
             return Ok(index.clone());
@@ -232,7 +275,13 @@ mod tests {
                 let expected = spans
                     .iter()
                     .filter(|span| {
-                        let in_selection = |p| if start == end { p == start } else { start <= p && p < end };
+                        let in_selection = |p| {
+                            if start == end {
+                                p == start
+                            } else {
+                                start <= p && p < end
+                            }
+                        };
                         if span.start == span.end {
                             in_selection(span.start)
                         } else {
@@ -264,7 +313,11 @@ mod history_tests {
         }
 
         fn range(&mut self, text: &str) -> (usize, usize) {
-            let offsets = text.char_indices().map(|(offset, _)| offset).chain([text.len()]).collect::<Vec<_>>();
+            let offsets = text
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain([text.len()])
+                .collect::<Vec<_>>();
             let first = self.pick(offsets.len());
             let last = first + self.pick((offsets.len() - first).min(6));
             (offsets[first], offsets[last])
@@ -291,10 +344,20 @@ mod history_tests {
     fn exhaustive(workspace: &mut Workspace, version: &str, id: &str) -> Result<Vec<ThreadSpan>> {
         let result = workspace.request(Method::AnnotationList, json!({"version":version}))?;
         let mut spans = Vec::new();
-        for note in result["annotations"].as_array().context("missing threads")? {
+        for note in result["annotations"]
+            .as_array()
+            .context("missing threads")?
+        {
             let resolution = &note["resolution"];
-            let claims = resolution["claim_ids"].as_array().context("missing claim IDs")?;
-            for (position, target) in resolution["targets"].as_array().context("missing targets")?.iter().enumerate() {
+            let claims = resolution["claim_ids"]
+                .as_array()
+                .context("missing claim IDs")?;
+            for (position, target) in resolution["targets"]
+                .as_array()
+                .context("missing targets")?
+                .iter()
+                .enumerate()
+            {
                 if target["document_id"] != id
                     || !matches!(
                         target["status"].as_str(),
@@ -305,7 +368,11 @@ mod history_tests {
                 }
                 spans.push(ThreadSpan {
                     annotation_id: Uuid::parse_str(string(note, "annotation_id")?)?,
-                    claim_id: claims.get(position).and_then(Value::as_str).map(Uuid::parse_str).transpose()?,
+                    claim_id: claims
+                        .get(position)
+                        .and_then(Value::as_str)
+                        .map(Uuid::parse_str)
+                        .transpose()?,
                     ambiguous: resolution["status"] == "ambiguous",
                     start: integer(target, "start")?,
                     end: integer(target, "end")?,
@@ -316,15 +383,30 @@ mod history_tests {
         Ok(spans)
     }
 
-    fn check(workspace: &mut Workspace, version: &str, id: &str, ranges: &[(usize, usize)]) -> Result<()> {
+    fn check(
+        workspace: &mut Workspace,
+        version: &str,
+        id: &str,
+        ranges: &[(usize, usize)],
+    ) -> Result<()> {
         let all = exhaustive(workspace, version, id)?;
         let text = workspace.document(id, Some(version))?.text();
         for &(start, end) in ranges {
             let expected = all
                 .iter()
                 .filter(|span| {
-                    let selected = |offset| if start == end { offset == start } else { (start..end).contains(&offset) };
-                    if span.start == span.end { selected(span.start) } else { (span.start..span.end).any(selected) }
+                    let selected = |offset| {
+                        if start == end {
+                            offset == start
+                        } else {
+                            (start..end).contains(&offset)
+                        }
+                    };
+                    if span.start == span.end {
+                        selected(span.start)
+                    } else {
+                        (span.start..span.end).any(selected)
+                    }
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -340,7 +422,13 @@ mod history_tests {
             loop {
                 for thread in page["threads"].as_array().context("missing threads")? {
                     assert!(ids.insert(string(thread, "annotation_id")?.to_owned()));
-                    matches.extend(thread["matches"].as_array().context("missing matches")?.iter().cloned());
+                    matches.extend(
+                        thread["matches"]
+                            .as_array()
+                            .context("missing matches")?
+                            .iter()
+                            .cloned(),
+                    );
                 }
                 if page["next"].is_null() {
                     break;
@@ -349,7 +437,10 @@ mod history_tests {
                 page = workspace.request(Method::ContextPage, page["next"].take())?;
             }
             assert_eq!(ids.len(), integer(&page, "total")?);
-            let mut expected = expected.iter().map(serde_json::to_value).collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut expected = expected
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             matches.sort_by_cached_key(Value::to_string);
             expected.sort_by_cached_key(Value::to_string);
             assert_eq!(matches, expected, "{version} {start}..{end}");
@@ -357,7 +448,12 @@ mod history_tests {
         Ok(())
     }
 
-    fn annotate(instance: &mut TestWorkspace, id: &str, start: usize, end: usize) -> Result<String> {
+    fn annotate(
+        instance: &mut TestWorkspace,
+        id: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<String> {
         let note = instance.request(
             Method::AnnotationCreate,
             json!({"document_id":id,
@@ -375,19 +471,37 @@ mod history_tests {
         let id = string(&first, "document_id")?;
         let note = annotate(&mut instance, id, 0, 4)?;
         let before = instance.workspace.version();
-        instance.request(Method::DocumentRename, json!({"document_id":id, "path":renamed}));
+        instance.request(
+            Method::DocumentRename,
+            json!({"document_id":id, "path":renamed}),
+        );
         let second = instance.create(original, "code");
         instance.restart();
         let after = instance.workspace.version();
-        assert_eq!(instance.workspace.document(id, Some(&before))?.path, original);
+        assert_eq!(
+            instance.workspace.document(id, Some(&before))?.path,
+            original
+        );
         assert_eq!(instance.read(id).path, renamed);
         for version in [&before, &after] {
             let spans = instance.workspace.threads_in(id, version, 0, 4)?;
             assert_eq!(spans.len(), 1);
-            assert_eq!(spans.first().context("missing attachment")?.annotation_id.to_string(), note);
+            assert_eq!(
+                spans
+                    .first()
+                    .context("missing attachment")?
+                    .annotation_id
+                    .to_string(),
+                note
+            );
         }
         let other = string(&second, "document_id")?;
-        assert!(instance.workspace.threads_in(other, &after, 0, 4)?.is_empty());
+        assert!(
+            instance
+                .workspace
+                .threads_in(other, &after, 0, 4)?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -398,7 +512,10 @@ mod history_tests {
             let mut instance = TestWorkspace::new();
             let first = instance.create("a.rs", "a🙂b\r\ncde\u{301}f한\r\n");
             let second = instance.create("b.rs", "hello\n");
-            let ids = [string(&first, "document_id")?, string(&second, "document_id")?];
+            let ids = [
+                string(&first, "document_id")?,
+                string(&second, "document_id")?,
+            ];
             let mut threads = Vec::new();
             for id in ids {
                 let length = instance.read(id).byte_length();
@@ -425,7 +542,10 @@ mod history_tests {
                         );
                     }
                     4 => {
-                        instance.request(Method::AnnotationReply, json!({"annotation_id":thread,"body":"response"}));
+                        instance.request(
+                            Method::AnnotationReply,
+                            json!({"annotation_id":thread,"body":"response"}),
+                        );
                     }
                     6 => {
                         instance.edit(id, 0, 0, "🦀");
@@ -464,7 +584,10 @@ mod history_tests {
         let mut second = TestWorkspace::new();
         let left = first.create("left.rs", "fn one() { 한(); }\n");
         let right = first.create("right.rs", "fn two() { one(); }\n");
-        let ids = [string(&left, "document_id")?, string(&right, "document_id")?];
+        let ids = [
+            string(&left, "document_id")?,
+            string(&right, "document_id")?,
+        ];
         let focal = annotate(&mut first, ids[0], 3, 6)?;
         second.import(first.export());
         for round in 0..5 {
@@ -472,7 +595,12 @@ mod history_tests {
             for (side, instance) in [&mut first, &mut second].into_iter().enumerate() {
                 let id = ids[side];
                 let length = instance.read(id).byte_length();
-                check(&mut instance.workspace, string(&base, "version")?, id, &[(0, length)])?;
+                check(
+                    &mut instance.workspace,
+                    string(&base, "version")?,
+                    id,
+                    &[(0, length)],
+                )?;
                 for step in 0..3 {
                     history.edit(instance, id, step + round);
                 }
@@ -480,8 +608,10 @@ mod history_tests {
                 let length = instance.read(id).byte_length();
                 instance.request(Method::AnnotationRebind,json!({"document_id":id,"annotation_id":focal,
                     "version":instance.workspace.version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
-                instance
-                    .request(Method::AnnotationReply, json!({"annotation_id":focal,"body":format!("{side}-{round}")}));
+                instance.request(
+                    Method::AnnotationReply,
+                    json!({"annotation_id":focal,"body":format!("{side}-{round}")}),
+                );
             }
             let pending = second.workspace.version();
             assert!(first.workspace.threads_in(ids[0], &pending, 0, 0).is_err());
@@ -494,8 +624,14 @@ mod history_tests {
             first.restart();
             let version = first.workspace.version();
             assert_eq!(version, second.workspace.version());
-            assert_eq!(first.workspace.annotation(&focal, None)?, second.workspace.annotation(&focal, None)?);
-            assert_eq!(first.workspace.annotation(&focal, None)?["resolution"]["status"], "ambiguous");
+            assert_eq!(
+                first.workspace.annotation(&focal, None)?,
+                second.workspace.annotation(&focal, None)?
+            );
+            assert_eq!(
+                first.workspace.annotation(&focal, None)?["resolution"]["status"],
+                "ambiguous"
+            );
             for id in ids {
                 let text = first.read(id).text();
                 assert_eq!(text, second.read(id).text());
@@ -506,7 +642,9 @@ mod history_tests {
                 }
                 let seed = json!({"version":version,"document_id":id,"start":0,"end":text.len()});
                 assert_eq!(
-                    first.workspace.request(Method::ContextSelection, seed.clone())?,
+                    first
+                        .workspace
+                        .request(Method::ContextSelection, seed.clone())?,
                     second.workspace.request(Method::ContextSelection, seed)?
                 );
             }

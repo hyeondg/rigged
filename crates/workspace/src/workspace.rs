@@ -142,15 +142,22 @@ impl Workspace {
         connection.busy_timeout(Duration::from_secs(3))?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let saved_root: String = connection
-            .query_row("SELECT value FROM metadata WHERE key='project_root'", [], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM metadata WHERE key='project_root'",
+                [],
+                |r| r.get(0),
+            )
             .context("storage: initialize the legacy store before the workspace")?;
         if saved_root != root.to_string_lossy() {
             bail!("root_mismatch: workspace database belongs to another project root");
         }
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("../../../migrations/002_workspace.sql"))?;
-        let schema: String =
-            tx.query_row("SELECT value FROM workspace_meta WHERE key='schema_version'", [], |r| r.get(0))?;
+        let schema: String = tx.query_row(
+            "SELECT value FROM workspace_meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )?;
         if !matches!(schema.as_str(), "1" | "2" | protocol::WORKSPACE_SCHEMA) {
             bail!("storage: unsupported workspace schema {schema}");
         }
@@ -160,7 +167,11 @@ impl Workspace {
             tx.execute_batch(include_str!("../../../migrations/003_shared.sql"))?;
         }
         let replica_id = match tx
-            .query_row("SELECT value FROM workspace_meta WHERE key='replica_id'", [], |r| r.get::<_, String>(0))
+            .query_row(
+                "SELECT value FROM workspace_meta WHERE key='replica_id'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
             .optional()?
         {
             Some(id) => id,
@@ -171,9 +182,11 @@ impl Workspace {
             }
         };
         let state: Option<(String, Vec<u8>)> = tx
-            .query_row("SELECT workspace_id,snapshot FROM workspace_state WHERE singleton=1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT workspace_id,snapshot FROM workspace_state WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
         let doc = LoroDoc::new(); // Fresh process peer; never reuse a concurrent writer's peer.
         let workspace_id = match state {
@@ -188,13 +201,17 @@ impl Workspace {
             }
             None => {
                 let id = Uuid::new_v4().to_string();
-                insert_record(&doc, "identity", "workspace", &json!({"workspace_id":id,"format":FORMAT}))?;
+                insert_record(
+                    &doc,
+                    "identity",
+                    "workspace",
+                    &json!({"workspace_id":id,"format":FORMAT}),
+                )?;
                 doc.commit_with(CommitOptions::new().origin("teammates/meta"));
-                tx.execute("INSERT INTO workspace_state VALUES (1,?,?,?)", params![
-                    id,
-                    doc.export(ExportMode::Snapshot)?,
-                    version_of(&id, &doc),
-                ])?;
+                tx.execute(
+                    "INSERT INTO workspace_state VALUES (1,?,?,?)",
+                    params![id, doc.export(ExportMode::Snapshot)?, version_of(&id, &doc),],
+                )?;
                 id
             }
         };
@@ -225,7 +242,8 @@ impl Workspace {
             ledgers: BTreeMap::new(),
         };
         validate_stored_ids(&this.doc)?;
-        this.snapshot = this.validate_project_at(&this.doc, &this.workspace_id.to_string(), None, |_| true)?;
+        this.snapshot =
+            this.validate_project_at(&this.doc, &this.workspace_id.to_string(), None, |_| true)?;
         Ok(this)
     }
 
@@ -255,12 +273,13 @@ impl Workspace {
             }
         }
         self.snapshot.documents.iter().filter_map(move |(id, doc)| {
-            (!doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)).then_some((
-                *id,
-                doc.path.as_path(),
-                doc.content_hash.as_str(),
-                doc.rope(),
-            ))
+            (!doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path))
+                .then_some((
+                    *id,
+                    doc.path.as_path(),
+                    doc.content_hash.as_str(),
+                    doc.rope(),
+                ))
         })
     }
 
@@ -281,7 +300,11 @@ impl Workspace {
         self.document_view(&doc, id)
     }
 
-    pub fn visit_annotations(&self, version: &str, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    pub fn visit_annotations(
+        &self,
+        version: &str,
+        mut visit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         let doc = self.at_version(version)?;
         for id in read_map(&doc, "annotations")?.keys() {
             visit(self.annotation_view(&doc, &id.to_string())?)?;
@@ -296,9 +319,20 @@ impl Workspace {
     }
 
     /// Capture native anchors and an immutable quote for a semantic adapter.
-    pub fn capture_range(&self, id: &str, version: &str, start: usize, end: usize) -> Result<Value> {
+    pub fn capture_range(
+        &self,
+        id: &str,
+        version: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Value> {
         let historical = self.at_version(version)?;
-        Ok(serde_json::to_value(self.original_range(&historical, id, start, end)?)?)
+        Ok(serde_json::to_value(self.original_range(
+            &historical,
+            id,
+            start,
+            end,
+        )?)?)
     }
 
     /// Trusted service integration for replicated assignment/task records.
@@ -329,8 +363,11 @@ impl Workspace {
         if let Some(branch) = &self.branch {
             return self.branch_cursor(branch);
         }
-        let sequence: i64 =
-            self.connection.query_row("SELECT coalesce(max(sequence),0) FROM publications", [], |r| r.get(0))?;
+        let sequence: i64 = self.connection.query_row(
+            "SELECT coalesce(max(sequence),0) FROM publications",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(
             json!({"stream_id":self.replica_id,"workspace_id":self.workspace_id,"sequence":sequence,"version":self.version()}),
         )
@@ -339,7 +376,10 @@ impl Workspace {
     fn changes(&self, input: &Value) -> Result<Value> {
         let mut head = self.cursor()?;
         let after = integer(input, "after")? as i64;
-        if input["stream_id"] != head["stream_id"] || after < 0 || after > head["sequence"].as_i64().unwrap() {
+        if input["stream_id"] != head["stream_id"]
+            || after < 0
+            || after > head["sequence"].as_i64().unwrap()
+        {
             bail!("resnapshot: invalid stream or cursor")
         }
         if let Some(branch) = &self.branch {
@@ -372,7 +412,13 @@ impl Workspace {
                 "SELECT fingerprint,request_hash,result_json FROM workspace_receipts
              LEFT JOIN annotation_inputs USING(op_id) WHERE op_id=?",
                 [string(input, "op_id")?],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?;
         let Some((public, old, encoded)) = saved else {
@@ -399,8 +445,8 @@ impl Workspace {
         if self.is_child_request(&input)? {
             return self.with_branch(method, input);
         }
-        let actor =
-            (method != Method::WorkspaceRecord || input["namespace"] == "assignments").then(|| self.local_actor());
+        let actor = (method != Method::WorkspaceRecord || input["namespace"] == "assignments")
+            .then(|| self.local_actor());
         self.request_with_receipt(method, input, None, actor, None, |_| Ok(()))
     }
 
@@ -413,7 +459,17 @@ impl Workspace {
         run_id: Option<&str>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
-        self.admit(method, input, Admission { display_author, actor, run_id, approval: None }, enrich)
+        self.admit(
+            method,
+            input,
+            Admission {
+                display_author,
+                actor,
+                run_id,
+                approval: None,
+            },
+            enrich,
+        )
     }
 
     fn admit(
@@ -423,7 +479,12 @@ impl Workspace {
         admission: Admission<'_>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
-        let Admission { display_author, actor, run_id, approval } = admission;
+        let Admission {
+            display_author,
+            actor,
+            run_id,
+            approval,
+        } = admission;
         let input = if input.is_null() { json!({}) } else { input };
         if !input.is_object() {
             bail!("invalid_params: params must be an object");
@@ -449,13 +510,18 @@ impl Workspace {
                 if !matches!(key, "documents" | "annotations") {
                     bail!("invalid_params: unknown page")
                 }
-                let ids: Vec<_> = read_map(&doc, key)?.into_keys().skip(integer(&input, "offset")?).take(128).collect();
+                let ids: Vec<_> = read_map(&doc, key)?
+                    .into_keys()
+                    .skip(integer(&input, "offset")?)
+                    .take(128)
+                    .collect();
                 return checked(json!({"version":v,"ids":ids}));
             }
             Method::DocumentRead => {
-                return checked(serde_json::to_value(
-                    self.document(string(&input, "document_id")?, optional_string(&input, "version")?)?,
-                )?);
+                return checked(serde_json::to_value(self.document(
+                    string(&input, "document_id")?,
+                    optional_string(&input, "version")?,
+                )?)?);
             }
             Method::DocumentList => {
                 return checked(json!({
@@ -464,9 +530,10 @@ impl Workspace {
             }
             Method::WorkspaceExport => return self.export(&input),
             Method::AnnotationRead | Method::AnnotationResolve => {
-                return checked(
-                    self.annotation(string(&input, "annotation_id")?, optional_string(&input, "version")?)?,
-                );
+                return checked(self.annotation(
+                    string(&input, "annotation_id")?,
+                    optional_string(&input, "version")?,
+                )?);
             }
             Method::AnnotationList => {
                 let filter = optional_string(&input, "document_id")?;
@@ -474,14 +541,24 @@ impl Workspace {
                 let doc = self.observed_version(optional_string(&input, "version")?)?;
                 for (id, record) in read_map(&doc, "annotations")? {
                     let annotation = self.annotation_view(&doc, &id.to_string())?;
-                    let live_match = annotation["resolution"]["targets"]
-                        .as_array()
-                        .is_some_and(|targets| targets.iter().any(|target| target["document_id"].as_str() == filter));
-                    if filter.is_none() || record["original"]["document_id"].as_str() == filter || live_match {
+                    let live_match =
+                        annotation["resolution"]["targets"]
+                            .as_array()
+                            .is_some_and(|targets| {
+                                targets
+                                    .iter()
+                                    .any(|target| target["document_id"].as_str() == filter)
+                            });
+                    if filter.is_none()
+                        || record["original"]["document_id"].as_str() == filter
+                        || live_match
+                    {
                         annotations.push(annotation);
                     }
                 }
-                return checked(json!({"annotations": annotations, "version":version_of(self.scope(),&doc)}));
+                return checked(
+                    json!({"annotations": annotations, "version":version_of(self.scope(),&doc)}),
+                );
             }
             _ => {}
         }
@@ -504,12 +581,16 @@ impl Workspace {
         if method == Method::AnnotationCreate {
             public.as_object_mut().unwrap().remove("semantic");
         }
-        let request_hash = hash(&serde_json::to_vec(&json!({"method":method,"params":public}))?);
+        let request_hash = hash(&serde_json::to_vec(
+            &json!({"method":method,"params":public}),
+        )?);
         if let Some((previous, result)) = self
             .connection
-            .query_row("SELECT request_hash,result_json FROM workspace_receipts WHERE op_id=?", [&op_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_row(
+                "SELECT request_hash,result_json FROM workspace_receipts WHERE op_id=?",
+                [&op_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
             .optional()?
         {
             if previous != request_hash {
@@ -581,7 +662,8 @@ impl Workspace {
                 )?;
                 deltas.push(delta);
             }
-            self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+            self.doc
+                .commit_with(CommitOptions::new().origin("teammates/meta"));
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
                 result = self.annotation_view(&self.doc, id)?;
             }
@@ -606,14 +688,18 @@ impl Workspace {
                     Method::WorkspaceImport => true,
                     Method::WorkspaceRecord => false,
                     method if method.is_annotation() => false,
-                    _ => result["document_id"].as_str().is_none_or(|changed| changed == id),
+                    _ => result["document_id"]
+                        .as_str()
+                        .is_none_or(|changed| changed == id),
                 },
             )?;
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let after_version = self.version();
             let thread = self.thread_id();
-            let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(approval) = approval {
                 let current: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM thread_heads WHERE thread_id=? AND version=?) AND
@@ -634,7 +720,12 @@ impl Workspace {
             if let Some(branch) = &self.branch {
                 let changed = tx.execute(
                     "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=? AND version=?",
-                    params![snapshot, after_version, branch.id.to_string(), before_version],
+                    params![
+                        snapshot,
+                        after_version,
+                        branch.id.to_string(),
+                        before_version
+                    ],
                 )?;
                 if changed != 1 {
                     bail!("stale_version: child head advanced");
@@ -645,17 +736,22 @@ impl Workspace {
                     params![self.workspace_id.to_string(), snapshot, after_version],
                 )?;
             }
-            tx.execute("INSERT INTO workspace_receipts VALUES (?,?,?,?)", params![
-                op_id,
-                request_hash,
-                serde_json::to_string(&result)?,
-                now()
-            ])?;
-            tx.execute("INSERT OR IGNORE INTO workspace_views VALUES (?,?)", params![after_version, now()])?;
+            tx.execute(
+                "INSERT INTO workspace_receipts VALUES (?,?,?,?)",
+                params![op_id, request_hash, serde_json::to_string(&result)?, now()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO workspace_views VALUES (?,?)",
+                params![after_version, now()],
+            )?;
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at,branch_id) VALUES (?,?,?,?,?,?,?)",
                 params![op_id,method.as_str(),before_version,after_version,update,now(),self.branch.as_ref().map(|b| b.id.to_string())])?;
             let change = tx.last_insert_rowid();
-            let source = if method == Method::WorkspaceImport { "imported" } else { "local" };
+            let source = if method == Method::WorkspaceImport {
+                "imported"
+            } else {
+                "local"
+            };
             for delta in deltas {
                 delta.append(&tx, &thread, change, source)?;
             }
@@ -663,29 +759,44 @@ impl Workspace {
                 approval.record(&tx, &op_id, &result)?;
             }
             if method == Method::AnnotationCreate {
-                tx.execute("INSERT INTO annotation_inputs VALUES (?,?)", params![
-                    op_id,
-                    hash(&serde_json::to_vec(&public)?)
-                ])?;
+                tx.execute(
+                    "INSERT INTO annotation_inputs VALUES (?,?)",
+                    params![op_id, hash(&serde_json::to_vec(&public)?)],
+                )?;
             }
             if let Some(client) = input["_client"].as_str() {
-                tx.execute("INSERT INTO shared_operations VALUES (?,?,?,?,?,?,?,?)", params![
-                    op_id,
-                    client,
-                    string(&input, "_external")?,
-                    input["document_id"].as_str().or(result["document_id"].as_str()),
-                    input["annotation_id"].as_str().or(result["annotation_id"].as_str()),
-                    result["authored_version"].as_str(),
-                    input["sequence"].as_i64(),
-                    thread
-                ])?;
+                tx.execute(
+                    "INSERT INTO shared_operations VALUES (?,?,?,?,?,?,?,?)",
+                    params![
+                        op_id,
+                        client,
+                        string(&input, "_external")?,
+                        input["document_id"]
+                            .as_str()
+                            .or(result["document_id"].as_str()),
+                        input["annotation_id"]
+                            .as_str()
+                            .or(result["annotation_id"].as_str()),
+                        result["authored_version"].as_str(),
+                        input["sequence"].as_i64(),
+                        thread
+                    ],
+                )?;
             }
             if let Some(v) = result["authored_version"].as_str() {
-                tx.execute("INSERT OR IGNORE INTO workspace_views VALUES (?,?)", params![v, now()])?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO workspace_views VALUES (?,?)",
+                    params![v, now()],
+                )?;
             }
             tx.commit()?;
             self.snapshot = projection;
-            self.invalidate_threads(method, result["document_id"].as_str().or(input["document_id"].as_str()));
+            self.invalidate_threads(
+                method,
+                result["document_id"]
+                    .as_str()
+                    .or(input["document_id"].as_str()),
+            );
             Ok(result)
         })();
         match outcome {
@@ -701,7 +812,9 @@ impl Workspace {
                 {
                     self.ledgers.clear();
                     let restored = LoroDoc::new();
-                    restored.import(&before).context("storage: could not restore workspace checkpoint")?;
+                    restored
+                        .import(&before)
+                        .context("storage: could not restore workspace checkpoint")?;
                     self.doc = restored;
                     self.workspace_id = before_workspace;
                     self.undo.clear();
@@ -731,8 +844,14 @@ impl Workspace {
                 if v.version != string(input, "base_version")? || v.path_candidates.len() != 1 {
                     bail!("stale_version: refresh before retiring")
                 }
-                insert_record(&self.doc, "retired", id, &json!({"op_id":string(input,"op_id")?}))?;
-                self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+                insert_record(
+                    &self.doc,
+                    "retired",
+                    id,
+                    &json!({"op_id":string(input,"op_id")?}),
+                )?;
+                self.doc
+                    .commit_with(CommitOptions::new().origin("teammates/meta"));
                 Ok(json!({"document_id":id,"retired":true}))
             }
             Method::DocumentOpen => self.open_document(input, staged),
@@ -740,7 +859,9 @@ impl Workspace {
             Method::DocumentEdit => self.edit_document(input, staged),
             Method::DocumentReplace => self.replace_document(input, staged),
             Method::DocumentRename => self.rename_document(input),
-            Method::DocumentUndo | Method::DocumentRedo => self.undo_document(input, method == Method::DocumentRedo),
+            Method::DocumentUndo | Method::DocumentRedo => {
+                self.undo_document(input, method == Method::DocumentRedo)
+            }
             Method::AnnotationCreate => self.create_annotation(input),
             Method::AnnotationReply => self.reply(input),
             Method::AnnotationRebind => self.rebind(input),
@@ -752,10 +873,13 @@ impl Workspace {
                 }
                 let id = string(input, "record_id")?;
                 validate_ids(&input["value"])?;
-                let value = input.get("value").context("invalid_params: missing record value")?;
+                let value = input
+                    .get("value")
+                    .context("invalid_params: missing record value")?;
                 checked(value.clone())?;
                 insert_record(&self.doc, namespace, id, value)?;
-                self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+                self.doc
+                    .commit_with(CommitOptions::new().origin("teammates/meta"));
                 Ok(json!({"record_id":id}))
             }
             _ => unreachable!(),
@@ -773,14 +897,19 @@ impl Workspace {
             return Ok(self.doc.clone());
         }
         let frontiers = version_frontiers(self.scope(), version)?;
-        let view =
-            self.doc.fork_at(&frontiers).context("unavailable_history: version is not retained in this workspace")?;
+        let view = self
+            .doc
+            .fork_at(&frontiers)
+            .context("unavailable_history: version is not retained in this workspace")?;
         self.check_lineage(&view)?;
         Ok(view)
     }
 
     fn documents_at(&self, doc: &LoroDoc) -> Result<Vec<DocumentView>> {
-        read_map(doc, "documents")?.keys().map(|id| self.document_view(doc, &id.to_string())).collect()
+        read_map(doc, "documents")?
+            .keys()
+            .map(|id| self.document_view(doc, &id.to_string()))
+            .collect()
     }
 
     fn document_metadata(&self) -> Result<Vec<Value>> {
@@ -797,12 +926,14 @@ impl Workspace {
     }
 
     fn status(&self) -> Result<Value> {
-        Ok(json!({"workspace_id":self.workspace_id,"thread_id":self.thread_id(),"replica_id":self.replica_id,
+        Ok(
+            json!({"workspace_id":self.workspace_id,"thread_id":self.thread_id(),"replica_id":self.replica_id,
             "version":self.version(),"engine":"loro-1.20.0","index":"zed-rope","tree":"gpui_sum_tree",
             "documents":read_map(&self.doc,"documents")?.len(),
             "annotations":read_map(&self.doc,"annotations")?.len(),
             "history":"full","undo_scope":"local-document-current-service-session",
-            "sync":"explicit-export-import","import_executes_assignments":false}))
+            "sync":"explicit-export-import","import_executes_assignments":false}),
+        )
     }
 
     fn export(&self, input: &Value) -> Result<Value> {
@@ -816,19 +947,25 @@ impl Workspace {
     }
 
     fn import(&mut self, input: &Value, deltas: &mut Vec<thread::Delta>) -> Result<Value> {
-        let envelope = input.get("envelope").context("invalid_params: missing sync envelope")?;
+        let envelope = input
+            .get("envelope")
+            .context("invalid_params: missing sync envelope")?;
         if string(envelope, "format")? != FORMAT {
             bail!("invalid_params: unsupported sync envelope");
         }
         let remote_id = string(envelope, "workspace_id")?;
         self.check_packet_scope(envelope, remote_id)?;
         let remote_key = parse_uuid(remote_id, "workspace_id")?;
-        let bytes = BASE64.decode(string(envelope, "data")?).context("invalid_params: invalid sync base64")?;
+        let bytes = BASE64
+            .decode(string(envelope, "data")?)
+            .context("invalid_params: invalid sync base64")?;
         if bytes.len() > MAX_FRAME_BYTES {
             bail!("invalid_params: sync payload exceeds the frame budget");
         }
         let remote = LoroDoc::new();
-        remote.import(&bytes).context("invalid_params: invalid Loro snapshot")?;
+        remote
+            .import(&bytes)
+            .context("invalid_params: invalid Loro snapshot")?;
         if remote.export_pending_updates()?.is_some() {
             bail!("invalid_params: sync envelope is not causally complete");
         }
@@ -836,30 +973,43 @@ impl Workspace {
         self.validate_project_at(&remote, remote_id, None, |_| true)?;
         let adopting = remote_key != self.workspace_id;
         if adopting {
-            if self
-                .connection
-                .query_row("SELECT EXISTS(SELECT 1 FROM thread_forks)", [], |row| row.get::<_, bool>(0))?
-            {
+            if self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_forks)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
                 bail!("workspace_mismatch: existing forks prevent adoption");
             }
             for namespace in MAPS.iter().filter(|name| **name != "identity") {
                 if !read_raw_map(&self.doc, namespace)?.is_empty() {
-                    bail!("workspace_mismatch: bootstrap only an empty workspace or import its own workspace id");
+                    bail!(
+                        "workspace_mismatch: bootstrap only an empty workspace or import its own workspace id"
+                    );
                 }
             }
         }
-        let candidate = if adopting { remote.fork() } else { self.doc.fork() };
+        let candidate = if adopting {
+            remote.fork()
+        } else {
+            self.doc.fork()
+        };
         // Reject conflicting immutable IDs before a LWW map could obscure one.
         let mut expected_records = BTreeMap::new();
         for namespace in MAPS {
-            let local = if adopting { BTreeMap::new() } else { read_raw_map(&self.doc, namespace)? };
+            let local = if adopting {
+                BTreeMap::new()
+            } else {
+                read_raw_map(&self.doc, namespace)?
+            };
             let mut expected = local.clone();
             for (id, value) in read_raw_map(&remote, namespace)? {
                 validate_record_ids(namespace, &id, &value)?;
                 if let Some(previous) = local.get(&id)
                     && previous != &value
                 {
-                    bail!("idempotency_conflict: imported immutable {namespace} record differs for {id}");
+                    bail!(
+                        "idempotency_conflict: imported immutable {namespace} record differs for {id}"
+                    );
                 }
                 if *namespace == "operations" && !local.contains_key(&id) {
                     if let Some(branch) = &self.branch
@@ -868,7 +1018,12 @@ impl Workspace {
                         bail!("thread_mismatch: operation outside the selected Thread");
                     }
                     let scope = self.branch.as_ref().map_or(remote_key, |branch| branch.id);
-                    deltas.push(thread::Delta::from_record(&remote, &scope.to_string(), &id, &value)?);
+                    deltas.push(thread::Delta::from_record(
+                        &remote,
+                        &scope.to_string(),
+                        &id,
+                        &value,
+                    )?);
                 }
                 expected.insert(id, value);
             }
@@ -883,7 +1038,9 @@ impl Workspace {
         }
         for (namespace, expected) in expected_records {
             if read_raw_map(&candidate, namespace)? != expected {
-                bail!("idempotency_conflict: import deletes or overwrites immutable {namespace} records");
+                bail!(
+                    "idempotency_conflict: import deletes or overwrites immutable {namespace} records"
+                );
             }
         }
         self.validate_project_at(&candidate, remote_id, None, |_| true)?;
@@ -896,8 +1053,10 @@ impl Workspace {
         } else {
             self.doc.import_with(&bytes, "teammates/import")?;
         }
-        Ok(json!({"workspace_id":self.workspace_id,"changed":before!=self.doc.oplog_vv(),
-            "documents":self.document_metadata()?}))
+        Ok(
+            json!({"workspace_id":self.workspace_id,"changed":before!=self.doc.oplog_vv(),
+            "documents":self.document_metadata()?}),
+        )
     }
 
     fn validate_capture(&self, input: &Value, doc: &LoroDoc, range: &OriginalRange) -> Result<()> {
@@ -905,7 +1064,10 @@ impl Workspace {
             bail!("invalid_params: empty selection")
         }
         if let Some(expected) = optional_string(input, "source_hash")?
-            && self.document_view(doc, &range.document_id.to_string())?.content_hash != expected
+            && self
+                .document_view(doc, &range.document_id.to_string())?
+                .content_hash
+                != expected
         {
             bail!("source_mismatch: captured text differs")
         }
@@ -942,8 +1104,14 @@ impl Workspace {
             created_at: now(),
         };
         checked(serde_json::to_value(&annotation)?)?;
-        insert_record(&self.doc, "annotations", &id.to_string(), &serde_json::to_value(annotation)?)?;
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        insert_record(
+            &self.doc,
+            "annotations",
+            &id.to_string(),
+            &serde_json::to_value(annotation)?,
+        )?;
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, &id.to_string())
     }
 
@@ -964,7 +1132,8 @@ impl Workspace {
                 "author":author(input)?,"created_at":now(),
             }),
         )?;
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, id)
     }
 
@@ -1004,7 +1173,8 @@ impl Workspace {
                 "author":author(input)?,"created_at":now(),
             }),
         )?;
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, id)
     }
 
@@ -1020,7 +1190,10 @@ impl Workspace {
         let supersedes = if input.get("supersedes").is_some() {
             claim_ids(input, "supersedes")?
         } else {
-            active_claims(&observed, "statuses", id)?.into_iter().map(|(id, _)| id).collect()
+            active_claims(&observed, "statuses", id)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
         };
         validate_supersedes(&observed, "statuses", id, &supersedes)?;
         let observed_reply_ids: Vec<Uuid> = read_map(&observed, "replies")?
@@ -1038,7 +1211,8 @@ impl Workspace {
                 "author":author(input)?,"created_at":now(),
             }),
         )?;
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, id)
     }
 
@@ -1050,14 +1224,20 @@ impl Workspace {
         refresh: impl Fn(&str) -> bool,
     ) -> Result<WorkspaceSnapshot> {
         let identity = require_record(doc, "identity", "workspace")?;
-        if identity["workspace_id"].as_str() != Some(workspace_id) || identity["format"].as_str() != Some(FORMAT) {
+        if identity["workspace_id"].as_str() != Some(workspace_id)
+            || identity["format"].as_str() != Some(FORMAT)
+        {
             bail!("workspace_mismatch: envelope identity does not match the replicated workspace");
         }
         let mut documents = BTreeMap::new();
         let staged_id = staged.map(|candidate| candidate.id);
         for key in read_map(doc, "documents")?.into_keys() {
             let id = key.to_string();
-            let previous = if staged_id == Some(key) { staged } else { self.snapshot.documents.get(&key) };
+            let previous = if staged_id == Some(key) {
+                staged
+            } else {
+                self.snapshot.documents.get(&key)
+            };
             let document = match previous {
                 Some(document) if !refresh(&id) => Arc::clone(document),
                 _ => Document::project(doc, &id, previous)?,
@@ -1066,8 +1246,8 @@ impl Workspace {
         }
         let mut attachments = thread_index::ThreadDirectory::default();
         for (id, record) in read_map(doc, "annotations")? {
-            let annotation: AnnotationRecord =
-                serde_json::from_value(record).context("invalid_params: invalid replicated annotation")?;
+            let annotation: AnnotationRecord = serde_json::from_value(record)
+                .context("invalid_params: invalid replicated annotation")?;
             if annotation.annotation_id != id {
                 bail!("invalid_params: annotation identity mismatch");
             }
@@ -1081,7 +1261,11 @@ impl Workspace {
         for namespace in ["bindings", "statuses", "replies"] {
             let records = read_map(doc, namespace)?;
             for (key, record) in &records {
-                let field = if namespace == "replies" { "reply_id" } else { "claim_id" };
+                let field = if namespace == "replies" {
+                    "reply_id"
+                } else {
+                    "claim_id"
+                };
                 if parse_uuid(string(record, field)?, field)? != *key {
                     bail!("invalid_params: mismatched {field}");
                 }
@@ -1090,7 +1274,8 @@ impl Workspace {
                 if namespace != "replies" {
                     validate_supersedes(doc, namespace, id, &claim_ids(record, "supersedes")?)?;
                     if namespace == "bindings" {
-                        let target: OriginalRange = serde_json::from_value(record["target"].clone())?;
+                        let target: OriginalRange =
+                            serde_json::from_value(record["target"].clone())?;
                         validate_original_range(doc, workspace_id, &target)?;
                     } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
                         bail!("invalid_params: invalid replicated annotation status");
@@ -1106,8 +1291,15 @@ impl Workspace {
                 attachments.bind(records)?;
             }
         }
-        let scope = self.branch.as_ref().map_or_else(|| workspace_id.to_string(), |branch| branch.id.to_string());
-        Ok(WorkspaceSnapshot { version: version_of(scope, doc), documents, attachments })
+        let scope = self
+            .branch
+            .as_ref()
+            .map_or_else(|| workspace_id.to_string(), |branch| branch.id.to_string());
+        Ok(WorkspaceSnapshot {
+            version: version_of(scope, doc),
+            documents,
+            attachments,
+        })
     }
 }
 
@@ -1121,23 +1313,36 @@ fn map_root(namespace: &str) -> String {
     format!("teammates.{namespace}")
 }
 fn version_frontiers(expected: impl std::fmt::Display, version: &str) -> Result<Frontiers> {
-    let (workspace, encoded) = version.split_once(':').context("invalid_params: invalid version token")?;
+    let (workspace, encoded) = version
+        .split_once(':')
+        .context("invalid_params: invalid version token")?;
     if workspace != expected.to_string() {
         bail!("invalid_params: version belongs to another workspace");
     }
-    Frontiers::decode(&BASE64.decode(encoded).context("invalid_params: invalid version encoding")?)
-        .context("invalid_params: invalid version frontiers")
+    Frontiers::decode(
+        &BASE64
+            .decode(encoded)
+            .context("invalid_params: invalid version encoding")?,
+    )
+    .context("invalid_params: invalid version frontiers")
 }
 
 fn version_of(workspace: impl std::fmt::Display, doc: &LoroDoc) -> String {
-    format!("{workspace}:{}", BASE64.encode(doc.state_frontiers().encode()))
+    format!(
+        "{workspace}:{}",
+        BASE64.encode(doc.state_frontiers().encode())
+    )
 }
 #[cfg(test)]
 fn uuid() -> String {
     Uuid::new_v4().to_string()
 }
 fn now() -> String {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().to_string()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string()
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -1149,7 +1354,10 @@ fn checked(value: Value) -> Result<Value> {
     Ok(value)
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("invalid_params: {key} must be a string"))
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("invalid_params: {key} must be a string"))
 }
 fn optional_string<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>> {
     match value.get(key) {
@@ -1250,17 +1458,28 @@ pub fn validate_ids(input: &Value) -> Result<()> {
         "responsibility_id",
         "offer_id",
     ] {
-        if let Some(value) = input.get(field).filter(|value| field == "op_id" || !value.is_null()) {
+        if let Some(value) = input
+            .get(field)
+            .filter(|value| field == "op_id" || !value.is_null())
+        {
             check_identifier(
-                value.as_str().with_context(|| format!("invalid_params: expected a UUID for {field}"))?,
+                value
+                    .as_str()
+                    .with_context(|| format!("invalid_params: expected a UUID for {field}"))?,
                 field,
             )?;
         }
     }
     for field in ["supersedes", "observed_reply_ids"] {
         if let Some(ids) = input.get(field) {
-            for value in ids.as_array().context("invalid_params: expected UUID list")? {
-                check_identifier(value.as_str().context("invalid_params: expected UUID")?, field)?;
+            for value in ids
+                .as_array()
+                .context("invalid_params: expected UUID list")?
+            {
+                check_identifier(
+                    value.as_str().context("invalid_params: expected UUID")?,
+                    field,
+                )?;
             }
         }
     }
@@ -1272,14 +1491,18 @@ fn check_identifier(id: &str, label: &str) -> Result<()> {
     Ok(())
 }
 fn validate_path(path: &Path) -> Result<()> {
-    let raw = path.to_str().context("invalid_params: document path must be UTF-8")?;
+    let raw = path
+        .to_str()
+        .context("invalid_params: document path must be UTF-8")?;
     // Path::components normalizes repeated separators and interior dots.
     if raw.is_empty()
         || raw.len() > 4096
         || raw.contains('\\')
         || raw.contains('\0')
         || raw.split('/').any(|part| part.is_empty() || part == ".")
-        || path.components().any(|c| !matches!(c, Component::Normal(_)))
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
     {
         bail!("invalid_params: path must be a clean relative project path");
     }
@@ -1331,31 +1554,41 @@ fn read_record(doc: &LoroDoc, namespace: &str, id: &str) -> Result<Option<Value>
         .ok()
         .and_then(|v| v.into_string().ok())
         .context("invalid_params: replicated record must be a JSON string")?;
-    Ok(Some(serde_json::from_str(encoded.as_str()).context("invalid_params: invalid replicated record JSON")?))
+    Ok(Some(serde_json::from_str(encoded.as_str()).context(
+        "invalid_params: invalid replicated record JSON",
+    )?))
 }
 fn require_record(doc: &LoroDoc, namespace: &str, id: &str) -> Result<Value> {
-    read_record(doc, namespace, id)?.ok_or_else(|| anyhow!("not_found: {namespace} record {id} does not exist"))
+    read_record(doc, namespace, id)?
+        .ok_or_else(|| anyhow!("not_found: {namespace} record {id} does not exist"))
 }
 fn insert_record(doc: &LoroDoc, namespace: &str, id: &str, value: &Value) -> Result<()> {
     validate_record_ids(namespace, id, value)?;
     if let Some(previous) = read_record(doc, namespace, id)? {
         if previous != *value {
-            bail!("idempotency_conflict: immutable {namespace} record already exists with different content");
+            bail!(
+                "idempotency_conflict: immutable {namespace} record already exists with different content"
+            );
         }
         return Ok(());
     }
-    doc.get_map(map_root(namespace)).insert(id, serde_json::to_string(value)?)?;
+    doc.get_map(map_root(namespace))
+        .insert(id, serde_json::to_string(value)?)?;
     Ok(())
 }
 fn claim_ids(value: &Value, key: &str) -> Result<Vec<Uuid>> {
     match value.get(key) {
         None => Ok(vec![]),
-        Some(value) => {
-            serde_json::from_value(value.clone()).context("invalid_params: supersedes must be a list of claim ids")
-        }
+        Some(value) => serde_json::from_value(value.clone())
+            .context("invalid_params: supersedes must be a list of claim ids"),
     }
 }
-fn validate_supersedes(doc: &LoroDoc, namespace: &str, annotation: &str, ids: &[Uuid]) -> Result<()> {
+fn validate_supersedes(
+    doc: &LoroDoc,
+    namespace: &str,
+    annotation: &str,
+    ids: &[Uuid],
+) -> Result<()> {
     for id in ids {
         let claim = require_record(doc, namespace, &id.to_string())?;
         if claim["annotation_id"].as_str() != Some(annotation) {
@@ -1370,8 +1603,11 @@ fn validate_claim_dag(records: &BTreeMap<Uuid, Value>, namespace: &str) -> Resul
         .map(|(id, record)| Ok((*id, claim_ids(record, "supersedes")?.into_iter().collect())))
         .collect::<Result<_>>()?;
     while !remaining.is_empty() {
-        let ready: BTreeSet<Uuid> =
-            remaining.iter().filter(|(_, parents)| parents.is_empty()).map(|(id, _)| *id).collect();
+        let ready: BTreeSet<Uuid> = remaining
+            .iter()
+            .filter(|(_, parents)| parents.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
         if ready.is_empty() {
             bail!("invalid_params: cyclic or missing superseded claims in {namespace}");
         }
@@ -1398,14 +1634,19 @@ fn unsuperseded(claims: Vec<(Uuid, Value)>) -> Result<Vec<(Uuid, Value)>> {
         .into_iter()
         .flatten()
         .collect();
-    Ok(claims.into_iter().filter(|(id, _)| !superseded.contains(id)).collect())
+    Ok(claims
+        .into_iter()
+        .filter(|(id, _)| !superseded.contains(id))
+        .collect())
 }
 
 impl Workspace {
     fn projected(&self, doc: &LoroDoc, id: &str) -> Result<Arc<Document>> {
         let previous = self.snapshot.documents.get(&parse_uuid(id, "document_id")?);
         if self.snapshot.version == version_of(self.scope(), doc) {
-            return previous.cloned().with_context(|| format!("not_found: documents record {id} does not exist"));
+            return previous
+                .cloned()
+                .with_context(|| format!("not_found: documents record {id} does not exist"));
         }
         Document::project(doc, id, previous)
     }
@@ -1414,7 +1655,13 @@ impl Workspace {
         Ok(self.projected(doc, id)?.view(version_of(self.scope(), doc)))
     }
 
-    fn original_range(&self, doc: &LoroDoc, id: &str, start: usize, end: usize) -> Result<OriginalRange> {
+    fn original_range(
+        &self,
+        doc: &LoroDoc,
+        id: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<OriginalRange> {
         let view = self.projected(doc, id)?;
         if end.saturating_sub(start) > MAX_SELECTION {
             bail!("invalid_params: annotation selection exceeds 64 KiB");
@@ -1422,13 +1669,17 @@ impl Workspace {
         let quote = view.text_in(start, end)?;
         let text = doc.get_text(text_root(id));
         let scalar = |byte| {
-            text.convert_pos(byte, PosType::Bytes, PosType::Unicode).context("invalid_params: invalid Loro text offset")
+            text.convert_pos(byte, PosType::Bytes, PosType::Unicode)
+                .context("invalid_params: invalid Loro text offset")
         };
         let first = scalar(start)?;
         let last = scalar(end)?;
-        let start_cursor =
-            text.get_cursor(first, Side::Right).context("invalid_params: cannot anchor selection start")?;
-        let end_cursor = text.get_cursor(last, Side::Left).context("invalid_params: cannot anchor selection end")?;
+        let start_cursor = text
+            .get_cursor(first, Side::Right)
+            .context("invalid_params: cannot anchor selection start")?;
+        let end_cursor = text
+            .get_cursor(last, Side::Left)
+            .context("invalid_params: cannot anchor selection end")?;
         let mut origins: Vec<OriginSpan> = Vec::new();
         for position in first..last {
             if let Some(id) = text.get_cursor(position, Side::Middle).and_then(|c| c.id) {
@@ -1440,7 +1691,11 @@ impl Workspace {
                     previous.end += 1;
                     continue;
                 }
-                origins.push(OriginSpan { peer, start: id.counter, end: id.counter + 1 });
+                origins.push(OriginSpan {
+                    peer,
+                    start: id.counter,
+                    end: id.counter + 1,
+                });
             }
         }
         Ok(OriginalRange {
@@ -1467,7 +1722,10 @@ fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange
     {
         bail!("invalid_params: invalid original annotation range");
     }
-    let (id, encoded) = range.version.split_once(':').context("invalid_params: invalid annotation version")?;
+    let (id, encoded) = range
+        .version
+        .split_once(':')
+        .context("invalid_params: invalid annotation version")?;
     if id != workspace && !read_record(doc, "identity", id)?.is_some_and(|v| v["thread_id"] == id) {
         bail!("workspace_mismatch: annotation version belongs to another workspace");
     }
@@ -1481,11 +1739,15 @@ fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange
     }
     let mut count = 0usize;
     for span in &range.origins {
-        span.peer.parse::<u64>().context("invalid_params: invalid insertion peer")?;
+        span.peer
+            .parse::<u64>()
+            .context("invalid_params: invalid insertion peer")?;
         if span.start < 0 || span.end < span.start {
             bail!("invalid_params: invalid insertion identity span");
         }
-        count = count.checked_add((span.end - span.start) as usize).context("invalid_params: oversized origin span")?;
+        count = count
+            .checked_add((span.end - span.start) as usize)
+            .context("invalid_params: oversized origin span")?;
         if count > MAX_SELECTION {
             bail!("invalid_params: oversized origin spans");
         }
@@ -1508,7 +1770,9 @@ impl Workspace {
         let (start, end) = match (doc.get_cursor_pos(&start), doc.get_cursor_pos(&end)) {
             (Ok(start), Ok(end)) => (start.current.pos, end.current.pos),
             _ => {
-                return Ok(json!({"status":"unavailable_history","document_id":range.document_id,"path":view.path}));
+                return Ok(
+                    json!({"status":"unavailable_history","document_id":range.document_id,"path":view.path}),
+                );
             }
         };
         let text = doc.get_text(text_root(&range.document_id.to_string()));
@@ -1517,10 +1781,14 @@ impl Workspace {
         let mut first_surviving = usize::MAX;
         let mut last_surviving = 0usize;
         for span in &range.origins {
-            let peer = span.peer.parse::<u64>().context("invalid_params: invalid origin peer")?;
+            let peer = span
+                .peer
+                .parse::<u64>()
+                .context("invalid_params: invalid origin peer")?;
             for counter in span.start..span.end {
                 total += 1;
-                let cursor = Cursor::new(Some(loro::ID { peer, counter }), text.id(), Side::Middle, 0);
+                let cursor =
+                    Cursor::new(Some(loro::ID { peer, counter }), text.id(), Side::Middle, 0);
                 if let Ok(position) = doc.get_cursor_pos(&cursor)
                     && position.update.is_none()
                 {
@@ -1541,7 +1809,9 @@ impl Workspace {
             (start, end)
         };
         if start > end || end > text.len_unicode() {
-            return Ok(json!({"status":"ambiguous","document_id":range.document_id,"path":view.path}));
+            return Ok(
+                json!({"status":"ambiguous","document_id":range.document_id,"path":view.path}),
+            );
         }
         let byte = |position| {
             text.convert_pos(position, PosType::Unicode, PosType::Bytes)
@@ -1559,13 +1829,16 @@ impl Workspace {
         } else {
             "present_modified"
         };
-        Ok(json!({"status":status,"document_id":range.document_id,"path":view.path,
+        Ok(
+            json!({"status":status,"document_id":range.document_id,"path":view.path,
         "version":version_of(self.scope(),doc),"start":start,"end":end,"quote":quote,
-        "original_characters":total,"surviving_original_characters":surviving}))
+        "original_characters":total,"surviving_original_characters":surviving}),
+        )
     }
 
     fn annotation_view(&self, doc: &LoroDoc, id: &str) -> Result<Value> {
-        let annotation: AnnotationRecord = serde_json::from_value(require_record(doc, "annotations", id)?)?;
+        let annotation: AnnotationRecord =
+            serde_json::from_value(require_record(doc, "annotations", id)?)?;
         let active = active_claims(doc, "bindings", id)?;
         let mut targets = Vec::new();
         if active.is_empty() {
@@ -1579,20 +1852,36 @@ impl Workspace {
         let status = if active.len() > 1 {
             "ambiguous".to_owned()
         } else {
-            targets.first().and_then(|t| t["status"].as_str()).unwrap_or("unavailable_history").to_owned()
+            targets
+                .first()
+                .and_then(|t| t["status"].as_str())
+                .unwrap_or("unavailable_history")
+                .to_owned()
         };
         let statuses = active_claims(doc, "statuses", id)?;
-        let status_values: BTreeSet<_> = statuses.iter().filter_map(|(_, v)| v["status"].as_str()).collect();
-        let mut workflow =
-            if status_values.len() > 1 { "conflicted" } else { status_values.first().copied().unwrap_or("open") };
-        let claims: Vec<_> =
-            read_map(doc, "bindings")?.into_values().filter(|v| v["annotation_id"].as_str() == Some(id)).collect();
-        let replies: Vec<_> =
-            read_map(doc, "replies")?.into_values().filter(|v| v["annotation_id"].as_str() == Some(id)).collect();
+        let status_values: BTreeSet<_> = statuses
+            .iter()
+            .filter_map(|(_, v)| v["status"].as_str())
+            .collect();
+        let mut workflow = if status_values.len() > 1 {
+            "conflicted"
+        } else {
+            status_values.first().copied().unwrap_or("open")
+        };
+        let claims: Vec<_> = read_map(doc, "bindings")?
+            .into_values()
+            .filter(|v| v["annotation_id"].as_str() == Some(id))
+            .collect();
+        let replies: Vec<_> = read_map(doc, "replies")?
+            .into_values()
+            .filter(|v| v["annotation_id"].as_str() == Some(id))
+            .collect();
         let mut reopened_by_reply_ids = BTreeSet::new();
         if workflow == "resolved" {
             for (_, decision) in &statuses {
-                let observed: BTreeSet<Uuid> = claim_ids(decision, "observed_reply_ids")?.into_iter().collect();
+                let observed: BTreeSet<Uuid> = claim_ids(decision, "observed_reply_ids")?
+                    .into_iter()
+                    .collect();
                 for reply in &replies {
                     let reply_id = parse_uuid(string(reply, "reply_id")?, "reply_id")?;
                     if !observed.contains(&reply_id) {
@@ -1609,7 +1898,8 @@ impl Workspace {
         value["replies"] = replies.into();
         value["status"] = workflow.into();
         value["reopened_by_reply_ids"] = serde_json::to_value(reopened_by_reply_ids)?;
-        value["status_claims"] = serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
+        value["status_claims"] =
+            serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
         value["version"] = version_of(self.scope(), doc).into();
         value["resolution"] = json!({"status":status,"targets":targets,
         "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
@@ -1639,7 +1929,12 @@ mod tests {
             let db = directory.path().join("state.sqlite3");
             drop(Store::open(&db, &root).unwrap());
             let workspace = Workspace::open(&db, &root).unwrap();
-            Self { directory, root, db, workspace }
+            Self {
+                directory,
+                root,
+                db,
+                workspace,
+            }
         }
 
         pub(super) fn restart(&mut self) {
@@ -1654,7 +1949,10 @@ mod tests {
         }
 
         pub(super) fn create(&mut self, path: impl AsRef<Path>, text: &str) -> Value {
-            self.request(Method::DocumentOpen, json!({"path":path.as_ref(),"text":text}))
+            self.request(
+                Method::DocumentOpen,
+                json!({"path":path.as_ref(),"text":text}),
+            )
         }
 
         pub(super) fn read(&self, id: &str) -> DocumentView {
@@ -1690,13 +1988,17 @@ mod tests {
             "2A17698F-394F-4894-BCEC-258D1E6C2100",
             "00000000-0000-0000-0000-000000000000",
         ] {
-            let result =
-                instance.workspace.request(Method::DocumentOpen, json!({"op_id":invalid,"path":"demo","text":"a"}));
+            let result = instance.workspace.request(
+                Method::DocumentOpen,
+                json!({"op_id":invalid,"path":"demo","text":"a"}),
+            );
             assert!(result.is_err());
             assert_eq!(instance.workspace.version(), before);
         }
         let request = json!({"op_id":Uuid::new_v4(),"path":"demo","text":"a"});
-        let file = instance.workspace.request(Method::DocumentOpen, request.clone())?;
+        let file = instance
+            .workspace
+            .request(Method::DocumentOpen, request.clone())?;
         let head = instance.workspace.request(Method::ThreadRead, json!({}))?;
         for key in ["workspace_id", "thread_id", "root_id", "stream_id"] {
             parse_uuid(string(&head, key)?, key)?;
@@ -1705,7 +2007,10 @@ mod tests {
         parse_uuid(string(&child, "thread_id")?, "thread_id")?;
         parse_uuid(string(&file, "delta_id")?, "delta_id")?;
         instance.restart();
-        assert_eq!(instance.workspace.request(Method::DocumentOpen, request)?, file);
+        assert_eq!(
+            instance.workspace.request(Method::DocumentOpen, request)?,
+            file
+        );
         Ok(())
     }
 
@@ -1735,17 +2040,34 @@ mod tests {
         assert_eq!(deleted["resolution"]["status"], "deleted");
         assert_eq!(deleted["original"]["quote"], "한🙂");
         assert_eq!(deleted["original"]["start"], 2);
-        assert_eq!(a.workspace.document(id, Some(doc["version"].as_str().unwrap())).unwrap().text(), "ab한🙂z");
+        assert_eq!(
+            a.workspace
+                .document(id, Some(doc["version"].as_str().unwrap()))
+                .unwrap()
+                .text(),
+            "ab한🙂z"
+        );
     }
 
     #[test]
     fn idempotent_retry_is_exact_and_mismatched_retry_is_rejected() {
         let mut a = TestWorkspace::new();
         let input = json!({"op_id":protocol::stable_uuid("test","create-once"),"path":"a.txt","text":"original"});
-        let first = a.workspace.request(Method::DocumentOpen, input.clone()).unwrap();
-        assert_eq!(a.workspace.request(Method::DocumentOpen, input.clone()).unwrap(), first);
+        let first = a
+            .workspace
+            .request(Method::DocumentOpen, input.clone())
+            .unwrap();
+        assert_eq!(
+            a.workspace
+                .request(Method::DocumentOpen, input.clone())
+                .unwrap(),
+            first
+        );
         a.restart();
-        assert_eq!(a.workspace.request(Method::DocumentOpen, input).unwrap(), first);
+        assert_eq!(
+            a.workspace.request(Method::DocumentOpen, input).unwrap(),
+            first
+        );
         let conflicting = a
             .workspace
             .request(
@@ -1782,16 +2104,33 @@ mod tests {
             json!({"op_id":"10000000-0000-4000-8000-000000000002","annotation_id":annotation_id,
             "document_id":id,"version":b.read(id).version,"start":8,"end":13,"supersedes":[]}),
         );
-        let before = a.workspace.threads_in(id, &a.workspace.version(), 0, 13).unwrap();
-        assert!(matches!(before.as_slice(), [ThreadSpan { ambiguous: false, .. }]));
+        let before = a
+            .workspace
+            .threads_in(id, &a.workspace.version(), 0, 13)
+            .unwrap();
+        assert!(matches!(
+            before.as_slice(),
+            [ThreadSpan {
+                ambiguous: false,
+                ..
+            }]
+        ));
         let ea = a.export();
         let eb = b.export();
         a.import(eb);
         b.import(ea);
-        let candidates = a.workspace.threads_in(id, &a.workspace.version(), 0, 13).unwrap();
+        let candidates = a
+            .workspace
+            .threads_in(id, &a.workspace.version(), 0, 13)
+            .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().all(|span| span.ambiguous));
-        assert_eq!(candidates, b.workspace.threads_in(id, &b.workspace.version(), 0, 13).unwrap());
+        assert_eq!(
+            candidates,
+            b.workspace
+                .threads_in(id, &b.workspace.version(), 0, 13)
+                .unwrap()
+        );
         let page = a.workspace.request(
             Method::ContextSelection,
             json!({"document_id":id,"version":a.workspace.version(),"start":0,"end":13}),
@@ -1802,9 +2141,15 @@ mod tests {
         assert_eq!(merged["resolution"]["status"], "ambiguous");
         assert_eq!(
             merged["resolution"]["claim_ids"],
-            json!(["10000000-0000-4000-8000-000000000001", "10000000-0000-4000-8000-000000000002"])
+            json!([
+                "10000000-0000-4000-8000-000000000001",
+                "10000000-0000-4000-8000-000000000002"
+            ])
         );
-        assert_eq!(merged["resolution"], b.workspace.annotation(annotation_id, None).unwrap()["resolution"]);
+        assert_eq!(
+            merged["resolution"],
+            b.workspace.annotation(annotation_id, None).unwrap()["resolution"]
+        );
         let resolved = a.request(
             Method::AnnotationRebind,
             json!({"annotation_id":annotation_id,"document_id":id,
@@ -1832,12 +2177,17 @@ mod tests {
         let resolved = a.workspace.annotation(annotation_id, None).unwrap();
         assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한🙂");
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");
-        let start = resolved["resolution"]["targets"][0]["start"].as_u64().unwrap() as usize;
+        let start = resolved["resolution"]["targets"][0]["start"]
+            .as_u64()
+            .unwrap() as usize;
         a.edit(id, start + 3, start + 3, "inside");
         let resolved = a.workspace.annotation(annotation_id, None).unwrap();
         assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한inside🙂");
         assert_eq!(resolved["resolution"]["status"], "present_modified");
-        let at_creation = a.workspace.documents_at_version(doc["version"].as_str().unwrap()).unwrap();
+        let at_creation = a
+            .workspace
+            .documents_at_version(doc["version"].as_str().unwrap())
+            .unwrap();
         assert_eq!(at_creation[0].text(), "a한🙂z");
     }
 
@@ -1852,27 +2202,54 @@ mod tests {
         );
         let before = a.export();
         let before_documents = serde_json::to_value(a.workspace.documents().unwrap()).unwrap();
-        let before_annotation = a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).unwrap();
-        let before_records: BTreeMap<_, _> =
-            MAPS.iter().map(|namespace| (*namespace, read_raw_map(&a.workspace.doc, namespace).unwrap())).collect();
+        let before_annotation = a
+            .workspace
+            .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+            .unwrap();
+        let before_records: BTreeMap<_, _> = MAPS
+            .iter()
+            .map(|namespace| {
+                (
+                    *namespace,
+                    read_raw_map(&a.workspace.doc, namespace).unwrap(),
+                )
+            })
+            .collect();
         let forged = LoroDoc::new();
-        forged.import(&BASE64.decode(before["data"].as_str().unwrap()).unwrap()).unwrap();
-        forged.get_map(map_root("annotations")).delete(annotation["annotation_id"].as_str().unwrap()).unwrap();
+        forged
+            .import(&BASE64.decode(before["data"].as_str().unwrap()).unwrap())
+            .unwrap();
+        forged
+            .get_map(map_root("annotations"))
+            .delete(annotation["annotation_id"].as_str().unwrap())
+            .unwrap();
         forged.commit();
         let bad = json!({"format":FORMAT,"workspace_id":before["workspace_id"],
             "data":BASE64.encode(forged.export(ExportMode::Snapshot).unwrap())});
         let error = a
             .workspace
-            .request(Method::WorkspaceImport, json!({"op_id":"d1172a64-4525-5ebe-a264-95c2002a2a98","envelope":bad}))
+            .request(
+                Method::WorkspaceImport,
+                json!({"op_id":"d1172a64-4525-5ebe-a264-95c2002a2a98","envelope":bad}),
+            )
             .unwrap_err();
-        assert!(error.to_string().contains("deletes or overwrites immutable"));
+        assert!(
+            error
+                .to_string()
+                .contains("deletes or overwrites immutable")
+        );
         // Native snapshots are not canonical encodings: reading a previously lazy
         // empty container can change exported bytes without creating an operation.
         // Compare causal frontiers and authoritative records to test atomicity.
         assert_eq!(a.workspace.version(), before["version"].as_str().unwrap());
-        assert_eq!(serde_json::to_value(a.workspace.documents().unwrap()).unwrap(), before_documents);
         assert_eq!(
-            a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).unwrap(),
+            serde_json::to_value(a.workspace.documents().unwrap()).unwrap(),
+            before_documents
+        );
+        assert_eq!(
+            a.workspace
+                .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+                .unwrap(),
             before_annotation
         );
         for (namespace, records) in &before_records {
@@ -1891,7 +2268,9 @@ mod tests {
         a.restart();
         assert_eq!(a.workspace.version(), before["version"].as_str().unwrap());
         assert_eq!(
-            a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).unwrap(),
+            a.workspace
+                .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+                .unwrap(),
             before_annotation
         );
     }
@@ -1908,7 +2287,10 @@ mod tests {
         let id = annotation["annotation_id"].as_str().unwrap();
         let mut b = TestWorkspace::new();
         b.import(a.export());
-        let resolved = a.request(Method::AnnotationSetStatus, json!({"annotation_id":id,"status":"resolved"}));
+        let resolved = a.request(
+            Method::AnnotationSetStatus,
+            json!({"annotation_id":id,"status":"resolved"}),
+        );
         assert_eq!(resolved["status"], "resolved");
         b.request(
             Method::AnnotationReply,
@@ -1921,12 +2303,21 @@ mod tests {
         for replica in [&a, &b] {
             let thread = replica.workspace.annotation(id, None).unwrap();
             assert_eq!(thread["status"], "open");
-            assert_eq!(thread["reopened_by_reply_ids"], json!(["f325110d-846a-5ce9-86be-880123410e3c"]));
+            assert_eq!(
+                thread["reopened_by_reply_ids"],
+                json!(["f325110d-846a-5ce9-86be-880123410e3c"])
+            );
             assert_eq!(thread["status_claims"][0]["status"], "resolved");
         }
-        let resolved = a.request(Method::AnnotationSetStatus, json!({"annotation_id":id,"status":"resolved"}));
+        let resolved = a.request(
+            Method::AnnotationSetStatus,
+            json!({"annotation_id":id,"status":"resolved"}),
+        );
         assert_eq!(resolved["status"], "resolved");
-        assert_eq!(resolved["status_claims"][0]["observed_reply_ids"], json!(["f325110d-846a-5ce9-86be-880123410e3c"]));
+        assert_eq!(
+            resolved["status_claims"][0]["observed_reply_ids"],
+            json!(["f325110d-846a-5ce9-86be-880123410e3c"])
+        );
     }
 
     #[test]
@@ -1943,18 +2334,39 @@ mod tests {
             .unwrap();
         assert!(
             a.workspace
-                .put_record("assignments", "d948145e-89d9-56a6-a328-ec0b501e40b8", json!({"different":true}))
+                .put_record(
+                    "assignments",
+                    "d948145e-89d9-56a6-a328-ec0b501e40b8",
+                    json!({"different":true})
+                )
                 .is_err()
         );
         let mut b = TestWorkspace::new();
         b.import(a.export());
-        assert_eq!(a.workspace.records("assignments").unwrap(), b.workspace.records("assignments").unwrap());
+        assert_eq!(
+            a.workspace.records("assignments").unwrap(),
+            b.workspace.records("assignments").unwrap()
+        );
         let wrong_root = a.directory.path().join("wrong-root");
         fs::create_dir(&wrong_root).unwrap();
-        assert!(Workspace::open(&a.db, &wrong_root).err().unwrap().to_string().starts_with("root_mismatch:"));
+        assert!(
+            Workspace::open(&a.db, &wrong_root)
+                .err()
+                .unwrap()
+                .to_string()
+                .starts_with("root_mismatch:")
+        );
         let connection = Connection::open(&a.db).unwrap();
-        assert!(connection.execute("DELETE FROM workspace_receipts", []).is_err());
-        assert!(connection.execute("UPDATE workspace_changes SET method='tampered'", []).is_err());
+        assert!(
+            connection
+                .execute("DELETE FROM workspace_receipts", [])
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute("UPDATE workspace_changes SET method='tampered'", [])
+                .is_err()
+        );
     }
 
     #[test]
@@ -1974,28 +2386,83 @@ mod tests {
         let version = instance.workspace.version();
         let original = instance.workspace.threads_in(id, &version, 2, 3)?;
         assert_eq!(original.len(), 1);
-        assert!(instance.workspace.threads_in(id, &version, 4, 4)?.is_empty());
-        assert!(instance.workspace.threads_in(other, &version, 1, 2).is_err());
-        instance.request(Method::AnnotationReply, json!({"annotation_id":thread_id,"body":"reply"}));
-        assert!(instance.workspace.thread_indexes.contains_key(&Uuid::parse_str(id)?));
+        assert!(
+            instance
+                .workspace
+                .threads_in(id, &version, 4, 4)?
+                .is_empty()
+        );
+        assert!(
+            instance
+                .workspace
+                .threads_in(other, &version, 1, 2)
+                .is_err()
+        );
+        instance.request(
+            Method::AnnotationReply,
+            json!({"annotation_id":thread_id,"body":"reply"}),
+        );
+        assert!(
+            instance
+                .workspace
+                .thread_indexes
+                .contains_key(&Uuid::parse_str(id)?)
+        );
         instance.edit(id, 0, 0, "한");
-        let shifted = instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?;
-        assert!(matches!(shifted.as_slice(), [ThreadSpan { start: 4, end: 7, .. }]));
+        let shifted = instance
+            .workspace
+            .threads_in(id, &instance.workspace.version(), 4, 5)?;
+        assert!(matches!(
+            shifted.as_slice(),
+            [ThreadSpan {
+                start: 4,
+                end: 7,
+                ..
+            }]
+        ));
         instance.request(Method::DocumentUndo, json!({"document_id":id}));
-        assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 2, 3)?, original);
+        assert_eq!(
+            instance
+                .workspace
+                .threads_in(id, &instance.workspace.version(), 2, 3)?,
+            original
+        );
         instance.request(Method::DocumentRedo, json!({"document_id":id}));
-        assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?, shifted);
+        assert_eq!(
+            instance
+                .workspace
+                .threads_in(id, &instance.workspace.version(), 4, 5)?,
+            shifted
+        );
         instance.edit(id, 4, 7, "bcd");
         assert_eq!(instance.read(id).text(), "한abcde");
-        assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 0, 8)?.is_empty());
+        assert!(
+            instance
+                .workspace
+                .threads_in(id, &instance.workspace.version(), 0, 8)?
+                .is_empty()
+        );
         assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
         instance.request(Method::DocumentUndo, json!({"document_id":id}));
         // Undo restores the bytes using new insertion IDs, not the deleted origins.
         assert_eq!(instance.read(id).text(), "한abcde");
-        assert_eq!(instance.workspace.annotation(thread_id, None)?["resolution"]["status"], "deleted");
-        assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?.is_empty());
+        assert_eq!(
+            instance.workspace.annotation(thread_id, None)?["resolution"]["status"],
+            "deleted"
+        );
+        assert!(
+            instance
+                .workspace
+                .threads_in(id, &instance.workspace.version(), 4, 5)?
+                .is_empty()
+        );
         let before = instance.workspace.version();
-        assert!(instance.workspace.threads_in(other, &before, 0, 7)?.is_empty());
+        assert!(
+            instance
+                .workspace
+                .threads_in(other, &before, 0, 7)?
+                .is_empty()
+        );
         instance.request(
             Method::AnnotationRebind,
             json!({

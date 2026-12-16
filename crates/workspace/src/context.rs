@@ -20,8 +20,16 @@ const PAGE_SIZE: usize = 64;
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Seed {
-    Selection { version: String, document_id: Uuid, start: usize, end: usize },
-    Thread { version: String, annotation_id: Uuid },
+    Selection {
+        version: String,
+        document_id: Uuid,
+        start: usize,
+        end: usize,
+    },
+    Thread {
+        version: String,
+        annotation_id: Uuid,
+    },
 }
 
 impl Seed {
@@ -60,13 +68,19 @@ impl Handle {
             super::validate_ids(input)?;
             let seed: Seed = serde_json::from_value(input.clone())
                 .context("invalid_params: expected version and either document_id/start/end or annotation_id")?;
-            Ok(Self { context_id: seed.digest()?, seed })
+            Ok(Self {
+                context_id: seed.digest()?,
+                seed,
+            })
         } else {
             super::validate_ids(&input["context"])?;
             super::validate_ids(&input["context"]["seed"])?;
             let handle: Handle = serde_json::from_value(input["context"].clone())
                 .context("invalid_params: missing or invalid context handle")?;
-            ensure!(handle.context_id == handle.seed.digest()?, "invalid_params: context seed mismatch");
+            ensure!(
+                handle.context_id == handle.seed.digest()?,
+                "invalid_params: context seed mismatch"
+            );
             Ok(handle)
         }
     }
@@ -81,10 +95,15 @@ struct Discussions {
 impl Discussions {
     fn group(&mut self, id: Uuid) -> Result<&mut Discussion> {
         let index = *self.grouped.entry(id).or_insert_with(|| {
-            self.items.push(Discussion { id, matches: Vec::new() });
+            self.items.push(Discussion {
+                id,
+                matches: Vec::new(),
+            });
             self.items.len() - 1
         });
-        self.items.get_mut(index).context("invalid context thread index")
+        self.items
+            .get_mut(index)
+            .context("invalid context thread index")
     }
 
     fn extend(&mut self, spans: Vec<ThreadSpan>) -> Result<()> {
@@ -95,7 +114,10 @@ impl Discussions {
             if span.ambiguous || self.grouped.contains_key(&span.annotation_id) {
                 self.group(span.annotation_id)?.matches.push(span);
             } else {
-                self.items.push(Discussion { id: span.annotation_id, matches: vec![span] });
+                self.items.push(Discussion {
+                    id: span.annotation_id,
+                    matches: vec![span],
+                });
             }
         }
         Ok(())
@@ -104,7 +126,9 @@ impl Discussions {
 
 impl Workspace {
     pub fn selection_context(&mut self, mut input: Value, index: &SemanticIndex) -> Result<Value> {
-        let depth = input.as_object_mut().and_then(|object| object.remove("max_depth"));
+        let depth = input
+            .as_object_mut()
+            .and_then(|object| object.remove("max_depth"));
         let provider = match depth {
             None => Some(index),
             Some(value) if value == 1 => Some(index),
@@ -114,7 +138,12 @@ impl Workspace {
         self.context(Method::ContextSelection, &input, provider)
     }
 
-    pub(super) fn context(&mut self, method: Method, input: &Value, provider: Option<&SemanticIndex>) -> Result<Value> {
+    pub(super) fn context(
+        &mut self,
+        method: Method,
+        input: &Value,
+        provider: Option<&SemanticIndex>,
+    ) -> Result<Value> {
         let handle = Handle::from_request(method, input)?;
         let version = handle.seed.version();
         let doc = self.at_version(version)?;
@@ -122,9 +151,16 @@ impl Workspace {
         let mut discussions = Discussions::default();
         let mut semantic = None;
         let region = match &handle.seed {
-            Seed::Selection { document_id, start, end, .. } => {
-                Some(Region { document_id: *document_id, start: *start, end: *end })
-            }
+            Seed::Selection {
+                document_id,
+                start,
+                end,
+                ..
+            } => Some(Region {
+                document_id: *document_id,
+                start: *start,
+                end: *end,
+            }),
             Seed::Thread { annotation_id, .. } => {
                 let thread = self.annotation_view(&doc, &annotation_id.to_string())?;
                 let resolution = &thread["resolution"];
@@ -132,7 +168,10 @@ impl Workspace {
                 focus = Some(json!({"annotation_id":annotation_id, "status":status}));
                 // Keep the original evidence even if no current target is safe to expand.
                 discussions.group(*annotation_id)?;
-                if matches!(status, "present_unchanged" | "present_modified" | "partially_deleted") {
+                if matches!(
+                    status,
+                    "present_unchanged" | "present_modified" | "partially_deleted"
+                ) {
                     let target = &resolution["targets"][0];
                     let id = string(target, "document_id")?;
                     let view = self.projected(&doc, id)?;
@@ -154,17 +193,27 @@ impl Workspace {
         let root = if let Some(region) = region {
             let id = region.document_id;
             let view = self.projected(&doc, &id.to_string())?;
-            ensure!(!view.retired, "retired: select a retained version before retirement");
+            ensure!(
+                !view.retired,
+                "retired: select a retained version before retirement"
+            );
             let text = view.text_in(region.start, region.end)?;
             let threads = self.thread_index(&doc, &view)?;
             discussions.extend(threads.intersecting(region.start, region.end))?;
             if let Some(provider) = provider {
-                let scope = Scope { doc: &doc, version, view: &view, threads: &threads };
+                let scope = Scope {
+                    doc: &doc,
+                    version,
+                    view: &view,
+                    threads: &threads,
+                };
                 semantic = Some(scope.expand(provider, &region)?);
             }
             if method == Method::ContextSelection {
-                Some(json!({"document_id":id,"path":view.path,"start":region.start,"end":region.end,
-                    "text":text,"document_hash":view.content_hash}))
+                Some(
+                    json!({"document_id":id,"path":view.path,"start":region.start,"end":region.end,
+                    "text":text,"document_hash":view.content_hash}),
+                )
             } else {
                 None
             }
@@ -175,7 +224,10 @@ impl Workspace {
         if method == Method::ContextRead {
             let id = string(input, "annotation_id")?;
             ensure!(
-                discussions.items.iter().any(|item| item.id.to_string() == id),
+                discussions
+                    .items
+                    .iter()
+                    .any(|item| item.id.to_string() == id),
                 "not_found: thread outside the pinned context"
             );
             return checked(self.annotation_view(&doc, id)?);
@@ -202,7 +254,10 @@ impl Workspace {
 
 impl Discussions {
     fn page(&self, doc: &LoroDoc, handle: &Handle, offset: usize) -> Result<Value> {
-        ensure!(offset <= self.items.len(), "invalid_params: context offset outside results");
+        ensure!(
+            offset <= self.items.len(),
+            "invalid_params: context offset outside results"
+        );
         let mut threads = Vec::new();
         let mut bytes = 0;
         for discussion in self.items.iter().skip(offset).take(PAGE_SIZE) {
@@ -248,7 +303,10 @@ impl Scope<'_> {
             self.view.rope(),
             &self.view.content_hash,
         )?;
-        let selection = parsed.selection(&ByteRange { start: region.start, end: region.end });
+        let selection = parsed.selection(&ByteRange {
+            start: region.start,
+            end: region.end,
+        });
         let mut regions = Vec::new();
         let mut remaining = PAGE_BYTES;
         let mut truncated = selection.truncated;
@@ -262,8 +320,16 @@ impl Scope<'_> {
             // The root page has priority. Deferred targets remain addressable
             // without recursively expanding the same declaration.
             if end - start <= remaining {
-                let seed = Seed::Selection { document_id: id, version: self.version.into(), start, end };
-                let handle = Handle { context_id: seed.digest()?, seed };
+                let seed = Seed::Selection {
+                    document_id: id,
+                    version: self.version.into(),
+                    start,
+                    end,
+                };
+                let handle = Handle {
+                    context_id: seed.digest()?,
+                    seed,
+                };
                 let mut discussions = Discussions::default();
                 discussions.extend(self.threads.intersecting(start, end))?;
                 let mut preview = discussions.page(self.doc, &handle, 0)?;
@@ -304,12 +370,22 @@ mod tests {
         let mut handle = page["context"].clone();
         parse_uuid(string(&handle, "context_id")?, "context_id")?;
         handle["seed"]["document_id"] = id.simple().to_string().into();
-        assert!(instance.workspace.request(Method::ContextPage, json!({"context":handle,"offset":0})).is_err());
+        assert!(
+            instance
+                .workspace
+                .request(Method::ContextPage, json!({"context":handle,"offset":0}))
+                .is_err()
+        );
         for invalid in [
             json!({"version":doc["version"],"annotation_id":"note"}),
             json!({"version":doc["version"],"document_id":"file","start":0,"end":1}),
         ] {
-            assert!(instance.workspace.selection_context(invalid, &semantic::SemanticIndex::default()).is_err());
+            assert!(
+                instance
+                    .workspace
+                    .selection_context(invalid, &semantic::SemanticIndex::default())
+                    .is_err()
+            );
         }
         Ok(())
     }
@@ -332,28 +408,50 @@ mod tests {
         }
         let version = instance.workspace.version();
         let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
-        let first = instance.workspace.request(Method::ContextSelection, seed.clone())?;
+        let first = instance
+            .workspace
+            .request(Method::ContextSelection, seed.clone())?;
         assert_eq!(first["root"]["text"], "한");
         assert_eq!(first["total"], 3);
         assert_eq!(first["threads"][0]["annotation_id"], ids[0]);
         assert_eq!(first["threads"][1]["annotation_id"], ids[1]);
         assert_eq!(first["next"]["offset"], 2);
-        instance.request(Method::AnnotationReply, json!({"annotation_id":ids[0],"body":"later"}));
+        instance.request(
+            Method::AnnotationReply,
+            json!({"annotation_id":ids[0],"body":"later"}),
+        );
         instance.edit(id, 0, 9, "new");
         instance.restart();
-        let page = instance.workspace.request(Method::ContextPage, first["next"].clone())?;
+        let page = instance
+            .workspace
+            .request(Method::ContextPage, first["next"].clone())?;
         assert_eq!(page["threads"][0]["annotation_id"], ids[2]);
         assert!(page["next"].is_null());
         assert_eq!(page["context"], first["context"]);
-        assert_eq!(instance.workspace.request(Method::ContextSelection, seed)?, first);
+        assert_eq!(
+            instance.workspace.request(Method::ContextSelection, seed)?,
+            first
+        );
         let read = |id: &Value| json!({"context":first["context"],"annotation_id":id});
-        let detail = instance.workspace.request(Method::ContextRead, read(&ids[0]))?;
+        let detail = instance
+            .workspace
+            .request(Method::ContextRead, read(&ids[0]))?;
         assert_eq!(detail["version"], version);
         assert_eq!(detail["replies"], json!([]));
-        assert!(instance.workspace.request(Method::ContextRead, read(&ids[3])).is_err());
+        assert!(
+            instance
+                .workspace
+                .request(Method::ContextRead, read(&ids[3]))
+                .is_err()
+        );
         let mut bad = first["next"].clone();
         bad["context"]["seed"]["end"] = 9.into();
-        assert!(instance.workspace.request(Method::ContextPage, bad).is_err());
+        assert!(
+            instance
+                .workspace
+                .request(Method::ContextPage, bad)
+                .is_err()
+        );
         let focal = instance.workspace.request(
             Method::ContextSelection,
             json!({
@@ -382,14 +480,24 @@ mod tests {
             );
         }
         let seed = json!({"version":thread["version"],"annotation_id":thread["annotation_id"]});
-        let result = instance.workspace.request(Method::ContextSelection, seed.clone())?;
+        let result = instance
+            .workspace
+            .request(Method::ContextSelection, seed.clone())?;
         assert_eq!(result["total"], 2);
         assert_eq!(result["root"]["text"], "b");
-        assert_eq!(result["threads"][0]["annotation_id"], thread["annotation_id"]);
+        assert_eq!(
+            result["threads"][0]["annotation_id"],
+            thread["annotation_id"]
+        );
         assert_eq!(result["threads"][0]["matches"][0]["start"], 1);
         let mut invalid = seed;
         invalid["document_id"] = id.into();
-        assert!(instance.workspace.request(Method::ContextSelection, invalid).is_err());
+        assert!(
+            instance
+                .workspace
+                .request(Method::ContextSelection, invalid)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -425,7 +533,9 @@ mod tests {
         }
         let version = instance.workspace.version();
         let seed = json!({"annotation_id":notes[0],"version":version});
-        let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+        let result = instance
+            .workspace
+            .selection_context(seed.clone(), &provider)?;
         assert_eq!(result["root"]["text"], "retr");
         assert_eq!(result["total"], 1);
         let semantic = &result["semantic"];
@@ -443,24 +553,49 @@ mod tests {
         assert_eq!(preview["total"], 1);
         assert_eq!(preview["threads"][0]["annotation_id"], notes[1]);
         assert_eq!(preview["threads"][0]["original"]["quote"], "work");
-        let direct = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+        let direct = instance
+            .workspace
+            .selection_context(target["seed"].clone(), &provider)?;
         assert_eq!(direct["context"], preview["context"]);
         assert_eq!(direct["threads"], preview["threads"]);
         assert!(direct.get("semantic").is_none());
-        instance.request(Method::AnnotationReply, json!({"annotation_id":notes[1],"body":"later"}));
+        instance.request(
+            Method::AnnotationReply,
+            json!({"annotation_id":notes[1],"body":"later"}),
+        );
         instance.edit(id, 0, 0, "fn retry() {}\n");
-        let current = instance
-            .workspace
-            .selection_context(json!({"version":instance.workspace.version(),"annotation_id":notes[0]}), &provider)?;
-        assert_eq!(current["semantic"]["references"][0]["confidence"], "ambiguous");
-        assert_eq!(current["semantic"]["references"][0]["targets"].as_array().map(Vec::len), Some(2));
-        let read = instance
-            .workspace
-            .request(Method::ContextRead, json!({"context":preview["context"],"annotation_id":notes[1]}))?;
+        let current = instance.workspace.selection_context(
+            json!({"version":instance.workspace.version(),"annotation_id":notes[0]}),
+            &provider,
+        )?;
+        assert_eq!(
+            current["semantic"]["references"][0]["confidence"],
+            "ambiguous"
+        );
+        assert_eq!(
+            current["semantic"]["references"][0]["targets"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        let read = instance.workspace.request(
+            Method::ContextRead,
+            json!({"context":preview["context"],"annotation_id":notes[1]}),
+        )?;
         assert_eq!(read["replies"], json!([]));
-        assert_eq!(instance.workspace.selection_context(seed.clone(), &provider)?, result);
+        assert_eq!(
+            instance
+                .workspace
+                .selection_context(seed.clone(), &provider)?,
+            result
+        );
         instance.restart();
-        assert_eq!(instance.workspace.selection_context(seed, &symbol_provider()?)?, result);
+        assert_eq!(
+            instance
+                .workspace
+                .selection_context(seed, &symbol_provider()?)?,
+            result
+        );
         Ok(())
     }
 
@@ -468,7 +603,10 @@ mod tests {
     fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -> Result<()> {
         let provider = symbol_provider()?;
         let mut instance = TestWorkspace::new();
-        let code = format!("fn big() {{ /*{}*/ }}\nfn caller() {{ big(); }}", "x".repeat(140_000));
+        let code = format!(
+            "fn big() {{ /*{}*/ }}\nfn caller() {{ big(); }}",
+            "x".repeat(140_000)
+        );
         let doc = instance.create("large.rs", &code);
         let start = code.rfind("big").context("missing call")?;
         let note = instance.request(
@@ -477,20 +615,31 @@ mod tests {
             "start":start,"end":start+3,"body":"why?"}),
         );
         let mut seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":start,"end":start});
-        let result = instance.workspace.selection_context(seed.clone(), &provider)?;
+        let result = instance
+            .workspace
+            .selection_context(seed.clone(), &provider)?;
         let target = &result["semantic"]["regions"][1];
         assert_eq!(target["name"], "big");
         assert!(target.get("preview").is_none());
         assert_eq!(result["semantic"]["truncated"], true);
-        let retrieved = instance.workspace.selection_context(target["seed"].clone(), &provider)?;
+        let retrieved = instance
+            .workspace
+            .selection_context(target["seed"].clone(), &provider)?;
         assert!(string(&retrieved["root"], "text")?.len() > 140_000);
         assert_eq!(retrieved["total"], 0);
-        let native = instance.workspace.selection_context(seed.clone(), &semantic::SemanticIndex::default())?;
+        let native = instance
+            .workspace
+            .selection_context(seed.clone(), &semantic::SemanticIndex::default())?;
         assert_eq!(native["coverage"]["semantic"], "unconfigured");
         assert_eq!(native["total"], 1);
         assert_eq!(native["threads"], result["threads"]);
         seed["max_depth"] = 2.into();
-        assert!(instance.workspace.selection_context(seed, &provider).is_err());
+        assert!(
+            instance
+                .workspace
+                .selection_context(seed, &provider)
+                .is_err()
+        );
         Ok(())
     }
 }
@@ -515,7 +664,12 @@ mod benchmark {
 
     // Batch directly into Loro. Rewriting a full SQLite checkpoint per record
     // would measure fixture ingestion instead of selection lookup.
-    fn populate(workspace: &mut Workspace, documents: usize, threads: usize, dense: usize) -> Result<()> {
+    fn populate(
+        workspace: &mut Workspace,
+        documents: usize,
+        threads: usize,
+        dense: usize,
+    ) -> Result<()> {
         let source = format!("{SOURCE}{}\n", "abcdef".repeat(32));
         for number in 0..documents {
             let id = fixture_id(number);
@@ -527,11 +681,18 @@ mod benchmark {
                     "document_id": id,"path":format!("src/file{number}.rs"),"created_at":"1"
                 }),
             )?;
-            workspace.doc.get_text(text_root(&id)).insert_utf8(0, &source)?;
+            workspace
+                .doc
+                .get_text(text_root(&id))
+                .insert_utf8(0, &source)?;
         }
         workspace.doc.commit();
-        workspace.snapshot =
-            workspace.validate_project_at(&workspace.doc, &workspace.workspace_id.to_string(), None, |_| true)?;
+        workspace.snapshot = workspace.validate_project_at(
+            &workspace.doc,
+            &workspace.workspace_id.to_string(),
+            None,
+            |_| true,
+        )?;
         let call = SOURCE.rfind("retry").context("missing call")?;
         let mut records = Vec::with_capacity(threads);
         for number in 0..documents {
@@ -539,7 +700,8 @@ mod benchmark {
             let count = if number == 0 {
                 dense
             } else {
-                (threads - dense) / (documents - 1) + usize::from(number <= (threads - dense) % (documents - 1))
+                (threads - dense) / (documents - 1)
+                    + usize::from(number <= (threads - dense) % (documents - 1))
             };
             let mut ranges = BTreeMap::new();
             for index in 0..count {
@@ -570,9 +732,16 @@ mod benchmark {
         }
         workspace.doc.commit();
         let started = Instant::now();
-        workspace.snapshot =
-            workspace.validate_project_at(&workspace.doc, &workspace.workspace_id.to_string(), None, |_| true)?;
-        println!("projection_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+        workspace.snapshot = workspace.validate_project_at(
+            &workspace.doc,
+            &workspace.workspace_id.to_string(),
+            None,
+            |_| true,
+        )?;
+        println!(
+            "projection_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
         Ok(())
     }
 
@@ -584,7 +753,8 @@ mod benchmark {
             times.push(started.elapsed());
         }
         times.sort_unstable();
-        let percentile = |percent: usize| times[(samples * percent).div_ceil(100) - 1].as_secs_f64() * 1000.;
+        let percentile =
+            |percent: usize| times[(samples * percent).div_ceil(100) - 1].as_secs_f64() * 1000.;
         println!(
             "{label} n={samples} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4}",
             percentile(50),
@@ -610,18 +780,29 @@ mod benchmark {
             native["max_depth"] = 0.into();
             let cold = Instant::now();
             let spans = workspace.threads_in(id, &version, start, end)?;
-            println!("{id} cold_interval_ms={:.3} hits={}", cold.elapsed().as_secs_f64() * 1000., spans.len());
+            println!(
+                "{id} cold_interval_ms={:.3} hits={}",
+                cold.elapsed().as_secs_f64() * 1000.,
+                spans.len()
+            );
             assert_eq!(spans.len(), expected);
-            measure(&format!("{id} interval"), samples, || workspace.threads_in(id, &version, start, end))?;
+            measure(&format!("{id} interval"), samples, || {
+                workspace.threads_in(id, &version, start, end)
+            })?;
             let mut page = workspace.selection_context(native.clone(), &provider)?;
             assert_eq!(page["total"], expected);
             assert_eq!(page["next"].is_object(), expected > 64);
-            measure(&format!("{id} native_page"), samples, || workspace.selection_context(native.clone(), &provider))?;
+            measure(&format!("{id} native_page"), samples, || {
+                workspace.selection_context(native.clone(), &provider)
+            })?;
             let mut seen = Vec::new();
             loop {
                 let threads = page["threads"].as_array().context("missing page")?;
                 for thread in threads {
-                    seen.push(protocol::parse_uuid(string(thread, "annotation_id")?, "annotation_id")?);
+                    seen.push(protocol::parse_uuid(
+                        string(thread, "annotation_id")?,
+                        "annotation_id",
+                    )?);
                 }
                 if page["next"].is_null() {
                     break;
@@ -632,8 +813,10 @@ mod benchmark {
             }
             assert!(seen.iter().eq(spans.iter().map(|span| &span.annotation_id)));
             let last = seen.last().context("missing final thread")?;
-            let detail =
-                workspace.request(Method::ContextRead, json!({"context":page["context"],"annotation_id":last}))?;
+            let detail = workspace.request(
+                Method::ContextRead,
+                json!({"context":page["context"],"annotation_id":last}),
+            )?;
             assert_eq!(detail["annotation_id"], last.to_string());
             let cold = Instant::now();
             let page = workspace.selection_context(seed.clone(), &provider)?;
@@ -643,8 +826,13 @@ mod benchmark {
                 serde_json::to_vec(&page)?.len()
             );
             assert_eq!(page["semantic"]["references"][0]["targets"], json!([1]));
-            assert_eq!(page["semantic"]["regions"][1]["preview"]["total"], usize::from(number == 1));
-            measure(&format!("{id} syntax_page"), samples, || workspace.selection_context(seed.clone(), &provider))?;
+            assert_eq!(
+                page["semantic"]["regions"][1]["preview"]["total"],
+                usize::from(number == 1)
+            );
+            measure(&format!("{id} syntax_page"), samples, || {
+                workspace.selection_context(seed.clone(), &provider)
+            })?;
             let target = page["semantic"]["regions"][1]["seed"].clone();
             measure(&format!("{id} cached_target"), samples, || {
                 workspace.selection_context(target.clone(), &provider)
@@ -680,16 +868,30 @@ mod benchmark {
         let grandchild = child.fork_at(&child.state_frontiers())?;
         child.get_text(root.as_str()).insert_utf8(10, " later")?;
         child.commit();
-        grandchild.get_text(root.as_str()).insert_utf8(10, " trial")?;
+        grandchild
+            .get_text(root.as_str())
+            .insert_utf8(10, " trial")?;
         grandchild.commit();
         assert_eq!(parent.get_text(root.as_str()).to_string(), "base parent");
         assert_eq!(sibling.get_text(root.as_str()).to_string(), "base");
-        assert_eq!(child.get_text(root.as_str()).to_string(), "base child later");
-        assert_eq!(grandchild.get_text(root.as_str()).to_string(), "base child trial");
+        assert_eq!(
+            child.get_text(root.as_str()).to_string(),
+            "base child later"
+        );
+        assert_eq!(
+            grandchild.get_text(root.as_str()).to_string(),
+            "base child trial"
+        );
         let restored = LoroDoc::new();
         restored.import(&grandchild.export(ExportMode::Snapshot)?)?;
-        assert_eq!(restored.fork_at(&base)?.get_text(root.as_str()).to_string(), "base");
-        assert_eq!(restored.get_text(root.as_str()).to_string(), "base child trial");
+        assert_eq!(
+            restored.fork_at(&base)?.get_text(root.as_str()).to_string(),
+            "base"
+        );
+        assert_eq!(
+            restored.get_text(root.as_str()).to_string(),
+            "base child trial"
+        );
         Ok(())
     }
 

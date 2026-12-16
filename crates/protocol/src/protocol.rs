@@ -19,7 +19,11 @@ pub fn parse_uuid(value: &str, field: &str) -> anyhow::Result<Uuid> {
 
 /// Domain separation keeps deterministic UUIDs distinct across kinds of records.
 pub fn stable_uuid(domain: &str, key: impl AsRef<[u8]>) -> Uuid {
-    let digest = Sha256::new().chain_update(domain).chain_update([0]).chain_update(key).finalize();
+    let digest = Sha256::new()
+        .chain_update(domain)
+        .chain_update([0])
+        .chain_update(key)
+        .finalize();
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
     Builder::from_custom_bytes(bytes).into_uuid()

@@ -90,21 +90,40 @@ impl Manager {
         let Some(path) = path else {
             return Ok(manager);
         };
-        let manifest: Manifest = serde_json::from_slice(&std::fs::read(path).context("cannot read LSP configuration")?)
-            .context("invalid LSP configuration")?;
-        ensure!(manifest.schema_version == 1, "unsupported LSP manifest version");
+        let manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(path).context("cannot read LSP configuration")?)
+                .context("invalid LSP configuration")?;
+        ensure!(
+            manifest.schema_version == 1,
+            "unsupported LSP manifest version"
+        );
         for config in manifest.servers {
-            ensure!(config.command.is_absolute(), "LSP command must be an absolute executable path");
+            ensure!(
+                config.command.is_absolute(),
+                "LSP command must be an absolute executable path"
+            );
             ensure!(
                 !config.language_id.is_empty() && !config.extensions.is_empty(),
                 "missing LSP language or extensions"
             );
-            ensure!((1..=30000).contains(&config.timeout_ms.unwrap_or(1500)), "invalid LSP timeout");
-            let provider = Arc::new(Provider { config: Arc::new(config), session: Arc::default() });
+            ensure!(
+                (1..=30000).contains(&config.timeout_ms.unwrap_or(1500)),
+                "invalid LSP timeout"
+            );
+            let provider = Arc::new(Provider {
+                config: Arc::new(config),
+                session: Arc::default(),
+            });
             for ext in &provider.config.extensions {
-                ensure!(!ext.is_empty() && !ext.contains(['.', '/', '\\']), "invalid LSP extension");
                 ensure!(
-                    manager.by_extension.insert(ext.clone(), provider.clone()).is_none(),
+                    !ext.is_empty() && !ext.contains(['.', '/', '\\']),
+                    "invalid LSP extension"
+                );
+                ensure!(
+                    manager
+                        .by_extension
+                        .insert(ext.clone(), provider.clone())
+                        .is_none(),
                     "ambiguous LSP extension: {ext}"
                 );
             }
@@ -113,7 +132,8 @@ impl Manager {
     }
 
     fn provider(&self, path: &str) -> Option<&Arc<Provider>> {
-        self.by_extension.get(Path::new(path).extension()?.to_str()?)
+        self.by_extension
+            .get(Path::new(path).extension()?.to_str()?)
     }
 
     pub(super) fn advertise(&self, result: &mut Value) {
@@ -148,7 +168,9 @@ impl Manager {
         for (id, path, hash, rope) in service.workspace.unambiguous_documents() {
             let path = path.to_str()?;
             let id = id.to_string();
-            if !self.provider(path).is_some_and(|other| Arc::ptr_eq(other, provider))
+            if !self
+                .provider(path)
+                .is_some_and(|other| Arc::ptr_eq(other, provider))
                 || validate_source_path(&service.root, path).is_err()
             {
                 continue;
@@ -158,7 +180,9 @@ impl Manager {
                 page["coverage"]["lsp"] = "mirror_limit".into();
                 return None;
             }
-            let uri = Url::from_file_path(service.root.join(path)).ok()?.to_string();
+            let uri = Url::from_file_path(service.root.join(path))
+                .ok()?
+                .to_string();
             if source["document_id"] == id {
                 source_uri = Some(uri.clone());
             }
@@ -166,13 +190,24 @@ impl Manager {
                 page["coverage"]["lsp"] = "unavailable_path".into();
                 return None;
             }
-            documents.insert(uri, Document { id, path: path.into(), hash: hash.into(), rope: rope.clone() });
+            documents.insert(
+                uri,
+                Document {
+                    id,
+                    path: path.into(),
+                    hash: hash.into(),
+                    rope: rope.clone(),
+                },
+            );
         }
         let Some(uri) = source_uri else {
             page["coverage"]["lsp"] = "unavailable_path".into();
             return None;
         };
-        let selection = ByteRange { start: source["start"].as_u64()? as usize, end: source["end"].as_u64()? as usize };
+        let selection = ByteRange {
+            start: source["start"].as_u64()? as usize,
+            end: source["end"].as_u64()? as usize,
+        };
         let mut positions = BTreeSet::new();
         if let Some(references) = page["semantic"]["references"].as_array() {
             for reference in references {
@@ -194,9 +229,19 @@ impl Manager {
         if positions.is_empty() {
             positions.insert(selection.start);
         }
-        let snapshot =
-            Snapshot { root: service.root.clone(), version: version.into(), documents, uri, selection, positions };
-        Some(Job { config: provider.config.clone(), session, snapshot })
+        let snapshot = Snapshot {
+            root: service.root.clone(),
+            version: version.into(),
+            documents,
+            uri,
+            selection,
+            positions,
+        };
+        Some(Job {
+            config: provider.config.clone(),
+            session,
+            snapshot,
+        })
     }
 }
 
@@ -216,7 +261,11 @@ impl Job {
             Ok(Ok(report)) => Ok(report),
             Ok(Err(error)) => {
                 *self.session = None;
-                Err(if error.to_string() == "content modified" { "stale" } else { "unavailable" })
+                Err(if error.to_string() == "content modified" {
+                    "stale"
+                } else {
+                    "unavailable"
+                })
             }
             Err(_) => {
                 // Cancellation can leave a partial frame on either pipe.
@@ -224,7 +273,11 @@ impl Job {
                 Err("timeout")
             }
         };
-        Completion { answer, snapshot: self.snapshot, report }
+        Completion {
+            answer,
+            snapshot: self.snapshot,
+            report,
+        }
     }
 }
 
@@ -232,7 +285,10 @@ impl Completion {
     pub(super) fn finish(mut self, service: &mut Service) -> Value {
         let snapshot = &self.snapshot;
         let status = if snapshot.version != service.workspace.head_version()
-            || snapshot.documents.values().any(|doc| validate_source_path(&service.root, &doc.path).is_err())
+            || snapshot
+                .documents
+                .values()
+                .any(|doc| validate_source_path(&service.root, &doc.path).is_err())
         {
             "stale"
         } else {
@@ -240,9 +296,15 @@ impl Completion {
                 Err(status) => status,
                 Ok(report) => match report.expand(service, snapshot) {
                     Ok(value) => {
-                        let status = if value["partial"] == true { "partial" } else { "ready" };
+                        let status = if value["partial"] == true {
+                            "partial"
+                        } else {
+                            "ready"
+                        };
                         self.answer["lsp"] = value;
-                        if serde_json::to_vec(&self.answer).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES - 1024) {
+                        if serde_json::to_vec(&self.answer)
+                            .is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES - 1024)
+                        {
                             status
                         } else {
                             self.answer["lsp"] = Value::Null;

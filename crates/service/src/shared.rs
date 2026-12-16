@@ -75,7 +75,16 @@ pub async fn listen(
     language_services: impl Into<LanguageServices>,
     remote: Option<websocket::Endpoint>,
 ) -> Result<()> {
-    listen_inner(path, store, workspace, assignments, root, language_services.into(), Mode::Normal(remote)).await
+    listen_inner(
+        path,
+        store,
+        workspace,
+        assignments,
+        root,
+        language_services.into(),
+        Mode::Normal(remote),
+    )
+    .await
 }
 
 async fn listen_inner(
@@ -87,7 +96,9 @@ async fn listen_inner(
     language_services: LanguageServices,
     mode: Mode,
 ) -> Result<()> {
-    let directory = path.parent().context("socket needs a private parent directory")?;
+    let directory = path
+        .parent()
+        .context("socket needs a private parent directory")?;
     let metadata = fs::metadata(directory)?;
     let uid = rustix::process::geteuid().as_raw();
     ensure!(
@@ -96,7 +107,9 @@ async fn listen_inner(
     );
     if let Ok(m) = fs::symlink_metadata(&path) {
         ensure!(
-            m.file_type().is_socket() && m.uid() == uid && UnixStream::connect(&path).await.is_err(),
+            m.file_type().is_socket()
+                && m.uid() == uid
+                && UnixStream::connect(&path).await.is_err(),
             "endpoint in use"
         );
         fs::remove_file(&path)?;
@@ -106,7 +119,10 @@ async fn listen_inner(
     let (events, _) = broadcast::channel(64);
     let (runtime_tx, mut runtime) = mpsc::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
-    let LanguageServices { semantics, languages } = language_services;
+    let LanguageServices {
+        semantics,
+        languages,
+    } = language_services;
     let service = Service {
         profiles: native::Profiles::load()?,
         waiting_native: HashMap::new(),
@@ -144,7 +160,13 @@ async fn listen_inner(
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut owner = Owner { service, uid, languages, pending: FuturesUnordered::new(), connections: HashMap::new() };
+    let mut owner = Owner {
+        service,
+        uid,
+        languages,
+        pending: FuturesUnordered::new(),
+        connections: HashMap::new(),
+    };
     let result = tokio::select! {
         result=accept=>result,
         result=network=>result,
@@ -201,14 +223,22 @@ impl Owner {
 
     async fn handle(&mut self, mut call: Call, head: &Value) -> Result<()> {
         let req = &mut call.request;
-        let principal = call.member.as_ref().map_or_else(|| format!("uid:{}", self.uid), |member| member.principal());
-        let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
+        let principal = call
+            .member
+            .as_ref()
+            .map_or_else(|| format!("uid:{}", self.uid), |member| member.principal());
+        let active = self
+            .connections
+            .get(&call.client)
+            .and_then(std::sync::Weak::upgrade);
         let result = if req.method == Method::Hello && req.v == 1 {
             self.connections.retain(|_, weak| weak.strong_count() > 0);
-            self.connections.insert(call.client.clone(), std::sync::Arc::downgrade(&call.connection));
+            self.connections.insert(
+                call.client.clone(),
+                std::sync::Arc::downgrade(&call.connection),
+            );
             if let Some(member) = &call.member {
-                let mut hello =
-                    json!({"protocol_version":1,"principal_id":principal,"capabilities":["shared_discussions"]});
+                let mut hello = json!({"protocol_version":1,"principal_id":principal,"capabilities":["shared_discussions"]});
                 if let Some(id) = member.github_id {
                     if let Err(error) = self.service.store.github_login(id, &member.name) {
                         self.connections.remove(&call.client);
@@ -239,15 +269,21 @@ impl Owner {
         } else if active.as_deref() != Some(&call.connection) {
             Err(anyhow::anyhow!("fenced: reconnect with hello"))
         } else if let Some(member) = &call.member {
-            member.request(&mut self.service, &call.client, self.uid, req).await
+            member
+                .request(&mut self.service, &call.client, self.uid, req)
+                .await
         } else if req.method.is_access() {
-            self.service.workspace.check_thread_scope(&req.params).and_then(|()| self.access(req))
+            self.service
+                .workspace
+                .check_thread_scope(&req.params)
+                .and_then(|()| self.access(req))
         } else {
             match normalize(&self.service, &call.client, self.uid, &principal, req)
                 .and_then(|()| self.service.prepare(req, &self.languages))
             {
                 Ok(Preparation::Waiting(job, page)) => {
-                    self.pending.push(Box::pin(async move { (call, job.run(page).await) }));
+                    self.pending
+                        .push(Box::pin(async move { (call, job.run(page).await) }));
                     return Ok(());
                 }
                 Ok(Preparation::Ready(page)) => self.service.request(req, page).await,
@@ -258,16 +294,24 @@ impl Owner {
     }
 
     fn access(&self, request: &Request) -> Result<Value> {
-        ensure!(request.v == 1, "unsupported_protocol: expected protocol version 1");
+        ensure!(
+            request.v == 1,
+            "unsupported_protocol: expected protocol version 1"
+        );
         let store = &self.service.store;
         if request.method == Method::AccessList {
             return store.github_accounts();
         }
-        let id = request.params["id"].as_i64().context("invalid_params: numeric GitHub ID required")?;
+        let id = request.params["id"]
+            .as_i64()
+            .context("invalid_params: numeric GitHub ID required")?;
         match request.method {
             Method::AccessGrant => {
                 let grants: store::github::Grants = params(&request.params["access"])?;
-                ensure!(!grants.sessions.is_empty() || !grants.threads.is_empty(), "select a session or thread");
+                ensure!(
+                    !grants.sessions.is_empty() || !grants.threads.is_empty(),
+                    "select a session or thread"
+                );
                 for session in &grants.sessions {
                     store.get_session(session)?;
                 }
@@ -304,7 +348,13 @@ impl Owner {
     }
 }
 
-fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &mut Request) -> Result<()> {
+fn normalize(
+    service: &Service,
+    client: &str,
+    uid: u32,
+    principal: &str,
+    req: &mut Request,
+) -> Result<()> {
     let p = &mut req.params;
     if p.is_null() {
         *p = json!({});
@@ -312,13 +362,22 @@ fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &m
     ensure!(p.is_object(), "invalid_params: expected object");
     let method = req.method;
     ensure!(
-        !matches!(method, Method::WorkspaceImport | Method::WorkspaceExport | Method::WorkspaceRecord),
+        !matches!(
+            method,
+            Method::WorkspaceImport | Method::WorkspaceExport | Method::WorkspaceRecord
+        ),
         "permission_denied: use offline administration"
     );
     if method == Method::DocumentOpen {
-        ensure!(p["text"].is_string(), "invalid_params: explicit seed required");
+        ensure!(
+            p["text"].is_string(),
+            "invalid_params: explicit seed required"
+        );
     }
-    if matches!(method, Method::AnnotationSetStatus | Method::DocumentRename | Method::AnnotationRebind) {
+    if matches!(
+        method,
+        Method::AnnotationSetStatus | Method::DocumentRename | Method::AnnotationRebind
+    ) {
         string(p, "observed_version")?;
     }
     for key in [
@@ -337,14 +396,23 @@ fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &m
         p.as_object_mut().unwrap().remove(key);
     }
     if let Some(workspace) = p.get("workspace_id") {
-        ensure!(*workspace == service.workspace.cursor()?["workspace_id"], "workspace_mismatch: wrong workspace")
+        ensure!(
+            *workspace == service.workspace.cursor()?["workspace_id"],
+            "workspace_mismatch: wrong workspace"
+        )
     }
     if let Some(op) = p.get("op_id") {
-        let external =
-            op.as_str().filter(|s| !s.is_empty() && s.len() <= 256).context("invalid_params: op_id")?.to_owned();
+        let external = op
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .context("invalid_params: op_id")?
+            .to_owned();
         protocol::parse_uuid(&external, "op_id")?;
         let issuer = json!([uid, client, external]);
-        p["op_id"] = json!(protocol::stable_uuid("shared-operation", serde_json::to_vec(&issuer)?));
+        p["op_id"] = json!(protocol::stable_uuid(
+            "shared-operation",
+            serde_json::to_vec(&issuer)?
+        ));
         if method.is_responsibility()
             || matches!(
                 method,
@@ -374,7 +442,10 @@ async fn connection(
     let (reader, mut writer) = stream.into_split();
     let mut frames = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
     let connection = std::sync::Arc::new(Uuid::new_v4().to_string());
-    let mut session = Session { member, ..Session::default() };
+    let mut session = Session {
+        member,
+        ..Session::default()
+    };
     loop {
         let value = tokio::select! {
             event=events.recv(),if session.member.is_none() && !session.client.is_empty()=>{
@@ -415,11 +486,17 @@ impl Session {
             };
         }
         if event["event"] == "thread.available" {
-            return self.subscribed_child.as_deref().is_some_and(|id| event["data"]["thread_id"] == id);
+            return self
+                .subscribed_child
+                .as_deref()
+                .is_some_and(|id| event["data"]["thread_id"] == id);
         }
         self.bound_child.is_none()
             && (self.subscribed_child.is_none()
-                || !matches!(event["event"].as_str(), Some("workspace.changed" | "workspace.available")))
+                || !matches!(
+                    event["event"].as_str(),
+                    Some("workspace.changed" | "workspace.available")
+                ))
     }
 
     async fn answer(
@@ -433,26 +510,33 @@ impl Session {
             Err(e) => return Ok(protocol::error("", "invalid_request", &e.to_string())),
         };
         let id = request.id.clone();
-        ensure!(!id.is_empty() && id.len() <= 128 && self.seen.len() < 100_000, "request limit");
+        ensure!(
+            !id.is_empty() && id.len() <= 128 && self.seen.len() < 100_000,
+            "request limit"
+        );
         let digest = format!("{:x}", Sha256::digest(line.as_bytes()));
         let value = if let Some(old) = self.seen.get(&id) {
             if old != &digest {
                 protocol::error(&id, "request_id_reused", "different content")
             } else {
-                self.cached
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| protocol::error(&id, "response_expired", "retry with a new transport id"))
+                self.cached.get(&id).cloned().unwrap_or_else(|| {
+                    protocol::error(&id, "response_expired", "retry with a new transport id")
+                })
             }
         } else {
             if self.client.is_empty() {
-                ensure!(request.method == Method::Hello && request.v == 1, "hello required");
+                ensure!(
+                    request.method == Method::Hello && request.v == 1,
+                    "hello required"
+                );
                 let client = string(&request.params, "client_instance_id")?;
                 protocol::parse_uuid(client, "client_instance_id")?;
                 self.client = match &self.member {
-                    Some(member) => {
-                        protocol::stable_uuid("member-client", format!("{}/{client}", member.principal())).to_string()
-                    }
+                    Some(member) => protocol::stable_uuid(
+                        "member-client",
+                        format!("{}/{client}", member.principal()),
+                    )
+                    .to_string(),
                     None => client.to_owned(),
                 };
             } else {
@@ -462,7 +546,11 @@ impl Session {
                 && (request.params["thread_id"] != *bound
                     || (request.method.is_memory() && request.params.get("threads").is_some()))
             {
-                return Ok(protocol::error(&id, "thread_mismatch", "reconnect to switch Threads"));
+                return Ok(protocol::error(
+                    &id,
+                    "thread_mismatch",
+                    "reconnect to switch Threads",
+                ));
             }
             let enroll = request.method == Method::Hello && self.member.is_none();
             let subscribe = request.method == Method::WorkspaceSubscribe;
@@ -497,7 +585,11 @@ impl Session {
             self.bytes += size;
             self.seen.insert(id.clone(), digest);
             // Never serve a cached read after a live grant has been revoked.
-            if !self.member.as_ref().is_some_and(|member| member.github_id.is_some()) {
+            if !self
+                .member
+                .as_ref()
+                .is_some_and(|member| member.github_id.is_some())
+            {
                 self.cached.insert(id, answer.clone());
             }
             answer

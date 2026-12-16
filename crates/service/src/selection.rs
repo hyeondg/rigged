@@ -8,14 +8,23 @@ pub(super) enum Preparation {
 }
 
 impl Service {
-    pub(super) fn prepare(&mut self, request: &Request, languages: &lsp::Manager) -> Result<Preparation> {
-        ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
+    pub(super) fn prepare(
+        &mut self,
+        request: &Request,
+        languages: &lsp::Manager,
+    ) -> Result<Preparation> {
+        ensure!(
+            request.v == PROTOCOL_VERSION,
+            "unsupported_protocol: expected protocol version 1"
+        );
         if self.workspace.is_child_request(&request.params)? {
             // The default LSP process and execution grants belong to the user's checkout.
             return Ok(Preparation::Ready(None));
         }
         let mut page = match request.method {
-            Method::ContextSelection => self.workspace.selection_context(request.params.clone(), &self.semantics)?,
+            Method::ContextSelection => self
+                .workspace
+                .selection_context(request.params.clone(), &self.semantics)?,
             Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
                 let (_, command) = self.agents.resolve(&input.agent_id)?;
@@ -28,7 +37,11 @@ impl Service {
                 self.workspace.selection_context(seed, &self.semantics)?
             }
             Method::AnnotationAssign => {
-                if self.assignments.previous(string(&request.params, "op_id")?, &request.params)?.is_some() {
+                if self
+                    .assignments
+                    .previous(string(&request.params, "op_id")?, &request.params)?
+                    .is_some()
+                {
                     return Ok(Preparation::Ready(None));
                 }
                 self.thread_page(&request.params)?
@@ -50,7 +63,10 @@ impl Service {
 
     fn run_seed(&self, input: &StartParams) -> Result<Option<Value>> {
         let snapshot = self.store.snapshot(&input.snapshot_id)?;
-        ensure!(snapshot.session_id == input.session_id, "invalid_params: snapshot belongs to another session");
+        ensure!(
+            snapshot.session_id == input.session_id,
+            "invalid_params: snapshot belongs to another session"
+        );
         let mut text = snapshot.lines.join("\n");
         if snapshot.endofline {
             text.push('\n');
@@ -63,7 +79,9 @@ impl Service {
                     "source_mismatch: selection disagrees with canonical capture"
                 );
             }
-            let document = self.workspace.document(&selection.document_id, Some(&selection.version))?;
+            let document = self
+                .workspace
+                .document(&selection.document_id, Some(&selection.version))?;
             ensure!(
                 document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
                 "source_mismatch: selection does not match captured buffer"
@@ -78,17 +96,28 @@ impl Service {
             );
             (id, version)
         } else {
-            let Some((id, ..)) = self.workspace.unambiguous_documents().find(|(_, path, _, rope)| {
-                path.to_str() == Some(snapshot.path.as_str()) && rope.chunks().equals_str(&text)
-            }) else {
+            let Some((id, ..)) =
+                self.workspace
+                    .unambiguous_documents()
+                    .find(|(_, path, _, rope)| {
+                        path.to_str() == Some(snapshot.path.as_str())
+                            && rope.chunks().equals_str(&text)
+                    })
+            else {
                 return Ok(None);
             };
             (id.to_string(), self.workspace.head_version().to_owned())
         };
-        Ok(Some(json!({"version":version,"document_id":id,"start":0,"end":text.len()})))
+        Ok(Some(
+            json!({"version":version,"document_id":id,"start":0,"end":text.len()}),
+        ))
     }
 
-    pub(super) fn pinned_context(&self, snapshot: &protocol::Snapshot, page: Option<Value>) -> Result<Value> {
+    pub(super) fn pinned_context(
+        &self,
+        snapshot: &protocol::Snapshot,
+        page: Option<Value>,
+    ) -> Result<Value> {
         let Some(page) = page else {
             return Ok(
                 json!({"available":false,"version":self.workspace.head_version(),"scope":"captured_buffer_only",
@@ -96,8 +125,9 @@ impl Service {
             );
         };
         let binding = self.store.source(&snapshot.id)?;
-        let document_id =
-            binding.map(|(id, _)| Value::String(id)).unwrap_or_else(|| page["root"]["document_id"].clone());
+        let document_id = binding
+            .map(|(id, _)| Value::String(id))
+            .unwrap_or_else(|| page["root"]["document_id"].clone());
         let mut context = json!({"available":true,"version":page["version"],"scope":"selection",
             "document_id":document_id,"annotations":page["threads"],"text_snapshot_id":snapshot.id,
             "text_hash":snapshot.content_hash});
@@ -105,15 +135,30 @@ impl Service {
         Ok(context)
     }
 
-    pub(super) fn lookup(&mut self, run_id: &str, generation: &str, query: agent::ContextRead) -> Result<Value> {
+    pub(super) fn lookup(
+        &mut self,
+        run_id: &str,
+        generation: &str,
+        query: agent::ContextRead,
+    ) -> Result<Value> {
         use agent::ContextRead;
         let run = self.store.get_run(run_id)?;
-        ensure!(run.status == "running" && run.generation == generation, "fenced: run is no longer active");
+        ensure!(
+            run.status == "running" && run.generation == generation,
+            "fenced: run is no longer active"
+        );
         let context = self.store.run_context(run_id)?;
-        ensure!(context["available"] == true, "context_unavailable: captured buffer only");
+        ensure!(
+            context["available"] == true,
+            "context_unavailable: captured buffer only"
+        );
         let version = string(&context, "version")?;
         let result = match query {
-            ContextRead::Region { provider, index, offset } => {
+            ContextRead::Region {
+                provider,
+                index,
+                offset,
+            } => {
                 let page = &context["selection"];
                 let mut region = match (provider.as_deref(), index) {
                     (None, None) => page.clone(),
@@ -123,14 +168,16 @@ impl Service {
                             seed["version"] == version && seed["max_depth"] == 0,
                             "not_found: unknown pinned symbol"
                         );
-                        self.workspace.selection_context(seed.clone(), &self.semantics)?
+                        self.workspace
+                            .selection_context(seed.clone(), &self.semantics)?
                     }
                     _ => bail!("invalid_params: expected a provider and region index"),
                 };
                 if offset > 0 {
-                    region = self
-                        .workspace
-                        .request(Method::ContextPage, json!({"context":region["context"],"offset":offset}))?;
+                    region = self.workspace.request(
+                        Method::ContextPage,
+                        json!({"context":region["context"],"offset":offset}),
+                    )?;
                 }
                 region
             }
@@ -151,13 +198,14 @@ impl Service {
                             Self::enrich_with_documents(&mut item, parsed)?;
                         }
                     }
-                    if (search.query.is_empty() || item.to_string().to_lowercase().contains(&search.query))
+                    if (search.query.is_empty()
+                        || item.to_string().to_lowercase().contains(&search.query))
                         && search.document.as_deref().is_none_or(|id| {
                             item["original"]["document_id"] == id
                                 || ["resolution", "semantic_resolution"].iter().any(|field| {
-                                    item[*field]["targets"]
-                                        .as_array()
-                                        .is_some_and(|list| list.iter().any(|target| target["document_id"] == id))
+                                    item[*field]["targets"].as_array().is_some_and(|list| {
+                                        list.iter().any(|target| target["document_id"] == id)
+                                    })
                                 })
                         })
                     {
@@ -170,7 +218,11 @@ impl Service {
             ContextRead::Symbols(args) => {
                 let mut search = Search::new(args);
                 for document in self.workspace.documents_at_version(version)? {
-                    if search.document.as_ref().is_some_and(|id| *id != document.id.to_string()) {
+                    if search
+                        .document
+                        .as_ref()
+                        .is_some_and(|id| *id != document.id.to_string())
+                    {
                         continue;
                     }
                     let parsed = self.parse_document(&document)?;
@@ -183,7 +235,10 @@ impl Service {
                 search.page(version, "symbols")
             }
         };
-        ensure!(serde_json::to_vec(&result)?.len() <= 2 * 1024 * 1024, "context_too_large: tool result exceeds 2 MiB");
+        ensure!(
+            serde_json::to_vec(&result)?.len() <= 2 * 1024 * 1024,
+            "context_too_large: tool result exceeds 2 MiB"
+        );
         Ok(result)
     }
 }
@@ -264,14 +319,19 @@ mod tests {
             "version":doc["version"],"start":0,"end":4,"body":"original decision"}),
         )?;
         let seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":0,"end":4,"max_depth":0});
-        let mut page = service.workspace.selection_context(seed.clone(), &service.semantics)?;
+        let mut page = service
+            .workspace
+            .selection_context(seed.clone(), &service.semantics)?;
         page["lsp"] = json!({"regions":[{"seed":seed}]});
         let session = service.store.create_session("pinned")?;
-        let document = service.workspace.document(string(&doc, "document_id")?, None)?;
+        let document = service
+            .workspace
+            .document(string(&doc, "document_id")?, None)?;
         let snapshot = service.capture_document(session.id.clone(), &document)?;
         let pinned = service.pinned_context(&snapshot, Some(page))?;
-        let input: StartParams =
-            params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":"why","agent_id":"teammates"}))?;
+        let input: StartParams = params(
+            &json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":"why","agent_id":"teammates"}),
+        )?;
         let run = service.store.start_with_context(&input, &pinned)?;
         service.workspace.request(
             Method::AnnotationReply,
@@ -282,14 +342,24 @@ mod tests {
             json!({"op_id":protocol::stable_uuid("test","edit"),"document_id":doc["document_id"],
             "base_version":note["version"],"edits":[{"start":0,"end":4,"text":"changed"}]}),
         )?;
-        let region = |index| ContextRead::Region { provider: Some("lsp".into()), index: Some(index), offset: 0 };
+        let region = |index| ContextRead::Region {
+            provider: Some("lsp".into()),
+            index: Some(index),
+            offset: 0,
+        };
         let result = service.lookup(&run.id, &run.generation, region(0))?;
         assert_eq!(result["root"]["text"], "call");
         assert_eq!(result["threads"][0]["annotation_id"], note["annotation_id"]);
         assert!(service.lookup(&run.id, &run.generation, region(1)).is_err());
         let thread = ContextRead::Thread(string(&note, "annotation_id")?.into());
-        assert_eq!(service.lookup(&run.id, &run.generation, thread)?["replies"], json!([]));
-        let query = ContextRead::Threads(agent::QueryArgs { query: "new reply".into(), ..Default::default() });
+        assert_eq!(
+            service.lookup(&run.id, &run.generation, thread)?["replies"],
+            json!([])
+        );
+        let query = ContextRead::Threads(agent::QueryArgs {
+            query: "new reply".into(),
+            ..Default::default()
+        });
         assert_eq!(service.lookup(&run.id, &run.generation, query)?["total"], 0);
         service.store.cancel_run(&run.id)?;
         assert!(service.lookup(&run.id, &run.generation, region(0)).is_err());

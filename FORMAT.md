@@ -13,9 +13,13 @@ to every member, including integration tests. Install it with
 Use the pinned toolchain in `rust-toolchain.toml` for builds and Clippy.
 
 ```sh
-cargo +nightly fmt --all
-cargo +nightly fmt --all -- --check
+just fmt
+just fmt-check
 ```
+
+Without Just, run `cargo +nightly fmt --all` to apply changes and
+`cargo +nightly fmt --all -- --check` to verify them. Use `just check`
+to check formatting and run Clippy together.
 
 ## Neovim client (`lua/`, `plugin/` and Lua tests)
 

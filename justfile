@@ -1,7 +1,12 @@
 default:
     @just --list
 
+# Format all Rust workspace members.
 fmt:
+    cargo +nightly fmt --all
+
+# Verify Rust formatting without changing files.
+fmt-check:
     cargo +nightly fmt --all -- --check
 
 clippy:
@@ -45,9 +50,7 @@ access +args:
 release:
     cargo build --release --locked
 
-check:
-    cargo +nightly fmt --all -- --check
-    ./script/clippy
+check: fmt-check clippy
 
 test: build
     cargo test --workspace --locked

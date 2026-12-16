@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Actor, LoroDoc, Workspace, check_identifier, checked, parse_uuid, require_record, stable_uuid, string,
-    version_frontiers,
+    Actor, LoroDoc, Workspace, check_identifier, checked, parse_uuid, require_record, stable_uuid,
+    string, version_frontiers,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -35,7 +35,12 @@ fn delta_id(workspace: &str, operation: &str) -> Uuid {
 }
 
 impl Delta {
-    pub(super) fn from_record(remote: &LoroDoc, workspace: &str, operation: &str, record: &Value) -> Result<Self> {
+    pub(super) fn from_record(
+        remote: &LoroDoc,
+        workspace: &str,
+        operation: &str,
+        record: &Value,
+    ) -> Result<Self> {
         check_identifier(operation, "op_id")?;
         let id = delta_id(workspace, operation);
         let method = Method::from_wire(string(record, "method")?);
@@ -43,23 +48,40 @@ impl Delta {
             method.is_workspace_mutation() && method != Method::WorkspaceImport,
             "invalid_params: invalid Delta method"
         );
-        let metadata = record.get("delta").context("invalid_params: missing Delta")?;
-        let delta: Self = serde_json::from_value(metadata.clone()).context("invalid_params: invalid Delta")?;
-        ensure!(delta.delta_id == id && delta.method == method, "invalid_params: inconsistent Delta identity");
+        let metadata = record
+            .get("delta")
+            .context("invalid_params: missing Delta")?;
+        let delta: Self =
+            serde_json::from_value(metadata.clone()).context("invalid_params: invalid Delta")?;
+        ensure!(
+            delta.delta_id == id && delta.method == method,
+            "invalid_params: inconsistent Delta identity"
+        );
         if let Some(file) = &delta.file_id {
             require_record(remote, "documents", &file.to_string())?;
         }
         if let Some(discussion) = &delta.discussion_id {
             require_record(remote, "annotations", &discussion.to_string())?;
         }
-        let base =
-            version_frontiers(workspace, delta.base_version.as_deref().context("invalid_params: missing Delta base")?)?;
+        let base = version_frontiers(
+            workspace,
+            delta
+                .base_version
+                .as_deref()
+                .context("invalid_params: missing Delta base")?,
+        )?;
         let authored = version_frontiers(
             workspace,
-            delta.authored_version.as_deref().context("invalid_params: missing authored version")?,
+            delta
+                .authored_version
+                .as_deref()
+                .context("invalid_params: missing authored version")?,
         )?;
         ensure!(
-            matches!(remote.cmp_frontiers(&base, &authored), Ok(Some(Ordering::Equal | Ordering::Less))),
+            matches!(
+                remote.cmp_frontiers(&base, &authored),
+                Ok(Some(Ordering::Equal | Ordering::Less))
+            ),
             "invalid_params: invalid Delta ancestry"
         );
         ensure!(
@@ -72,11 +94,23 @@ impl Delta {
         Ok(delta)
     }
 
-    pub(super) fn append(&self, tx: &Transaction<'_>, thread: &str, change: i64, source: &str) -> Result<()> {
+    pub(super) fn append(
+        &self,
+        tx: &Transaction<'_>,
+        thread: &str,
+        change: i64,
+        source: &str,
+    ) -> Result<()> {
         tx.execute(
             "INSERT INTO thread_deltas(thread_id,delta_id,change_sequence,source,metadata)
                     VALUES (?,?,?,?,?)",
-            params![thread, self.delta_id.to_string(), change, source, serde_json::to_string(self)?],
+            params![
+                thread,
+                self.delta_id.to_string(),
+                change,
+                source,
+                serde_json::to_string(self)?
+            ],
         )?;
         Ok(())
     }
@@ -103,7 +137,11 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
             actor: None,
             run_id: None,
             task_id: None,
-            file_id: row.get::<_, Option<String>>(3)?.as_deref().map(|id| parse_uuid(id, "file_id")).transpose()?,
+            file_id: row
+                .get::<_, Option<String>>(3)?
+                .as_deref()
+                .map(|id| parse_uuid(id, "file_id"))
+                .transpose()?,
             discussion_id: row
                 .get::<_, Option<String>>(4)?
                 .as_deref()
@@ -124,14 +162,29 @@ impl Workspace {
 
     pub fn check_thread_scope(&self, input: &Value) -> Result<()> {
         if let Some(thread) = input.get("thread_id") {
-            ensure!(thread.as_str() == Some(self.thread_id().as_str()), "thread_mismatch: expected the default Thread");
+            ensure!(
+                thread.as_str() == Some(self.thread_id().as_str()),
+                "thread_mismatch: expected the default Thread"
+            );
         }
         Ok(())
     }
 
-    pub fn apply_agent_edit(&mut self, edit: Value, run: &protocol::Run, name: Option<&str>) -> Result<Value> {
+    pub fn apply_agent_edit(
+        &mut self,
+        edit: Value,
+        run: &protocol::Run,
+        name: Option<&str>,
+    ) -> Result<Value> {
         let actor = self.agent_actor(&run.agent_id, name);
-        self.request_with_receipt(Method::DocumentReplace, edit, None, Some(actor), Some(&run.id), |_| Ok(()))
+        self.request_with_receipt(
+            Method::DocumentReplace,
+            edit,
+            None,
+            Some(actor),
+            Some(&run.id),
+            |_| Ok(()),
+        )
     }
 
     pub(super) fn delta(
@@ -143,8 +196,14 @@ impl Workspace {
         actor: Option<Actor>,
         run: Option<&str>,
     ) -> Result<Delta> {
-        let file = result["document_id"].as_str().or_else(|| result["original"]["document_id"].as_str());
-        let file = if method == Method::AnnotationRebind { input["document_id"].as_str() } else { file };
+        let file = result["document_id"]
+            .as_str()
+            .or_else(|| result["original"]["document_id"].as_str());
+        let file = if method == Method::AnnotationRebind {
+            input["document_id"].as_str()
+        } else {
+            file
+        };
         let mut delta = Delta {
             delta_id: delta_id(&self.scope().to_string(), string(input, "op_id")?),
             method,
@@ -152,22 +211,42 @@ impl Workspace {
             run_id: run.map(|id| parse_uuid(id, "run_id")).transpose()?,
             task_id: None,
             file_id: file.map(|id| parse_uuid(id, "file_id")).transpose()?,
-            discussion_id: result["annotation_id"].as_str().map(|id| parse_uuid(id, "annotation_id")).transpose()?,
+            discussion_id: result["annotation_id"]
+                .as_str()
+                .map(|id| parse_uuid(id, "annotation_id"))
+                .transpose()?,
             base_version: Some(base),
             authored_version: Some(
-                result["authored_version"].as_str().map(str::to_owned).unwrap_or_else(|| self.version()),
+                result["authored_version"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.version()),
             ),
         };
         if method == Method::WorkspaceRecord {
             let record = &input["value"];
             if input["namespace"] == "assignments" {
-                delta.task_id = input["record_id"].as_str().map(|id| parse_uuid(id, "record_id")).transpose()?;
-                delta.file_id = record["document_id"].as_str().map(|id| parse_uuid(id, "document_id")).transpose()?;
-                delta.discussion_id =
-                    record["annotation_id"].as_str().map(|id| parse_uuid(id, "annotation_id")).transpose()?;
+                delta.task_id = input["record_id"]
+                    .as_str()
+                    .map(|id| parse_uuid(id, "record_id"))
+                    .transpose()?;
+                delta.file_id = record["document_id"]
+                    .as_str()
+                    .map(|id| parse_uuid(id, "document_id"))
+                    .transpose()?;
+                delta.discussion_id = record["annotation_id"]
+                    .as_str()
+                    .map(|id| parse_uuid(id, "annotation_id"))
+                    .transpose()?;
             } else {
-                delta.task_id = record["task_id"].as_str().map(|id| parse_uuid(id, "task_id")).transpose()?;
-                delta.run_id = record["run_id"].as_str().map(|id| parse_uuid(id, "run_id")).transpose()?;
+                delta.task_id = record["task_id"]
+                    .as_str()
+                    .map(|id| parse_uuid(id, "task_id"))
+                    .transpose()?;
+                delta.run_id = record["run_id"]
+                    .as_str()
+                    .map(|id| parse_uuid(id, "run_id"))
+                    .transpose()?;
             }
         }
         Ok(delta)
@@ -180,26 +259,35 @@ impl Workspace {
             [&thread],
             |r| r.get(0),
         )?;
-        Ok(json!({"workspace_id":self.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
-            "version":self.version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}))
+        Ok(
+            json!({"workspace_id":self.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
+            "version":self.version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}),
+        )
     }
 
     pub(super) fn thread_history(&self, input: &Value) -> Result<Value> {
         let thread = string(input, "thread_id")?;
         let head = self.thread_read()?;
-        ensure!(string(input, "stream_id")? == self.stream_id(), "resnapshot: wrong history stream");
+        ensure!(
+            string(input, "stream_id")? == self.stream_id(),
+            "resnapshot: wrong history stream"
+        );
         let bound = head["through"].as_i64().context("missing history head")?;
         let number = |field: &str, default: i64| -> Result<i64> {
             match input.get(field) {
                 None => Ok(default),
-                Some(value) => {
-                    value.as_i64().filter(|v| *v >= 0).context("invalid_params: expected nonnegative integer")
-                }
+                Some(value) => value
+                    .as_i64()
+                    .filter(|v| *v >= 0)
+                    .context("invalid_params: expected nonnegative integer"),
             }
         };
         let after = number("after", 0)?;
         let through = number("through", bound)?;
-        ensure!(after <= through && through <= bound, "resnapshot: invalid history cursor");
+        ensure!(
+            after <= through && through <= bound,
+            "resnapshot: invalid history cursor"
+        );
         let limit = number("limit", 64)?.clamp(1, 64);
         let mut statement = self.connection.prepare(
             "SELECT e.sequence,d.source,d.metadata,c.before_version,c.after_version,d.thread_id
@@ -226,8 +314,10 @@ impl Workspace {
             item["origin_thread_id"] = origin.into();
             items.push(item);
         }
-        checked(json!({"thread_id":thread,"stream_id":self.stream_id(),"through":through,
-            "next":next,"done":next>=through,"items":items}))
+        checked(
+            json!({"thread_id":thread,"stream_id":self.stream_id(),"through":through,
+            "next":next,"done":next>=through,"items":items}),
+        )
     }
 }
 
@@ -250,12 +340,20 @@ mod tests {
         let third = json!({"_client":protocol::stable_uuid("test","vscode"),"_external":protocol::stable_uuid("test","two"),"op_id":protocol::stable_uuid("test","code-2"),"document_id":doc,
             "previous_op":protocol::stable_uuid("test","one"),"sequence":2,"before_hash":hash(b"aVb"),"after_hash":hash(b"aV!b"),
             "edits":[{"start":2,"end":2,"text":"!"}]});
-        let nvim = instance.workspace.request(Method::DocumentEditLocal, first)?;
-        let vscode = instance.workspace.request(Method::DocumentEditLocal, second)?;
-        let next = instance.workspace.request(Method::DocumentEditLocal, third.clone())?;
+        let nvim = instance
+            .workspace
+            .request(Method::DocumentEditLocal, first)?;
+        let vscode = instance
+            .workspace
+            .request(Method::DocumentEditLocal, second)?;
+        let next = instance
+            .workspace
+            .request(Method::DocumentEditLocal, third.clone())?;
         let snapshot = instance.workspace.request(Method::ThreadRead, json!({}))?;
         assert_eq!(snapshot["through"], 4);
-        let history = instance.workspace.request(Method::ThreadHistory, snapshot.clone())?;
+        let history = instance
+            .workspace
+            .request(Method::ThreadHistory, snapshot.clone())?;
         let items = history["items"].as_array().context("missing history")?;
         assert_eq!(items.len(), 4);
         assert_eq!(items[1]["actor"]["kind"], "human");
@@ -265,21 +363,46 @@ mod tests {
         assert_eq!(items[2]["base_version"], file["version"]);
         assert_eq!(items[3]["base_version"], vscode["authored_version"]);
         assert_eq!(items[3]["after_version"], next["version"]);
-        assert_eq!(instance.workspace.document(doc, Some(string(&items[3], "authored_version")?))?.text(), "aV!b");
+        assert_eq!(
+            instance
+                .workspace
+                .document(doc, Some(string(&items[3], "authored_version")?))?
+                .text(),
+            "aV!b"
+        );
         instance.restart();
-        assert_eq!(next, instance.workspace.request(Method::DocumentEditLocal, third)?);
-        assert_eq!(history, instance.workspace.request(Method::ThreadHistory, snapshot.clone())?);
+        assert_eq!(
+            next,
+            instance
+                .workspace
+                .request(Method::DocumentEditLocal, third)?
+        );
+        assert_eq!(
+            history,
+            instance
+                .workspace
+                .request(Method::ThreadHistory, snapshot.clone())?
+        );
         let mut cursor = snapshot;
         cursor["limit"] = json!(2);
-        let page = instance.workspace.request(Method::ThreadHistory, cursor.clone())?;
+        let page = instance
+            .workspace
+            .request(Method::ThreadHistory, cursor.clone())?;
         assert_eq!(page["done"], false);
         instance.edit(doc, 0, 0, "later");
         cursor["after"] = page["next"].clone();
-        let last = instance.workspace.request(Method::ThreadHistory, cursor.clone())?;
+        let last = instance
+            .workspace
+            .request(Method::ThreadHistory, cursor.clone())?;
         assert_eq!(last["done"], true);
         assert_eq!(last["items"], json!(items[2..]));
         cursor["stream_id"] = json!("wrong");
-        assert!(instance.workspace.request(Method::ThreadHistory, cursor).is_err());
+        assert!(
+            instance
+                .workspace
+                .request(Method::ThreadHistory, cursor)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -295,7 +418,9 @@ mod tests {
             "start":0,"end":1,"body":"question","actor":{"kind":"ai_agent","id":"forged"},"author":"agent"}),
         );
         let root = first.workspace.request(Method::ThreadRead, json!({}))?;
-        let history = first.workspace.request(Method::ThreadHistory, root.clone())?;
+        let history = first
+            .workspace
+            .request(Method::ThreadHistory, root.clone())?;
         let envelope = first.export();
         second.import(envelope.clone());
         second.import(envelope);
@@ -312,9 +437,17 @@ mod tests {
             assert_eq!(item["file_id"], doc);
             assert_eq!(item["actor"], history["items"][0]["actor"]);
         }
-        assert!(items.iter().any(|v| v["delta_id"] == note["delta_id"] && v["discussion_id"] == note["annotation_id"]));
+        assert!(
+            items.iter().any(|v| v["delta_id"] == note["delta_id"]
+                && v["discussion_id"] == note["annotation_id"])
+        );
         assert!(items.iter().any(|v| v["delta_id"] == file["delta_id"]));
-        assert!(second.workspace.request(Method::ThreadHistory, root).is_err());
+        assert!(
+            second
+                .workspace
+                .request(Method::ThreadHistory, root)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -322,10 +455,16 @@ mod tests {
     fn delta_admission_rolls_back_the_entire_mutation() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let before = instance.workspace.request(Method::ThreadRead, json!({}))?;
-        let input = json!({"op_id":protocol::stable_uuid("test","test"),"path":"demo","text":"original"});
+        let input =
+            json!({"op_id":protocol::stable_uuid("test","test"),"path":"demo","text":"original"});
         let mut wrong = input.clone();
         wrong["thread_id"] = json!("unrelated");
-        assert!(instance.workspace.request(Method::DocumentOpen, wrong).is_err());
+        assert!(
+            instance
+                .workspace
+                .request(Method::DocumentOpen, wrong)
+                .is_err()
+        );
         instance.workspace.connection.execute_batch(
             "CREATE TEMP TRIGGER reject_delta BEFORE INSERT ON thread_deltas
             BEGIN SELECT RAISE(ABORT,'injected delta failure'); END;",
@@ -340,13 +479,28 @@ mod tests {
         );
         assert!(instance.workspace.documents()?.is_empty());
         instance.restart();
-        assert_eq!(before, instance.workspace.request(Method::ThreadRead, json!({}))?);
+        assert_eq!(
+            before,
+            instance.workspace.request(Method::ThreadRead, json!({}))?
+        );
         assert_eq!(instance.workspace.cursor()?["sequence"], 0);
         let created = instance.workspace.request(Method::DocumentOpen, input)?;
         assert!(created["delta_id"].is_string());
         assert_eq!(instance.workspace.cursor()?["sequence"], 1);
-        assert!(instance.workspace.connection.execute("DELETE FROM thread_deltas", []).is_err());
-        assert!(instance.workspace.connection.execute("UPDATE thread_deltas SET source='legacy'", []).is_err());
+        assert!(
+            instance
+                .workspace
+                .connection
+                .execute("DELETE FROM thread_deltas", [])
+                .is_err()
+        );
+        assert!(
+            instance
+                .workspace
+                .connection
+                .execute("UPDATE thread_deltas SET source='legacy'", [])
+                .is_err()
+        );
         Ok(())
     }
 
@@ -356,7 +510,9 @@ mod tests {
         let file = instance.create("demo.rs", "before");
         let doc = string(&file, "document_id")?;
         let input = json!({"op_id":protocol::stable_uuid("test","comment"),"version":file["version"],"document_id":doc,"start":0,"end":2,"body":"why?"});
-        let note = instance.workspace.request(Method::AnnotationCreate, input.clone())?;
+        let note = instance
+            .workspace
+            .request(Method::AnnotationCreate, input.clone())?;
         let cursor = instance.workspace.cursor()?;
         instance.workspace.connection.execute_batch(
             "DROP TRIGGER publish_workspace;
@@ -374,7 +530,12 @@ mod tests {
         for _ in 0..2 {
             instance.restart();
             assert_eq!(cursor, instance.workspace.cursor()?);
-            assert_eq!(instance.workspace.request(Method::AnnotationCreate, input.clone())?, note);
+            assert_eq!(
+                instance
+                    .workspace
+                    .request(Method::AnnotationCreate, input.clone())?,
+                note
+            );
             let head = instance.workspace.request(Method::ThreadRead, json!({}))?;
             let history = instance.workspace.request(Method::ThreadHistory, head)?;
             let item = &history["items"][1];
@@ -384,7 +545,13 @@ mod tests {
             assert_eq!(item["discussion_id"], note["annotation_id"]);
             assert_eq!(item["file_id"], doc);
             assert_eq!(item["delta_id"], note["delta_id"]);
-            assert_eq!(instance.workspace.document(doc, Some(string(&file, "version")?))?.text(), "before");
+            assert_eq!(
+                instance
+                    .workspace
+                    .document(doc, Some(string(&file, "version")?))?
+                    .text(),
+                "before"
+            );
         }
         Ok(())
     }
@@ -394,26 +561,42 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("demo.rs", "a");
         let id = string(&file, "document_id")?;
-        let retired =
-            instance.request(Method::DocumentRetire, json!({"document_id":id, "base_version":file["version"]}));
+        let retired = instance.request(
+            Method::DocumentRetire,
+            json!({"document_id":id, "base_version":file["version"]}),
+        );
         let replacement = instance.create("demo.rs", "other");
         let snapshot = instance.workspace.request(Method::ThreadRead, json!({}))?;
         let delayed = json!({"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","first"),"op_id":protocol::stable_uuid("test","edit-1"),"document_id":id,
             "sequence":1, "base_version":file["version"], "before_hash":hash(b"a"),"after_hash":hash(b"ab"),
             "edits":[{"start":1,"end":1,"text":"b"}]});
-        let error =
-            instance.workspace.request(Method::DocumentEditLocal, delayed).expect_err("the original file was retired");
+        let error = instance
+            .workspace
+            .request(Method::DocumentEditLocal, delayed)
+            .expect_err("the original file was retired");
         assert!(error.to_string().starts_with("retired:"));
-        assert_eq!(instance.workspace.request(Method::ThreadRead, json!({}))?, snapshot);
-        let history = instance.workspace.request(Method::ThreadHistory, snapshot)?;
+        assert_eq!(
+            instance.workspace.request(Method::ThreadRead, json!({}))?,
+            snapshot
+        );
+        let history = instance
+            .workspace
+            .request(Method::ThreadHistory, snapshot)?;
         let item = &history["items"][1];
         assert_eq!(item["delta_id"], retired["delta_id"]);
         assert_eq!(item["file_id"], id);
         assert_ne!(item["file_id"], replacement["document_id"]);
-        let before = instance.workspace.document(id, Some(string(item, "base_version")?))?;
+        let before = instance
+            .workspace
+            .document(id, Some(string(item, "base_version")?))?;
         assert!(!before.retired);
         assert_eq!(before.text(), "a");
-        assert!(instance.workspace.document(id, Some(string(item, "authored_version")?))?.retired);
+        assert!(
+            instance
+                .workspace
+                .document(id, Some(string(item, "authored_version")?))?
+                .retired
+        );
         Ok(())
     }
 
@@ -426,26 +609,37 @@ mod tests {
             Method::DocumentOpen,
             json!({"op_id":"815b6a67-9450-55f4-b152-99850cdf8f00","path":"demo.rs","text":"a"}),
         );
-        let record = require_record(&first.workspace.doc, "operations", "815b6a67-9450-55f4-b152-99850cdf8f00")?;
+        let record = require_record(
+            &first.workspace.doc,
+            "operations",
+            "815b6a67-9450-55f4-b152-99850cdf8f00",
+        )?;
         for key in ["delta_id", "base_version", "authored_version", "method"] {
             let mut altered = record.clone();
             altered["delta"][key] = json!("wrong");
             if key == "method" {
                 altered["method"] = json!("wrong");
             }
-            first
-                .workspace
-                .doc
-                .get_map(map_root("operations"))
-                .insert("815b6a67-9450-55f4-b152-99850cdf8f00", serde_json::to_string(&altered)?)?;
+            first.workspace.doc.get_map(map_root("operations")).insert(
+                "815b6a67-9450-55f4-b152-99850cdf8f00",
+                serde_json::to_string(&altered)?,
+            )?;
             first.workspace.doc.commit();
             let packet = first.export();
             let result = second.workspace.request(
                 Method::WorkspaceImport,
                 json!({"op_id":protocol::stable_uuid("test","attempt"),"envelope":packet}),
             );
-            assert!(result.expect_err("invalid Delta must fail").to_string().starts_with("invalid_params:"));
-            assert_eq!(original, second.workspace.request(Method::ThreadRead, json!({}))?);
+            assert!(
+                result
+                    .expect_err("invalid Delta must fail")
+                    .to_string()
+                    .starts_with("invalid_params:")
+            );
+            assert_eq!(
+                original,
+                second.workspace.request(Method::ThreadRead, json!({}))?
+            );
             assert!(second.workspace.documents()?.is_empty());
         }
         Ok(())

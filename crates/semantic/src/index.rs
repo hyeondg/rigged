@@ -29,7 +29,11 @@ struct Bounds {
 
 impl ContextLessSummary for Bounds {
     fn zero() -> Self {
-        Self { count: 0, start: usize::MAX, end: 0 }
+        Self {
+            count: 0,
+            start: usize::MAX,
+            end: 0,
+        }
     }
 
     fn add_summary(&mut self, other: &Self) {
@@ -43,7 +47,11 @@ impl Item for Span {
     type Summary = Bounds;
 
     fn summary(&self, (): ()) -> Bounds {
-        Bounds { count: 1, start: self.range.start, end: self.range.end }
+        Bounds {
+            count: 1,
+            start: self.range.start,
+            end: self.range.end,
+        }
     }
 }
 
@@ -72,7 +80,11 @@ pub struct SelectedReference<'a> {
 
 impl<'a> Selection<'a> {
     fn include(&mut self, symbol: &'a Occurrence) -> Option<usize> {
-        if let Some(position) = self.regions.iter().position(|item| item.range == symbol.range) {
+        if let Some(position) = self
+            .regions
+            .iter()
+            .position(|item| item.range == symbol.range)
+        {
             return Some(position);
         }
         if self.regions.len() >= MAX_REGIONS {
@@ -105,7 +117,12 @@ impl SymbolIndex {
     fn splice(&self, spans: Vec<Span>) -> SumTree<Span> {
         let old_len = self.spans.summary().count;
         let new_len = spans.len();
-        let prefix = self.spans.iter().zip(&spans).take_while(|(a, b)| a == b).count();
+        let prefix = self
+            .spans
+            .iter()
+            .zip(&spans)
+            .take_while(|(a, b)| a == b)
+            .count();
         if prefix == old_len && prefix == new_len {
             return self.spans.clone();
         }
@@ -118,7 +135,13 @@ impl SymbolIndex {
             .fold(0, |count, (a, b)| if a == b { count + 1 } else { 0 });
         let mut cursor = self.spans.cursor::<Count>(());
         let mut result = cursor.slice(&Count(prefix), Bias::Right);
-        result.extend(spans.into_iter().skip(prefix).take(new_len - prefix - suffix), ());
+        result.extend(
+            spans
+                .into_iter()
+                .skip(prefix)
+                .take(new_len - prefix - suffix),
+            (),
+        );
         if suffix > 0 {
             cursor.seek(&Count(old_len - suffix), Bias::Right);
             result.append(cursor.suffix(), ());
@@ -133,11 +156,17 @@ impl SymbolIndex {
             if symbol.parse_quality != "complete" || symbol.range.start >= symbol.range.end {
                 continue;
             }
-            spans.push(Span { range: symbol.range.clone(), symbol: Symbol::Definition(index) });
+            spans.push(Span {
+                range: symbol.range.clone(),
+                symbol: Symbol::Definition(index),
+            });
             names.entry(symbol.name.clone()).or_default().push(index);
         }
         for (index, reference) in doc.references.iter().enumerate() {
-            spans.push(Span { range: reference.range.clone(), symbol: Symbol::Reference(index) });
+            spans.push(Span {
+                range: reference.range.clone(),
+                symbol: Symbol::Reference(index),
+            });
         }
         spans.sort_by_key(|span| (span.range.start, span.range.end));
         let spans = match previous {
@@ -154,7 +183,10 @@ impl ParsedDocument {
             .regions
             .into_iter()
             .filter(|symbol| {
-                symbol.name_range.as_ref().is_some_and(|name| name.contains(range) && range.start < name.end)
+                symbol
+                    .name_range
+                    .as_ref()
+                    .is_some_and(|name| name.contains(range) && range.start < name.end)
             })
             .min_by_key(|symbol| symbol.range.end - symbol.range.start)
             .map(|symbol| symbol.range.clone())
@@ -167,7 +199,11 @@ impl ParsedDocument {
         let mut output = Selection::default();
         let mut enclosing: Option<&Occurrence> = None;
         let mut references = Vec::new();
-        for span in self.symbols.spans.filter::<_, ()>((), |bounds| bounds.start < end && bounds.end > start) {
+        for span in self
+            .symbols
+            .spans
+            .filter::<_, ()>((), |bounds| bounds.start < end && bounds.end > start)
+        {
             if !intersects(&span.range) {
                 continue;
             }
@@ -178,7 +214,8 @@ impl ParsedDocument {
                     };
                     if symbol.range.contains(range)
                         && enclosing.is_none_or(|other| {
-                            symbol.range.end - symbol.range.start < other.range.end - other.range.start
+                            symbol.range.end - symbol.range.start
+                                < other.range.end - other.range.start
                         })
                     {
                         enclosing = Some(symbol);
@@ -208,9 +245,16 @@ impl ParsedDocument {
             };
             let mut targets = Vec::new();
             // An incomplete parse can hide another declaration with the same name.
-            let candidates = self.symbols.names.get(name).filter(|_| self.coverage["complete"] == true);
+            let candidates = self
+                .symbols
+                .names
+                .get(name)
+                .filter(|_| self.coverage["complete"] == true);
             if let Some(matches) = candidates {
-                for symbol in matches.iter().filter_map(|index| self.occurrences.get(*index)) {
+                for symbol in matches
+                    .iter()
+                    .filter_map(|index| self.occurrences.get(*index))
+                {
                     let Some(position) = output.include(symbol) else {
                         break;
                     };
@@ -246,20 +290,45 @@ mod tests {
     #[test]
     fn incremental_span_splices_match_a_fresh_tree() {
         let spans = (0..128)
-            .map(|start| Span { range: ByteRange { start, end: start + 2 }, symbol: Symbol::Reference(start) })
+            .map(|start| Span {
+                range: ByteRange {
+                    start,
+                    end: start + 2,
+                },
+                symbol: Symbol::Reference(start),
+            })
             .collect::<Vec<_>>();
-        let index = SymbolIndex { spans: SumTree::from_iter(spans.clone(), ()), ..Default::default() };
-        for (start, end) in [(0, 0), (0, 128), (1, 4), (42, 42), (70, 112), (127, 128), (128, 128)] {
+        let index = SymbolIndex {
+            spans: SumTree::from_iter(spans.clone(), ()),
+            ..Default::default()
+        };
+        for (start, end) in [
+            (0, 0),
+            (0, 128),
+            (1, 4),
+            (42, 42),
+            (70, 112),
+            (127, 128),
+            (128, 128),
+        ] {
             for length in [0, 1, 30] {
                 let mut next = spans.clone();
                 next.splice(
                     start..end,
-                    (0..length)
-                        .map(|i| Span { range: ByteRange { start, end: start + 1 }, symbol: Symbol::Definition(i) }),
+                    (0..length).map(|i| Span {
+                        range: ByteRange {
+                            start,
+                            end: start + 1,
+                        },
+                        symbol: Symbol::Definition(i),
+                    }),
                 );
                 let updated = index.splice(next.clone());
                 assert_eq!(updated.summary().count, next.len());
-                assert!(updated.iter().eq(next.iter()), "splice {start}..{end} inserting {length}");
+                assert!(
+                    updated.iter().eq(next.iter()),
+                    "splice {start}..{end} inserting {length}"
+                );
             }
         }
     }
@@ -270,15 +339,33 @@ mod tests {
             (call_expression function: (identifier) @reference.call)
             (call_expression function: (identifier) @name) @reference.call";
         let index = SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(query))?;
-        for source in ["fn a(){} fn b() { a(); }", "// α\nfn x(){} fn b() { a(); }", "fn b() { a(); } fn a(){}"] {
+        for source in [
+            "fn a(){} fn b() { a(); }",
+            "// α\nfn x(){} fn b() { a(); }",
+            "fn b() { a(); } fn a(){}",
+        ] {
             let parsed = index.extract("id", "test.rs", "v", source)?;
             assert_eq!(parsed.references.len(), 1);
             let start = source.find("a();").context("missing reference")?;
-            let hit = parsed.selection(&ByteRange { start, end: start + 1 });
+            let hit = parsed.selection(&ByteRange {
+                start,
+                end: start + 1,
+            });
             let reference = hit.references.first().context("missing match")?;
             assert_eq!(reference.name, "a");
-            assert_eq!(reference.targets.len(), usize::from(source.contains("fn a()")));
-            assert!(parsed.selection(&ByteRange { start: start + 1, end: start + 1 }).references.is_empty());
+            assert_eq!(
+                reference.targets.len(),
+                usize::from(source.contains("fn a()"))
+            );
+            assert!(
+                parsed
+                    .selection(&ByteRange {
+                        start: start + 1,
+                        end: start + 1
+                    })
+                    .references
+                    .is_empty()
+            );
         }
         Ok(())
     }
@@ -286,18 +373,32 @@ mod tests {
     #[test]
     fn malformed_syntax_and_missing_reference_queries_never_imply_resolution() -> Result<()> {
         let query = "(function_item name: (identifier) @name) @definition.function";
-        let declarations = SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(query))?;
+        let declarations =
+            SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(query))?;
         let calls = SemanticIndex::fixture(
             "rust",
             tree_sitter_rust::LANGUAGE.into(),
-            Some(&format!("{query}\n(call_expression function: (identifier) @reference.call)")),
+            Some(&format!(
+                "{query}\n(call_expression function: (identifier) @reference.call)"
+            )),
         )?;
         let source = "fn a() {} fn caller() { a(); } fn broken( {";
         let start = source.find("a();").context("missing call")?;
-        let range = ByteRange { start, end: start + 1 };
+        let range = ByteRange {
+            start,
+            end: start + 1,
+        };
         let parsed = calls.extract("id", "test.rs", "v", source)?;
         assert_eq!(parsed.index_status, "parse_error");
-        assert_eq!(parsed.selection(&range).references.first().context("missing reference")?.confidence, "unresolved");
+        assert_eq!(
+            parsed
+                .selection(&range)
+                .references
+                .first()
+                .context("missing reference")?
+                .confidence,
+            "unresolved"
+        );
         let parsed = declarations.extract("id", "test.rs", "v", source)?;
         assert_eq!(parsed.coverage["references_configured"], false);
         assert!(parsed.selection(&range).references.is_empty());

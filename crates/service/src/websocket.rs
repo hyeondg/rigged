@@ -29,7 +29,9 @@ use super::{Call, MAX_FRAME_BYTES};
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn config() -> WebSocketConfig {
-    WebSocketConfig::default().max_frame_size(Some(MAX_FRAME_BYTES)).max_message_size(Some(MAX_FRAME_BYTES))
+    WebSocketConfig::default()
+        .max_frame_size(Some(MAX_FRAME_BYTES))
+        .max_message_size(Some(MAX_FRAME_BYTES))
 }
 
 #[derive(Default, Deserialize)]
@@ -46,7 +48,10 @@ pub(super) struct Member {
 
 impl Member {
     pub(super) fn principal(&self) -> String {
-        self.github_id.map_or_else(|| format!("member:{}", self.name), |id| format!("github:{id}"))
+        self.github_id.map_or_else(
+            || format!("member:{}", self.name),
+            |id| format!("github:{id}"),
+        )
     }
 
     pub(super) async fn request(
@@ -56,7 +61,10 @@ impl Member {
         uid: u32,
         req: &mut super::Request,
     ) -> Result<Value> {
-        ensure!(req.v == 1, "unsupported_protocol: expected protocol version 1");
+        ensure!(
+            req.v == 1,
+            "unsupported_protocol: expected protocol version 1"
+        );
         let current;
         let access = if let Some(id) = self.github_id {
             current = service.store.github_access(id)?;
@@ -80,7 +88,9 @@ impl Member {
                 }
                 Ok(json!({"items":items}))
             }
-            Method::SharedRead if req.params["kind"] == "session" && access.sessions.iter().any(|s| s == id) => {
+            Method::SharedRead
+                if req.params["kind"] == "session" && access.sessions.iter().any(|s| s == id) =>
+            {
                 let after = req.params["after"].as_str().unwrap_or("0");
                 let page = service.store.event_page(id, after, 100, true)?;
                 let mut text = String::new();
@@ -101,18 +111,28 @@ impl Member {
                         text.push_str(&entry);
                     }
                 }
-                Ok(json!({"text":text,"author_lines":author_lines,"done":page["done"],"next":page["next_sequence"]}))
+                Ok(
+                    json!({"text":text,"author_lines":author_lines,"done":page["done"],"next":page["next_sequence"]}),
+                )
             }
-            Method::SharedRead if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) => {
+            Method::SharedRead
+                if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) =>
+            {
                 let note = service.workspace.annotation(id, None)?;
                 let original = &note["original"];
                 let mut text = format!(
                     "{} @ {}\n\n{}\n",
                     original["path"].as_str().context("invalid shared path")?,
-                    original["version"].as_str().context("invalid shared version")?,
+                    original["version"]
+                        .as_str()
+                        .context("invalid shared version")?,
                     original["quote"].as_str().context("invalid shared quote")?
                 );
-                let mut replies = note["replies"].as_array().context("missing replies")?.iter().collect::<Vec<_>>();
+                let mut replies = note["replies"]
+                    .as_array()
+                    .context("missing replies")?
+                    .iter()
+                    .collect::<Vec<_>>();
                 replies.sort_by_key(|r| (r["created_at"].as_str(), r["reply_id"].as_str()));
                 let mut author_lines = Vec::new();
                 let mut line = text.matches('\n').count();
@@ -120,7 +140,9 @@ impl Member {
                     author_lines.push(line + 1);
                     let entry = format!(
                         "\n{}\n{}\n",
-                        message["author"].as_str().context("invalid shared author")?,
+                        message["author"]
+                            .as_str()
+                            .context("invalid shared author")?,
                         message["body"].as_str().context("invalid shared body")?
                     );
                     line += entry.matches('\n').count();
@@ -139,7 +161,9 @@ impl Member {
                 super::normalize(service, client, uid, &principal, &mut reply)?;
                 let author = self.github_id.map(|_| format!("github:{}", self.name));
                 let actor = service.workspace.human_actor(&principal, &self.name);
-                service.request_as(&reply, None, Some(actor), author.as_deref()).await?;
+                service
+                    .request_as(&reply, None, Some(actor), author.as_deref())
+                    .await?;
                 Ok(json!({"posted":true}))
             }
             _ => anyhow::bail!("permission_denied: item or action not shared"),
@@ -155,7 +179,10 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub async fn bind(address: SocketAddr, file: Option<&Path>) -> Result<Self> {
-        ensure!(address.ip().is_loopback(), "bind WebSocket to loopback behind a TLS proxy");
+        ensure!(
+            address.ip().is_loopback(),
+            "bind WebSocket to loopback behind a TLS proxy"
+        );
         let entries = if let Some(file) = file {
             let entries: HashMap<String, Member> = serde_json::from_slice(&std::fs::read(file)?)?;
             ensure!(!entries.is_empty(), "empty member list");
@@ -172,7 +199,9 @@ impl Endpoint {
             );
             ensure!(
                 (1..=48).contains(&name.len())
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
                 "invalid member name"
             );
             ensure!(
@@ -180,7 +209,12 @@ impl Endpoint {
                 "expected SHA-256 token digest"
             );
             member.name = name;
-            ensure!(members.insert(digest.to_ascii_lowercase(), Arc::new(member)).is_none(), "duplicate token digest");
+            ensure!(
+                members
+                    .insert(digest.to_ascii_lowercase(), Arc::new(member))
+                    .is_none(),
+                "duplicate token digest"
+            );
         }
         let github = std::env::var("TEAMMATES_GITHUB_CLIENT_ID")
             .ok()
@@ -188,10 +222,18 @@ impl Endpoint {
             .map(github::GitHub::new)
             .transpose()?
             .map(Arc::new);
-        Ok(Self { listener: TcpListener::bind(address).await?, members: Arc::new(members), github })
+        Ok(Self {
+            listener: TcpListener::bind(address).await?,
+            members: Arc::new(members),
+            github,
+        })
     }
 
-    pub(super) async fn serve(self, tx: mpsc::Sender<Call>, events: broadcast::Sender<Value>) -> Result<()> {
+    pub(super) async fn serve(
+        self,
+        tx: mpsc::Sender<Call>,
+        events: broadcast::Sender<Value>,
+    ) -> Result<()> {
         let slots = Arc::new(Semaphore::new(128));
         loop {
             let permit = slots.clone().acquire_owned().await?;
@@ -207,7 +249,12 @@ impl Endpoint {
                 {
                     let member = match token_member {
                         Some(member) => member,
-                        None => github.context("GitHub sign-in disabled")?.login(&mut socket).await?,
+                        None => {
+                            github
+                                .context("GitHub sign-in disabled")?
+                                .login(&mut socket)
+                                .await?
+                        }
                     };
                     let oauth = member.github_id.is_some();
                     let (local, bridge) = UnixStream::pair()?;
@@ -234,16 +281,23 @@ async fn authenticate(
     let socket = accept_hdr_async_with_config(
         stream,
         |request: &Request, response: Response| {
-            if request.uri().path_and_query().is_some_and(|path| path.as_str() == "/rpc")
+            if request
+                .uri()
+                .path_and_query()
+                .is_some_and(|path| path.as_str() == "/rpc")
                 && !request.headers().contains_key("origin")
-                && let Some(auth) = request.headers().get("authorization").and_then(|h| h.to_str().ok())
+                && let Some(auth) = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|h| h.to_str().ok())
             {
                 if github_enabled && auth == "Teammates-GitHub" {
                     return Ok(response);
                 }
                 if let Some(token) = auth.strip_prefix("Bearer ")
                     && token.len() >= 32
-                    && let Some(member) = members.get(&format!("{:x}", Sha256::digest(token.as_bytes())))
+                    && let Some(member) =
+                        members.get(&format!("{:x}", Sha256::digest(token.as_bytes())))
                 {
                     name = Some(member.clone());
                     return Ok(response);
@@ -310,7 +364,10 @@ async fn open_server(
     let base: Uri = server.parse()?;
     let authority = base.authority().context("server requires a host")?;
     ensure!(
-        !authority.as_str().contains('@') && base.path() == "/" && base.query().is_none() && !server.contains('#'),
+        !authority.as_str().contains('@')
+            && base.path() == "/"
+            && base.query().is_none()
+            && !server.contains('#'),
         "use a server origin without credentials, path or query"
     );
     let scheme = match base.scheme_str() {
@@ -318,11 +375,17 @@ async fn open_server(
         Some("http") if matches!(base.host(), Some("127.0.0.1" | "[::1]")) => "ws",
         _ => anyhow::bail!("use https or loopback http"),
     };
-    ensure!(token.as_ref().is_none_or(|s| s.len() >= 32), "invalid TEAMMATES_TOKEN");
+    ensure!(
+        token.as_ref().is_none_or(|s| s.len() >= 32),
+        "invalid TEAMMATES_TOKEN"
+    );
     let mut request = format!("{scheme}://{authority}/rpc").into_client_request()?;
     let mut auth = token
         .as_ref()
-        .map_or_else(|| "Teammates-GitHub".to_owned(), |token| format!("Bearer {token}"))
+        .map_or_else(
+            || "Teammates-GitHub".to_owned(),
+            |token| format!("Bearer {token}"),
+        )
         .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
@@ -331,19 +394,31 @@ async fn open_server(
             .install_default()
             .map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
     }
-    let (mut socket, _) = timeout(TIMEOUT, connect_async_with_config(request, Some(config()), true)).await??;
+    let (mut socket, _) = timeout(
+        TIMEOUT,
+        connect_async_with_config(request, Some(config()), true),
+    )
+    .await??;
     if token.is_none() {
-        timeout(Duration::from_secs(940), github::wait_for_login(&mut socket)).await??;
+        timeout(
+            Duration::from_secs(940),
+            github::wait_for_login(&mut socket),
+        )
+        .await??;
     }
     Ok(socket)
 }
 
 pub async fn connect(server: &str) -> Result<()> {
-    let token = std::env::var("TEAMMATES_TOKEN").ok().filter(|s| !s.is_empty());
+    let token = std::env::var("TEAMMATES_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
     let socket = match open_server(server, token.as_deref()).await {
         Err(error) if token.is_none() => {
             let event = protocol::notification("auth.error", json!({}));
-            tokio::io::stdout().write_all(format!("{event}\n").as_bytes()).await?;
+            tokio::io::stdout()
+                .write_all(format!("{event}\n").as_bytes())
+                .await?;
             return Err(error);
         }
         result => result?,

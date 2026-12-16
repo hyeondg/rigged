@@ -8,12 +8,15 @@ pub struct Command<'a> {
 
 impl Command<'_> {
     pub(super) fn save(&self, transaction: &Transaction<'_>, receipt: &Value) -> Result<()> {
-        transaction.execute("INSERT INTO native_commands VALUES (?,?,?,?)", params![
-            self.thread,
-            self.operation,
-            self.fingerprint,
-            serde_json::to_string(receipt)?
-        ])?;
+        transaction.execute(
+            "INSERT INTO native_commands VALUES (?,?,?,?)",
+            params![
+                self.thread,
+                self.operation,
+                self.fingerprint,
+                serde_json::to_string(receipt)?
+            ],
+        )?;
         Ok(())
     }
 }
@@ -30,7 +33,11 @@ pub enum Outcome {
     Read(Value),
     Reply(Value),
     Denied(&'static str),
-    Draft { read_receipt: String, text: String, reason: String },
+    Draft {
+        read_receipt: String,
+        text: String,
+        reason: String,
+    },
 }
 
 pub fn handle(run: &Run, context: &Value) -> Value {
@@ -49,13 +56,27 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((fingerprint, receipt)) = saved else { return Ok(None) };
-        ensure!(fingerprint == command.fingerprint, "idempotency_conflict: different native command");
+        let Some((fingerprint, receipt)) = saved else {
+            return Ok(None);
+        };
+        ensure!(
+            fingerprint == command.fingerprint,
+            "idempotency_conflict: different native command"
+        );
         Ok(Some(serde_json::from_str(&receipt)?))
     }
 
-    pub(super) fn create_native_in(transaction: &Transaction<'_>, root: &Path, input: NativeInput) -> Result<Run> {
-        let NativeInput { mut capture, actor_id, prompt, context } = input;
+    pub(super) fn create_native_in(
+        transaction: &Transaction<'_>,
+        root: &Path,
+        input: NativeInput,
+    ) -> Result<Run> {
+        let NativeInput {
+            mut capture,
+            actor_id,
+            prompt,
+            context,
+        } = input;
         let session = Self::create_session_in(transaction, root, &actor_id)?;
         capture.session_id = session.id.clone();
         let file = context["file_id"].as_str().context("missing file id")?;
@@ -71,8 +92,14 @@ impl Store {
         Self::start_with_context_in(transaction, &input, context)
     }
 
-    pub fn start_native(&mut self, command: &Command<'_>, input: NativeInput) -> Result<(Run, Value)> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pub fn start_native(
+        &mut self,
+        command: &Command<'_>,
+        input: NativeInput,
+    ) -> Result<(Run, Value)> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let context = input.context;
         let run = Self::create_native_in(&transaction, &self.root, input)?;
         let receipt = handle(&run, context);
@@ -89,13 +116,31 @@ impl Store {
         fork: Option<StagedFork>,
         limit: usize,
     ) -> Result<Run> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count: i64 =
-            tx.query_row("SELECT count(*) FROM native_links WHERE parent_id=?", [&parent.id], |row| row.get(0))?;
-        ensure!(count < i64::try_from(limit)?, "budget_exceeded: dependent run limit");
-        Self::record_tool_event_in(&tx, &parent.id, &parent.generation, "tool.called", &serde_json::to_value(call)?)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM native_links WHERE parent_id=?",
+            [&parent.id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            count < i64::try_from(limit)?,
+            "budget_exceeded: dependent run limit"
+        );
+        Self::record_tool_event_in(
+            &tx,
+            &parent.id,
+            &parent.generation,
+            "tool.called",
+            &serde_json::to_value(call)?,
+        )?;
         if let Some(fork) = fork {
-            fork.persist(&tx, &format!("native-fork:{}", new_id()), &call.fingerprint()?)?;
+            fork.persist(
+                &tx,
+                &format!("native-fork:{}", new_id()),
+                &call.fingerprint()?,
+            )?;
         }
         let context = input.context;
         let run = Self::create_native_in(&tx, &self.root, input)?;
@@ -168,7 +213,9 @@ impl Store {
         generation: &str,
         context: &Value,
     ) -> Result<Value> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = load_run(&transaction, id)?;
         ensure_generation(&run, parse_generation(generation)?)?;
         ensure_running(&run)?;
@@ -183,8 +230,16 @@ impl Store {
         replay_invocation(&self.connection, &run.id, &run.generation, call)
     }
 
-    pub fn native_result(&mut self, id: &str, generation: &str, call: &Invocation, outcome: Outcome) -> Result<Value> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pub fn native_result(
+        &mut self,
+        id: &str,
+        generation: &str,
+        call: &Invocation,
+        outcome: Outcome,
+    ) -> Result<Value> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = load_run(&transaction, id)?;
         ensure_generation(&run, parse_generation(generation)?)?;
         ensure_running(&run)?;
@@ -194,28 +249,41 @@ impl Store {
             return Ok(result);
         }
         if !matches!(outcome, Outcome::Reply(_)) {
-            Self::record_tool_event_in(&transaction, id, generation, "tool.called", &serde_json::to_value(call)?)?;
+            Self::record_tool_event_in(
+                &transaction,
+                id,
+                generation,
+                "tool.called",
+                &serde_json::to_value(call)?,
+            )?;
         }
         let mut result = match outcome {
             Outcome::Read(value) | Outcome::Reply(value) => value,
             Outcome::Denied(code) => json!({"error":code}),
-            Outcome::Draft { read_receipt, text, reason } => {
+            Outcome::Draft {
+                read_receipt,
+                text,
+                reason,
+            } => {
                 let authorized: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM native_invocations WHERE run_id=? AND generation=?
                      AND name='read_file' AND successful=1 AND receipt_id=? AND turn<?)",
                     params![id, generation, read_receipt, turn],
                     |row| row.get(0),
                 )?;
-                let exists: bool =
-                    transaction
-                        .query_row("SELECT EXISTS(SELECT 1 FROM proposals WHERE run_id=?)", [id], |row| row.get(0))?;
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proposals WHERE run_id=?)",
+                    [id],
+                    |row| row.get(0),
+                )?;
                 if !authorized {
                     json!({"error":"read_receipt_required"})
                 } else if exists {
                     json!({"error":"draft_exists"})
                 } else {
                     let lines = text.split('\n').map(str::to_owned).collect();
-                    let proposal = Self::create_proposal_in(&transaction, id, generation, lines, &reason)?;
+                    let proposal =
+                        Self::create_proposal_in(&transaction, id, generation, lines, &reason)?;
                     json!({"proposal_id":proposal.id,"status":proposal.status})
                 }
             }
@@ -229,17 +297,20 @@ impl Store {
             "tool.result",
             &json!({"turn":turn,"call_id":call.call_id,"name":call.name,"result":result}),
         )?;
-        transaction.execute("INSERT INTO native_invocations VALUES (?,?,?,?,?,?,?,?,?)", params![
-            id,
-            generation,
-            call.call_id,
-            turn,
-            fingerprint,
-            call.name,
-            receipt,
-            event.id,
-            result.get("error").is_none()
-        ])?;
+        transaction.execute(
+            "INSERT INTO native_invocations VALUES (?,?,?,?,?,?,?,?,?)",
+            params![
+                id,
+                generation,
+                call.call_id,
+                turn,
+                fingerprint,
+                call.name,
+                receipt,
+                event.id,
+                result.get("error").is_none()
+            ],
+        )?;
         transaction.commit()?;
         Ok(result)
     }
@@ -249,7 +320,9 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
     let draft = load_proposal(transaction, id)?;
     let run = load_run(transaction, &draft.run_id)?;
     ensure!(
-        run.status == "completed" && run.generation == draft.run_generation && draft.status == "proposed",
+        run.status == "completed"
+            && run.generation == draft.run_generation
+            && draft.status == "proposed",
         "stale_approval: native draft is no longer available"
     );
     let event = new_id();
@@ -260,7 +333,10 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
         Some(&run.id),
         "proposal.integrated",
         &json!({"proposal_id":id,"integration":receipt}),
-        &[proposal_last_event(transaction, id)?, run_last_event(transaction, &run.id)?],
+        &[
+            proposal_last_event(transaction, id)?,
+            run_last_event(transaction, &run.id)?,
+        ],
     )?;
     require_cas(transaction.execute(
         "UPDATE proposals SET status='applied',apply_token=?,receipt_json=?,last_event_id=? WHERE id=? AND status='proposed'",
@@ -277,11 +353,19 @@ pub struct NativeInput<'a> {
 
 impl Invocation {
     fn fingerprint(&self) -> Result<String> {
-        Ok(hash_bytes(&serde_json::to_vec(&(&self.name, &self.arguments))?))
+        Ok(hash_bytes(&serde_json::to_vec(&(
+            &self.name,
+            &self.arguments,
+        ))?))
     }
 }
 
-fn replay_invocation(connection: &Connection, id: &str, generation: &str, call: &Invocation) -> Result<Option<Value>> {
+fn replay_invocation(
+    connection: &Connection,
+    id: &str,
+    generation: &str,
+    call: &Invocation,
+) -> Result<Option<Value>> {
     let fingerprint = call.fingerprint()?;
     let prior: Option<(String, Vec<u8>)> = connection
         .query_row(
@@ -292,8 +376,13 @@ fn replay_invocation(connection: &Connection, id: &str, generation: &str, call: 
         )
         .optional()?;
     if let Some((previous, bytes)) = prior {
-        ensure!(fingerprint == previous, "idempotency_conflict: tool call id changed arguments");
-        return Ok(Some(serde_json::from_slice::<Value>(&bytes)?["result"].take()));
+        ensure!(
+            fingerprint == previous,
+            "idempotency_conflict: tool call id changed arguments"
+        );
+        return Ok(Some(
+            serde_json::from_slice::<Value>(&bytes)?["result"].take(),
+        ));
     }
     Ok(None)
 }
@@ -303,7 +392,9 @@ pub(super) fn cancel_dependents(tx: &Transaction<'_>, id: &str) -> Result<()> {
         "SELECT r.id FROM native_links l JOIN runs r ON l.child_id=r.id
         WHERE l.parent_id=? AND r.status='running'",
     )?;
-    let ids = statement.query_map([id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids = statement
+        .query_map([id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for child in ids {
         Store::cancel_run_in(tx, &child)?;
     }
@@ -319,7 +410,9 @@ fn latest_transfer(connection: &Connection, id: &str) -> Result<Option<Value>> {
             |row| row.get(0),
         )
         .optional()?;
-    bytes.map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into)).transpose()
+    bytes
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
 }
 
 impl Store {
@@ -327,8 +420,15 @@ impl Store {
         latest_transfer(&self.connection, id)
     }
 
-    pub fn offer_handoff(&mut self, command: &Command<'_>, run: &Run, mut offer: Value) -> Result<Value> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pub fn offer_handoff(
+        &mut self,
+        command: &Command<'_>,
+        run: &Run,
+        mut offer: Value,
+    ) -> Result<Value> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         offer["offer_id"] = new_id().into();
         Self::record_tool_event_in(&tx, &run.id, &run.generation, "task.offered", &offer)?;
         command.save(&tx, &offer)?;
@@ -343,7 +443,9 @@ impl Store {
         offer: &Value,
         input: NativeInput,
     ) -> Result<(Run, Value)> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             latest_transfer(&tx, &run.id)?.as_ref() == Some(offer),
             "stale_offer: select the latest handoff for this revision"

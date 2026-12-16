@@ -6,7 +6,12 @@ fn edits(base: &[&str], lines: &[&str]) -> Result<Vec<Edit<usize>>> {
     let prefix = base.iter().zip(lines).take_while(|(a, b)| a == b).count();
     let left = base.get(prefix..).unwrap_or_default();
     let right = lines.get(prefix..).unwrap_or_default();
-    let suffix = left.iter().rev().zip(right.iter().rev()).take_while(|(a, b)| a == b).count();
+    let suffix = left
+        .iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
     // The LCS matrix is quadratic in the unmatched middle, even for a short file of blank lines.
     ensure!(
         (left.len() - suffix + 1).saturating_mul(right.len() - suffix + 1) <= 2_000_000,
@@ -21,11 +26,17 @@ fn edits(base: &[&str], lines: &[&str]) -> Result<Vec<Edit<usize>>> {
                 new += 1;
             }
             diff::Result::Left(_) => {
-                patch.push(Edit { old: old..old + 1, new: new..new });
+                patch.push(Edit {
+                    old: old..old + 1,
+                    new: new..new,
+                });
                 old += 1;
             }
             diff::Result::Right(_) => {
-                patch.push(Edit { old: old..old, new: new..new + 1 });
+                patch.push(Edit {
+                    old: old..old,
+                    new: new..new + 1,
+                });
                 new += 1;
             }
         }
@@ -33,12 +44,29 @@ fn edits(base: &[&str], lines: &[&str]) -> Result<Vec<Edit<usize>>> {
     Ok(patch.into_inner())
 }
 
-fn render(base: &[&str], lines: &[&str], start: usize, end: usize, changes: &[Edit<usize>]) -> String {
+fn render(
+    base: &[&str],
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    changes: &[Edit<usize>],
+) -> String {
     let mut output = String::new();
     let mut cursor = start;
     for edit in changes {
-        output.extend(base.get(cursor..edit.old.start).unwrap_or_default().iter().copied());
-        output.extend(lines.get(edit.new.clone()).unwrap_or_default().iter().copied());
+        output.extend(
+            base.get(cursor..edit.old.start)
+                .unwrap_or_default()
+                .iter()
+                .copied(),
+        );
+        output.extend(
+            lines
+                .get(edit.new.clone())
+                .unwrap_or_default()
+                .iter()
+                .copied(),
+        );
         cursor = edit.old.end;
     }
     output.extend(base.get(cursor..end).unwrap_or_default().iter().copied());
@@ -60,7 +88,12 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
     let mut output = String::new();
     let mut conflicts = Vec::new();
     let mut cursor = 0;
-    while let Some(start) = [left.peek(), right.peek()].into_iter().flatten().map(|edit| edit.old.start).min() {
+    while let Some(start) = [left.peek(), right.peek()]
+        .into_iter()
+        .flatten()
+        .map(|edit| edit.old.start)
+        .min()
+    {
         let mut end = start;
         let mut local = Vec::new();
         let mut incoming = Vec::new();
@@ -68,7 +101,9 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
         loop {
             let previous = end;
             for (queue, group) in [(&mut left, &mut local), (&mut right, &mut incoming)] {
-                while let Some(edit) = queue.next_if(|edit| edit.old.start == start || edit.old.start < end) {
+                while let Some(edit) =
+                    queue.next_if(|edit| edit.old.start == start || edit.old.start < end)
+                {
                     end = end.max(edit.old.end);
                     group.push(edit);
                 }
@@ -124,7 +159,11 @@ mod tests {
     fn overlaps_retain_both_alternatives_and_independent_changes() -> Result<()> {
         let (text, conflicts) = merge("a\nb\nc\nd\n", "a\nB\nc\nD\n", "A\nother\nc\nd\n")?;
         assert_eq!(conflicts.len(), 1);
-        assert!(text.contains("<<<<<<< Teammates parent\n") && text.contains("A\nother\n") && text.ends_with("D\n"));
+        assert!(
+            text.contains("<<<<<<< Teammates parent\n")
+                && text.contains("A\nother\n")
+                && text.ends_with("D\n")
+        );
         assert_eq!(merge("a\n", "p\na\n", "s\na\n")?.1.len(), 1);
         assert_eq!(merge("a\n", "", "s\n")?.1.len(), 1);
         Ok(())

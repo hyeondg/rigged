@@ -87,7 +87,10 @@ impl Server {
         tokio::spawn(async move {
             let mut stream = FramedRead::new(stdout, Frames);
             while let Some(frame) = stream.next().await {
-                if frame.as_ref().is_ok_and(|message| message.get("id").is_none()) {
+                if frame
+                    .as_ref()
+                    .is_ok_and(|message| message.get("id").is_none())
+                {
                     continue;
                 }
                 if tx.send(frame).await.is_err() {
@@ -105,7 +108,8 @@ impl Server {
             generation: uuid::Uuid::new_v4().to_string(),
             mirrors: BTreeMap::new(),
         };
-        let root_uri = Url::from_directory_path(root).map_err(|_| anyhow::anyhow!("invalid root URI"))?;
+        let root_uri =
+            Url::from_directory_path(root).map_err(|_| anyhow::anyhow!("invalid root URI"))?;
         let init = server
             .request(
                 "initialize",
@@ -134,14 +138,17 @@ impl Server {
     async fn write(&mut self, value: Value) -> Result<()> {
         let body = serde_json::to_vec(&value)?;
         ensure!(body.len() <= MAX_FRAME_BYTES, "oversized LSP request");
-        self.stdin.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
+        self.stdin
+            .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+            .await?;
         self.stdin.write_all(&body).await?;
         self.stdin.flush().await?;
         Ok(())
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        self.write(json!({"jsonrpc":"2.0","method":method,"params":params})).await
+        self.write(json!({"jsonrpc":"2.0","method":method,"params":params}))
+            .await
     }
 
     pub fn supports(&self, capability: &str) -> bool {
@@ -152,7 +159,8 @@ impl Server {
     // None represents a provider error. JSON null is a successful empty lookup.
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Option<Value>> {
         self.sequence += 1;
-        self.write(json!({"jsonrpc":"2.0","id":self.sequence,"method":method,"params":params})).await?;
+        self.write(json!({"jsonrpc":"2.0","id":self.sequence,"method":method,"params":params}))
+            .await?;
         loop {
             let message = self.incoming.recv().await.context("LSP closed stdout")??;
             if let Some(method) = message["method"].as_str() {
@@ -180,7 +188,9 @@ impl Server {
             if message.get("error").is_some() {
                 return Ok(None);
             }
-            return Ok(Some(message.get("result").context("missing LSP result")?.clone()));
+            return Ok(Some(
+                message.get("result").context("missing LSP result")?.clone(),
+            ));
         }
     }
 
@@ -194,11 +204,17 @@ impl Server {
         let closed: Vec<_> = self
             .mirrors
             .iter()
-            .filter(|(uri, old)| snapshot.documents.get(*uri).is_none_or(|new| new.id != old.id))
+            .filter(|(uri, old)| {
+                snapshot
+                    .documents
+                    .get(*uri)
+                    .is_none_or(|new| new.id != old.id)
+            })
             .map(|(uri, _)| uri.clone())
             .collect();
         for uri in closed {
-            self.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}})).await?;
+            self.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
+                .await?;
             self.mirrors.remove(&uri);
         }
         for (uri, doc) in &snapshot.documents {
@@ -208,7 +224,10 @@ impl Server {
             }
             let text = doc.rope.to_string();
             let version = if let Some(old) = old {
-                let version = old.version.checked_add(1).context("LSP version exhausted")?;
+                let version = old
+                    .version
+                    .checked_add(1)
+                    .context("LSP version exhausted")?;
                 let mut change = json!({"text":text});
                 if mode == Some(2) {
                     change["range"] = json!({"start":{"line":0,"character":0},"end":old.lines.end(self.encoding)?});
@@ -227,12 +246,15 @@ impl Server {
                 .await?;
                 1
             };
-            self.mirrors.insert(uri.clone(), Mirror {
-                id: doc.id.clone(),
-                hash: doc.hash.clone(),
-                lines: Lines::new(doc.rope.clone()),
-                version,
-            });
+            self.mirrors.insert(
+                uri.clone(),
+                Mirror {
+                    id: doc.id.clone(),
+                    hash: doc.hash.clone(),
+                    lines: Lines::new(doc.rope.clone()),
+                    version,
+                },
+            );
         }
         Ok(())
     }
@@ -247,8 +269,15 @@ mod tests {
         let mut bytes = BytesMut::from("Content-Length: 24\r\n\r\n{\"jsonrpc\":\"2.0\",");
         assert!(frames.decode(&mut bytes)?.is_none());
         bytes.extend_from_slice(b"\"id\":1}");
-        assert_eq!(frames.decode(&mut bytes)?.context("missing frame")?["id"], 1);
-        for header in ["Content-Length: 999999999", "Content-Length: 1\r\nContent-Length: 1", "x: 1"] {
+        assert_eq!(
+            frames.decode(&mut bytes)?.context("missing frame")?["id"],
+            1
+        );
+        for header in [
+            "Content-Length: 999999999",
+            "Content-Length: 1\r\nContent-Length: 1",
+            "x: 1",
+        ] {
             let mut input = BytesMut::from(format!("{header}\r\n\r\n").as_bytes());
             assert!(frames.decode(&mut input).is_err());
         }

@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::thread_index::ThreadDirectory;
 use super::{
-    Workspace, checked, hash, parse_uuid, read_map, read_record, string, validate_path, validate_text,
-    version_frontiers,
+    Workspace, checked, hash, parse_uuid, read_map, read_record, string, validate_path,
+    validate_text, version_frontiers,
 };
 
 const MAX_VIEWS: usize = 4;
@@ -91,19 +91,35 @@ struct Hit {
 type Hits = BTreeMap<Uuid, Hit>;
 
 impl Workspace {
-    pub fn memory(&mut self, method: Method, input: &Value, semantics: &SemanticIndex) -> Result<Value> {
-        let input = if input.is_null() { json!({}) } else { input.clone() };
+    pub fn memory(
+        &mut self,
+        method: Method,
+        input: &Value,
+        semantics: &SemanticIndex,
+    ) -> Result<Value> {
+        let input = if input.is_null() {
+            json!({})
+        } else {
+            input.clone()
+        };
         super::validate_ids(&input)?;
         for pin in input["threads"].as_array().into_iter().flatten() {
             super::validate_ids(pin)?;
         }
-        let request: Request = serde_json::from_value(input).context("invalid_params: malformed Memory request")?;
+        let request: Request =
+            serde_json::from_value(input).context("invalid_params: malformed Memory request")?;
         ensure!(
-            request.workspace_id.as_ref().is_none_or(|id| id == &self.workspace_id),
+            request
+                .workspace_id
+                .as_ref()
+                .is_none_or(|id| id == &self.workspace_id),
             "workspace_mismatch: wrong Workspace"
         );
         ensure!(
-            request.root_id.as_ref().is_none_or(|id| id.to_string() == self.root_id()),
+            request
+                .root_id
+                .as_ref()
+                .is_none_or(|id| id.to_string() == self.root_id()),
             "root_mismatch: unknown root"
         );
         let scope = request.scope.as_deref().unwrap_or("active");
@@ -121,10 +137,17 @@ impl Workspace {
             (Method::MemoryRelated, None, None, Some(text)) if !text.trim().is_empty() => {
                 validate_text(text, 4096, "query")?;
             }
-            _ => bail!("invalid_params: expected file_id or path for file lookup, query for related search"),
+            _ => bail!(
+                "invalid_params: expected file_id or path for file lookup, query for related search"
+            ),
         };
-        ensure!(request.offset == 0 || request.version.is_some(), "invalid_params: pin the version before paging");
-        let active = request.thread_id.unwrap_or(parse_uuid(&self.default_thread_id(), "thread_id")?);
+        ensure!(
+            request.offset == 0 || request.version.is_some(),
+            "invalid_params: pin the version before paging"
+        );
+        let active = request
+            .thread_id
+            .unwrap_or(parse_uuid(&self.default_thread_id(), "thread_id")?);
         let version = match request.version {
             Some(version) => version,
             None => self.scoped_thread(&active.to_string())?.version(),
@@ -134,23 +157,45 @@ impl Workspace {
             request.index_revision.is_none_or(|value| value == revision),
             "resnapshot: parser configuration changed"
         );
-        let primary = Pin { thread_id: active, version: version.clone() };
+        let primary = Pin {
+            thread_id: active,
+            version: version.clone(),
+        };
         let mut selected = BTreeSet::new();
         let mut results = Vec::new();
         let mut coverage = Vec::new();
         let mut ambiguous = false;
         for pin in std::iter::once(primary).chain(request.threads) {
-            ensure!(selected.insert(pin.thread_id), "invalid_params: duplicate Thread");
-            let view = self.memory_view(pin, (method == Method::MemoryRelated).then_some((semantics, &revision)))?;
+            ensure!(
+                selected.insert(pin.thread_id),
+                "invalid_params: duplicate Thread"
+            );
+            let view = self.memory_view(
+                pin,
+                (method == Method::MemoryRelated).then_some((semantics, &revision)),
+            )?;
             let mut report = json!({"thread_id":view.pin.thread_id, "version":view.pin.version,"through":view.through});
             let hits = match method {
-                Method::MemoryForThread => view.files.keys().map(|id| (*id, Hit::exact("binding"))).collect(),
+                Method::MemoryForThread => view
+                    .files
+                    .keys()
+                    .map(|id| (*id, Hit::exact("binding")))
+                    .collect(),
                 Method::MemoryForFile => view.exact(request.file_id, request.path.as_deref()),
-                _ => view.related(request.query.as_deref().context("missing search query")?.trim(), &mut report)?,
+                _ => view.related(
+                    request
+                        .query
+                        .as_deref()
+                        .context("missing search query")?
+                        .trim(),
+                    &mut report,
+                )?,
             };
             if method == Method::MemoryForFile {
-                ambiguous |=
-                    hits.len() > 1 || hits.keys().any(|id| view.files.get(id).is_some_and(|file| file.paths.len() > 1));
+                ambiguous |= hits.len() > 1
+                    || hits
+                        .keys()
+                        .any(|id| view.files.get(id).is_some_and(|file| file.paths.len() > 1));
             }
             coverage.push(report);
             for (id, hit) in hits {
@@ -170,21 +215,34 @@ impl Workspace {
                 .then_with(|| (left, a).cmp(&(right, b)))
         });
         let count = results.len();
-        ensure!(request.offset <= count, "invalid_params: invalid Memory offset");
+        ensure!(
+            request.offset <= count,
+            "invalid_params: invalid Memory offset"
+        );
         let mut items = Vec::new();
-        for (thread, id, hit) in results.into_iter().skip(request.offset).take(request.limit.unwrap_or(10).clamp(1, 30))
+        for (thread, id, hit) in results
+            .into_iter()
+            .skip(request.offset)
+            .take(request.limit.unwrap_or(10).clamp(1, 30))
         {
             items.push(self.memory_item(thread, id, hit)?);
         }
         let next = request.offset + items.len();
-        checked(json!({"workspace_id":self.workspace_id,"root_id":self.root_id(),"thread_id":active,
+        checked(
+            json!({"workspace_id":self.workspace_id,"root_id":self.root_id(),"thread_id":active,
             "version":version,"scope":scope,"coverage":coverage,"index_revision":revision,"ambiguous":ambiguous,
-            "items":items,"next":next,"done":next == count}))
+            "items":items,"next":next,"done":next == count}),
+        )
     }
 
     fn memory_item(&mut self, thread: Uuid, id: Uuid, hit: Hit) -> Result<Value> {
-        let view =
-            self.memory.views.iter().rev().find(|view| view.pin.thread_id == thread).context("missing Memory view")?;
+        let view = self
+            .memory
+            .views
+            .iter()
+            .rev()
+            .find(|view| view.pin.thread_id == thread)
+            .context("missing Memory view")?;
         let file = view.files.get(&id).context("missing Memory file")?;
         let mut item = json!({"thread_id":thread,"version":view.pin.version,"file_id":id,
                 "path":file.paths.first(),"path_candidates":file.paths,"retired":file.retired,
@@ -196,12 +254,19 @@ impl Workspace {
             if let Some(reply) = excerpt["reply_id"].as_str() {
                 view.reply_origins.get(&Uuid::parse_str(reply).ok()?)
             } else {
-                view.discussion_origins.get(&Uuid::parse_str(excerpt["discussion_id"].as_str()?).ok()?)
+                view.discussion_origins
+                    .get(&Uuid::parse_str(excerpt["discussion_id"].as_str()?).ok()?)
             }
         });
         let through = view.through;
-        let citations =
-            [hit.delta, message.copied(), file.last_delta, file.last_edit, file.last_integration, file.created];
+        let citations = [
+            hit.delta,
+            message.copied(),
+            file.last_delta,
+            file.last_edit,
+            file.last_integration,
+            file.created,
+        ];
         let branch = self.scoped_thread(&thread.to_string())?;
         let doc = branch.at_version(&version)?;
         let document = branch.projected(&doc, &id.to_string())?;
@@ -222,13 +287,15 @@ impl Workspace {
     }
 
     fn memory_view(&mut self, pin: Pin, search: Option<(&SemanticIndex, &str)>) -> Result<&View> {
-        let cached = self
-            .memory
-            .views
-            .iter()
-            .position(|view| view.pin.thread_id == pin.thread_id && view.pin.version == pin.version);
+        let cached = self.memory.views.iter().position(|view| {
+            view.pin.thread_id == pin.thread_id && view.pin.version == pin.version
+        });
         let mut view = match cached {
-            Some(index) => self.memory.views.remove(index).context("missing Memory cache entry")?,
+            Some(index) => self
+                .memory
+                .views
+                .remove(index)
+                .context("missing Memory cache entry")?,
             None => {
                 let branch = self.scoped_thread(&pin.thread_id.to_string())?;
                 version_frontiers(branch.scope(), &pin.version)?;
@@ -237,7 +304,10 @@ impl Workspace {
             }
         };
         if let Some((semantics, revision)) = search
-            && view.search.as_ref().is_none_or(|index| index.revision != revision)
+            && view
+                .search
+                .as_ref()
+                .is_none_or(|index| index.revision != revision)
         {
             let branch = self.scoped_thread(&view.pin.thread_id.to_string())?;
             view.search = Some(Search::build(branch, &view, semantics, revision)?);
@@ -250,17 +320,22 @@ impl Workspace {
     }
 
     fn memory_citation(&self, delta: &str, doc: &LoroDoc, through: i64) -> Result<Value> {
-        let (origin, version, source, metadata): (String, String, String, String) = self.connection.query_row(
-            "SELECT d.thread_id,c.after_version,d.source,d.metadata FROM thread_deltas d
+        let (origin, version, source, metadata): (String, String, String, String) =
+            self.connection.query_row(
+                "SELECT d.thread_id,c.after_version,d.source,d.metadata FROM thread_deltas d
              JOIN workspace_changes c ON c.sequence=d.change_sequence
              JOIN thread_history_entries e USING(delta_id)
              WHERE d.delta_id=? AND e.thread_id=? AND e.sequence<=?",
-            params![delta, self.thread_id(), through],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+                params![delta, self.thread_id(), through],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
         // Inherited checkpoints keep the origin's version namespace. Only use
         // frontiers present in this pinned descendant, never the parent's head.
-        let scope = if origin == self.default_thread_id() { self.workspace_id.to_string() } else { origin.clone() };
+        let scope = if origin == self.default_thread_id() {
+            self.workspace_id.to_string()
+        } else {
+            origin.clone()
+        };
         let checkpoint = doc.fork_at(&version_frontiers(scope, &version)?)?;
         let mut metadata: Value = serde_json::from_str(&metadata)?;
         super::actor::upgrade(&mut metadata)?;
@@ -292,8 +367,15 @@ impl View {
         };
         for (id, record) in read_map(&doc, "documents")? {
             let document = workspace.projected(&doc, &id.to_string())?;
-            view.paths.entry(string(&record, "path")?.into()).or_default().insert(id);
-            let file = File { paths: document.path_candidates.clone(), retired: document.retired, ..File::default() };
+            view.paths
+                .entry(string(&record, "path")?.into())
+                .or_default()
+                .insert(id);
+            let file = File {
+                paths: document.path_candidates.clone(),
+                retired: document.retired,
+                ..File::default()
+            };
             view.files.insert(id, file);
         }
         let mut renames = HashMap::new();
@@ -310,18 +392,30 @@ impl View {
         let mut replies = HashMap::new();
         for (operation, reply) in read_map(&doc, "replies")? {
             if let Some(delta) = operation_delta(&doc, &operation.to_string())? {
-                replies.insert(delta, (operation, parse_uuid(string(&reply, "annotation_id")?, "annotation_id")?));
+                replies.insert(
+                    delta,
+                    (
+                        operation,
+                        parse_uuid(string(&reply, "annotation_id")?, "annotation_id")?,
+                    ),
+                );
             }
         }
         for path in view.paths.keys() {
             if path.components().count() > 1
                 && let Some(name) = path.file_name()
             {
-                view.names.entry(name.into()).or_default().insert(path.clone());
+                view.names
+                    .entry(name.into())
+                    .or_default()
+                    .insert(path.clone());
             }
         }
         for (id, note) in read_map(&doc, "annotations")? {
-            view.link_discussion(parse_uuid(string(&note["original"], "document_id")?, "document_id")?, id)?;
+            view.link_discussion(
+                parse_uuid(string(&note["original"], "document_id")?, "document_id")?,
+                id,
+            )?;
         }
         for (file, discussion) in ThreadDirectory::historical(&doc)?.associations() {
             view.link_discussion(file, discussion)?;
@@ -334,9 +428,13 @@ impl View {
         )?;
         let mut rows = statement.query(params![view.pin.thread_id.to_string(), through])?;
         while let Some(row) = rows.next()? {
-            let Some(id) = row.get::<_, Option<String>>(2)? else { continue };
+            let Some(id) = row.get::<_, Option<String>>(2)? else {
+                continue;
+            };
             let id = parse_uuid(&id, "file_id")?;
-            let Some(file) = view.files.get_mut(&id) else { continue };
+            let Some(file) = view.files.get_mut(&id) else {
+                continue;
+            };
             let delta = parse_uuid(row.get_ref(0)?.as_str()?, "delta_id")?;
             let method = Method::from_wire(row.get_ref(1)?.as_str()?);
             if let Some((target, path)) = renames.remove(&delta)
@@ -364,7 +462,10 @@ impl View {
             if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
                 let actor: super::Actor = serde_json::from_str(record)?;
                 view.actors.entry(actor.id).or_default().insert(id, delta);
-                view.actors.entry(actor.uuid.to_string()).or_default().insert(id, delta);
+                view.actors
+                    .entry(actor.uuid.to_string())
+                    .or_default()
+                    .insert(id, delta);
             }
             if row.get_ref(5)?.as_str_or_null()?.is_some() {
                 file.last_integration = Some(delta);
@@ -375,7 +476,11 @@ impl View {
     }
 
     fn link_discussion(&mut self, file: Uuid, discussion: Uuid) -> Result<()> {
-        self.files.get_mut(&file).context("missing discussion file")?.discussions.insert(discussion);
+        self.files
+            .get_mut(&file)
+            .context("missing discussion file")?
+            .discussions
+            .insert(discussion);
         self.discussions.entry(discussion).or_default().insert(file);
         Ok(())
     }
@@ -399,7 +504,13 @@ impl View {
                     } else {
                         "historical_path"
                     };
-                    hits.insert(*id, Hit { delta: file.renames.get(path).cloned(), ..Hit::exact(reason) });
+                    hits.insert(
+                        *id,
+                        Hit {
+                            delta: file.renames.get(path).cloned(),
+                            ..Hit::exact(reason)
+                        },
+                    );
                 }
             }
         }
@@ -409,13 +520,21 @@ impl View {
 
 fn operation_delta(doc: &LoroDoc, operation: &str) -> Result<Option<Uuid>> {
     read_record(doc, "operations", operation)?
-        .and_then(|record| record["delta"]["delta_id"].as_str().map(|id| parse_uuid(id, "delta_id")))
+        .and_then(|record| {
+            record["delta"]["delta_id"]
+                .as_str()
+                .map(|id| parse_uuid(id, "delta_id"))
+        })
         .transpose()
 }
 
 impl Hit {
     fn exact(reason: &'static str) -> Self {
-        Self { score: 3.0 / 61.0, reasons: BTreeSet::from([reason]), ..Self::default() }
+        Self {
+            score: 3.0 / 61.0,
+            reasons: BTreeSet::from([reason]),
+            ..Self::default()
+        }
     }
 }
 
@@ -436,7 +555,12 @@ struct Symbol {
 }
 
 impl Search {
-    fn build(workspace: &Workspace, view: &View, semantics: &SemanticIndex, revision: &str) -> Result<Self> {
+    fn build(
+        workspace: &Workspace,
+        view: &View,
+        semantics: &SemanticIndex,
+        revision: &str,
+    ) -> Result<Self> {
         // FTS5's BM25 statistics are corpus-wide. A WHERE clause on a shared
         // index would still let another branch influence the ranking.
         let mut search = Self {
@@ -473,7 +597,13 @@ impl Search {
                 }
                 budget -= size;
                 let text = file.snapshot().text();
-                insert.execute(params![id.to_string(), None::<String>, None::<String>, path, text])?;
+                insert.execute(params![
+                    id.to_string(),
+                    None::<String>,
+                    None::<String>,
+                    path,
+                    text
+                ])?;
                 search.indexed += 1;
                 if file.path_candidates.len() != 1 {
                     continue;
@@ -481,7 +611,8 @@ impl Search {
                 // Child syntax uses startup grammar rules without inheriting a
                 // live editor's per-document language override or LSP state.
                 let key = if workspace.branch.is_some() {
-                    protocol::stable_uuid("semantic-file", format!("{}/{}", view.pin.thread_id, id)).to_string()
+                    protocol::stable_uuid("semantic-file", format!("{}/{}", view.pin.thread_id, id))
+                        .to_string()
                 } else {
                     id.to_string()
                 };
@@ -501,7 +632,10 @@ impl Search {
                         .entry(name.into())
                         .or_default()
                         .entry(*id)
-                        .or_insert_with(|| Symbol { definition, range: range.clone() });
+                        .or_insert_with(|| Symbol {
+                            definition,
+                            range: range.clone(),
+                        });
                 };
                 for symbol in &parsed.occurrences {
                     if symbol.parse_quality == "complete"
@@ -525,7 +659,12 @@ impl Search {
                     let discussion = string(&message, "annotation_id")?;
                     let body = string(&message, "body")?;
                     let reply = (namespace == "replies").then(|| key.to_string());
-                    for id in view.discussions.get(&parse_uuid(discussion, "annotation_id")?).into_iter().flatten() {
+                    for id in view
+                        .discussions
+                        .get(&parse_uuid(discussion, "annotation_id")?)
+                        .into_iter()
+                        .flatten()
+                    {
                         if view.files.get(id).is_none_or(|file| file.retired) {
                             continue;
                         }
@@ -534,7 +673,13 @@ impl Search {
                             continue;
                         }
                         budget -= body.len();
-                        insert.execute(params![id.to_string(), discussion, reply, None::<String>, body])?;
+                        insert.execute(params![
+                            id.to_string(),
+                            discussion,
+                            reply,
+                            None::<String>,
+                            body
+                        ])?;
                     }
                 }
             }
@@ -553,7 +698,12 @@ impl Search {
         if terms.is_empty() {
             return Ok(false);
         }
-        let expression = terms.iter().take(32).map(|part| format!("\"{part}\"")).collect::<Vec<_>>().join(" OR ");
+        let expression = terms
+            .iter()
+            .take(32)
+            .map(|part| format!("\"{part}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
         let mut statement = self.corpus.prepare(
             "SELECT file_id,discussion_id,reply_id,snippet(evidence,-1,'','',' … ',18)
              FROM evidence WHERE evidence MATCH ? ORDER BY rank,file_id,rowid LIMIT ?",
@@ -577,7 +727,12 @@ impl Search {
             let hit = hits.entry(id).or_default();
             let discussion: Option<String> = row.get(1)?;
             let reply: Option<String> = row.get(2)?;
-            let body = row.get_ref(3)?.as_str()?.chars().take(320).collect::<String>();
+            let body = row
+                .get_ref(3)?
+                .as_str()?
+                .chars()
+                .take(320)
+                .collect::<String>();
             hit.score += 1.0 / (60 + rank) as f64;
             hit.reasons.insert(if reply.is_some() {
                 "reply"
@@ -592,13 +747,20 @@ impl Search {
     }
 
     fn expand(&self, hits: &mut Hits) -> bool {
-        let mut seeds = hits.iter().map(|(file, hit)| (*file, hit.score)).collect::<Vec<_>>();
+        let mut seeds = hits
+            .iter()
+            .map(|(file, hit)| (*file, hit.score))
+            .collect::<Vec<_>>();
         seeds.sort_by(|(a, first), (b, second)| second.total_cmp(first).then_with(|| a.cmp(b)));
         let mut visited = 0;
         for (seed, score) in seeds.iter().take(MAX_SEEDS) {
             for name in self.by_file.get(seed).into_iter().flatten() {
-                let Some(edges) = self.symbols.get(name) else { continue };
-                let Some(source) = edges.get(seed) else { continue };
+                let Some(edges) = self.symbols.get(name) else {
+                    continue;
+                };
+                let Some(source) = edges.get(seed) else {
+                    continue;
+                };
                 for (id, target) in edges {
                     visited += 1;
                     if visited > MAX_EXPANSION {
@@ -610,8 +772,10 @@ impl Search {
                     let candidate = Hit {
                         score: score * 0.5,
                         reasons: BTreeSet::from(["symbol_candidate"]),
-                        symbol: Some(json!({"name":name,"via_file_id":seed,"via_range":source.range,
-                            "range":target.range,"confidence":"name_only","definition":target.definition})),
+                        symbol: Some(
+                            json!({"name":name,"via_file_id":seed,"via_range":source.range,
+                            "range":target.range,"confidence":"name_only","definition":target.definition}),
+                        ),
                         ..Hit::default()
                     };
                     hits.insert(*id, candidate);
@@ -626,24 +790,40 @@ impl View {
     fn related(&self, query: &str, report: &mut Value) -> Result<Hits> {
         let search = self.search.as_ref().context("missing search index")?;
         let path = Path::new(query);
-        let mut hits = self.exact(parse_uuid(query, "file_id").ok(), validate_path(path).is_ok().then_some(path));
+        let mut hits = self.exact(
+            parse_uuid(query, "file_id").ok(),
+            validate_path(path).is_ok().then_some(path),
+        );
         for path in self.names.get(OsStr::new(query)).into_iter().flatten() {
             for (id, mut hit) in self.exact(None, Some(path)) {
                 hit.reasons.insert("filename");
                 hits.entry(id).or_insert(hit);
             }
         }
-        for id in parse_uuid(query, "discussion_id").ok().and_then(|id| self.discussions.get(&id)).into_iter().flatten()
+        for id in parse_uuid(query, "discussion_id")
+            .ok()
+            .and_then(|id| self.discussions.get(&id))
+            .into_iter()
+            .flatten()
         {
             let hit = Hit {
-                delta: parse_uuid(query, "discussion_id").ok().and_then(|id| self.discussion_origins.get(&id)).cloned(),
+                delta: parse_uuid(query, "discussion_id")
+                    .ok()
+                    .and_then(|id| self.discussion_origins.get(&id))
+                    .cloned(),
                 ..Hit::exact("discussion_id")
             };
             hits.insert(*id, hit);
         }
         if let Some(files) = self.actors.get(query) {
             for (id, delta) in files {
-                hits.insert(*id, Hit { delta: Some(*delta), ..Hit::exact("actor_id") });
+                hits.insert(
+                    *id,
+                    Hit {
+                        delta: Some(*delta),
+                        ..Hit::exact("actor_id")
+                    },
+                );
             }
         }
         let mut limited = search.lexical(query, &mut hits)?;
@@ -652,9 +832,15 @@ impl View {
             for (rank, (id, symbol)) in symbols.iter().take(MAX_SEEDS).enumerate() {
                 let hit = hits.entry(*id).or_default();
                 hit.score += 2.0 / (61 + rank) as f64;
-                hit.reasons.insert(if symbol.definition { "definition" } else { "reference_candidate" });
-                hit.symbol = Some(json!({"name":query,"range":symbol.range,"definition":symbol.definition,
-                    "confidence":if symbol.definition {"syntax"} else {"name_only"}}));
+                hit.reasons.insert(if symbol.definition {
+                    "definition"
+                } else {
+                    "reference_candidate"
+                });
+                hit.symbol = Some(
+                    json!({"name":query,"range":symbol.range,"definition":symbol.definition,
+                    "confidence":if symbol.definition {"syntax"} else {"name_only"}}),
+                );
             }
         }
         limited |= search.expand(&mut hits);
@@ -673,7 +859,9 @@ mod tests {
     use crate::*;
 
     fn lookup(instance: &mut TestWorkspace, method: Method, params: Value) -> Result<Value> {
-        instance.workspace.memory(method, &params, &SemanticIndex::default())
+        instance
+            .workspace
+            .memory(method, &params, &SemanticIndex::default())
     }
 
     fn item<'a>(page: &'a Value, file: &Value) -> Result<&'a Value> {
@@ -689,16 +877,34 @@ mod tests {
     fn reject_aliases_before_matching_paths() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let file = instance.create("src/main.rs", "code");
-        for path in ["src//main.rs", "src/./main.rs", "src/main.rs/", "../src/main.rs", "/src/main.rs"] {
-            let result = instance
-                .workspace
-                .request(Method::DocumentOpen, json!({"op_id":Uuid::new_v4(), "path":path, "text":"code"}));
+        for path in [
+            "src//main.rs",
+            "src/./main.rs",
+            "src/main.rs/",
+            "../src/main.rs",
+            "/src/main.rs",
+        ] {
+            let result = instance.workspace.request(
+                Method::DocumentOpen,
+                json!({"op_id":Uuid::new_v4(), "path":path, "text":"code"}),
+            );
             assert!(result.is_err(), "{path}");
-            assert!(lookup(&mut instance, Method::MemoryForFile, json!({"path":path})).is_err(), "{path}");
+            assert!(
+                lookup(&mut instance, Method::MemoryForFile, json!({"path":path})).is_err(),
+                "{path}"
+            );
         }
-        let page = lookup(&mut instance, Method::MemoryRelated, json!({"query":"main.rs"}))?;
+        let page = lookup(
+            &mut instance,
+            Method::MemoryRelated,
+            json!({"query":"main.rs"}),
+        )?;
         assert!(
-            item(&page, &file)?["match"].as_array().context("match reasons")?.iter().any(|reason| reason == "filename")
+            item(&page, &file)?["match"]
+                .as_array()
+                .context("match reasons")?
+                .iter()
+                .any(|reason| reason == "filename")
         );
         Ok(())
     }
@@ -709,12 +915,18 @@ mod tests {
         let file = instance.create("src/client.rs", "café λ");
         let old = json!({"path":"src/client.rs"});
         let original = lookup(&mut instance, Method::MemoryForFile, old.clone())?;
-        let renamed = instance
-            .request(Method::DocumentRename, json!({"document_id":file["document_id"],"path":"src/transport.rs"}));
+        let renamed = instance.request(
+            Method::DocumentRename,
+            json!({"document_id":file["document_id"],"path":"src/transport.rs"}),
+        );
         let by_old = lookup(&mut instance, Method::MemoryForFile, old.clone())?;
         assert_eq!(item(&by_old, &file)?["match"], json!(["historical_path"]));
         assert_eq!(item(&by_old, &file)?["path"], "src/transport.rs");
-        let by_new = lookup(&mut instance, Method::MemoryForFile, json!({"path":"src/transport.rs"}))?;
+        let by_new = lookup(
+            &mut instance,
+            Method::MemoryForFile,
+            json!({"path":"src/transport.rs"}),
+        )?;
         let result = item(&by_new, &file)?;
         assert_eq!(result["match"], json!(["current_path"]));
         assert_eq!(result["evidence"][0]["delta_id"], renamed["delta_id"]);
@@ -731,8 +943,14 @@ mod tests {
         assert_eq!(item(&hit, &file)?["path"], "src/transport.rs");
         for _ in 0..2 {
             instance.restart();
-            assert_eq!(lookup(&mut instance, Method::MemoryForFile, old.clone())?, both);
-            assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?, hit);
+            assert_eq!(
+                lookup(&mut instance, Method::MemoryForFile, old.clone())?,
+                both
+            );
+            assert_eq!(
+                lookup(&mut instance, Method::MemoryRelated, query.clone())?,
+                hit
+            );
             assert_eq!(
                 lookup(
                     &mut instance,
@@ -750,12 +968,20 @@ mod tests {
         let all = lookup(&mut instance, Method::MemoryForFile, old)?;
         assert_eq!(item(&all, &fresh)?["retired"], false);
         assert_eq!(item(&all, &other)?["match"], json!(["retired_path"]));
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, json!({"query":"another"}))?["items"], json!([]));
+        assert_eq!(
+            lookup(
+                &mut instance,
+                Method::MemoryRelated,
+                json!({"query":"another"})
+            )?["items"],
+            json!([])
+        );
         Ok(())
     }
 
     #[test]
-    fn search_is_pinned_to_the_explicit_branch_set_and_never_uses_future_discussions() -> Result<()> {
+    fn search_is_pinned_to_the_explicit_branch_set_and_never_uses_future_discussions() -> Result<()>
+    {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.txt", "🙂 구문");
         let note = instance.request(
@@ -788,9 +1014,15 @@ mod tests {
             json!({"thread_id":other["thread_id"],"document_id":file["document_id"],
             "base_version":other["version"],"text":"siblingprivate"}),
         );
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, search.clone())?, before);
+        assert_eq!(
+            lookup(&mut instance, Method::MemoryRelated, search.clone())?,
+            before
+        );
         let mut query = json!({"query":"재시도"});
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"], json!([]));
+        assert_eq!(
+            lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"],
+            json!([])
+        );
         query["scope"] = "selected".into();
         query["threads"] = json!([{"thread_id":child["thread_id"],"version":reply["version"]}]);
         let page = lookup(&mut instance, Method::MemoryRelated, query.clone())?;
@@ -805,27 +1037,49 @@ mod tests {
             json!({"thread_id":child["thread_id"],
             "annotation_id":note["annotation_id"],"body":"something else"}),
         );
-        let current =
-            lookup(&mut instance, Method::MemoryRelated, json!({"thread_id":child["thread_id"],"query":"guardrail"}))?;
+        let current = lookup(
+            &mut instance,
+            Method::MemoryRelated,
+            json!({"thread_id":child["thread_id"],"query":"guardrail"}),
+        )?;
         let evidence = &item(&current, &file)?["evidence"];
         assert_eq!(evidence[0]["delta_id"], reply["delta_id"]);
         assert_eq!(evidence[1]["delta_id"], later["delta_id"]);
         let actor = hit["evidence"][0]["actor_id"].clone();
-        let actors =
-            lookup(&mut instance, Method::MemoryRelated, json!({"query":actor,"thread_id":child["thread_id"]}))?;
+        let actors = lookup(
+            &mut instance,
+            Method::MemoryRelated,
+            json!({"query":actor,"thread_id":child["thread_id"]}),
+        )?;
         assert_eq!(item(&actors, &file)?["match"], json!(["actor_id"]));
         let uuid = &hit["evidence"][0]["actor"]["uuid"];
-        let by_uuid =
-            lookup(&mut instance, Method::MemoryRelated, json!({"query":uuid,"thread_id":child["thread_id"]}))?;
-        assert_eq!(item(&by_uuid, &file)?["evidence"], item(&actors, &file)?["evidence"]);
+        let by_uuid = lookup(
+            &mut instance,
+            Method::MemoryRelated,
+            json!({"query":uuid,"thread_id":child["thread_id"]}),
+        )?;
+        assert_eq!(
+            item(&by_uuid, &file)?["evidence"],
+            item(&actors, &file)?["evidence"]
+        );
         instance.restart();
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?, page);
+        assert_eq!(
+            lookup(&mut instance, Method::MemoryRelated, query.clone())?,
+            page
+        );
         query["threads"][0]["version"] = child["version"].clone();
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"], json!([]));
+        assert_eq!(
+            lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"],
+            json!([])
+        );
         query["threads"][0]["version"] = root["version"].clone();
         assert!(lookup(&mut instance, Method::MemoryRelated, query).is_err());
         assert_eq!(
-            lookup(&mut instance, Method::MemoryRelated, json!({"query":"watchdog","version":file["version"]}))?["items"],
+            lookup(
+                &mut instance,
+                Method::MemoryRelated,
+                json!({"query":"watchdog","version":file["version"]})
+            )?["items"],
             json!([])
         );
         Ok(())
@@ -853,31 +1107,49 @@ mod tests {
             (call_expression function: (identifier) @reference.call)",
             ),
         )?;
-        let results = instance.workspace.memory(Method::MemoryRelated, &params, &syntax)?;
+        let results = instance
+            .workspace
+            .memory(Method::MemoryRelated, &params, &syntax)?;
         assert_eq!(results["coverage"][0]["search"]["reference_coverage"], 2);
-        assert_eq!(results["items"][0]["excerpt"]["discussion_id"], note["annotation_id"]);
+        assert_eq!(
+            results["items"][0]["excerpt"]["discussion_id"],
+            note["annotation_id"]
+        );
         let via = item(&results, &caller)?;
         assert_eq!(via["match"], json!(["symbol_candidate"]));
         assert_eq!(via["symbol"]["confidence"], "name_only");
         assert_eq!(via["symbol"]["via_file_id"], file["document_id"]);
         assert_eq!(via["symbol"]["range"], json!({"start":12,"end":17}));
         assert_eq!(via["version"], note["version"]);
-        let symbols = instance.workspace.memory(Method::MemoryRelated, &json!({"query":"retry"}), &syntax)?;
+        let symbols =
+            instance
+                .workspace
+                .memory(Method::MemoryRelated, &json!({"query":"retry"}), &syntax)?;
         assert_eq!(item(&symbols, &file)?["symbol"]["confidence"], "syntax");
-        assert_eq!(item(&symbols, &caller)?["symbol"]["confidence"], "name_only");
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, params)?, lexical);
+        assert_eq!(
+            item(&symbols, &caller)?["symbol"]["confidence"],
+            "name_only"
+        );
+        assert_eq!(
+            lookup(&mut instance, Method::MemoryRelated, params)?,
+            lexical
+        );
         Ok(())
     }
 
     #[test]
-    fn reverse_lookup_pages_remain_stable_and_reject_malformed_or_unpinned_requests() -> Result<()> {
+    fn reverse_lookup_pages_remain_stable_and_reject_malformed_or_unpinned_requests() -> Result<()>
+    {
         let mut instance = TestWorkspace::new();
         let first = instance.create("a", "one");
         instance.create("b", "two");
         let page = lookup(&mut instance, Method::MemoryForThread, json!({"limit":1}))?;
         instance.create("c", "three");
-        let next =
-            lookup(&mut instance, Method::MemoryForThread, json!({"offset":page["next"],"version":page["version"]}))?;
+        let next = lookup(
+            &mut instance,
+            Method::MemoryForThread,
+            json!({"offset":page["next"],"version":page["version"]}),
+        )?;
         assert_eq!(next["done"], true);
         assert_eq!(next["next"], 2);
         assert_ne!(next["items"][0]["file_id"], page["items"][0]["file_id"]);
@@ -895,10 +1167,22 @@ mod tests {
             assert!(lookup(&mut instance, Method::MemoryForThread, params).is_err());
         }
         assert!(
-            lookup(&mut instance, Method::MemoryForFile, json!({"file_id":first["document_id"],"path":"b"})).is_err()
+            lookup(
+                &mut instance,
+                Method::MemoryForFile,
+                json!({"file_id":first["document_id"],"path":"b"})
+            )
+            .is_err()
         );
         assert!(lookup(&mut instance, Method::MemoryRelated, json!({"query":" "})).is_err());
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, json!({"query":"\"* -:()"}))?["items"], json!([]));
+        assert_eq!(
+            lookup(
+                &mut instance,
+                Method::MemoryRelated,
+                json!({"query":"\"* -:()"})
+            )?["items"],
+            json!([])
+        );
         Ok(())
     }
 
@@ -919,15 +1203,28 @@ mod tests {
             json!({"annotation_id":note["annotation_id"],"document_id":target["document_id"],
             "version":target["version"],"start":0,"end":2,"supersedes":[]}),
         );
-        let alias =
-            instance.request(Method::DocumentRename, json!({"document_id":file["document_id"],"path":"middle"}));
-        instance.request(Method::DocumentRename, json!({"document_id":file["document_id"],"path":"new"}));
+        let alias = instance.request(
+            Method::DocumentRename,
+            json!({"document_id":file["document_id"],"path":"middle"}),
+        );
+        instance.request(
+            Method::DocumentRename,
+            json!({"document_id":file["document_id"],"path":"new"}),
+        );
         instance.edit(string(&file, "document_id")?, 0, 0, "!");
-        let hit = lookup(&mut instance, Method::MemoryForFile, json!({"path":"middle"}))?;
+        let hit = lookup(
+            &mut instance,
+            Method::MemoryForFile,
+            json!({"path":"middle"}),
+        )?;
         let proof = &item(&hit, &file)?["evidence"][0];
         assert_eq!(proof["delta_id"], alias["delta_id"]);
         assert_eq!(proof["path"], "middle");
-        let results = lookup(&mut instance, Method::MemoryRelated, json!({"query":"reconsider"}))?;
+        let results = lookup(
+            &mut instance,
+            Method::MemoryRelated,
+            json!({"query":"reconsider"}),
+        )?;
         assert_eq!(item(&results, &file)?["spans"], json!([]));
         let moved = item(&results, &target)?;
         assert_eq!(moved["spans"][0]["annotation_id"], note["annotation_id"]);
@@ -936,7 +1233,14 @@ mod tests {
         assert_eq!(moved["evidence"][0]["delta_id"], note["delta_id"]);
         assert_eq!(moved["evidence"][1]["delta_id"], rebound["delta_id"]);
         instance.restart();
-        assert_eq!(lookup(&mut instance, Method::MemoryRelated, json!({"query":"reconsider"}))?, results);
+        assert_eq!(
+            lookup(
+                &mut instance,
+                Method::MemoryRelated,
+                json!({"query":"reconsider"})
+            )?,
+            results
+        );
         Ok(())
     }
 }

@@ -3,7 +3,11 @@ use protocol::Method;
 use super::*;
 
 impl Workspace {
-    pub(super) fn open_document(&mut self, input: &Value, staged: &mut Option<Arc<Document>>) -> Result<Value> {
+    pub(super) fn open_document(
+        &mut self,
+        input: &Value,
+        staged: &mut Option<Arc<Document>>,
+    ) -> Result<Value> {
         let path = Path::new(string(input, "path")?);
         validate_path(path)?;
         let found: Vec<_> = self
@@ -17,8 +21,10 @@ impl Workspace {
         if let Some(document) = found.into_iter().next() {
             let mut value = serde_json::to_value(document)?;
             value["created"] = false.into();
-            value["seed_conflict"] =
-                input["text"].as_str().is_some_and(|t| t.replace("\r\n", "\n") != value["text"]).into();
+            value["seed_conflict"] = input["text"]
+                .as_str()
+                .is_some_and(|t| t.replace("\r\n", "\n") != value["text"])
+                .into();
             value["path_incarnation"] = value["document_id"].clone();
             return Ok(value);
         }
@@ -30,16 +36,28 @@ impl Workspace {
                 if !source.starts_with(&self.root) {
                     bail!("invalid_params: file resolves outside the project root");
                 }
-                fs::read_to_string(source).context("invalid_params: initial document must be UTF-8")?
+                fs::read_to_string(source)
+                    .context("invalid_params: initial document must be UTF-8")?
             }
         };
         let text = text.replace("\r\n", "\n");
-        let document = Arc::new(Document::new(Uuid::new_v4(), path.into(), vec![path.into()], false, &text)?);
+        let document = Arc::new(Document::new(
+            Uuid::new_v4(),
+            path.into(),
+            vec![path.into()],
+            false,
+            &text,
+        )?);
         let id = document.id.to_string();
-        let record = DocumentRecord { document_id: document.id, path: path.into(), created_at: now() };
+        let record = DocumentRecord {
+            document_id: document.id,
+            path: path.into(),
+            created_at: now(),
+        };
         insert_record(&self.doc, "documents", &id, &serde_json::to_value(record)?)?;
         self.doc.get_text(text_root(&id)).insert_utf8(0, &text)?;
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         let mut value = serde_json::to_value(document.view(self.version()))?;
         *staged = Some(document);
         value["created"] = true.into();
@@ -93,9 +111,12 @@ impl Workspace {
         // Checkout changes the native peer when detached editing is enabled.
         // Only the text delta is authored there. Metadata is committed at head.
         if base != self.version() {
-            let encoded = base.strip_prefix(&format!("{}:", self.scope())).context("workspace_mismatch: wrong base")?;
+            let encoded = base
+                .strip_prefix(&format!("{}:", self.scope()))
+                .context("workspace_mismatch: wrong base")?;
             self.doc.set_detached_editing(true);
-            self.doc.checkout(&Frontiers::decode(&BASE64.decode(encoded)?)?)?;
+            self.doc
+                .checkout(&Frontiers::decode(&BASE64.decode(encoded)?)?)?;
         }
         let current = self.projected(&self.doc, id)?;
         if current.content_hash != string(input, "before_hash")? {
@@ -105,7 +126,10 @@ impl Workspace {
         let authored = self.version();
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
-        let key = (parse_uuid(client, "client")?, parse_uuid(id, "document_id")?);
+        let key = (
+            parse_uuid(client, "client")?,
+            parse_uuid(id, "document_id")?,
+        );
         if self.ledgers.len() >= 128 && !self.ledgers.contains_key(&key) {
             self.ledgers.pop_first();
         }
@@ -123,7 +147,11 @@ impl Workspace {
         Ok(view)
     }
 
-    pub(super) fn edit_document(&mut self, input: &Value, staged: &mut Option<Arc<Document>>) -> Result<Value> {
+    pub(super) fn edit_document(
+        &mut self,
+        input: &Value,
+        staged: &mut Option<Arc<Document>>,
+    ) -> Result<Value> {
         let id = string(input, "document_id")?;
         let current = self.projected(&self.doc, id)?;
         self.validate_base(id, &current, string(input, "base_version")?)?;
@@ -143,7 +171,12 @@ impl Workspace {
             .as_array()
             .context("invalid_params: invalid edit list")?
             .iter()
-            .map(|edit| Ok((integer(edit, "start")?..integer(edit, "end")?, string(edit, "text")?)))
+            .map(|edit| {
+                Ok((
+                    integer(edit, "start")?..integer(edit, "end")?,
+                    string(edit, "text")?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         let document = current.edited(&mut edits)?;
         if local && document.content_hash != string(input, "after_hash")? {
@@ -159,7 +192,11 @@ impl Workspace {
         })
     }
 
-    pub(super) fn replace_document(&mut self, input: &Value, staged: &mut Option<Arc<Document>>) -> Result<Value> {
+    pub(super) fn replace_document(
+        &mut self,
+        input: &Value,
+        staged: &mut Option<Arc<Document>>,
+    ) -> Result<Value> {
         let id = string(input, "document_id")?;
         let current = self.projected(&self.doc, id)?;
         self.validate_base(id, &current, string(input, "base_version")?)?;
@@ -168,8 +205,14 @@ impl Workspace {
         let document = current.edited(&mut [(0..current.byte_length(), normalized.as_str())])?;
         self.commit_document(input, document, false, staged, |text| {
             // A refined diff keeps unchanged insertion IDs and their annotations.
-            text.update(&normalized, loro::UpdateOptions { timeout_ms: Some(2000.0), use_refined_diff: true })
-                .map_err(|error| anyhow!("invalid_params: replacement diff failed: {error:?}"))
+            text.update(
+                &normalized,
+                loro::UpdateOptions {
+                    timeout_ms: Some(2000.0),
+                    use_refined_diff: true,
+                },
+            )
+            .map_err(|error| anyhow!("invalid_params: replacement diff failed: {error:?}"))
         })
     }
 
@@ -183,7 +226,8 @@ impl Workspace {
     ) -> Result<Value> {
         let id = document.id.to_string();
         let mut result = checked(serde_json::to_value(document.view(self.version()))?)?;
-        let is_agent = optional_string(input, "origin")?.is_some_and(|origin| origin.starts_with("agent"));
+        let is_agent =
+            optional_string(input, "origin")?.is_some_and(|origin| origin.starts_with("agent"));
         if is_agent || local {
             self.pause_undo();
         } else {
@@ -195,9 +239,15 @@ impl Workspace {
         let text = target.get_text(text_root(&id));
         apply(&text)?;
         target.commit_with(CommitOptions::new().origin("teammates/text"));
-        anyhow::ensure!(text.to_string() == result["text"], "postimage: Loro and Zed disagree");
+        anyhow::ensure!(
+            text.to_string() == result["text"],
+            "postimage: Loro and Zed disagree"
+        );
         if let Some(branch) = agent_branch {
-            self.doc.import_with(&branch.export(ExportMode::updates(&self.doc.oplog_vv()))?, "teammates/import")?;
+            self.doc.import_with(
+                &branch.export(ExportMode::updates(&self.doc.oplog_vv()))?,
+                "teammates/import",
+            )?;
         }
         self.pause_undo();
         result["version"] = self.version().into();
@@ -209,22 +259,27 @@ impl Workspace {
         let historical = self.at_version(version)?;
         let base = self.projected(&historical, id)?;
         let before = read_map(&historical, "operations")?;
-        let text_operation_since_base = read_map(&self.doc, "operations")?.iter().any(|(op, record)| {
-            record["document_id"].as_str() == Some(id)
-                && !before.contains_key(op)
-                && matches!(
-                    record["method"].as_str().map(Method::from_wire),
-                    Some(
-                        Method::DocumentEditLocal
-                            | Method::DocumentEdit
-                            | Method::DocumentReplace
-                            | Method::DocumentUndo
-                            | Method::DocumentRedo
-                    )
-                )
-        });
+        let text_operation_since_base =
+            read_map(&self.doc, "operations")?
+                .iter()
+                .any(|(op, record)| {
+                    record["document_id"].as_str() == Some(id)
+                        && !before.contains_key(op)
+                        && matches!(
+                            record["method"].as_str().map(Method::from_wire),
+                            Some(
+                                Method::DocumentEditLocal
+                                    | Method::DocumentEdit
+                                    | Method::DocumentReplace
+                                    | Method::DocumentUndo
+                                    | Method::DocumentRedo
+                            )
+                        )
+                });
         if base.content_hash != current.content_hash || text_operation_since_base {
-            bail!("stale_version: document changed; preserve local edits and reconcile against a fresh read");
+            bail!(
+                "stale_version: document changed; preserve local edits and reconcile against a fresh read"
+            );
         }
         Ok(())
     }
@@ -234,17 +289,23 @@ impl Workspace {
         self.document_view(&self.doc, id)?;
         let path = Path::new(string(input, "path")?);
         validate_path(path)?;
-        if self
-            .documents()?
-            .iter()
-            .any(|d| !d.retired && d.id.to_string() != id && d.path_candidates.iter().any(|p| p == path))
-        {
+        if self.documents()?.iter().any(|d| {
+            !d.retired && d.id.to_string() != id && d.path_candidates.iter().any(|p| p == path)
+        }) {
             bail!("path_conflict: another document uses the destination path");
         }
         let observed = self.observed(input)?;
         self.document_view(&observed, id)?;
-        self.write_rename(&self.doc, &observed, id, path, string(input, "op_id")?, &author(input)?)?;
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        self.write_rename(
+            &self.doc,
+            &observed,
+            id,
+            path,
+            string(input, "op_id")?,
+            &author(input)?,
+        )?;
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?)
     }
 
@@ -258,8 +319,11 @@ impl Workspace {
         author: &str,
     ) -> Result<()> {
         let existing = read_map(observed, "renames")?;
-        let supersedes: Vec<_> =
-            existing.iter().filter(|(_, v)| v["document_id"].as_str() == Some(id)).map(|(id, _)| *id).collect();
+        let supersedes: Vec<_> = existing
+            .iter()
+            .filter(|(_, v)| v["document_id"].as_str() == Some(id))
+            .map(|(id, _)| *id)
+            .collect();
         insert_record(
             target,
             "renames",
@@ -297,28 +361,39 @@ impl Workspace {
                 .ledgers
                 .get_mut(&(parse_uuid(client, "client")?, key))
                 .context("undo_unavailable: history resets on server restart")?;
-            let (from, to) =
-                if redo { (&mut ledger.redo, &mut ledger.undo) } else { (&mut ledger.undo, &mut ledger.redo) };
+            let (from, to) = if redo {
+                (&mut ledger.redo, &mut ledger.undo)
+            } else {
+                (&mut ledger.undo, &mut ledger.redo)
+            };
             let (a, b) = from.last().context("undo_unavailable: empty stack")?;
             let head = self.doc.state_frontiers();
             // The recorded interval contains only the merged text effect, never metadata.
             let mut inverse = self.doc.inner().diff(b, a)?;
             inverse.transform(&self.doc.inner().diff(b, &head)?, true);
             self.doc.inner().apply_diff(inverse)?;
-            self.doc.commit_with(CommitOptions::new().origin("teammates/text"));
+            self.doc
+                .commit_with(CommitOptions::new().origin("teammates/text"));
             from.pop();
             to.push((head, self.doc.state_frontiers()));
             return Ok(serde_json::to_value(self.document_view(&self.doc, &id)?)?);
         }
-        let manager =
-            self.undo.get_mut(&key).context("undo_unavailable: no local text history in this service session")?;
+        let manager = self
+            .undo
+            .get_mut(&key)
+            .context("undo_unavailable: no local text history in this service session")?;
         if (redo && !manager.can_redo()) || (!redo && !manager.can_undo()) {
             bail!("undo_unavailable: no local text step is available");
         }
         manager.resume();
-        let changed = if redo { manager.redo()? } else { manager.undo()? };
+        let changed = if redo {
+            manager.redo()?
+        } else {
+            manager.undo()?
+        };
         manager.pause();
-        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
         let mut value = serde_json::to_value(self.document_view(&self.doc, &id)?)?;
         value["changed"] = changed.into();
         Ok(value)
@@ -412,13 +487,20 @@ mod tests {
         a.request(Method::DocumentUndo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "remoteA");
         assert_eq!(a.read(second_id).text(), "Bother");
-        assert!(a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).is_ok());
+        assert!(
+            a.workspace
+                .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+                .is_ok()
+        );
         a.request(Method::DocumentRedo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "remoteAlocal");
         a.restart();
         assert!(
             a.workspace
-                .request(Method::DocumentUndo, json!({"op_id":uuid(),"document_id":first_id}))
+                .request(
+                    Method::DocumentUndo,
+                    json!({"op_id":uuid(),"document_id":first_id})
+                )
                 .unwrap_err()
                 .to_string()
                 .starts_with("undo_unavailable:")
@@ -442,9 +524,15 @@ mod tests {
             json!({"document_id":id,"base_version":current.version,
             "text":"local changed KEEP ending","origin":"agent:run-1"}),
         );
-        let resolved = a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).unwrap();
+        let resolved = a
+            .workspace
+            .annotation(annotation["annotation_id"].as_str().unwrap(), None)
+            .unwrap();
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");
-        assert_eq!(resolved["resolution"]["targets"][0]["surviving_original_characters"], 4);
+        assert_eq!(
+            resolved["resolution"]["targets"][0]["surviving_original_characters"],
+            4
+        );
         a.request(Method::DocumentUndo, json!({"document_id":id}));
         assert_eq!(a.read(id).text(), "changed KEEP ending");
         a.request(Method::DocumentRedo, json!({"document_id":id}));

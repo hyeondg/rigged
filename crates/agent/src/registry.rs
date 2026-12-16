@@ -29,29 +29,52 @@ impl Registry {
         if let Some(path) = std::env::var_os("TEAMMATES_ACP_CONFIG") {
             return Self::read(Path::new(&path));
         }
-        let Some(home) = std::env::var_os("HOME") else { return Ok(Self::default()) };
+        let Some(home) = std::env::var_os("HOME") else {
+            return Ok(Self::default());
+        };
         let path = PathBuf::from(home).join(".config/teammates/agents.json");
-        if path.try_exists()? { Self::read(&path) } else { Ok(Self::default()) }
+        if path.try_exists()? {
+            Self::read(&path)
+        } else {
+            Ok(Self::default())
+        }
     }
 
     fn read(path: &Path) -> Result<Self> {
-        let path = path.canonicalize().with_context(|| format!("cannot open ACP configuration {}", path.display()))?;
-        let mut registry: Self =
-            serde_json::from_slice(&std::fs::read(&path)?).context("invalid ACP agent configuration")?;
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("cannot open ACP configuration {}", path.display()))?;
+        let mut registry: Self = serde_json::from_slice(&std::fs::read(&path)?)
+            .context("invalid ACP agent configuration")?;
         ensure!(registry.agents.len() <= 128, "too many ACP agents");
         for (id, agent) in &mut registry.agents {
             ensure!(
-                (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+                (1..=64).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
                 "invalid ACP agent id {id}"
             );
-            ensure!(agent.name.as_deref().is_none_or(Actor::valid_name), "invalid ACP agent name for {id}");
-            ensure!(!agent.command.as_os_str().is_empty(), "empty command for {id}");
+            ensure!(
+                agent.name.as_deref().is_none_or(Actor::valid_name),
+                "invalid ACP agent name for {id}"
+            );
+            ensure!(
+                !agent.command.as_os_str().is_empty(),
+                "empty command for {id}"
+            );
             if agent.command.is_relative() && agent.command.components().count() > 1 {
-                agent.command = path.parent().context("invalid configuration path")?.join(&agent.command);
+                agent.command = path
+                    .parent()
+                    .context("invalid configuration path")?
+                    .join(&agent.command);
             }
         }
         if let Some(id) = &registry.default {
-            ensure!(registry.agents.contains_key(id), "unknown default ACP agent {id}");
+            ensure!(
+                registry.agents.contains_key(id),
+                "unknown default ACP agent {id}"
+            );
         } else if registry.agents.len() == 1 {
             registry.default = registry.agents.keys().next().cloned();
         }
@@ -79,11 +102,16 @@ impl Registry {
             "agent_configuration: configure an ACP agent in ~/.config/teammates/agents.json and restart the owner"
         );
         let id = if id.is_empty() {
-            self.default.as_deref().context("agent_configuration: select an ACP agent")?
+            self.default
+                .as_deref()
+                .context("agent_configuration: select an ACP agent")?
         } else {
             id
         };
-        let command = self.agents.get(id).with_context(|| format!("unknown_agent: {id}"))?;
+        let command = self
+            .agents
+            .get(id)
+            .with_context(|| format!("unknown_agent: {id}"))?;
         Ok((id.to_owned(), command.clone()))
     }
 
@@ -91,12 +119,19 @@ impl Registry {
     pub fn fixture() -> Self {
         Self {
             default: Some("teammates".into()),
-            agents: BTreeMap::from([("teammates".into(), Command {
-                grants: Grants { allow_read_file: true, allow_read_context: true, allow_drafts: true },
-                name: None,
-                command: "false".into(),
-                args: Vec::new(),
-            })]),
+            agents: BTreeMap::from([(
+                "teammates".into(),
+                Command {
+                    grants: Grants {
+                        allow_read_file: true,
+                        allow_read_context: true,
+                        allow_drafts: true,
+                    },
+                    name: None,
+                    command: "false".into(),
+                    args: Vec::new(),
+                },
+            )]),
         }
     }
 }
@@ -121,10 +156,15 @@ mod tests {
         assert!(read(json!({"agents":{"one":{"command":"runner","role":"human"}}})).is_err());
         let multi = read(json!({"agents":{"one":agent,"two":agent}}))?;
         assert_eq!(multi.info(), json!({"agents":["one","two"],"default":null}));
-        let named = read(json!({"agents":{"one":{"name":"Code Reviewer","command":"runner","args":["secret"]}}}))?;
+        let named = read(
+            json!({"agents":{"one":{"name":"Code Reviewer","command":"runner","args":["secret"]}}}),
+        )?;
         let info = named.info_for("owner");
         assert_eq!(info["actors"]["one"]["name"], "Code Reviewer");
-        assert_eq!(info["actors"]["one"]["uuid"], single.info_for("owner")["actors"]["one"]["uuid"]);
+        assert_eq!(
+            info["actors"]["one"]["uuid"],
+            single.info_for("owner")["actors"]["one"]["uuid"]
+        );
         assert!(!info.to_string().contains("secret"));
         assert!(read(json!({"agents":{"one":{"name":" ","command":"runner"}}})).is_err());
         assert!(multi.resolve("").is_err());

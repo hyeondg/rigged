@@ -53,7 +53,13 @@ fn text(value: &Value) -> Option<String> {
 }
 
 impl Server {
-    fn link(&self, source: &str, method: &'static str, position: usize, item: &Value) -> Option<Link> {
+    fn link(
+        &self,
+        source: &str,
+        method: &'static str,
+        position: usize,
+        item: &Value,
+    ) -> Option<Link> {
         let linked = item.get("targetUri").is_some();
         let (uri, range) = if linked {
             (item["targetUri"].as_str()?, &item["targetRange"])
@@ -63,23 +69,49 @@ impl Server {
         // Returned URIs are opaque keys. Never resolve a provider's path on disk.
         let mirror = self.mirrors.get(uri)?;
         let range = mirror.lines.range(range, self.encoding)?;
-        let selection =
-            if linked { mirror.lines.range(&item["targetSelectionRange"], self.encoding)? } else { range.clone() };
+        let selection = if linked {
+            mirror
+                .lines
+                .range(&item["targetSelectionRange"], self.encoding)?
+        } else {
+            range.clone()
+        };
         if !contains(&range, &selection) {
             return None;
         }
         let origin = match item.get("originSelectionRange") {
-            Some(value) if !value.is_null() => Some(self.mirrors.get(source)?.lines.range(value, self.encoding)?),
+            Some(value) if !value.is_null() => Some(
+                self.mirrors
+                    .get(source)?
+                    .lines
+                    .range(value, self.encoding)?,
+            ),
             _ => None,
         };
-        if origin.as_ref().is_some_and(|range| position < range.start || position > range.end) {
+        if origin
+            .as_ref()
+            .is_some_and(|range| position < range.start || position > range.end)
+        {
             return None;
         }
-        Some(Link { method, position, uri: uri.into(), range, selection, origin, version: mirror.version })
+        Some(Link {
+            method,
+            position,
+            uri: uri.into(),
+            range,
+            selection,
+            origin,
+            version: mirror.version,
+        })
     }
 
     async fn symbols(&mut self, uri: &str, report: &mut Report) -> Result<()> {
-        let Some(response) = self.request("textDocument/documentSymbol", json!({"textDocument":{"uri":uri}})).await?
+        let Some(response) = self
+            .request(
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":uri}}),
+            )
+            .await?
         else {
             report.partial = true;
             return Ok(());
@@ -111,11 +143,18 @@ impl Server {
             let Some(range) = mirror.lines.range(range, self.encoding) else {
                 continue;
             };
-            let selection = mirror.lines.range(&item["selectionRange"], self.encoding).unwrap_or_else(|| range.clone());
+            let selection = mirror
+                .lines
+                .range(&item["selectionRange"], self.encoding)
+                .unwrap_or_else(|| range.clone());
             if contains(&range, &selection)
                 && let Some(name) = text(&item["name"])
             {
-                symbols.push(Symbol { name, range, selection });
+                symbols.push(Symbol {
+                    name,
+                    range,
+                    selection,
+                });
             }
         }
         report.symbols.insert(uri.into(), symbols);
@@ -124,7 +163,10 @@ impl Server {
 
     async fn lenses(&mut self, snapshot: &Snapshot, report: &mut Report) -> Result<()> {
         let uri = &snapshot.uri;
-        let Some(response) = self.request("textDocument/codeLens", json!({"textDocument":{"uri":uri}})).await? else {
+        let Some(response) = self
+            .request("textDocument/codeLens", json!({"textDocument":{"uri":uri}}))
+            .await?
+        else {
             report.partial = true;
             return Ok(());
         };
@@ -138,8 +180,10 @@ impl Server {
                 .min_by_key(|symbol| symbol.range.end - symbol.range.start)
         });
         for lens in lenses {
-            let Some(range) =
-                self.mirrors.get(uri).and_then(|mirror| mirror.lines.range(&lens["range"], self.encoding))
+            let Some(range) = self
+                .mirrors
+                .get(uri)
+                .and_then(|mirror| mirror.lines.range(&lens["range"], self.encoding))
             else {
                 report.partial = true;
                 continue;
@@ -182,8 +226,12 @@ impl Server {
             partial: snapshot.positions.len() > MAX_POSITIONS,
         };
         for &position in snapshot.positions.iter().take(MAX_POSITIONS) {
-            let point =
-                self.mirrors.get(uri).context("source not mirrored")?.lines.position(position, self.encoding)?;
+            let point = self
+                .mirrors
+                .get(uri)
+                .context("source not mirrored")?
+                .lines
+                .position(position, self.encoding)?;
             let params = json!({"textDocument":{"uri":uri},"position":point});
             for (capability, method) in [
                 ("definitionProvider", "textDocument/definition"),
@@ -192,7 +240,9 @@ impl Server {
                 ("implementationProvider", "textDocument/implementation"),
                 ("referencesProvider", "textDocument/references"),
             ] {
-                if !self.supports(capability) || (method == "textDocument/references" && !config.references) {
+                if !self.supports(capability)
+                    || (method == "textDocument/references" && !config.references)
+                {
                     continue;
                 }
                 let mut request = params.clone();
@@ -206,7 +256,10 @@ impl Server {
                 if value.is_null() {
                     continue;
                 }
-                let items = value.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&value));
+                let items = value
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(&value));
                 for item in items {
                     if report.links.len() >= MAX_LINKS {
                         report.partial = true;
@@ -225,17 +278,30 @@ impl Server {
                     continue;
                 };
                 let contents = &value["contents"];
-                let items = contents.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(contents));
+                let items = contents
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(contents));
                 let parts = items.iter().filter_map(text).take(4).collect::<Vec<_>>();
                 if !parts.is_empty() {
-                    report.hover.push(json!({"position":position,"contents":parts}));
+                    report
+                        .hover
+                        .push(json!({"position":position,"contents":parts}));
                 }
             }
         }
         if self.supports("documentSymbolProvider") {
             self.symbols(uri, &mut report).await?;
-            let targets = report.links.iter().map(|link| link.uri.clone()).collect::<BTreeSet<_>>();
-            for (index, target) in targets.into_iter().filter(|target| target != uri).enumerate() {
+            let targets = report
+                .links
+                .iter()
+                .map(|link| link.uri.clone())
+                .collect::<BTreeSet<_>>();
+            for (index, target) in targets
+                .into_iter()
+                .filter(|target| target != uri)
+                .enumerate()
+            {
                 if index >= MAX_DOCUMENTS - 1 {
                     report.partial = true;
                     break;
@@ -263,7 +329,10 @@ impl Report {
                 continue;
             }
             targets.insert(link.uri.clone());
-            let document = snapshot.documents.get(&link.uri).context("unmirrored target")?;
+            let document = snapshot
+                .documents
+                .get(&link.uri)
+                .context("unmirrored target")?;
             let mut range = link.range.clone();
             if link.method != "textDocument/references" && link.range == link.selection {
                 if let Some(symbol) = self.symbols.get(&link.uri).and_then(|symbols| {
@@ -275,7 +344,13 @@ impl Report {
                     range = symbol.range.clone();
                 } else if let Some(declaration) = service
                     .semantics
-                    .for_selection(&document.id, &document.path, &snapshot.version, &document.rope, &document.hash)?
+                    .for_selection(
+                        &document.id,
+                        &document.path,
+                        &snapshot.version,
+                        &document.rope,
+                        &document.hash,
+                    )?
                     .declaration_at(&link.selection)
                 {
                     range = declaration;
@@ -293,9 +368,14 @@ impl Report {
                 let mut region = json!({"document_id":document.id,"path":document.path,"document_hash":document.hash,
                     "document_version":link.version,"range":range,"seed":seed});
                 if range.end - range.start <= remaining {
-                    let mut preview = service.workspace.selection_context(seed, &service.semantics)?;
+                    let mut preview = service
+                        .workspace
+                        .selection_context(seed, &service.semantics)?;
                     preview["text"] = preview["root"]["text"].take();
-                    preview.as_object_mut().context("invalid preview")?.remove("root");
+                    preview
+                        .as_object_mut()
+                        .context("invalid preview")?
+                        .remove("root");
                     let size = serde_json::to_vec(&preview)?.len();
                     if size <= remaining {
                         remaining -= size;
@@ -322,7 +402,9 @@ impl Report {
             .take(MAX_REGIONS)
             .map(|symbol| json!({"name":symbol.name,"range":symbol.range,"selection":symbol.selection}))
             .collect::<Vec<_>>();
-        Ok(json!({"provider":self.provider,"version":snapshot.version,"partial":self.partial,"links":links,
-            "regions":regions,"symbols":symbols,"hover":self.hover,"code_lenses":self.lenses}))
+        Ok(
+            json!({"provider":self.provider,"version":snapshot.version,"partial":self.partial,"links":links,
+            "regions":regions,"symbols":symbols,"hover":self.hover,"code_lenses":self.lenses}),
+        )
     }
 }

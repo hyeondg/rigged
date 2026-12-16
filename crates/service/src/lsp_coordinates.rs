@@ -45,11 +45,15 @@ impl Lines {
     }
 
     fn splits_crlf(&self, offset: usize) -> bool {
-        self.rope.chars_at(offset).next() == Some('\n') && self.rope.reversed_chars_at(offset).next() == Some('\r')
+        self.rope.chars_at(offset).next() == Some('\n')
+            && self.rope.reversed_chars_at(offset).next() == Some('\r')
     }
 
     pub fn position(&self, offset: usize, encoding: Encoding) -> Result<Value> {
-        ensure!(offset <= self.rope.len() && self.rope.is_char_boundary(offset), "invalid UTF-8 boundary");
+        ensure!(
+            offset <= self.rope.len() && self.rope.is_char_boundary(offset),
+            "invalid UTF-8 boundary"
+        );
         ensure!(!self.splits_crlf(offset), "split CRLF");
         let point = self.rope.offset_to_point(offset);
         let column = match encoding {
@@ -116,10 +120,22 @@ mod tests {
                 assert_eq!(lines.offset(&pos, encoding), Some(offset));
             }
             assert!(lines.position(11, encoding).is_err());
-            assert!(lines.offset(&json!({"line":1,"character":1}), encoding).is_none());
+            assert!(
+                lines
+                    .offset(&json!({"line":1,"character":1}), encoding)
+                    .is_none()
+            );
         }
-        assert!(lines.offset(&json!({"line":0,"character":2}), Encoding::Utf16).is_none());
-        assert!(lines.offset(&json!({"line":0,"character":5}), Encoding::Utf8).is_none());
+        assert!(
+            lines
+                .offset(&json!({"line":0,"character":2}), Encoding::Utf16)
+                .is_none()
+        );
+        assert!(
+            lines
+                .offset(&json!({"line":0,"character":5}), Encoding::Utf8)
+                .is_none()
+        );
         assert!(lines.position(1, Encoding::Utf8).is_err());
         Ok(())
     }

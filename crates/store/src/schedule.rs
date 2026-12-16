@@ -10,9 +10,18 @@ use super::*;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
     Manual,
-    Interval { every_seconds: u32 },
-    Weekly { timezone: String, weekday: u8, hour: u8, minute: u8 },
-    OnChange { debounce_seconds: u32 },
+    Interval {
+        every_seconds: u32,
+    },
+    Weekly {
+        timezone: String,
+        weekday: u8,
+        hour: u8,
+        minute: u8,
+    },
+    OnChange {
+        debounce_seconds: u32,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,32 +71,55 @@ fn instant(seconds: i64) -> Result<DateTime<Utc>> {
 
 impl Trigger {
     fn weekly(&self, date: NaiveDate, zone: Tz) -> Result<Option<i64>> {
-        let Self::Weekly { hour, minute, .. } = self else { bail!("invalid_params: weekly rule required") };
-        let local =
-            date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0).context("invalid_params: invalid local time")?;
+        let Self::Weekly { hour, minute, .. } = self else {
+            bail!("invalid_params: weekly rule required")
+        };
+        let local = date
+            .and_hms_opt(u32::from(*hour), u32::from(*minute), 0)
+            .context("invalid_params: invalid local time")?;
         // One local appointment per date. A spring gap has no instant, a fall fold uses its first instant.
-        Ok(zone.from_local_datetime(&local).earliest().map(|time| time.timestamp()))
+        Ok(zone
+            .from_local_datetime(&local)
+            .earliest()
+            .map(|time| time.timestamp()))
     }
 
     pub fn next(&self, now: i64) -> Result<Option<i64>> {
         match self {
             Self::Manual => Ok(None),
             Self::OnChange { debounce_seconds } => {
-                ensure!(*debounce_seconds <= 86400, "invalid_params: debounce must be at most one day");
+                ensure!(
+                    *debounce_seconds <= 86400,
+                    "invalid_params: debounce must be at most one day"
+                );
                 Ok(None)
             }
             Self::Interval { every_seconds } => {
-                ensure!(*every_seconds > 0, "invalid_params: interval must be positive");
-                Ok(Some(now.checked_add(i64::from(*every_seconds)).context("invalid_params: interval overflow")?))
+                ensure!(
+                    *every_seconds > 0,
+                    "invalid_params: interval must be positive"
+                );
+                Ok(Some(
+                    now.checked_add(i64::from(*every_seconds))
+                        .context("invalid_params: interval overflow")?,
+                ))
             }
-            Self::Weekly { timezone, weekday, .. } => {
-                ensure!((1..=7).contains(weekday), "invalid_params: expected ISO weekday 1 to 7");
-                let zone: Tz = timezone.parse().context("invalid_params: unknown IANA timezone")?;
+            Self::Weekly {
+                timezone, weekday, ..
+            } => {
+                ensure!(
+                    (1..=7).contains(weekday),
+                    "invalid_params: expected ISO weekday 1 to 7"
+                );
+                let zone: Tz = timezone
+                    .parse()
+                    .context("invalid_params: unknown IANA timezone")?;
                 let date = instant(now)?.with_timezone(&zone).date_naive();
                 let offset = (u32::from(*weekday) + 7 - date.weekday().number_from_monday()) % 7;
                 for week in 0..=2 {
-                    let day =
-                        date.checked_add_days(Days::new(u64::from(offset) + week * 7)).context("calendar overflow")?;
+                    let day = date
+                        .checked_add_days(Days::new(u64::from(offset) + week * 7))
+                        .context("calendar overflow")?;
                     if let Some(at) = self.weekly(day, zone)?
                         && at > now
                     {
@@ -104,8 +136,10 @@ impl Trigger {
         let (at, next, coalesced) = match self {
             Self::Interval { every_seconds } => {
                 let period = i64::from(*every_seconds);
-                let count =
-                    now.checked_sub(first).and_then(|delay| delay.checked_div(period)).context("invalid interval")?;
+                let count = now
+                    .checked_sub(first)
+                    .and_then(|delay| delay.checked_div(period))
+                    .context("invalid interval")?;
                 let at = first + count * period;
                 (at, self.next(at)?, count)
             }
@@ -123,7 +157,15 @@ impl Trigger {
             }
             _ => bail!("invalid_state: unexpected calendar trigger"),
         };
-        Ok(Slot { key: format!("time:{at}"), at, next, version: None, delta: None, cursor: None, coalesced })
+        Ok(Slot {
+            key: format!("time:{at}"),
+            at,
+            next,
+            version: None,
+            delta: None,
+            cursor: None,
+            coalesced,
+        })
     }
 }
 
@@ -141,10 +183,11 @@ fn active_run(db: &Connection, id: &str) -> Result<Option<String>> {
 fn view(db: &Connection, plan: &Plan) -> Result<Value> {
     let mut value = serde_json::to_value(plan)?;
     let id = &plan.responsibility_id;
-    let (next, blocked): (Option<i64>, Option<String>) =
-        db.query_row("SELECT next_at,blocked FROM responsibilities WHERE id=?", [id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    let (next, blocked): (Option<i64>, Option<String>) = db.query_row(
+        "SELECT next_at,blocked FROM responsibilities WHERE id=?",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     value["next_at"] = json!(next);
     value["blocked"] = json!(blocked);
     value["running_run_id"] = json!(active_run(db, id)?);
@@ -208,27 +251,47 @@ impl Store {
         action: Method,
         now: i64,
     ) -> Result<(Value, Option<String>)> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = &plan.responsibility_id;
         let prior = plan.revision - 1;
-        let current: Option<i64> =
-            tx.query_row("SELECT revision FROM responsibilities WHERE id=?", [id], |row| row.get(0)).optional()?;
-        ensure!(current.unwrap_or_default() == prior, "stale_revision: responsibility changed");
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM responsibilities WHERE id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            current.unwrap_or_default() == prior,
+            "stale_revision: responsibility changed"
+        );
         let running = active_run(&tx, id)?;
         if let Some(run) = &running {
-            ensure!(action == Method::ResponsibilityPause, "busy: pause the active run before revising");
+            ensure!(
+                action == Method::ResponsibilityPause,
+                "busy: pause the active run before revising"
+            );
             Self::cancel_run_in(&tx, run)?;
         }
         let next = plan.trigger.next(now)?.filter(|_| plan.active);
-        let cursor: i64 = tx.query_row("SELECT coalesce(max(sequence),0) FROM thread_deltas", [], |row| row.get(0))?;
-        tx.execute("INSERT INTO responsibility_revisions VALUES (?,?,?,?,?,?)", params![
-            id,
-            plan.revision,
-            plan.thread_id,
-            serde_json::to_string(plan)?,
-            action.as_str(),
-            now
-        ])?;
+        let cursor: i64 = tx.query_row(
+            "SELECT coalesce(max(sequence),0) FROM thread_deltas",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO responsibility_revisions VALUES (?,?,?,?,?,?)",
+            params![
+                id,
+                plan.revision,
+                plan.thread_id,
+                serde_json::to_string(plan)?,
+                action.as_str(),
+                now
+            ],
+        )?;
         if action == Method::ResponsibilityApproveFeedback {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM responsibility_occurrences o LEFT JOIN runs r ON o.run_id=r.id
@@ -236,8 +299,14 @@ impl Store {
                 params![plan.feedback_from, id, prior],
                 |row| row.get(0),
             )?;
-            ensure!(valid, "stale_revision: feedback requires a finished occurrence of the current revision");
-            tx.execute("UPDATE responsibilities SET revision=? WHERE id=?", params![plan.revision, id])?;
+            ensure!(
+                valid,
+                "stale_revision: feedback requires a finished occurrence of the current revision"
+            );
+            tx.execute(
+                "UPDATE responsibilities SET revision=? WHERE id=?",
+                params![plan.revision, id],
+            )?;
         } else {
             tx.execute(
                 "INSERT INTO responsibilities VALUES (?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE
@@ -277,10 +346,13 @@ impl Store {
                         'document.undo','document.redo','document.retire') ORDER BY d.sequence DESC LIMIT 1",
                     )?;
                     let mut events = events.query(params![plan.thread_id, after, plan.file_id])?;
-                    let Some(event) = events.next()? else { continue };
+                    let Some(event) = events.next()? else {
+                        continue;
+                    };
                     let millis = event.get::<_, i64>(3)?;
                     // Round up a nonzero quiet period so a late edit cannot shorten it.
-                    let adjustment = i64::from(*debounce_seconds > 0 && millis.rem_euclid(1000) != 0);
+                    let adjustment =
+                        i64::from(*debounce_seconds > 0 && millis.rem_euclid(1000) != 0);
                     let at = millis.div_euclid(1000) + adjustment + i64::from(*debounce_seconds);
                     if at > now {
                         continue;
@@ -321,7 +393,9 @@ impl Store {
         command: Option<&Command<'_>>,
         execution: Result<(NativeInput<'_>, Option<StagedFork>), &'static str>,
     ) -> Result<(Value, Option<Run>)> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let plan = occurrence.plan;
         let id = &plan.responsibility_id;
         let slot = &occurrence.slot;
@@ -331,15 +405,31 @@ impl Store {
             params![id, plan.revision, command.is_some()],
             |row| row.get(0),
         )?;
-        ensure!(valid && (plan.active || command.is_some()), "stale_revision: schedule changed");
-        ensure!(active_run(&tx, id)?.is_none(), "busy: responsibility already running");
+        ensure!(
+            valid && (plan.active || command.is_some()),
+            "stale_revision: schedule changed"
+        );
+        ensure!(
+            active_run(&tx, id)?.is_none(),
+            "busy: responsibility already running"
+        );
         let (run, run_thread, denial) = match execution {
             Ok((input, fork)) => {
                 if let Some(child) = fork {
-                    child.persist(&tx, &format!("scheduled:{}", occurrence.id), &occurrence.task)?;
+                    child.persist(
+                        &tx,
+                        &format!("scheduled:{}", occurrence.id),
+                        &occurrence.task,
+                    )?;
                 }
-                let thread = input.context["thread_id"].as_str().context("missing run thread")?;
-                (Some(Self::create_native_in(&tx, &self.root, input)?), Some(thread), None)
+                let thread = input.context["thread_id"]
+                    .as_str()
+                    .context("missing run thread")?;
+                (
+                    Some(Self::create_native_in(&tx, &self.root, input)?),
+                    Some(thread),
+                    None,
+                )
             }
             Err(code) => (None, None, Some(code)),
         };
@@ -355,7 +445,10 @@ impl Store {
             )?;
         }
         let receipt = notification(&tx, plan, notification_head(&tx)?)?;
-        ensure!(receipt["occurrence_id"] == occurrence.id, "storage: missing occurrence notification");
+        ensure!(
+            receipt["occurrence_id"] == occurrence.id,
+            "storage: missing occurrence notification"
+        );
         if let Some(command) = command {
             command.save(&tx, &receipt)?;
         }
@@ -377,7 +470,12 @@ impl Store {
         notification_head(&self.connection)
     }
 
-    pub fn schedule_events(&self, thread: Option<&str>, id: Option<&str>, after: i64) -> Result<Value> {
+    pub fn schedule_events(
+        &self,
+        thread: Option<&str>,
+        id: Option<&str>,
+        after: i64,
+    ) -> Result<Value> {
         notifications(&self.connection, thread, id, after, 32)
     }
 
@@ -400,15 +498,34 @@ impl Store {
 }
 
 fn notification(db: &Connection, plan: &Plan, sequence: i64) -> Result<Value> {
-    let mut page = notifications(db, Some(&plan.thread_id), Some(&plan.responsibility_id), sequence - 1, 1)?;
-    page["items"].as_array_mut().and_then(Vec::pop).context("storage: missing responsibility notification")
+    let mut page = notifications(
+        db,
+        Some(&plan.thread_id),
+        Some(&plan.responsibility_id),
+        sequence - 1,
+        1,
+    )?;
+    page["items"]
+        .as_array_mut()
+        .and_then(Vec::pop)
+        .context("storage: missing responsibility notification")
 }
 
 fn notification_head(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT coalesce(max(sequence),0) FROM responsibility_notifications", [], |row| row.get(0))?)
+    Ok(db.query_row(
+        "SELECT coalesce(max(sequence),0) FROM responsibility_notifications",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
-fn notifications(db: &Connection, thread: Option<&str>, id: Option<&str>, after: i64, limit: usize) -> Result<Value> {
+fn notifications(
+    db: &Connection,
+    thread: Option<&str>,
+    id: Option<&str>,
+    after: i64,
+    limit: usize,
+) -> Result<Value> {
     let mut query = db.prepare(
         "SELECT n.sequence,n.status,o.id,o.responsibility_id,o.revision,o.slot,o.task_id,o.run_id,o.run_thread_id,
          o.source_version,o.scheduled_at,o.admitted_at,o.delta_id,o.coalesced,o.denial,v.thread_id,
@@ -449,13 +566,23 @@ mod tests {
 
     #[test]
     fn weekly_clock_skips_nonexistent_times_and_picks_first_fold() -> Result<()> {
-        let sunday = |hour| Trigger::Weekly { timezone: "America/New_York".into(), weekday: 7, hour, minute: 30 };
+        let sunday = |hour| Trigger::Weekly {
+            timezone: "America/New_York".into(),
+            weekday: 7,
+            hour,
+            minute: 30,
+        };
         let spring = utc("2026-03-01T07:30:00Z")?;
         assert_eq!(sunday(2).next(spring)?, Some(utc("2026-03-15T06:30:00Z")?));
         let fold = utc("2026-11-01T05:30:00Z")?;
         assert_eq!(sunday(1).next(fold - 1)?, Some(fold));
         assert_eq!(sunday(1).next(fold)?, Some(utc("2026-11-08T06:30:00Z")?));
-        let friday = Trigger::Weekly { timezone: "Asia/Seoul".into(), weekday: 5, hour: 9, minute: 0 };
+        let friday = Trigger::Weekly {
+            timezone: "Asia/Seoul".into(),
+            weekday: 5,
+            hour: 9,
+            minute: 0,
+        };
         let due = friday.due(utc("2026-12-04T00:00:00Z")?, utc("2026-12-18T11:59:00Z")?)?;
         assert_eq!(due.at, utc("2026-12-18T00:00:00Z")?);
         assert_eq!(due.next, Some(utc("2026-12-25T00:00:00Z")?));

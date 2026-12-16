@@ -27,7 +27,10 @@ impl Workspace {
     }
 
     pub fn local_actor(&self) -> Actor {
-        self.human_actor(&format!("uid:{}", rustix::process::geteuid().as_raw()), &self.local_name)
+        self.human_actor(
+            &format!("uid:{}", rustix::process::geteuid().as_raw()),
+            &self.local_name,
+        )
     }
 
     pub fn agent_actor(&self, agent: &str, name: Option<&str>) -> Actor {
@@ -41,7 +44,9 @@ impl Workspace {
         let agent = super::string(draft, "actor_id")?;
         if draft["parent"]["kind"] == "spawn_agent" {
             let parent = super::string(&draft["parent"], "actor_id")?;
-            return Ok(serde_json::from_value(json!({"kind":"agent","id":agent,"parent_id":parent}))?);
+            return Ok(serde_json::from_value(
+                json!({"kind":"agent","id":agent,"parent_id":parent}),
+            )?);
         }
         Ok(self.agent_actor(agent, None))
     }
@@ -55,12 +60,16 @@ mod tests {
     #[test]
     fn actor_identity_survives_renames_and_legacy_records() -> Result<()> {
         let mut instance = TestWorkspace::new();
-        let reviewer = instance.workspace.agent_actor("native:review", Some("First name"));
+        let reviewer = instance
+            .workspace
+            .agent_actor("native:review", Some("First name"));
         let legacy: Actor = serde_json::from_value(json!({"kind":"ai_agent","id":reviewer.id}))?;
         assert_eq!(legacy.uuid, reviewer.uuid);
         assert_eq!(legacy.name, "review");
         instance.restart();
-        let renamed = instance.workspace.agent_actor("native:review", Some("Second name"));
+        let renamed = instance
+            .workspace
+            .agent_actor("native:review", Some("Second name"));
         assert_eq!(reviewer.uuid, renamed.uuid);
         assert_ne!(reviewer.name, renamed.name);
         let first = Actor::delegated_agent("Reviewer", "native:review");

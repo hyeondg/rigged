@@ -13,7 +13,9 @@ use libloading::Library;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tree_sitter::{Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator};
+use tree_sitter::{
+    Language, Node, ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator,
+};
 
 use super::cache::{Lookup, SyntaxCache};
 use super::index::SymbolIndex;
@@ -82,22 +84,37 @@ impl SemanticIndex {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        let path = fs::canonicalize(path).context("semantic_config: cannot locate startup configuration")?;
-        let config: Config =
-            serde_json::from_slice(&fs::read(&path).context("semantic_config: cannot read startup configuration")?)
-                .context("semantic_config: malformed startup JSON or configuration fields")?;
-        ensure!(config.schema_version == 1, "semantic_config: unsupported schema_version");
+        let path = fs::canonicalize(path)
+            .context("semantic_config: cannot locate startup configuration")?;
+        let config: Config = serde_json::from_slice(
+            &fs::read(&path).context("semantic_config: cannot read startup configuration")?,
+        )
+        .context("semantic_config: malformed startup JSON or configuration fields")?;
+        ensure!(
+            config.schema_version == 1,
+            "semantic_config: unsupported schema_version"
+        );
         let mut names = BTreeSet::new();
         for language in &config.languages {
             validate_name(&language.name).context("semantic_config: invalid language name")?;
-            ensure!(names.insert(language.name.clone()), "semantic_config: duplicate language name {}", language.name);
-            ensure!(!language.parser.as_os_str().is_empty(), "semantic_config: parser path must not be empty");
+            ensure!(
+                names.insert(language.name.clone()),
+                "semantic_config: duplicate language name {}",
+                language.name
+            );
+            ensure!(
+                !language.parser.as_os_str().is_empty(),
+                "semantic_config: parser path must not be empty"
+            );
             ensure!(
                 language.query.is_none() || language.query_path.is_none(),
                 "semantic_config: select query or query_path, not both"
             );
             if let Some(symbol) = &language.symbol {
-                ensure!(!symbol.is_empty() && !symbol.contains('\0'), "semantic_config: invalid exported symbol");
+                ensure!(
+                    !symbol.is_empty() && !symbol.contains('\0'),
+                    "semantic_config: invalid exported symbol"
+                );
             }
             for extension in &language.extensions {
                 ensure!(
@@ -109,7 +126,9 @@ impl SemanticIndex {
             }
             for filename in &language.filenames {
                 ensure!(
-                    !filename.is_empty() && !filename.contains(['/', '\\']) && !filename.chars().any(char::is_control),
+                    !filename.is_empty()
+                        && !filename.contains(['/', '\\'])
+                        && !filename.chars().any(char::is_control),
                     "semantic_config: invalid filename selector"
                 );
             }
@@ -118,12 +137,16 @@ impl SemanticIndex {
             ensure!(
                 !document.is_empty()
                     && !document.contains('\\')
-                    && !document.split('/').any(|part| matches!(part, "" | "." | "..")),
+                    && !document
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | "..")),
                 "semantic_config: document selectors must be clean relative paths"
             );
             validate_name(language).context("semantic_config: invalid document language")?;
         }
-        let base = path.parent().context("semantic_config: missing configuration directory")?;
+        let base = path
+            .parent()
+            .context("semantic_config: missing configuration directory")?;
         let mut entries = BTreeMap::new();
         for config in config.languages {
             let parser_path = resolve_path(base, &config.parser);
@@ -131,13 +154,30 @@ impl SemanticIndex {
                 Ok(grammar) => (Some(grammar), "ready", None),
                 Err((status, message)) => (None, status, Some(message)),
             };
-            entries.insert(config.name.clone(), Entry { config, parser_path, grammar, status, diagnostic });
+            entries.insert(
+                config.name.clone(),
+                Entry {
+                    config,
+                    parser_path,
+                    grammar,
+                    status,
+                    diagnostic,
+                },
+            );
         }
-        Ok(Self { entries, paths: config.documents, bindings: BTreeMap::new(), config_path: Some(path) })
+        Ok(Self {
+            entries,
+            paths: config.documents,
+            bindings: BTreeMap::new(),
+            config_path: Some(path),
+        })
     }
 
     pub fn bind_document(&mut self, document_id: &str, language: Option<&str>) -> Result<()> {
-        ensure!(!document_id.is_empty() && document_id.len() <= 256, "invalid_params: invalid document identity");
+        ensure!(
+            !document_id.is_empty() && document_id.len() <= 256,
+            "invalid_params: invalid document identity"
+        );
         if let Some(language) = language {
             validate_name(language)?;
             self.bindings.insert(document_id.into(), language.into());
@@ -148,7 +188,11 @@ impl SemanticIndex {
     }
 
     pub fn status(&self) -> Value {
-        let loaded = self.entries.values().filter(|entry| entry.grammar.is_some()).count();
+        let loaded = self
+            .entries
+            .values()
+            .filter(|entry| entry.grammar.is_some())
+            .count();
         let languages: Vec<Value> = self
             .entries
             .iter()
@@ -170,7 +214,13 @@ impl SemanticIndex {
             "native_loading":"trusted_startup_config_only"})
     }
 
-    pub fn extract(&self, document_id: &str, path: &str, version: &str, text: &str) -> Result<ParsedDocument> {
+    pub fn extract(
+        &self,
+        document_id: &str,
+        path: &str,
+        version: &str,
+        text: &str,
+    ) -> Result<ParsedDocument> {
         let parsed = self.indexed(document_id, path, version, text)?;
         let mut output = Arc::unwrap_or_clone(parsed);
         if output.version != version {
@@ -202,7 +252,10 @@ impl SemanticIndex {
         // The owner has already hashed this immutable Rope. Avoid flattening it
         // again on a warm query. This shortcut never supplies discussion spans.
         if let Ok(Some(language)) = self.selected_language(id, path)
-            && let Some(grammar) = self.entries.get(&language).and_then(|entry| entry.grammar.as_ref())
+            && let Some(grammar) = self
+                .entries
+                .get(&language)
+                .and_then(|entry| entry.grammar.as_ref())
             && let Some(parsed) = grammar
                 .cache
                 .lock()
@@ -242,11 +295,18 @@ impl SemanticIndex {
         let language = match self.selected_language(document_id, path) {
             Ok(Some(language)) => language,
             Ok(None) => return Ok(Arc::new(blank())),
-            Err(message) => return Ok(Arc::new(ParsedDocument { diagnostic: Some(message), ..blank() })),
+            Err(message) => {
+                return Ok(Arc::new(ParsedDocument {
+                    diagnostic: Some(message),
+                    ..blank()
+                }));
+            }
         };
         let Some(entry) = self.entries.get(&language) else {
             return Ok(Arc::new(ParsedDocument {
-                diagnostic: Some(format!("Language {language} has no trusted startup parser entry")),
+                diagnostic: Some(format!(
+                    "Language {language} has no trusted startup parser entry"
+                )),
                 language: Some(language),
                 ..blank()
             }));
@@ -283,7 +343,11 @@ impl SemanticIndex {
         }
         let started = Instant::now();
         let mut progress = |_: &tree_sitter::ParseState| {
-            if started.elapsed() > ANALYSIS_BUDGET { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            if started.elapsed() > ANALYSIS_BUDGET {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         };
         let tree = parser.parse_with_options(
             &mut |offset, _| &text.as_bytes()[offset..],
@@ -309,12 +373,14 @@ impl SemanticIndex {
                         // Requiring a body avoids interpreting ordinary named calls as declarations.
                         let name = node.child_by_field_name("name")?;
                         let body = node.child_by_field_name("body")?;
-                        (node.is_named() && contains(*node, name) && contains(*node, body)).then(|| Candidate {
-                            node: *node,
-                            name,
-                            body: Some(body),
-                            kind: node.kind().into(),
-                        })
+                        (node.is_named() && contains(*node, name) && contains(*node, body)).then(
+                            || Candidate {
+                                node: *node,
+                                name,
+                                body: Some(body),
+                                kind: node.kind().into(),
+                            },
+                        )
                     })
                     .collect(),
                 true,
@@ -323,20 +389,31 @@ impl SemanticIndex {
         };
         let mut candidates: Vec<_> = candidates;
         candidates.sort_by_key(|candidate| {
-            (candidate.node.start_byte(), std::cmp::Reverse(candidate.node.end_byte()), candidate.kind.clone())
+            (
+                candidate.node.start_byte(),
+                std::cmp::Reverse(candidate.node.end_byte()),
+                candidate.kind.clone(),
+            )
         });
         candidates.dedup_by(|a, b| {
-            a.node.byte_range() == b.node.byte_range() && a.kind == b.kind && a.name.byte_range() == b.name.byte_range()
+            a.node.byte_range() == b.node.byte_range()
+                && a.kind == b.kind
+                && a.name.byte_range() == b.name.byte_range()
         });
         let mut ancestors: Vec<(ByteRange, String)> = Vec::new();
         let mut hash_budget = MAX_NODES * 5;
         for candidate in candidates {
             let range = bytes(candidate.node);
-            while ancestors.last().is_some_and(|(parent, _)| !parent.contains(&range) || parent == &range) {
+            while ancestors
+                .last()
+                .is_some_and(|(parent, _)| !parent.contains(&range) || parent == &range)
+            {
                 ancestors.pop();
             }
             let parent = ancestors.last().map(|(_, name)| name.clone());
-            if let Some(occurrence) = occurrence(&output, &candidate, parent.clone(), &mut hash_budget) {
+            if let Some(occurrence) =
+                occurrence(&output, &candidate, parent.clone(), &mut hash_budget)
+            {
                 let qualified = parent
                     .map(|parent| format!("{parent}::{}", occurrence.name))
                     .unwrap_or_else(|| occurrence.name.clone());
@@ -344,15 +421,23 @@ impl SemanticIndex {
                 output.occurrences.push(occurrence);
             }
         }
+        output.references.sort_by(|a, b| {
+            (a.range.start, a.range.end, &a.kind).cmp(&(b.range.start, b.range.end, &b.kind))
+        });
         output
             .references
-            .sort_by(|a, b| (a.range.start, a.range.end, &a.kind).cmp(&(b.range.start, b.range.end, &b.kind)));
-        output.references.dedup_by(|a, b| a.range == b.range && a.kind == b.kind);
+            .dedup_by(|a, b| a.range == b.range && a.kind == b.kind);
         output.symbols = Arc::new(SymbolIndex::build(&output, previous_symbols.as_deref()));
         let limited = !traversal_complete || !extraction_complete || hash_budget == 0;
-        output.index_status = if output.has_error || output.missing_nodes > 0 { "parse_error" } else { "ready" }.into();
-        output.diagnostic =
-            diagnostic.or_else(|| limited.then(|| "Extraction exceeded a bounded traversal/query budget".into()));
+        output.index_status = if output.has_error || output.missing_nodes > 0 {
+            "parse_error"
+        } else {
+            "ready"
+        }
+        .into();
+        output.diagnostic = diagnostic.or_else(|| {
+            limited.then(|| "Extraction exceeded a bounded traversal/query budget".into())
+        });
         if output.has_error && output.diagnostic.is_none() {
             output.diagnostic = Some("Syntax tree contains error recovery nodes".into());
         }
@@ -374,22 +459,30 @@ impl SemanticIndex {
         Ok(output)
     }
 
-    fn selected_language(&self, id: &str, path: &str) -> std::result::Result<Option<String>, String> {
+    fn selected_language(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> std::result::Result<Option<String>, String> {
         if let Some(language) = self.bindings.get(id).or_else(|| self.paths.get(path)) {
             return Ok(Some(language.clone()));
         }
-        let filename = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
-        let exact: Vec<_> =
-            self.entries.values().filter(|entry| entry.config.filenames.iter().any(|name| name == filename)).collect();
+        let filename = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path);
+        let exact: Vec<_> = self
+            .entries
+            .values()
+            .filter(|entry| entry.config.filenames.iter().any(|name| name == filename))
+            .collect();
         let matches: Vec<_> = if exact.is_empty() {
             self.entries
                 .values()
                 .filter(|entry| {
-                    entry
-                        .config
-                        .extensions
-                        .iter()
-                        .any(|extension| filename.ends_with(&format!(".{}", extension.trim_start_matches('.'))))
+                    entry.config.extensions.iter().any(|extension| {
+                        filename.ends_with(&format!(".{}", extension.trim_start_matches('.')))
+                    })
                 })
                 .collect()
         } else {
@@ -398,7 +491,9 @@ impl SemanticIndex {
         match matches.as_slice() {
             [] => Ok(None),
             [entry] => Ok(Some(entry.config.name.clone())),
-            _ => Err("Several configured languages match this path; bind a language explicitly".into()),
+            _ => Err(
+                "Several configured languages match this path; bind a language explicitly".into(),
+            ),
         }
     }
 
@@ -415,9 +510,17 @@ impl SemanticIndex {
             query: query.map(str::to_owned),
             query_path: None,
         };
-        let entry =
-            Entry { config, parser_path: PathBuf::new(), grammar: Some(grammar), status: "ready", diagnostic: None };
-        Ok(Self { entries: BTreeMap::from([(name.into(), entry)]), ..Default::default() })
+        let entry = Entry {
+            config,
+            parser_path: PathBuf::new(),
+            grammar: Some(grammar),
+            status: "ready",
+            diagnostic: None,
+        };
+        Ok(Self {
+            entries: BTreeMap::from([(name.into(), entry)]),
+            ..Default::default()
+        })
     }
 }
 
@@ -427,30 +530,50 @@ fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 128
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
         "invalid_params: language name must contain ASCII letters, digits, hyphens or underscores"
     );
     Ok(())
 }
 fn resolve_path(base: &Path, path: &Path) -> PathBuf {
-    let path = if path.is_absolute() { path.to_owned() } else { base.join(path) };
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        base.join(path)
+    };
     fs::canonicalize(&path).unwrap_or(path)
 }
 fn load_grammar(config: &LanguageConfig, base: &Path, path: &Path) -> LoadResult<LoadedGrammar> {
-    let artifact =
-        fs::read(path).map_err(|e| ("parser_unavailable", format!("Cannot read parser {}: {e}", path.display())))?;
-    let symbol = config.symbol.clone().unwrap_or_else(|| format!("tree_sitter_{}", config.name.replace('-', "_")));
+    let artifact = fs::read(path).map_err(|e| {
+        (
+            "parser_unavailable",
+            format!("Cannot read parser {}: {e}", path.display()),
+        )
+    })?;
+    let symbol = config
+        .symbol
+        .clone()
+        .unwrap_or_else(|| format!("tree_sitter_{}", config.name.replace('-', "_")));
     // SAFETY: this entry comes only from trusted local startup configuration.
     // Loading native code is intentionally never reachable through replication.
-    let library =
-        unsafe { Library::new(path) }.map_err(|e| ("parser_error", format!("Cannot load native parser: {e}")))?;
+    let library = unsafe { Library::new(path) }
+        .map_err(|e| ("parser_error", format!("Cannot load native parser: {e}")))?;
     let language = {
         let builder: libloading::Symbol<'_, unsafe extern "C" fn() -> *const ()> =
-            unsafe { library.get(symbol.as_bytes()) }
-                .map_err(|e| ("parser_error", format!("Missing grammar symbol {symbol}: {e}")))?;
+            unsafe { library.get(symbol.as_bytes()) }.map_err(|e| {
+                (
+                    "parser_error",
+                    format!("Missing grammar symbol {symbol}: {e}"),
+                )
+            })?;
         let pointer = unsafe { builder() };
         if pointer.is_null() {
-            return Err(("parser_error", format!("Grammar symbol {symbol} returned a null language")));
+            return Err((
+                "parser_error",
+                format!("Grammar symbol {symbol} returned a null language"),
+            ));
         }
         // SAFETY: the configured export must be a Tree-sitter grammar function.
         // The owning Library remains live until after Query and Language drop.
@@ -464,7 +587,13 @@ fn load_grammar(config: &LanguageConfig, base: &Path, path: &Path) -> LoadResult
         ),
         _ => None,
     };
-    finish_grammar(language, Some(library), &hash(&artifact), &symbol, query.as_deref())
+    finish_grammar(
+        language,
+        Some(library),
+        &hash(&artifact),
+        &symbol,
+        query.as_deref(),
+    )
 }
 fn finish_grammar(
     language: Language,
@@ -483,11 +612,17 @@ fn finish_grammar(
         artifact_hash: artifact_hash.into(),
         query_hash: source.map(|source| hash(source.as_bytes())),
         symbol: symbol.into(),
-        mode: if source.is_some() { "tags_query" } else { "generic_fields" },
+        mode: if source.is_some() {
+            "tags_query"
+        } else {
+            "generic_fields"
+        },
         _library: library,
     };
     let abi = grammar.language.abi_version();
-    if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION).contains(&abi) {
+    if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
+        .contains(&abi)
+    {
         return Err((
             "parser_error",
             format!(
@@ -497,8 +632,12 @@ fn finish_grammar(
             ),
         ));
     }
-    Parser::new().set_language(&grammar.language).map_err(|e| ("parser_error", e.to_string()))?;
-    grammar.query = source.map(|source| compile_query(&grammar.language, source)).transpose()?;
+    Parser::new()
+        .set_language(&grammar.language)
+        .map_err(|e| ("parser_error", e.to_string()))?;
+    grammar.query = source
+        .map(|source| compile_query(&grammar.language, source))
+        .transpose()?;
     grammar.fingerprint = hash(
         serde_json::to_string(&json!({"adapter":ADAPTER,"artifact":artifact_hash,
         "symbol":symbol,"query":grammar.query_hash,"mode":grammar.mode}))
@@ -519,11 +658,18 @@ fn compile_query(language: &Language, source: &str) -> LoadResult<Query> {
             ));
         }
     }
-    let query = Query::new(language, source).map_err(|e| ("query_error", format!("Invalid extraction query: {e}")))?;
-    if !query.capture_names().iter().any(|name| name.starts_with("definition.") && name.len() > 11)
+    let query = Query::new(language, source)
+        .map_err(|e| ("query_error", format!("Invalid extraction query: {e}")))?;
+    if !query
+        .capture_names()
+        .iter()
+        .any(|name| name.starts_with("definition.") && name.len() > 11)
         || !query.capture_names().contains(&"name")
     {
-        return Err(("query_error", "Extraction query requires @definition.<kind> and @name captures".into()));
+        return Err((
+            "query_error",
+            "Extraction query requires @definition.<kind> and @name captures".into(),
+        ));
     }
     for pattern in 0..query.pattern_count() {
         if !query.general_predicates(pattern).is_empty()
@@ -548,7 +694,10 @@ struct Candidate<'tree> {
     kind: String,
 }
 fn bytes(node: Node<'_>) -> ByteRange {
-    ByteRange { start: node.start_byte(), end: node.end_byte() }
+    ByteRange {
+        start: node.start_byte(),
+        end: node.end_byte(),
+    }
 }
 fn contains(parent: Node<'_>, child: Node<'_>) -> bool {
     parent.start_byte() <= child.start_byte() && child.end_byte() <= parent.end_byte()
@@ -605,7 +754,9 @@ fn query_candidates<'tree>(
                 break;
             }
             for capture in found.captures() {
-                let Some(kind) = query.capture_names()[capture.index as usize].strip_prefix("reference.") else {
+                let Some(kind) =
+                    query.capture_names()[capture.index as usize].strip_prefix("reference.")
+                else {
                     continue;
                 };
                 if references.len() >= MAX_MATCHES {
@@ -613,7 +764,8 @@ fn query_candidates<'tree>(
                     break;
                 }
                 let mut names = found.captures().iter().filter(|other| {
-                    query.capture_names()[other.index as usize] == "name" && contains(capture.node, other.node)
+                    query.capture_names()[other.index as usize] == "name"
+                        && contains(capture.node, other.node)
                 });
                 let node = names.next().map_or(capture.node, |name| name.node);
                 if names.next().is_some()
@@ -626,13 +778,14 @@ fn query_candidates<'tree>(
                     skipped += 1;
                     continue;
                 }
-                references.push(Reference { kind: kind.into(), range: bytes(node) });
+                references.push(Reference {
+                    kind: kind.into(),
+                    range: bytes(node),
+                });
             }
-            for definition in found
-                .captures()
-                .iter()
-                .filter(|capture| query.capture_names()[capture.index as usize].starts_with("definition."))
-            {
+            for definition in found.captures().iter().filter(|capture| {
+                query.capture_names()[capture.index as usize].starts_with("definition.")
+            }) {
                 let names: Vec<_> = found
                     .captures()
                     .iter()
@@ -660,14 +813,18 @@ fn query_candidates<'tree>(
                         .first()
                         .map(|capture| capture.node)
                         .or_else(|| definition.node.child_by_field_name("body")),
-                    kind: query.capture_names()[definition.index as usize].trim_start_matches("definition.").into(),
+                    kind: query.capture_names()[definition.index as usize]
+                        .trim_start_matches("definition.")
+                        .into(),
                 });
             }
         }
     }
     let complete = !incomplete && !cancelled && !cursor.did_exceed_match_limit() && skipped == 0;
     let diagnostic = if skipped > 0 {
-        Some(format!("Skipped {skipped} invalid or ambiguous definition/reference captures"))
+        Some(format!(
+            "Skipped {skipped} invalid or ambiguous definition/reference captures"
+        ))
     } else if !complete {
         Some("Query exceeded its match/time budget".into())
     } else {
@@ -675,8 +832,20 @@ fn query_candidates<'tree>(
     };
     (output, complete, diagnostic)
 }
-fn occurrence_id(document_id: &str, version: &str, fingerprint: &str, kind: &str, range: &ByteRange) -> String {
-    hash(format!("{}\0{}\0{}\0{}\0{}\0{}", document_id, version, fingerprint, kind, range.start, range.end).as_bytes())
+fn occurrence_id(
+    document_id: &str,
+    version: &str,
+    fingerprint: &str,
+    kind: &str,
+    range: &ByteRange,
+) -> String {
+    hash(
+        format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            document_id, version, fingerprint, kind, range.start, range.end
+        )
+        .as_bytes(),
+    )
 }
 
 fn occurrence(
@@ -689,14 +858,27 @@ fn occurrence(
     let range = bytes(node);
     let name_range = bytes(candidate.name);
     let name = output.text.get(candidate.name.byte_range())?.to_owned();
-    let signature_end = candidate.body.map(|body| body.start_byte()).unwrap_or(node.end_byte());
-    let mut signature = output.text.get(node.start_byte()..signature_end)?.to_owned();
+    let signature_end = candidate
+        .body
+        .map(|body| body.start_byte())
+        .unwrap_or(node.end_byte());
+    let mut signature = output
+        .text
+        .get(node.start_byte()..signature_end)?
+        .to_owned();
     if name_range.start >= range.start && name_range.end <= signature_end {
-        signature.replace_range(name_range.start - range.start..name_range.end - range.start, "$SELF");
+        signature.replace_range(
+            name_range.start - range.start..name_range.end - range.start,
+            "$SELF",
+        );
     }
     let tokens_hash = token_hash(node, &output.text, budget);
-    let body_hash = candidate.body.and_then(|body| token_hash(body, &output.text, budget));
-    let complete = !node.has_error() && tokens_hash.is_some() && (candidate.body.is_none() || body_hash.is_some());
+    let body_hash = candidate
+        .body
+        .and_then(|body| token_hash(body, &output.text, budget));
+    let complete = !node.has_error()
+        && tokens_hash.is_some()
+        && (candidate.body.is_none() || body_hash.is_some());
     Some(Occurrence {
         occurrence_id: occurrence_id(
             &output.document_id,

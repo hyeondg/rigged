@@ -63,19 +63,31 @@ impl Actor {
             Role::Agent if parent_id.is_some() => "subagent",
             Role::Agent => "ai_agent",
         };
-        let uuid =
-            parent_id.as_ref().and_then(|_| id.strip_prefix("native:subagent:")?.parse().ok()).unwrap_or_else(|| {
+        let uuid = parent_id
+            .as_ref()
+            .and_then(|_| id.strip_prefix("native:subagent:")?.parse().ok())
+            .unwrap_or_else(|| {
                 let digest = Sha256::digest(format!("teammates:actor:{namespace}\0{id}"));
                 let mut bytes = [0; 16];
                 bytes.copy_from_slice(&digest[..16]);
                 Builder::from_custom_bytes(bytes).into_uuid()
             });
-        Self { role, id, name: name.trim().to_owned(), uuid, parent_id }
+        Self {
+            role,
+            id,
+            name: name.trim().to_owned(),
+            uuid,
+            parent_id,
+        }
     }
 
     pub fn human(replica: &str, principal: &str, name: &str) -> Self {
         // GitHub IDs are global. UIDs and token names belong to one owner.
-        let id = if principal.starts_with("github:") { principal.to_owned() } else { format!("{replica}:{principal}") };
+        let id = if principal.starts_with("github:") {
+            principal.to_owned()
+        } else {
+            format!("{replica}:{principal}")
+        };
         Self::new(Role::Human, id, name, None)
     }
 
@@ -85,7 +97,12 @@ impl Actor {
     }
 
     pub fn delegated_agent(name: &str, parent: &str) -> Self {
-        Self::new(Role::Agent, format!("native:subagent:{}", Uuid::new_v4()), name, Some(parent.into()))
+        Self::new(
+            Role::Agent,
+            format!("native:subagent:{}", Uuid::new_v4()),
+            name,
+            Some(parent.into()),
+        )
     }
 }
 
@@ -94,8 +111,12 @@ impl TryFrom<Map<String, Value>> for Actor {
 
     fn try_from(mut fields: Map<String, Value>) -> Result<Self> {
         let id: String = serde_json::from_value(fields.remove("id").context("missing Actor ID")?)?;
-        ensure!(!id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control), "invalid Actor identity");
-        let parent_id: Option<String> = serde_json::from_value(fields.remove("parent_id").unwrap_or_default())?;
+        ensure!(
+            !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control),
+            "invalid Actor identity"
+        );
+        let parent_id: Option<String> =
+            serde_json::from_value(fields.remove("parent_id").unwrap_or_default())?;
         if let Some(parent) = &parent_id {
             ensure!(Self::valid_name(parent), "invalid Actor parent");
         }
@@ -121,7 +142,10 @@ impl TryFrom<Map<String, Value>> for Actor {
         let name = name.to_owned();
         let actor = Self::new(role, id, &name, parent_id);
         if let Some(uuid) = uuid {
-            ensure!(serde_json::from_value::<Uuid>(uuid)? == actor.uuid, "inconsistent Actor UUID");
+            ensure!(
+                serde_json::from_value::<Uuid>(uuid)? == actor.uuid,
+                "inconsistent Actor UUID"
+            );
         }
         Ok(actor)
     }
@@ -140,27 +164,46 @@ mod tests {
             assert!(Role::Human.allows(permission, Grants::default()));
             assert!(!Role::Agent.allows(permission, Grants::default()));
         }
-        let grants = Grants { allow_read_file: true, ..Grants::default() };
+        let grants = Grants {
+            allow_read_file: true,
+            ..Grants::default()
+        };
         assert!(Role::Agent.allows(ReadFile, grants));
         assert!(!Role::Agent.allows(ReadContext, grants));
         assert!(!Role::Agent.allows(ProposeEdit, grants));
-        let grants = Grants { allow_read_file: true, allow_read_context: true, allow_drafts: true };
+        let grants = Grants {
+            allow_read_file: true,
+            allow_read_context: true,
+            allow_drafts: true,
+        };
         assert!(Role::Agent.allows(ProposeEdit, grants));
         assert!(!Role::Agent.allows(Control, grants));
     }
 
     #[test]
     fn only_global_principals_share_identity_across_replicas() {
-        assert_eq!(Actor::human("a", "github:42", "first").uuid, Actor::human("b", "github:42", "renamed").uuid);
-        assert_ne!(Actor::human("a", "uid:1", "Sam").uuid, Actor::human("b", "uid:1", "Sam").uuid);
-        assert_ne!(Actor::agent("a", "review", None).uuid, Actor::agent("b", "review", None).uuid);
+        assert_eq!(
+            Actor::human("a", "github:42", "first").uuid,
+            Actor::human("b", "github:42", "renamed").uuid
+        );
+        assert_ne!(
+            Actor::human("a", "uid:1", "Sam").uuid,
+            Actor::human("b", "uid:1", "Sam").uuid
+        );
+        assert_ne!(
+            Actor::agent("a", "review", None).uuid,
+            Actor::agent("b", "review", None).uuid
+        );
     }
 
     #[test]
     fn agent_lineage_survives_role_migration() -> Result<()> {
         for (actor, kind) in [
             (Actor::agent("owner", "review", None), "ai_agent"),
-            (Actor::delegated_agent("Reviewer", "native:lead"), "subagent"),
+            (
+                Actor::delegated_agent("Reviewer", "native:lead"),
+                "subagent",
+            ),
         ] {
             let mut legacy = json!(actor);
             legacy["kind"] = json!(kind);
