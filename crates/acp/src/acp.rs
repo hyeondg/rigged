@@ -83,6 +83,20 @@ enum Pending {
     Reject(String),
 }
 
+impl Pending {
+    fn belongs_to_turn(&self, session: &str) -> bool {
+        match self {
+            Self::ReadDocument(id)
+            | Self::Capture(id)
+            | Self::Start(id)
+            | Self::Cancel(id)
+            | Self::Commit(id)
+            | Self::Reject(id) => id == session,
+            Self::Forward(_) | Self::New(_) | Self::Load { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ClientRequest {
     Read { session: String, path: String },
@@ -916,13 +930,20 @@ impl Adapter {
         Ok(())
     }
 
+    fn clear_turn_requests(&mut self, session: &str) {
+        // The owner can publish run.cancelled before replying to run.cancel.
+        // A late reply must never finish a subsequent turn in this session.
+        self.pending.retain(|_, request| !request.belongs_to_turn(session));
+        self.client_pending.retain(|_, request| match request {
+            ClientRequest::Read { session: id, .. } | ClientRequest::Permission { session: id } => id != session,
+        });
+    }
+
     async fn finish(&mut self, session: &str, reason: StopReason) -> Result<()> {
         let Some(turn) = self.turns.remove(session) else {
             return Ok(());
         };
-        self.client_pending.retain(|_, p| match p {
-            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
-        });
+        self.clear_turn_requests(session);
         for (_, call) in turn.open_tools {
             self.tool_finished(
                 session,
@@ -946,9 +967,7 @@ impl Adapter {
             return self.finish(session, StopReason::Cancelled).await;
         }
         if let Some(turn) = self.turns.remove(session) {
-            self.client_pending.retain(|_, p| match p {
-                ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => s != session,
-            });
+            self.clear_turn_requests(session);
             if let Some(proposal) = &turn.proposal {
                 self.tool_finished(session, review_tool_id(proposal), ToolCallStatus::Failed, None, Some(message))?;
             }
@@ -1196,6 +1215,18 @@ async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finishing_a_turn_discards_its_late_owner_replies_only() {
+        let mut pending = vec![
+            Pending::Cancel("first".into()),
+            Pending::ReadDocument("first".into()),
+            Pending::Cancel("second".into()),
+            Pending::Forward("first".into()),
+        ];
+        pending.retain(|request| !request.belongs_to_turn("first"));
+        assert!(matches!(pending.as_slice(), [Pending::Cancel(session), Pending::Forward(_)] if session == "second"));
+    }
 
     #[test]
     fn finishing_one_replay_preserves_another_sessions_unmatched_tool() {
