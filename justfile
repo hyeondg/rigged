@@ -1,6 +1,12 @@
 default:
     @just --list
 
+fmt:
+    cargo +nightly fmt --all -- --check
+
+clippy:
+    ./script/clippy
+
 build:
     cargo build --locked
 
