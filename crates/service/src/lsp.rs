@@ -1,8 +1,11 @@
 //! Opt-in language servers for the private owner. Only immutable document
 //! mirrors cross the async boundary. The owner assembles any source evidence.
 
+#[path = "lsp_coordinates.rs"]
 mod coordinates;
+#[path = "lsp_query.rs"]
 mod query;
+#[path = "lsp_transport.rs"]
 mod transport;
 
 use std::collections::{BTreeMap, BTreeSet};

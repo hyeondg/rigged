@@ -117,6 +117,9 @@ fn search_is_pinned_to_the_explicit_branch_set_and_never_uses_future_discussions
     let actor = hit["evidence"][0]["actor_id"].clone();
     let actors = lookup(&mut instance, "memory.related", json!({"query":actor,"thread_id":child["thread_id"]}))?;
     assert_eq!(item(&actors, &file)?["match"], json!(["actor_id"]));
+    let uuid = &hit["evidence"][0]["actor"]["uuid"];
+    let by_uuid = lookup(&mut instance, "memory.related", json!({"query":uuid,"thread_id":child["thread_id"]}))?;
+    assert_eq!(item(&by_uuid, &file)?["evidence"], item(&actors, &file)?["evidence"]);
     instance.restart();
     assert_eq!(lookup(&mut instance, "memory.related", query.clone())?, page);
     query["threads"][0]["version"] = child["version"].clone();

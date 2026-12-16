@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use self::projection::{DocumentSnapshot, WorkspaceSnapshot};
 
+mod actor;
 mod branch;
 mod context;
 mod integration;
@@ -37,7 +38,7 @@ mod memory;
 mod projection;
 mod thread;
 mod thread_index;
-pub use thread::Actor;
+pub use actor::Actor;
 pub use thread_index::ThreadSpan;
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
@@ -137,6 +138,7 @@ pub struct Workspace {
     connection: Connection,
     root: PathBuf,
     workspace_id: String,
+    local_name: String,
     replica_id: String,
     doc: LoroDoc,
     snapshot: WorkspaceSnapshot,
@@ -227,6 +229,7 @@ impl Workspace {
             connection,
             root,
             workspace_id,
+            local_name: format!("uid:{}", rustix::process::geteuid().as_raw()),
             replica_id,
             doc,
             snapshot: WorkspaceSnapshot::default(),

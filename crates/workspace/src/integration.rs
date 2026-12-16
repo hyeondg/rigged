@@ -54,7 +54,7 @@ impl Workspace {
             .optional()?)
     }
 
-    pub fn integration(&mut self, method: &str, input: &Value, store: &mut Store, username: &str) -> Result<Value> {
+    pub fn integration(&mut self, method: &str, input: &Value, store: &mut Store) -> Result<Value> {
         let target = string(input, "thread_id")?;
         if method == "integration.prepare" {
             return self.prepare_integration(input, store);
@@ -100,7 +100,7 @@ impl Workspace {
                 parent.save_candidate(candidate)
             }
             "integration.verify" => parent.verify_candidate(&candidate),
-            "integration.commit" => parent.commit_candidate(&candidate, input, username),
+            "integration.commit" => parent.commit_candidate(&candidate, input),
             _ => bail!("method_not_found: unknown integration request"),
         }
     }
@@ -110,13 +110,14 @@ impl Workspace {
         let after = input.get("after").map_or(Ok(0), |_| integer(input, "after"))?;
         let mut statement = self.connection.prepare(
             "WITH drafts AS (
-                SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor,
+                SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor_id,
+                    json_extract(CAST(b.bytes AS TEXT),'$.actor') AS actor,
                     json_extract(CAST(b.bytes AS TEXT),'$.thread_id') AS child
                 FROM reviewable_native_drafts p JOIN events e ON e.run_id=p.run_id
                 JOIN blobs b ON b.hash=e.payload_hash JOIN snapshot_sources s ON s.snapshot_id=p.base_snapshot_id
                 WHERE e.kind='run.context_pinned' AND s.document_id=?1
             )
-            SELECT f.thread_id,d.proposal,d.run,d.actor FROM thread_forks f
+            SELECT f.thread_id,d.proposal,d.run,d.actor_id,d.actor FROM thread_forks f
             LEFT JOIN drafts d ON d.child=f.thread_id
             WHERE f.parent_id=?2 AND NOT EXISTS(SELECT 1 FROM integrations WHERE source=f.thread_id)
             AND (d.proposal IS NOT NULL OR EXISTS(
@@ -127,9 +128,10 @@ impl Workspace {
         let mut rows = statement.query(params![file, self.thread_id(), i64::try_from(after)?])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
+            let actor = row.get_ref(4)?.as_str_or_null()?.map(serde_json::from_str::<Actor>).transpose()?;
             items
                 .push(json!({"source_thread_id":row.get::<_,String>(0)?,"proposal_id":row.get::<_,Option<String>>(1)?,
-                "run_id":row.get::<_,Option<String>>(2)?,"actor_id":row.get::<_,Option<String>>(3)?}));
+                "run_id":row.get::<_,Option<String>>(2)?,"actor_id":row.get::<_,Option<String>>(3)?,"actor":actor}));
         }
         let done = items.len() <= 50;
         items.truncate(50);
@@ -169,6 +171,9 @@ impl Workspace {
             incoming.text = proposal.replacement_lines.join("\n");
             draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
                 "version":context["version"],"reason":proposal.reason,"generation":run.generation});
+            if let Some(actor) = context.get("actor") {
+                draft["actor"] = actor.clone();
+            }
             if let Some(task) = context.get("task_id") {
                 draft["task_id"] = task.clone();
                 draft["revision"] = context["revision"].clone();
@@ -368,7 +373,7 @@ impl Workspace {
         saved.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
     }
 
-    fn commit_candidate(&mut self, candidate: &Value, input: &Value, username: &str) -> Result<Value> {
+    fn commit_candidate(&mut self, candidate: &Value, input: &Value) -> Result<Value> {
         let id = string(candidate, "candidate_id")?;
         ensure!(
             input.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(
@@ -400,17 +405,10 @@ impl Workspace {
         );
         let approval = Approval { candidate, verification, approver: self.local_actor() };
         let run = candidate["draft"]["run_id"].as_str();
-        let actor = match candidate["draft"]["actor_id"].as_str() {
-            Some(agent) if candidate["status"] == "clean" && candidate["draft"]["parent"]["kind"] == "spawn_agent" => {
-                Actor::Subagent {
-                    id: agent.to_owned(),
-                    parent_id: string(&candidate["draft"]["parent"], "actor_id")?.to_owned(),
-                }
-            }
-            Some(agent) if candidate["status"] == "clean" => {
-                Actor::AiAgent { id: format!("{}:agent:{agent}", self.replica_id) }
-            }
-            _ => self.local_actor(),
+        let actor = if candidate["status"] == "clean" && candidate["draft"]["actor_id"].is_string() {
+            self.draft_actor(&candidate["draft"])?
+        } else {
+            self.local_actor()
         };
         let edit = json!({"thread_id":self.thread_id(),"op_id":input["op_id"],"document_id":candidate["file_id"],
             "base_version":candidate["target_version"],"text":candidate["text"],"origin":"agent/integration",
@@ -418,7 +416,12 @@ impl Workspace {
         self.admit(
             "document.replace",
             edit,
-            Admission { display_author: Some(username), actor: Some(actor), run_id: run, approval: Some(&approval) },
+            Admission {
+                display_author: Some(&approval.approver.name),
+                actor: Some(actor),
+                run_id: run,
+                approval: Some(&approval),
+            },
             |_| Ok(()),
         )?;
         self.receipt(id)?.context("storage: missing committed integration receipt")

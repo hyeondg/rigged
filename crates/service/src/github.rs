@@ -169,4 +169,5 @@ pub(super) async fn wait_for_login<S: AsyncRead + AsyncWrite + Unpin>(socket: &m
 }
 
 #[cfg(test)]
+#[path = "github_tests.rs"]
 mod tests;

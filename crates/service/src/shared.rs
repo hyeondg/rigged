@@ -1,3 +1,4 @@
+#[path = "websocket.rs"]
 pub mod websocket;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -109,9 +110,8 @@ async fn listen_inner(
         profiles: native::Profiles::load()?,
         waiting_native: HashMap::new(),
         agents: agent::Registry::load()?,
-        username: identity::username(&root).await,
         store,
-        workspace,
+        workspace: workspace.with_local_name(identity::username(&root).await)?,
         assignments,
         root,
         semantics,
@@ -143,22 +143,22 @@ async fn listen_inner(
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut actor = Actor { service, uid, languages, pending: FuturesUnordered::new(), connections: HashMap::new() };
+    let mut owner = Owner { service, uid, languages, pending: FuturesUnordered::new(), connections: HashMap::new() };
     let result = tokio::select! {
         result=accept=>result,
         result=network=>result,
-        result=actor.run(&mut calls,&mut runtime)=>result,
+        result=owner.run(&mut calls,&mut runtime)=>result,
         _=term.recv()=>Ok(()),
         _=tokio::signal::ctrl_c()=>Ok(()),
     };
-    actor.service.shutdown();
+    owner.service.shutdown();
     fs::remove_file(&path)?;
     result
 }
 
 // No transport reads or writes run on the owner. A replacement hello is
 // ordered with every mutation, including any still queued by the old socket.
-struct Actor {
+struct Owner {
     languages: lsp::Manager,
     pending: FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>,
     service: Service,
@@ -166,7 +166,7 @@ struct Actor {
     connections: HashMap<String, std::sync::Weak<String>>,
 }
 
-impl Actor {
+impl Owner {
     async fn run(
         &mut self,
         calls: &mut mpsc::Receiver<Call>,
@@ -223,7 +223,7 @@ impl Actor {
                 selected.map(|cursor| {
                     json!({
                         "protocol_version":1, "workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],
-                        "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.username,
+                        "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.workspace.local_name(),
                         "connection_id":*call.connection,"undo":"session_only",
                         "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
                     })
@@ -231,7 +231,7 @@ impl Actor {
             } else {
                 Ok(json!({
                     "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
-                    "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
+                    "principal_id":principal,"username":self.service.workspace.local_name(),"connection_id":*call.connection,
                     "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }

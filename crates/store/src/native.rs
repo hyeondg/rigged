@@ -36,7 +36,7 @@ pub enum Outcome {
 pub fn handle(run: &Run, context: &Value) -> Value {
     json!({"task_id":context["task_id"],"revision":context["revision"],"run_id":run.id,"session_id":run.session_id,"generation":run.generation,"status":run.status,
            "thread_id":context["thread_id"],"version":context["version"],"file_id":context["file_id"],
-           "actor_id":run.agent_id,"profile_revision":context["profile_revision"]})
+           "actor_id":run.agent_id,"actor":context["actor"],"profile_revision":context["profile_revision"]})
 }
 
 impl Store {
@@ -135,7 +135,7 @@ impl Store {
     pub fn dependent_result(&self, child: &str) -> Result<Value> {
         let run = self.get_run(child)?;
         let context = self.run_context(child)?;
-        let mut result = json!({"run_id":child, "thread_id":context["thread_id"],"actor_id":run.agent_id,
+        let mut result = json!({"run_id":child, "thread_id":context["thread_id"],"actor_id":run.agent_id,"actor":context["actor"],
             "status":run.status, "profile_actor_id":context["profile_actor_id"]});
         if run.status == "completed" {
             result["answer"] = json!(run.answer);

@@ -5,15 +5,7 @@ use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{LoroDoc, Workspace, check_identifier, checked, hash, require_record, string, version_frontiers};
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Actor {
-    Human { id: String },
-    AiAgent { id: String },
-    Subagent { id: String, parent_id: String },
-}
+use super::{Actor, LoroDoc, Workspace, check_identifier, checked, hash, require_record, string, version_frontiers};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,19 +51,6 @@ impl Delta {
         };
         let delta: Self = serde_json::from_value(metadata.clone()).context("invalid_params: invalid Delta")?;
         ensure!(delta.delta_id == id && delta.method == method, "invalid_params: inconsistent Delta identity");
-        if let Some(actor) = &delta.actor {
-            let id = match actor {
-                Actor::Human { id } | Actor::AiAgent { id } => id,
-                Actor::Subagent { id, parent_id } => {
-                    check_identifier(parent_id, "parent_id")?;
-                    id
-                }
-            };
-            ensure!(
-                !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control),
-                "invalid_params: invalid Actor identity"
-            );
-        }
         if let Some(run) = &delta.run_id {
             check_identifier(run, "run_id")?;
         }
@@ -157,23 +136,8 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn human_actor(&self, principal: &str) -> Actor {
-        // A UID or token name belongs to one owner, while a GitHub user ID
-        // already has a global namespace.
-        let id = if principal.starts_with("github:") {
-            principal.to_owned()
-        } else {
-            format!("{}:{principal}", self.replica_id)
-        };
-        Actor::Human { id }
-    }
-
-    pub fn local_actor(&self) -> Actor {
-        self.human_actor(&format!("uid:{}", rustix::process::geteuid().as_raw()))
-    }
-
-    pub fn apply_agent_edit(&mut self, edit: Value, run: &protocol::Run) -> Result<Value> {
-        let actor = Actor::AiAgent { id: format!("{}:agent:{}", self.replica_id, run.agent_id) };
+    pub fn apply_agent_edit(&mut self, edit: Value, run: &protocol::Run, name: Option<&str>) -> Result<Value> {
+        let actor = self.agent_actor(&run.agent_id, name);
         self.request_with_receipt("document.replace", edit, None, Some(actor), Some(&run.id), |_| Ok(()))
     }
 
@@ -254,6 +218,7 @@ impl Workspace {
         let mut next = after;
         while let Some(row) = rows.next()? {
             let mut item: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+            Actor::upgrade(&mut item)?;
             next = row.get(0)?;
             if let Some(id) = self.integration_id(string(&item, "delta_id")?)? {
                 item["candidate_id"] = id.into();

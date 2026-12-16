@@ -136,12 +136,17 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         let head = owner(&path, "thread.read", json!({})).await?;
         let history = owner(&path, "thread.history", head.clone()).await?;
         let last = history["items"].as_array().and_then(|items| items.last()).context("missing reply Delta")?;
-        assert_eq!(last["actor"], json!({"kind":"human","id":"github:42"}));
+        assert_eq!(last["actor"]["kind"], "human");
+        assert_eq!(last["actor"]["id"], "github:42");
+        assert_eq!(last["actor"]["name"], "octocat");
+        let uuid: uuid::Uuid = serde_json::from_value(last["actor"]["uuid"].clone())?;
+        assert!(!uuid.is_nil());
         assert_eq!(last["discussion_id"], *thread);
         assert_eq!(request(&mut socket, "thread.history", head).await?["error"]["code"], "permission_denied");
         let query = json!({"query":"new reply"});
         let memory = owner(&path, "memory.related", query.clone()).await?;
         assert_eq!(memory["items"][0]["evidence"][0]["actor_id"], "github:42");
+        assert_eq!(memory["items"][0]["evidence"][0]["actor"], last["actor"]);
         assert_eq!(request(&mut socket, "memory.related", query.clone()).await?["error"]["code"], "permission_denied");
         let read = json!({"id":thread,"kind":"thread"});
         let text = request(&mut socket, "shared.read", read.clone()).await?;
@@ -170,11 +175,17 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
     let grant = Grants { sessions: vec!["one".into()], ..Grants::default() };
     assert!(store.set_github_access(42, None).is_err());
     store.github_login(42, "before")?;
+    let original = Workspace::open(&db, root.path())?.human_actor("github:42", "before");
     store.set_github_access(42, Some(grant))?;
     drop(store);
     let store = Store::open(&db, root.path())?;
     store.github_login(42, "renamed")?;
     store.github_login(43, "before")?;
+    let workspace = Workspace::open(&db, root.path())?;
+    let renamed = workspace.human_actor("github:42", "renamed");
+    assert_eq!(original.uuid, renamed.uuid);
+    assert_eq!(renamed.name, "renamed");
+    assert_ne!(workspace.human_actor("github:43", "before").uuid, original.uuid);
     assert_eq!(store.github_access(42)?.sessions, ["one"]);
     assert!(store.github_access(43)?.sessions.is_empty());
     Ok(())

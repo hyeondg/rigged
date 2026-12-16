@@ -86,6 +86,7 @@ impl Workspace {
             connection,
             root: self.root.clone(),
             workspace_id: self.workspace_id.clone(),
+            local_name: self.local_name.clone(),
             replica_id: self.replica_id(),
             doc,
             snapshot: WorkspaceSnapshot::default(),

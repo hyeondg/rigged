@@ -21,7 +21,12 @@ type Candidate = {
   target_text: string;
   text: string;
   result_hash: string;
-  draft?: { reason: string; proposal_id: string; profile_actor_id?: string };
+  draft?: {
+    actor?: { name: string };
+    reason: string;
+    proposal_id: string;
+    profile_actor_id?: string;
+  };
 };
 
 type Review = {
@@ -72,6 +77,7 @@ export class Reviews implements v.TextDocumentContentProvider {
     }: {
       actors: {
         actor_id: string;
+        name?: string;
         model: string;
         peers?: string[];
         subagents?: string[];
@@ -82,8 +88,9 @@ export class Reviews implements v.TextDocumentContentProvider {
     const actor = await v.window.showQuickPick(
       actors.flatMap((actor) => {
         const single = {
-          label: actor.actor_id,
-          description: actor.model,
+          label: actor.name ?? actor.actor_id,
+          actor_id: actor.actor_id,
+          description: actor.actor_id + " · " + actor.model,
           detail: "Single reviewer in a new child Thread",
           coordinated: false,
         };
@@ -96,7 +103,7 @@ export class Reviews implements v.TextDocumentContentProvider {
               {
                 ...single,
                 coordinated: true,
-                description: "Coordinate · " + actor.model,
+                description: "Coordinate · " + single.description,
                 detail: "Up to 3 additional runs with " + recipients.join(", "),
               },
             ]
@@ -138,7 +145,7 @@ export class Reviews implements v.TextDocumentContentProvider {
         ? { limits: { max_delegations: 3 }, delegate_drafts_only: true }
         : {}),
       file_id: file,
-      actor_id: actor.label,
+      actor_id: actor.actor_id,
       prompt,
       op_id: randomUUID(),
     });
@@ -217,8 +224,12 @@ export class Reviews implements v.TextDocumentContentProvider {
       for (const item of page.items)
         options.push({
           ...item,
-          label: item.actor_id || "Child edit",
-          description: [item.source_thread_id, item.run_id]
+          label: item.actor?.name || item.actor_id || "Child edit",
+          description: [
+            item.actor?.name && item.actor_id,
+            item.source_thread_id,
+            item.run_id,
+          ]
             .filter(Boolean)
             .join(" · "),
         });
@@ -295,9 +306,10 @@ export class Reviews implements v.TextDocumentContentProvider {
       { preview: false },
     );
     void v.window.showInformationMessage(
-      (candidate.draft?.profile_actor_id
-        ? "Subagent · " + candidate.draft.profile_actor_id + "\n"
-        : "") +
+      (candidate.draft?.actor?.name ? candidate.draft.actor.name + "\n" : "") +
+        (candidate.draft?.profile_actor_id
+          ? "Subagent · " + candidate.draft.profile_actor_id + "\n"
+          : "") +
         (candidate.draft?.reason ? candidate.draft.reason + "\n" : "") +
         (conflict
           ? "Edit the right pane, then run Rigged: Resolve Integration."

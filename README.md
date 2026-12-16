@@ -288,6 +288,7 @@ For example, replace the endpoint and model in this profile.
 {
   "profiles": {
     "review": {
+      "name": "Code Reviewer",
       "base_url": "https://provider.example/v1",
       "model": "your-model",
       "api_key_env": "RIGGED_REVIEW_KEY",
@@ -299,6 +300,10 @@ For example, replace the endpoint and model in this profile.
 ```
 
 Use `actor.list` and `agent.start` over JSONL to run `native:review`.
+The optional `name` appears in both editors and defaults to the profile key.
+Changing the display name preserves the actor's UUID and earlier attributions.
+The orchestrator can give each subagent a name in `spawn_agent`. Each spawn
+receives its own UUID, even when two subagents share a name.
 A draft remains in SQLite until a person reviews it. Only a completed
 default Thread run can be approved with `proposal.commit`. Both editors
 can review a child draft through the integration workflow below.
@@ -957,7 +962,7 @@ continue to work through re-exports.
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the
-dependent Run. The service starts the [Rig model loop](crates/service/src/native/model.rs)
+dependent Run. The service starts the [Rig model loop](crates/service/src/native_model.rs)
 after commit. This keeps the store independent of the CRDT and model clients.
 All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.

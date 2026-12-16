@@ -41,11 +41,12 @@ struct Question {
 #[serde(deny_unknown_fields)]
 struct Assignment {
     actor_id: String,
+    name: Option<String>,
     task: String,
 }
 
 pub(super) enum Input {
-    Coordinate { actor: String, prompt: String },
+    Coordinate { actor: String, prompt: String, name: Option<String> },
     Read(String),
     Memory(String),
     Propose(Patch),
@@ -155,7 +156,7 @@ impl Tool for MessagePeer<'_> {
     }
 
     async fn call(&self, context: &mut ToolContext, args: Question) -> io::Result<Value> {
-        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.question }).await
+        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.question, name: None }).await
     }
 }
 
@@ -167,15 +168,18 @@ impl Tool for SpawnAgent<'_> {
     const NAME: &'static str = "spawn_agent";
 
     fn description(&self) -> String {
-        "Delegate a narrower subproblem with a concrete deliverable in an isolated child Thread. A returned draft requires human review and never modifies the parent.".into()
+        "Choose a readable name for the subagent. Delegate a narrower subproblem with a concrete deliverable in an isolated child Thread. A returned draft requires human review and never modifies the parent.".into()
     }
 
     fn parameters(&self) -> Value {
-        recipient_schema(self.1, "task")
+        let mut schema = recipient_schema(self.1, "task");
+        schema["properties"]["name"] = json!({"type":"string","minLength":1,"maxLength":256,
+            "description":"Readable name for this subagent, e.g. Retry reviewer"});
+        schema
     }
 
     async fn call(&self, context: &mut ToolContext, args: Assignment) -> io::Result<Value> {
-        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.task }).await
+        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.task, name: args.name }).await
     }
 }
 

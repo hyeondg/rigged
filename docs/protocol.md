@@ -126,12 +126,18 @@ discussion grants and cannot enumerate the owner's history.
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
-| `actor` | An authenticated Human, an AI Agent bound to a Run, or null for unknown authorship and server status events. The Actor shape reserves `subagent` with a parent ID for future delegation. |
+| `actor` | A Human, AI Agent or Subagent with `kind`, `id`, `name` and `uuid`. A Subagent also has `parent_id`. Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
 | `before_version`, `after_version` | The owner's versions around local integration. Multiple imported Deltas can share this pair. |
 | `sequence`, `source` | Local admission order and provenance (`local`, `imported` or `legacy`). Use the native versions for causal relationships. |
+
+An Actor's `name` records its display name at the time of the operation.
+Use `uuid` for identity across renames. The owner derives a stable UUID from
+the actor kind and scoped ID for humans and configured agents. Each spawned
+subagent gets a fresh UUID. History and Memory derive missing fields for
+older identified actors without rewriting the original records.
 
 Two local editors running under the same UID share a Human Actor and retain
 separate edit journals. GitHub replies use the numeric account ID. Changing
@@ -209,7 +215,7 @@ private session events. WebSocket guests cannot query either index.
 | --- | --- | --- |
 | `memory.for_file` | Exactly one of `file_id` or `path` | The File ID exists in this view, or the full relative path is a current, historical or retired spelling. |
 | `memory.for_thread` | None | Each registered File ID in the selected view, including inherited and retired files. |
-| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor ID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
+| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor ID or UUID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
 
 For example, after `src/client.rs` moves to `src/transport.rs`, these
 requests can find the original File ID by either path or by a discussion
@@ -291,7 +297,7 @@ HTTPS or a loopback IP over HTTP. Redirects are disabled. The owner reads
 the credential by environment variable name. Requests cannot select a
 different endpoint, model, credential, instructions or tool policy.
 
-1. Call `actor.list` to get `actors` with `actor_id`, `model`, `profile_revision`
+1. Call `actor.list` to get `actors` with `actor_id`, `name`, `uuid`, `model`, `profile_revision`
    and `allow_drafts`. The revision hashes the profile without the secret.
 2. Use `thread.read` to get `thread_id` and `version`. Take the `file_id`
    from `memory.for_thread` or the `document_id` of a known document.
@@ -313,6 +319,11 @@ different endpoint, model, credential, instructions or tool policy.
   }
 }
 ```
+
+The owner can set a display `name` on a native profile. It defaults to the
+profile key. Send `actor_id` for routing and permission checks. The start
+receipt and `agent.get` include the `actor` captured at launch. An approved
+draft retains that identity even if the profile changes before approval.
 
 The start receipt includes `run_id`, `session_id`, `generation` (initially
 `"0"`), `status` (initially `running`), the pinned identifiers and the profile
@@ -404,7 +415,13 @@ does not copy the caller's transcript.
 | Rig tool | Arguments | Scope and result |
 | --- | --- | --- |
 | `message` | `actor_id`, `question` | A read-only peer answers on the same Task, file, Thread and version. The assignee remains unchanged. |
-| `spawn_agent` | `actor_id`, `task` | A new Subagent and Task work on the same file in an isolated direct child. Both profiles must allow drafts. The response may include a `proposal_id`. |
+| `spawn_agent` | `actor_id`, `task`, optional `name` | A new Subagent and Task work on the same file in an isolated direct child. Both profiles must allow drafts. The response may include a `proposal_id`. |
+
+The orchestrator can provide a readable `name` such as `Retry reviewer`.
+Omitting it uses the recipient profile's name. Both kinds of display name
+must contain non-whitespace text, have no control characters and fit in
+256 UTF-8 bytes. The owner supplies the UUID. The result includes the
+child's `actor` and the routing ID of its profile in `profile_actor_id`.
 
 Questions and tasks must be nonempty and at most 16 KiB. The owner supplies
 the Thread, version, file and permissions. The model cannot pass overrides.

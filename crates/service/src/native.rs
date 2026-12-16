@@ -1,4 +1,6 @@
+#[path = "native_model.rs"]
 mod model;
+#[path = "native_schedule.rs"]
 mod schedule;
 
 use std::collections::BTreeMap;
@@ -8,6 +10,7 @@ use serde::Serialize;
 use store::native::{Command, Invocation, NativeInput, Outcome, handle};
 use tokio::sync::oneshot;
 use url::{Host, Url};
+use workspace::Actor;
 
 use super::*;
 
@@ -20,6 +23,8 @@ pub(super) struct Profiles {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     base_url: String,
     model: String,
     api_key_env: String,
@@ -84,7 +89,8 @@ impl Profiles {
                 "invalid native provider endpoint"
             );
             ensure!(
-                (1..=64).contains(&name.len())
+                profile.name.as_deref().is_none_or(Actor::valid_name)
+                    && (1..=64).contains(&name.len())
                     && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
                     && (1..=128).contains(&profile.api_key_env.len())
                     && profile.api_key_env.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -97,12 +103,14 @@ impl Profiles {
         Ok(registry)
     }
 
-    fn actors(&self) -> Result<Value> {
+    fn actors(&self, workspace: &Workspace) -> Result<Value> {
         let actors = self
             .profiles
             .iter()
             .map(|(id, profile)| {
-                Ok(json!({"actor_id":format!("native:{id}"),"model":profile.model,
+                let actor_id = format!("native:{id}");
+                let actor = workspace.agent_actor(&actor_id, profile.name.as_deref());
+                Ok(json!({"actor_id":actor_id,"name":actor.name,"uuid":actor.uuid,"model":profile.model,
                 "profile_revision":profile.revision()?,"allow_drafts":profile.allow_drafts,"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
                 "accept_handoffs_from":profile.accept_handoffs_from}))
             })
@@ -170,7 +178,7 @@ impl Service {
     pub(super) async fn native_request(&mut self, request: &Request) -> Result<Value> {
         let input = &request.params;
         if request.method == "actor.list" {
-            return self.profiles.actors();
+            return self.profiles.actors(&self.workspace);
         }
         let thread = string(input, "thread_id")?;
         if request.method == "agent.start" {
@@ -282,7 +290,8 @@ impl Service {
             "invalid_params: require one live, unambiguous file at the pinned version"
         );
         ensure!(document.byte_length <= 256 * 1024, "budget_exceeded: native file exceeds 256 KiB");
-        let context = json!({"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
+        let actor = self.workspace.agent_actor(&input.actor_id, profile.name.as_deref());
+        let context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "allow_drafts":profile.allow_drafts,"allow_subagent_drafts":allow_subagent_drafts,
@@ -358,8 +367,8 @@ impl Service {
                 self.store.record_tool_event(id, generation, kind, &payload)?;
                 (kind, Value::Null)
             }
-            Action::Invoke(call, model::Input::Coordinate { actor, prompt }) => {
-                let dispatch = self.coordinate(&run, &context, call, actor, prompt)?;
+            Action::Invoke(call, model::Input::Coordinate { actor, prompt, name }) => {
+                let dispatch = self.coordinate(&run, &context, call, actor, prompt, name)?;
                 let kind =
                     if matches!(dispatch, Dispatch::Waiting { .. }) { "coordination.started" } else { "tool.result" };
                 return Ok((thread, kind, dispatch));
@@ -448,6 +457,7 @@ impl Service {
         call: Invocation,
         actor: String,
         prompt: String,
+        name: Option<String>,
     ) -> Result<Dispatch> {
         if let Some(saved) = self.store.previous_invocation(parent, &call)? {
             return Ok(Dispatch::Immediate(saved));
@@ -460,7 +470,11 @@ impl Service {
         if !allowed.as_array().is_some_and(|targets| targets.iter().any(|id| id == &actor)) {
             return deny(&mut self.store, "permission_denied");
         }
-        if prompt.len() > 16384 || prompt.trim().is_empty() || prompt.contains('\0') {
+        if name.as_deref().is_some_and(|name| !Actor::valid_name(name))
+            || prompt.len() > 16384
+            || prompt.trim().is_empty()
+            || prompt.contains('\0')
+        {
             return deny(&mut self.store, "invalid_arguments");
         }
         let limit: usize = serde_json::from_value(context["limits"]["max_delegations"].clone())?;
@@ -482,12 +496,13 @@ impl Service {
         let version = context["version"].as_str().context("missing native version")?;
         let branch = self.workspace.scoped_thread(thread)?;
         let document = branch.document(&file, Some(version))?;
-        let (identity, fork) = if spawn {
-            let id = format!("native:subagent:{}", uuid::Uuid::new_v4());
-            let author = workspace::Actor::AiAgent { id: parent.agent_id.clone() };
-            (id, Some(branch.stage_fork(version, author)?))
+        let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
+        let (identity, child_actor, fork) = if spawn {
+            let child = Actor::subagent(name.as_deref().unwrap_or(&profile_actor.name), &parent.agent_id);
+            let author = serde_json::from_value(context["actor"].clone())?;
+            (child.id.clone(), child, Some(branch.stage_fork(version, author)?))
         } else {
-            (actor.clone(), None)
+            (actor.clone(), profile_actor, None)
         };
         let turns = serde_json::from_value::<usize>(context["limits"]["max_model_calls"].clone())?.min(4);
         let tools = serde_json::from_value::<usize>(context["limits"]["max_tool_calls"].clone())?.min(4);
@@ -497,7 +512,7 @@ impl Service {
             "task_id":task,"revision":if spawn {json!(0)} else {context["revision"].clone()},
             "thread_id":scope["thread_id"],"version":scope["version"],"file_id":file,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":profile_revision,
-            "profile_actor_id":actor,"model":profile.model,"allow_drafts":profile.allow_drafts,
+            "actor":child_actor,"profile_actor_id":actor,"model":profile.model,"allow_drafts":profile.allow_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":0},
             "parent":{"task_id":context["task_id"],"run_id":parent.id,"generation":parent.generation,"actor_id":parent.agent_id,
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
@@ -597,6 +612,7 @@ impl Service {
         let mut next = context.clone();
         next["revision"] = revision.checked_add(1).context("task revision exhausted")?.into();
         next["predecessor"] = json!({"run_id":run.id,"actor_id":run.agent_id,"offer_id":expected["offer_id"]});
+        next["actor"] = json!(self.workspace.agent_actor(actor, profile.name.as_deref()));
         next["profile_revision"] = profile_revision.into();
         next["model"] = json!(profile.model);
         next["allow_drafts"] = profile.allow_drafts.into();

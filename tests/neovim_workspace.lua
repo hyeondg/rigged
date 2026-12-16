@@ -378,7 +378,15 @@ local function native_review_choices()
       ['document.read'] = { path = entry.path, text = entry.ack.text },
       ['actor.list'] = {
         actors = {
-          { actor_id = 'native:a', model = 'fixture', allow_schedules = true, allow_drafts = true, peers = { 'native:b' }, subagents = { 'native:b' } },
+          {
+            actor_id = 'native:a',
+            name = 'Code Reviewer',
+            model = 'fixture',
+            allow_schedules = true,
+            allow_drafts = true,
+            peers = { 'native:b' },
+            subagents = { 'native:b' },
+          },
         },
       },
       ['responsibility.list'] = {
@@ -407,11 +415,13 @@ local function native_review_choices()
   end
   local select, message, notify = vim.ui.select, require('rigged.ui').message, vim.notify
   vim.ui.select = function(items, _, done)
+    check(items[1].label:find('Code Reviewer', 1, true), 'review choice shows the profile name')
     check(#items == 2 and items[2].label:find('native:b', 1, true), 'review choice identifies additional recipients')
     done(items[selection], selection)
   end
   require('rigged.ui').message, vim.notify = function() end, function() end
   require('rigged.review').open(state, buf, 'Review')
+  same(requests['agent.start'].actor_id, 'native:a', 'route by profile ID')
   same(requests['agent.start'].thread_id, 'child', 'single reviewer operates on a fresh child')
   check(not requests['agent.start'].limits, 'single reviewer does not enable delegation')
   requests, selection = {}, 2

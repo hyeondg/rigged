@@ -262,7 +262,8 @@ impl Workspace {
         // frontiers present in this pinned descendant, never the parent's head.
         let scope = if origin == self.default_thread_id() { &self.workspace_id } else { &origin };
         let checkpoint = doc.fork_at(&version_frontiers(scope, &version)?)?;
-        let metadata: Value = serde_json::from_str(&metadata)?;
+        let mut metadata: Value = serde_json::from_str(&metadata)?;
+        super::Actor::upgrade(&mut metadata)?;
         let file = string(&metadata, "file_id")?;
         let document = super::DocumentSnapshot::project(&checkpoint, file, None)?;
         let integration = self.integration_id(delta)?;
@@ -325,7 +326,7 @@ impl View {
         }
         let mut statement = workspace.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
-                    json_extract(d.metadata,'$.actor.id'),json_extract(d.metadata,'$.discussion_id'),i.candidate_id
+                    json_extract(d.metadata,'$.actor'),json_extract(d.metadata,'$.discussion_id'),i.candidate_id
              FROM thread_history_entries e JOIN thread_deltas d USING(delta_id) LEFT JOIN integrations i USING(delta_id)
              WHERE e.thread_id=? AND e.sequence<=? ORDER BY e.sequence",
         )?;
@@ -356,8 +357,10 @@ impl View {
             if method.starts_with("document.") {
                 file.last_edit = Some(delta.clone());
             }
-            if let Some(actor) = row.get::<_, Option<String>>(3)? {
-                view.actors.entry(actor).or_default().insert(id, delta.clone());
+            if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
+                let actor: super::Actor = serde_json::from_str(record)?;
+                view.actors.entry(actor.id).or_default().insert(id.clone(), delta.clone());
+                view.actors.entry(actor.uuid.to_string()).or_default().insert(id, delta.clone());
             }
             if row.get_ref(5)?.as_str_or_null()?.is_some() {
                 file.last_integration = Some(delta.clone());

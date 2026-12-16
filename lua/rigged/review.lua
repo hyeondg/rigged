@@ -4,6 +4,13 @@ local text = require('rigged.text')
 local operation = require('rigged.workspace').operation_id
 local reviews = {}
 
+local function actor_label(actor, id)
+  if type(actor) == 'table' and type(actor.name) == 'string' then
+    return actor.name .. ' · ' .. id
+  end
+  return id
+end
+
 local function request(target, method, params, done)
   if target.client ~= target.state.client or not target.state.ready then
     return ui.error('Connection changed. Reopen the review.')
@@ -84,7 +91,7 @@ local function preview(target, candidate)
     local action = conflict and 'Edit the right pane and use :RiggedResolveIntegration' or 'Snapshot verified. Use :RiggedApproveIntegration in the right pane.'
     if type(candidate.draft) == 'table' then
       local author = candidate.draft.profile_actor_id and 'Subagent · ' .. candidate.draft.profile_actor_id or 'Native draft'
-      ui.message(author .. ' for ' .. path, candidate.draft.reason)
+      ui.message(actor_label(candidate.draft.actor, author) .. ' for ' .. path, candidate.draft.reason)
       action = action .. ' Use :RiggedRejectIntegration to reject the draft.'
     end
     vim.notify('Rigged · ' .. path .. '\n' .. action)
@@ -125,7 +132,7 @@ local function choose(target, items, after)
     vim.ui.select(items, {
       prompt = 'Review child changes',
       format_item = function(item)
-        local label = type(item.actor_id) == 'string' and item.actor_id .. ' · ' .. item.run_id or 'Child edit'
+        local label = type(item.actor_id) == 'string' and actor_label(item.actor, item.actor_id) .. ' · ' .. item.run_id or 'Child edit'
         return label .. ' · ' .. item.source_thread_id
       end,
     }, function(item)
@@ -150,7 +157,7 @@ local function watch(target, run)
     if result.status ~= 'completed' then
       return ui.error('Native run ' .. run.run_id .. ' ' .. result.status)
     end
-    ui.message('Native teammate · ' .. result.actor_id, result.answer)
+    ui.message('Native teammate · ' .. actor_label(result.actor, result.actor_id), result.answer)
     local available = type(result.draft) == 'table'
     for _, child in ipairs(result.dependents or {}) do
       available = available or type(child.proposal_id) == 'string'
@@ -166,7 +173,7 @@ local function start(target, prompt)
     end
     local choices = {}
     for _, actor in ipairs(result.actors) do
-      local label = actor.actor_id .. ' · ' .. actor.model
+      local label = actor_label(actor, actor.actor_id) .. ' · ' .. actor.model
       table.insert(choices, { actor_id = actor.actor_id, label = label })
       local targets = vim.list_extend(vim.deepcopy(actor.peers or {}), actor.subagents or {})
       if #targets > 0 then
@@ -231,7 +238,7 @@ local function create_plan(target)
     local choices = {}
     for _, actor in ipairs(profiles.actors) do
       if actor.allow_schedules then
-        local name = actor.actor_id .. ' · ' .. actor.model
+        local name = actor_label(actor, actor.actor_id) .. ' · ' .. actor.model
         table.insert(choices, { label = name .. ' · read only', actor = actor.actor_id, draft = false })
         if actor.allow_drafts then
           table.insert(choices, { label = name .. ' · draft in a child Thread', actor = actor.actor_id, draft = true })

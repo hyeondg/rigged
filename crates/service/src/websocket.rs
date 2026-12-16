@@ -1,3 +1,4 @@
+#[path = "github.rs"]
 mod github;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -136,7 +137,8 @@ impl Member {
                 let principal = self.principal();
                 super::normalize(service, client, uid, &principal, &mut reply)?;
                 let author = self.github_id.map(|_| format!("github:{}", self.name));
-                service.request_as(&reply, None, Some(&principal), author.as_deref()).await?;
+                let actor = service.workspace.human_actor(&principal, &self.name);
+                service.request_as(&reply, None, Some(actor), author.as_deref()).await?;
                 Ok(json!({"posted":true}))
             }
             _ => anyhow::bail!("permission_denied: item or action not shared"),

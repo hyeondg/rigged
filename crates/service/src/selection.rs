@@ -241,7 +241,6 @@ mod tests {
             profiles: Default::default(),
             waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
-            username: "tester".into(),
             store: Store::open(&db, root.path())?,
             workspace: Workspace::open(&db, root.path())?,
             assignments: Assignments::open(&db)?,

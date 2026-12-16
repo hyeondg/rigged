@@ -41,6 +41,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
               actors: [
                 {
                   actor_id: "native:review",
+                  name: "Code Reviewer",
                   model: "test",
                   peers: ["native:reader"],
                   subagents: ["native:writer"],
@@ -67,6 +68,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
     requests.length = 0;
     exports.window.showQuickPick = async (options) => {
       assert.equal(options.length, 2);
+      assert.equal(options[Number(coordinated)].label, "Code Reviewer");
       assert.match(options[1].detail, /native:reader, native:writer/);
       return options[Number(coordinated)];
     };
@@ -110,6 +112,7 @@ test("responsibilities require explicit activation and revision-bound approval",
               { actor_id: "native:b" },
               {
                 actor_id: "native:a",
+                name: "Scheduled Reviewer",
                 allow_schedules: true,
                 allow_drafts: true,
               },

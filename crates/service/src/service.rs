@@ -56,7 +56,6 @@ struct Service {
     profiles: native::Profiles,
     waiting_native: HashMap<String, native::Waiter>,
     agents: agent::Registry,
-    username: String,
     store: Store,
     workspace: Workspace,
     assignments: Assignments,
@@ -148,7 +147,7 @@ impl Service {
         &mut self,
         request: &Request,
         page: Option<Value>,
-        remote_principal: Option<&str>,
+        remote_actor: Option<workspace::Actor>,
         remote_author: Option<&str>,
     ) -> Result<Value> {
         ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
@@ -157,14 +156,13 @@ impl Service {
             "invalid_params: request id must contain 1..128 bytes"
         );
         if request.method.starts_with("responsibility.") {
-            ensure!(remote_principal.is_none(), "permission_denied: responsibilities require the private owner");
+            ensure!(remote_actor.is_none(), "permission_denied: responsibilities require the private owner");
             return self.responsibility_request(request).await;
         }
         if request.method.starts_with("integration.") {
-            ensure!(remote_principal.is_none(), "permission_denied: integration requires the owner");
+            ensure!(remote_actor.is_none(), "permission_denied: integration requires the owner");
             let thread = string(&request.params, "thread_id")?;
-            let result =
-                self.workspace.integration(&request.method, &request.params, &mut self.store, &self.username)?;
+            let result = self.workspace.integration(&request.method, &request.params, &mut self.store)?;
             if request.method == "integration.commit" {
                 if thread == self.workspace.default_thread_id() {
                     self.workspace_changed().await?;
@@ -185,19 +183,20 @@ impl Service {
                 | "task.handoff"
                 | "task.accept"
         ) {
-            ensure!(remote_principal.is_none(), "permission_denied: native agents require the owner");
+            ensure!(remote_actor.is_none(), "permission_denied: native agents require the owner");
             return self.native_request(request).await;
         }
         if matches!(request.method.as_str(), "memory.for_file" | "memory.for_thread" | "memory.related") {
-            ensure!(remote_principal.is_none(), "permission_denied: Memory requires the owner");
+            ensure!(remote_actor.is_none(), "permission_denied: Memory requires the owner");
             return self.workspace.memory(&request.method, &request.params, &self.semantics);
         }
         if self.workspace.is_child_request(&request.params)? {
-            ensure!(remote_principal.is_none(), "permission_denied: child access requires the owner");
+            ensure!(remote_actor.is_none(), "permission_denied: child access requires the owner");
             let id = string(&request.params, "thread_id")?;
             let child = self.workspace.branch_mut(id)?;
             let before = child.cursor()?;
-            let result = child.branch_request(&request.method, request.params.clone(), Some(&self.username))?;
+            let name = child.local_name().to_owned();
+            let result = child.branch_request(&request.method, request.params.clone(), Some(&name))?;
             let after = child.cursor()?;
             if before != after {
                 self.emit("thread.available", after).await?;
@@ -212,7 +211,7 @@ impl Service {
             "agent.list" => Ok(self.agents.info()),
             "hello" => Ok(json!({
                 "acp":self.agents.info(),
-                "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
+                "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
@@ -398,11 +397,9 @@ impl Service {
                     Output::Single(_) => input["author"].is_null(),
                     Output::Shared(_) => input["author"].as_str().is_some_and(|author| author.starts_with("uid:")),
                 };
-                let actor = match remote_principal {
-                    Some(principal) => self.workspace.human_actor(principal),
-                    None => self.workspace.local_actor(),
-                };
-                let author = remote_author.or_else(|| local.then_some(self.username.as_str()));
+                let actor = remote_actor.unwrap_or_else(|| self.workspace.local_actor());
+                let local_name = local.then(|| actor.name.clone());
+                let author = remote_author.or(local_name.as_deref());
                 let mut result = if method == "annotation.create" {
                     let mut documents = if input["semantic"].is_null() { Vec::new() } else { self.parsed_documents()? };
                     self.workspace.request_with_receipt(method, input, author, Some(actor), None, |value| {
@@ -808,7 +805,9 @@ impl Service {
             matches!(run.status.as_str(), "running" | "completed") && run.generation == proposal.run_generation,
             "stale_generation: run authority has been revoked"
         );
-        let document = self.workspace.apply_agent_edit(intent["edit"].clone(), &run)?;
+        let context = run.agent_id.starts_with("native:").then(|| self.store.run_context(&run.id)).transpose()?;
+        let name = context.as_ref().and_then(|context| context["actor"]["name"].as_str());
+        let document = self.workspace.apply_agent_edit(intent["edit"].clone(), &run, name)?;
         let result_hash = format!("{:x}", Sha256::digest(proposal.replacement_lines.join("\n").as_bytes()));
         let recorded = self.store.record_proposal(
             proposal_id,
@@ -1089,9 +1088,8 @@ pub async fn serve(
         profiles: native::Profiles::load()?,
         waiting_native: HashMap::new(),
         agents: agent::Registry::load()?,
-        username: identity::username(&root).await,
         store,
-        workspace,
+        workspace: workspace.with_local_name(identity::username(&root).await)?,
         assignments,
         semantics,
         root,
@@ -1220,7 +1218,6 @@ mod tests {
             profiles: Default::default(),
             waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
-            username: "tester".into(),
             store,
             workspace,
             assignments,
@@ -1261,7 +1258,6 @@ mod tests {
             profiles: Default::default(),
             waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
-            username: "tester".into(),
             store,
             workspace: Workspace::open(&root.path().join("state.sqlite3"), root.path()).unwrap(),
             assignments: Assignments::open(&root.path().join("state.sqlite3")).unwrap(),

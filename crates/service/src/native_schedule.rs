@@ -4,7 +4,6 @@ use store::StagedFork;
 use store::schedule::{Occurrence, Plan, Slot, Trigger};
 use tokio::time::{Interval, MissedTickBehavior};
 use uuid::Uuid;
-use workspace::Actor;
 
 use super::*;
 
@@ -291,8 +290,9 @@ impl Service {
         if validate_source_path(&self.root, &document.path).is_err() {
             return Ok(Err("path_unavailable"));
         }
+        let actor = branch.agent_actor(&plan.actor_id, profile.name.as_deref());
         let fork = if profile.allow_drafts {
-            Some(branch.stage_fork(&occurrence.source_version, Actor::AiAgent { id: plan.actor_id.clone() })?)
+            Some(branch.stage_fork(&occurrence.source_version, actor.clone())?)
         } else {
             None
         };
@@ -303,7 +303,7 @@ impl Service {
             ),
             None => (plan.thread_id.as_str(), occurrence.source_version.as_str()),
         };
-        let context = json!({"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"version":version,
+        let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"version":version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":plan.profile_revision,
             "model":profile.model,"allow_drafts":profile.allow_drafts,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,

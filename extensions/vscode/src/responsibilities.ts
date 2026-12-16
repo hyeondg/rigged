@@ -31,6 +31,7 @@ async function create(target: Target, thread_id: string) {
   }: {
     actors: {
       actor_id: string;
+      name?: string;
       model: string;
       allow_schedules: boolean;
       allow_drafts: boolean;
@@ -40,8 +41,9 @@ async function create(target: Target, thread_id: string) {
     .filter((a) => a.allow_schedules)
     .flatMap((a) => {
       const read = {
-        label: a.actor_id,
-        description: a.model + " · read only",
+        label: a.name ?? a.actor_id,
+        actor_id: a.actor_id,
+        description: a.actor_id + " · " + a.model + " · read only",
         allow_drafts: false,
       };
       return a.allow_drafts
@@ -49,7 +51,8 @@ async function create(target: Target, thread_id: string) {
             read,
             {
               ...read,
-              description: a.model + " · draft in a child Thread",
+              description:
+                a.actor_id + " · " + a.model + " · draft in a child Thread",
               allow_drafts: true,
             },
           ]
@@ -102,7 +105,7 @@ async function create(target: Target, thread_id: string) {
     op_id: randomUUID(),
     thread_id,
     file_id: file,
-    actor_id: actor.label,
+    actor_id: actor.actor_id,
     template_id: template.label,
     trigger: timezone ? { ...choice.trigger, timezone } : choice.trigger,
     allow_drafts: actor.allow_drafts,

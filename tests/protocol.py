@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -242,6 +243,7 @@ class NativeTeammateTests(unittest.TestCase):
                     "profiles": {
                         "review": dict(
                             profile,
+                            name="Code Reviewer",
                             allow_drafts=True,
                             allow_schedules=True,
                             peers=["native:reader", "native:writer"],
@@ -281,11 +283,11 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertIn("native_teammates", self.client.request("hello")["capabilities"])
         self.assertEqual(self.client.request("agent.list")["agents"], [])
 
-    def call(self, identifier, name, **arguments):
+    def call(self, identifier, tool, **arguments):
         return {
             "id": identifier,
             "type": "function",
-            "function": {"name": name, "arguments": json.dumps(arguments)},
+            "function": {"name": tool, "arguments": json.dumps(arguments)},
         }
 
     def draft(self, receipt):
@@ -385,6 +387,7 @@ class NativeTeammateTests(unittest.TestCase):
             identifier,
             "spawn_agent",
             actor_id="native:writer",
+            name="Patch Author",
             task="Draft a smaller fix.",
         )
 
@@ -490,6 +493,16 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertNotEqual(child["task_id"], self.handle["task_id"])
         self.assertTrue(child["actor_id"].startswith("native:subagent:"))
         self.assertEqual(child["profile_actor_id"], "native:writer")
+        self.assertEqual(child["actor"]["name"], "Patch Author")
+        self.assertEqual(child["actor_id"], "native:subagent:" + child["actor"]["uuid"])
+        self.assertEqual(uuid.UUID(child["actor"]["uuid"]).version, 4)
+        self.assertEqual(child["actor"]["parent_id"], "native:review")
+        self.assertEqual(child["actor"]["kind"], "subagent")
+        self.assertEqual(child["actor"]["id"], child["actor_id"])
+        self.assertEqual(
+            self.client.request("thread.children")["items"][0]["actor"],
+            self.handle["actor"],
+        )
         self.assertNotEqual(child["thread_id"], self.scope["thread_id"])
         child_scope = dict(thread_id=child["thread_id"], run_id=child["run_id"])
         self.assertEqual(
@@ -507,6 +520,7 @@ class NativeTeammateTests(unittest.TestCase):
         result = self.results()["child"]
         self.assertEqual(result["proposal_id"], proposal)
         self.assertEqual(result["run_id"], child["run_id"])
+        self.assertEqual(result["actor"], child["actor"])
         target = dict(thread_id=self.scope["thread_id"], file_id=self.file)
         self.assertEqual(self.client.request("integration.list", target)["items"], [])
         self.respond(self.spawn())
@@ -522,6 +536,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.connect()
         inbox = self.client.request("integration.list", target)["items"]
         self.assertEqual([item["proposal_id"] for item in inbox], [proposal])
+        self.assertEqual(inbox[0]["actor"], child["actor"])
         source = dict(target, source_thread_id=child["thread_id"], proposal_id=proposal)
         candidate = self.client.request("integration.prepare", source)
         self.assertEqual(
@@ -533,10 +548,7 @@ class NativeTeammateTests(unittest.TestCase):
             "thread.history", self.client.request("thread.read")
         )["items"]
         self.assertEqual(history[-1]["task_id"], child["task_id"])
-        self.assertEqual(
-            history[-1]["actor"],
-            dict(kind="subagent", id=child["actor_id"], parent_id="native:review"),
-        )
+        self.assertEqual(history[-1]["actor"], child["actor"])
 
     def test_cancelling_child_fences_pending_draft_and_returns_a_denial(self):
         self.begin(limits={"max_delegations": 1})
@@ -650,11 +662,23 @@ class NativeTeammateTests(unittest.TestCase):
                 thread_id="outside",
             ),
             self.call("empty", "message", actor_id="native:writer", question=" "),
+            self.call(
+                "blank",
+                "spawn_agent",
+                actor_id="native:writer",
+                name="  ",
+                task="Check it",
+            ),
         )
         failures = self.results()
         self.assertEqual(
             [item["error"] for item in failures.values()],
-            ["permission_denied", "invalid_arguments", "invalid_arguments"],
+            [
+                "permission_denied",
+                "invalid_arguments",
+                "invalid_arguments",
+                "invalid_arguments",
+            ],
         )
         self.respond()
         self.assertEqual(self.finish()["dependents"], [])
@@ -712,6 +736,8 @@ class NativeTeammateTests(unittest.TestCase):
             db.execute("DROP TRIGGER fail_accept")
         successor = self.client.request("task.accept", accept)
         self.assertEqual(self.client.request("task.accept", accept), successor)
+        self.assertEqual(successor["actor"]["name"], "writer")
+        self.assertNotEqual(successor["actor"]["uuid"], self.handle["actor"]["uuid"])
         self.assertEqual(
             (successor["actor_id"], successor["task_id"], successor["revision"]),
             ("native:writer", request["task_id"], 1),
@@ -906,6 +932,8 @@ class NativeTeammateTests(unittest.TestCase):
         target = dict(self.parent, file_id=self.file)
         (item,) = self.client.request("integration.list", target)["items"]
         self.assertEqual(item["proposal_id"], result["draft"]["id"])
+        self.assertEqual(item["actor"], result["actor"])
+        self.assertEqual(result["actor"]["name"], "Code Reviewer")
         candidate = self.client.request(
             "integration.prepare",
             dict(
@@ -1207,7 +1235,14 @@ class NativeTeammateTests(unittest.TestCase):
     def test_paired_reads_durable_draft_and_human_commit(self):
         actors = self.client.request("actor.list")
         self.assertNotIn("api_key", json.dumps(actors))
+        reviewer = next(
+            item for item in actors["actors"] if item["actor_id"] == "native:review"
+        )
+        self.assertEqual(reviewer["name"], "Code Reviewer")
+        self.assertTrue(uuid.UUID(reviewer["uuid"]).int)
         self.begin()
+        self.assertEqual(self.handle["actor"]["name"], reviewer["name"])
+        self.assertEqual(self.handle["actor"]["uuid"], reviewer["uuid"])
         self.assertEqual(self.client.request("agent.start", self.start), self.handle)
         self.assertEqual(
             self.client.request_raw("agent.start", dict(self.start, prompt="changed"))[
@@ -1252,7 +1287,17 @@ class NativeTeammateTests(unittest.TestCase):
             "pinned\n",
         )
         self.client.close()
+        config = json.loads(self.config.read_text())
+        config["profiles"]["review"]["name"] = "Renamed Reviewer"
+        self.config.write_text(json.dumps(config))
         self.connect()
+        renamed = next(
+            item
+            for item in self.client.request("actor.list")["actors"]
+            if item["actor_id"] == "native:review"
+        )
+        self.assertEqual(renamed["uuid"], reviewer["uuid"])
+        self.assertEqual(renamed["name"], "Renamed Reviewer")
         self.assertEqual(self.events(), events)
         self.assertEqual(self.client.request("agent.start", self.start), self.handle)
         self.assertEqual(
@@ -1270,6 +1315,14 @@ class NativeTeammateTests(unittest.TestCase):
         committed = self.client.request("proposal.commit", args)
         self.assertEqual(committed["document"]["text"], "fixed\n")
         self.assertEqual(self.client.request("proposal.commit", args), committed)
+        history = self.client.request(
+            "thread.history", self.client.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["actor"], self.handle["actor"])
+        self.assertEqual(
+            history[0]["actor"]["name"], self.client.request("hello")["username"]
+        )
+        self.assertNotEqual(history[0]["actor"]["uuid"], reviewer["uuid"])
 
     def test_forged_receipt_and_repeated_call_id(self):
         self.begin()
@@ -1397,6 +1450,7 @@ class NativeTeammateTests(unittest.TestCase):
         )
         self.assertEqual(citation["candidate_id"], candidate["candidate_id"])
         self.assertEqual(citation["actor"]["kind"], "ai_agent")
+        self.assertEqual(citation["actor"], self.handle["actor"])
         review = self.client.request(
             "integration.get",
             dict(

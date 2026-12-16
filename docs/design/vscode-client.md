@@ -764,7 +764,7 @@ Server configuration controls native grammar loading and agent execution.
 | `extensions/vscode/src/comments/` | Native threads, captures, submission, workflow actions |
 | `extensions/vscode/src/transport/` | Shared-server connection, framing, requests, subscriptions and reconnect |
 | `extensions/vscode/src/outbox.ts` | Durable offline journal, pending captures and dependency ordering |
-| `crates/service/src/shared.rs` and `crates/service/src/shared/` | Listener, authenticated client contexts, workspace actor routing and connection lifecycle |
+| `crates/service/src/shared.rs` and `crates/service/src/websocket.rs` | Listener, authenticated client contexts, workspace actor routing and connection lifecycle |
 | `crates/service/src/shared.rs` and `crates/workspace/src/branch.rs` | Atomic snapshot/subscription, committed event fan-out, resume cursors and backpressure |
 | `crates/workspace/src/workspace.rs` and `crates/service/src/service.rs` | Representation, centralized registration, authored views, per-client undo and retry fix |
 | `migrations/` | Durable server events, issuer-scoped receipts and client authoring metadata |

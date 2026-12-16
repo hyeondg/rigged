@@ -59,7 +59,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 tree-sitter = "=0.27.2"
 tree-sitter-rust = "=0.24.2"
 url = "2.5"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [profile.release]
 lto = "thin"
