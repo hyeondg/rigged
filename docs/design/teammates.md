@@ -316,6 +316,14 @@ Templates contain no credentials. Adapt the first template to Rigged’s domain.
 
 ### Communication and delegation
 
+**Implemented in milestone 6.** The [coordination protocol](../protocol.md#native-coordination)
+supports parallel peer questions, isolated Subagent drafts, explicit
+owner-mediated handoff and a shared per-file review inbox in both editors.
+Each top-level request authorizes up to three additional runs at one level.
+The owner stores the call and reply in its private event log and waits
+within the original deadline. Resuming a suspended worker after restart,
+independently authenticated recipients and pooled budgets remain future work.
+
 - **`message`** asks an existing peer a question about the same problem. Preserve the Task owner and include a correlation ID, question, permitted evidence references and reply destination. The recipient may reply, decline or request access. A message carries no grant.
 - **`spawn_agent`** creates a distinct Subagent and a smaller child Task with a completion contract, parent Task ID, delegated resources, deadline and permitted tools. Default to an isolated child Thread for editing. For a read-only investigation, use a pinned projection. Return evidence and outcome to the parent, with a separate action for integration.
 - **`handoff`** transfers responsibility for an existing Task. The recipient explicitly accepts a specific revision. Compare-and-swap the assignee, fence the previous Run and preserve the transfer chain. A pending offer does not create two active owners.

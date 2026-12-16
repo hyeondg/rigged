@@ -116,12 +116,11 @@ impl Workspace {
         let after = input.get("after").map_or(Ok(0), |_| integer(input, "after"))?;
         let mut statement = self.connection.prepare(
             "WITH drafts AS (
-                SELECT p.id AS proposal,r.id AS run,r.agent_id AS actor,
+                SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor,
                     json_extract(CAST(b.bytes AS TEXT),'$.thread_id') AS child
-                FROM proposals p JOIN runs r ON r.id=p.run_id JOIN events e ON e.run_id=r.id
+                FROM reviewable_native_drafts p JOIN events e ON e.run_id=p.run_id
                 JOIN blobs b ON b.hash=e.payload_hash JOIN snapshot_sources s ON s.snapshot_id=p.base_snapshot_id
-                WHERE p.status='proposed' AND r.status='completed' AND p.run_generation=r.generation
-                AND r.agent_id GLOB 'native:*' AND e.kind='run.context_pinned' AND s.document_id=?1
+                WHERE e.kind='run.context_pinned' AND s.document_id=?1
             )
             SELECT f.thread_id,d.proposal,d.run,d.actor FROM thread_forks f
             LEFT JOIN drafts d ON d.child=f.thread_id
@@ -176,6 +175,14 @@ impl Workspace {
             incoming.text = proposal.replacement_lines.join("\n");
             draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
                 "version":context["version"],"reason":proposal.reason,"generation":run.generation});
+            if let Some(task) = context.get("task_id") {
+                draft["task_id"] = task.clone();
+                draft["revision"] = context["revision"].clone();
+            }
+            if context["parent"]["kind"] == "spawn_agent" {
+                draft["parent"] = context["parent"].clone();
+                draft["profile_actor_id"] = context["profile_actor_id"].clone();
+            }
         }
         let source_deltas = child
             .connection
@@ -294,8 +301,7 @@ impl Workspace {
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
             let pending: bool = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM proposals p JOIN runs r ON p.run_id=r.id
-                WHERE p.id=? AND p.status='proposed' AND r.status='completed' AND p.run_generation=r.generation)",
+                "SELECT EXISTS(SELECT 1 FROM reviewable_native_drafts WHERE id=?)",
                 [proposal],
                 |row| row.get(0),
             )?;
@@ -401,6 +407,12 @@ impl Workspace {
         let approval = Approval { candidate, verification, approver: self.local_actor() };
         let run = candidate["draft"]["run_id"].as_str();
         let actor = match candidate["draft"]["actor_id"].as_str() {
+            Some(agent) if candidate["status"] == "clean" && candidate["draft"]["parent"]["kind"] == "spawn_agent" => {
+                Actor::Subagent {
+                    id: agent.to_owned(),
+                    parent_id: string(&candidate["draft"]["parent"], "actor_id")?.to_owned(),
+                }
+            }
             Some(agent) if candidate["status"] == "clean" => {
                 Actor::AiAgent { id: format!("{}:agent:{agent}", self.replica_id) }
             }

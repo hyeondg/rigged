@@ -21,7 +21,7 @@ type Candidate = {
   target_text: string;
   text: string;
   result_hash: string;
-  draft?: { reason: string; proposal_id: string };
+  draft?: { reason: string; proposal_id: string; profile_actor_id?: string };
 };
 
 type Review = {
@@ -67,21 +67,48 @@ export class Reviews implements v.TextDocumentContentProvider {
 
   async start(target: Target) {
     const { wire, file, check } = target;
-    const { actors }: { actors: { actor_id: string; model: string }[] } =
-      await wire.request("actor.list");
+    const {
+      actors,
+    }: {
+      actors: {
+        actor_id: string;
+        model: string;
+        peers?: string[];
+        subagents?: string[];
+      }[];
+    } = await wire.request("actor.list");
     if (!actors.length)
       throw Error("Configure RIGGED_NATIVE_CONFIG on the owner first.");
     const actor = await v.window.showQuickPick(
-      actors.map((actor) => ({
-        label: actor.actor_id,
-        description: actor.model,
-      })),
+      actors.flatMap((actor) => {
+        const single = {
+          label: actor.actor_id,
+          description: actor.model,
+          detail: "Single reviewer in a new child Thread",
+          coordinated: false,
+        };
+        const recipients = [
+          ...new Set([...(actor.peers ?? []), ...(actor.subagents ?? [])]),
+        ];
+        return recipients.length
+          ? [
+              single,
+              {
+                ...single,
+                coordinated: true,
+                description: "Coordinate · " + actor.model,
+                detail: "Up to 3 additional runs with " + recipients.join(", "),
+              },
+            ]
+          : [single];
+      }),
       { title: "Choose a native teammate" },
     );
     if (!actor) return;
     const prompt = await v.window.showInputBox({
-      prompt:
-        "Request a review in a new child Thread. The provider may receive this file and its history.",
+      prompt: actor.coordinated
+        ? "The selected providers may receive the file, history and questions. Drafts stay in child Threads."
+        : "Request a review in a new child Thread. The provider may receive this file and its history.",
     });
     if (!prompt?.trim()) return;
     const head = await wire.request("thread.read");
@@ -97,20 +124,25 @@ export class Reviews implements v.TextDocumentContentProvider {
       throw Error(
         "The synchronized file changed. Refresh before sending it to a teammate.",
       );
-    const child = await wire.request("thread.fork", {
-      op_id: randomUUID(),
-      version: head.version,
-    });
+    const scopeHead = actor.coordinated
+      ? head
+      : await wire.request("thread.fork", {
+          op_id: randomUUID(),
+          version: head.version,
+        });
     check();
     const run = await wire.request("agent.start", {
-      thread_id: child.thread_id,
-      version: child.version,
+      thread_id: scopeHead.thread_id,
+      version: scopeHead.version,
+      ...(actor.coordinated
+        ? { limits: { max_delegations: 3 }, delegate_drafts_only: true }
+        : {}),
       file_id: file,
       actor_id: actor.label,
       prompt,
       op_id: randomUUID(),
     });
-    const scope = { thread_id: child.thread_id, run_id: run.run_id };
+    const scope = { thread_id: scopeHead.thread_id, run_id: run.run_id };
     return v.window.withProgress(
       {
         location: v.ProgressLocation.Notification,
@@ -123,17 +155,28 @@ export class Reviews implements v.TextDocumentContentProvider {
           if (current.status !== "running") {
             if (current.status !== "completed")
               throw Error("Native run " + run.run_id + " " + current.status);
+            const childDrafts = current.dependents?.some(
+              (entry: { proposal_id?: string }) => entry.proposal_id,
+            );
             const choice = await v.window.showInformationMessage(
               current.answer,
-              ...(current.draft ? ["Review draft"] : []),
+              ...(current.draft
+                ? ["Review draft"]
+                : childDrafts
+                  ? ["Review child changes"]
+                  : []),
             );
+            if (choice === "Review child changes") {
+              check();
+              return this.choose(target);
+            }
             if (choice === "Review draft") {
               check();
               return this.preview(
                 target,
                 await wire.request("integration.prepare", {
                   thread_id: head.thread_id,
-                  source_thread_id: child.thread_id,
+                  source_thread_id: scopeHead.thread_id,
                   file_id: file,
                   proposal_id: current.draft.id,
                 }),
@@ -252,7 +295,10 @@ export class Reviews implements v.TextDocumentContentProvider {
       { preview: false },
     );
     void v.window.showInformationMessage(
-      (candidate.draft?.reason ? candidate.draft.reason + "\n" : "") +
+      (candidate.draft?.profile_actor_id
+        ? "Subagent · " + candidate.draft.profile_actor_id + "\n"
+        : "") +
+        (candidate.draft?.reason ? candidate.draft.reason + "\n" : "") +
         (conflict
           ? "Edit the right pane, then run Rigged: Resolve Integration."
           : "Inspect the right pane, then run Rigged: Approve Integration."),

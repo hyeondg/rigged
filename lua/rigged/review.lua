@@ -83,7 +83,8 @@ local function preview(target, candidate)
     local path = candidate.path == candidate.target_path and candidate.path or candidate.target_path .. ' → ' .. candidate.path
     local action = conflict and 'Edit the right pane and use :RiggedResolveIntegration' or 'Snapshot verified. Use :RiggedApproveIntegration in the right pane.'
     if type(candidate.draft) == 'table' then
-      ui.message('Native draft for ' .. path, candidate.draft.reason)
+      local author = candidate.draft.profile_actor_id and 'Subagent · ' .. candidate.draft.profile_actor_id or 'Native draft'
+      ui.message(author .. ' for ' .. path, candidate.draft.reason)
       action = action .. ' Use :RiggedRejectIntegration to reject the draft.'
     end
     vim.notify('Rigged · ' .. path .. '\n' .. action)
@@ -150,10 +151,11 @@ local function watch(target, run)
       return ui.error('Native run ' .. run.run_id .. ' ' .. result.status)
     end
     ui.message('Native teammate · ' .. result.actor_id, result.answer)
-    vim.notify(
-      type(result.draft) == 'table' and 'Draft available. Use :RiggedReviewIntegration from the parent file.'
-        or 'Native review complete. Use :Rigged for the answer.'
-    )
+    local available = type(result.draft) == 'table'
+    for _, child in ipairs(result.dependents or {}) do
+      available = available or type(child.proposal_id) == 'string'
+    end
+    vim.notify(available and 'Draft available. Use :RiggedReviewIntegration from the parent file.' or 'Native review complete. Use :Rigged for the answer.')
   end)
 end
 
@@ -162,10 +164,23 @@ local function start(target, prompt)
     if #result.actors == 0 then
       return ui.error('Configure RIGGED_NATIVE_CONFIG on the owner first.')
     end
-    vim.ui.select(result.actors, {
-      prompt = 'Choose a provider authorized to read this file and its history',
+    local choices = {}
+    for _, actor in ipairs(result.actors) do
+      local label = actor.actor_id .. ' · ' .. actor.model
+      table.insert(choices, { actor_id = actor.actor_id, label = label })
+      local targets = vim.list_extend(vim.deepcopy(actor.peers or {}), actor.subagents or {})
+      if #targets > 0 then
+        table.insert(choices, {
+          actor_id = actor.actor_id,
+          coordinated = true,
+          label = label .. ' · Coordinate up to 3 additional runs with ' .. table.concat(vim.fn.uniq(vim.fn.sort(targets)), ', '),
+        })
+      end
+    end
+    vim.ui.select(choices, {
+      prompt = 'Choose providers authorized to receive this file, its history and questions',
       format_item = function(actor)
-        return actor.actor_id .. ' · ' .. actor.model
+        return actor.label
       end,
     }, function(actor)
       if not actor or not current(target) then
@@ -174,17 +189,26 @@ local function start(target, prompt)
       if target.pinned ~= text.from_buffer(target.buf) then
         return ui.error('The file changed. Request another review.')
       end
-      request(target, 'thread.fork', { op_id = operation(), version = target.version }, function(child)
-        request(
-          target,
-          'agent.start',
-          { actor_id = actor.actor_id, op_id = operation(), thread_id = child.thread_id, version = child.version, file_id = target.file, prompt = prompt },
-          function(run)
-            ui.message('Native review started', run.run_id .. '\n' .. run.thread_id)
-            watch(target, run)
-          end
-        )
-      end)
+      local function launch(scope)
+        if not current(target) or target.pinned ~= text.from_buffer(target.buf) then
+          return ui.error('The file changed. Request another review.')
+        end
+        local params =
+          { actor_id = actor.actor_id, op_id = operation(), thread_id = scope.thread_id, version = scope.version, file_id = target.file, prompt = prompt }
+        if actor.coordinated then
+          params.limits = { max_delegations = 3 }
+          params.delegate_drafts_only = true
+        end
+        request(target, 'agent.start', params, function(run)
+          ui.message('Native review started', run.run_id .. '\n' .. run.thread_id)
+          watch(target, run)
+        end)
+      end
+      if actor.coordinated then
+        launch({ thread_id = target.thread, version = target.version })
+      else
+        request(target, 'thread.fork', { op_id = operation(), version = target.version }, launch)
+      end
     end)
   end)
 end

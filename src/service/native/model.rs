@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use rig::completion::{CompletionRequest, FinishReason};
 use rig::message::{Message, ToolResultContent};
 use rig::providers::openai::OpenAIConfig;
@@ -29,7 +30,22 @@ pub(super) struct Patch {
     pub reason: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Question {
+    actor_id: String,
+    question: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assignment {
+    actor_id: String,
+    task: String,
+}
+
 pub(super) enum Input {
+    Coordinate { actor: String, prompt: String },
     Read(String),
     Memory(String),
     Propose(Patch),
@@ -108,6 +124,54 @@ impl Tool for Propose<'_> {
 
     async fn call(&self, context: &mut ToolContext, patch: Patch) -> io::Result<Value> {
         self.0.invoke(context, Input::Propose(patch)).await
+    }
+}
+
+struct MessagePeer<'a>(&'a Worker, &'a [String]);
+struct SpawnAgent<'a>(&'a Worker, &'a [String]);
+
+fn recipient_schema(actors: &[String], field: &str) -> Value {
+    json!({"type":"object","properties":{"actor_id":{"type":"string","enum":actors},
+        (field):{"type":"string"}},"required":["actor_id",field],"additionalProperties":false})
+}
+
+impl Tool for MessagePeer<'_> {
+    type Args = Question;
+    type Error = io::Error;
+    type Output = Value;
+
+    const NAME: &'static str = "message";
+
+    fn description(&self) -> String {
+        "Ask a peer for an independent answer to the same question on the pinned file. The peer is read-only. Send independent questions together.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        recipient_schema(self.1, "question")
+    }
+
+    async fn call(&self, context: &mut ToolContext, args: Question) -> io::Result<Value> {
+        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.question }).await
+    }
+}
+
+impl Tool for SpawnAgent<'_> {
+    type Args = Assignment;
+    type Error = io::Error;
+    type Output = Value;
+
+    const NAME: &'static str = "spawn_agent";
+
+    fn description(&self) -> String {
+        "Delegate a narrower subproblem with a concrete deliverable in an isolated child Thread. A returned draft requires human review and never modifies the parent.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        recipient_schema(self.1, "task")
+    }
+
+    async fn call(&self, context: &mut ToolContext, args: Assignment) -> io::Result<Value> {
+        self.0.invoke(context, Input::Coordinate { actor: args.actor_id, prompt: args.task }).await
     }
 }
 
@@ -202,6 +266,12 @@ impl Worker {
             if profile.allow_drafts {
                 request = request.tool(tool_definition(&Propose(self)));
             }
+            if !profile.peers.is_empty() {
+                request = request.tool(tool_definition(&MessagePeer(self, &profile.peers)));
+            }
+            if !profile.subagents.is_empty() {
+                request = request.tool(tool_definition(&SpawnAgent(self, &profile.subagents)));
+            }
             self.submit(Action::Event("model.requested", json!({"turn":turn}))).await.map_err(|_| "owner_error")?;
             let response = model.call(request).await.map_err(|_| "provider_error")?;
             if response.error.is_some() || response.aborted.is_some() || response.unfinished_calls().next().is_some() {
@@ -233,15 +303,25 @@ impl Worker {
                 _ => return Err("incomplete_response"),
             }
             remaining = remaining.checked_sub(calls.len()).ok_or("budget_exceeded")?;
-            let mut results = Vec::new();
-            for (call, invocation) in response.tool_calls().zip(calls) {
-                let result = match invocation.name.as_str() {
+            // The owner serializes admission. Independent model requests can then finish in any order.
+            let replies = join_all(calls.into_iter().map(|invocation| async {
+                match invocation.name.as_str() {
                     ReadFile::NAME => self.dispatch(ReadFile(self), invocation).await,
                     Memory::NAME => self.dispatch(Memory(self), invocation).await,
                     Propose::NAME if profile.allow_drafts => self.dispatch(Propose(self), invocation).await,
+                    MessagePeer::NAME if !profile.peers.is_empty() => {
+                        self.dispatch(MessagePeer(self, &profile.peers), invocation).await
+                    }
+                    SpawnAgent::NAME if !profile.subagents.is_empty() => {
+                        self.dispatch(SpawnAgent(self, &profile.subagents), invocation).await
+                    }
                     _ => self.submit(Action::Invoke(invocation, Input::Forbidden)).await,
                 }
-                .map_err(|_| "tool_receipt_error")?;
+            }))
+            .await;
+            let mut results = Vec::new();
+            for (call, reply) in response.tool_calls().zip(replies) {
+                let result = reply.map_err(|_| "tool_receipt_error")?;
                 results.push(call.result(vec![ToolResultContent::text(result.to_string())]));
             }
             history.push(prompt);

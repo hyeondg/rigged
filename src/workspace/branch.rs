@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use super::{
@@ -241,33 +241,29 @@ impl Workspace {
             ensure!(previous == fingerprint, "idempotency_conflict: fork parameters changed");
             return Ok(serde_json::from_str(&receipt)?);
         }
+        let fork = self.stage_fork(base, self.local_actor())?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        fork.persist(&tx, operation, &fingerprint)?;
+        tx.commit()?;
+        Ok(fork.receipt)
+    }
+
+    pub(crate) fn stage_fork(&self, base: &str, actor: super::Actor) -> Result<StagedFork> {
+        let parent = self.thread_id();
         let frontier = version_frontiers(self.scope(), base)?;
         let inherited = self.history_bound(base)?;
         let child = self.doc.fork_at(&frontier).context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
         let id = format!("thread-{}", uuid());
         let link = json!({"thread_id":parent,"version":base});
-        let marker = json!({"thread_id":id,"parent":link,"actor":self.local_actor()});
+        let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id, &marker)?;
         child.commit_with(CommitOptions::new().origin("rigged/fork"));
         let initial = version_of(&id, &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         let receipt = checked(json!({"thread_id":id,"parent":link,"workspace_id":self.workspace_id,
             "root_id":self.root_id(),"version":initial,"actor":marker["actor"]}))?;
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO thread_forks(thread_id,workspace_id,parent_id,parent_version,initial_version,op_id,fingerprint,receipt)
-             VALUES(?,?,?,?,?,?,?,?)",
-            params![id,self.workspace_id,parent,base,initial,operation,fingerprint,serde_json::to_string(&receipt)?])?;
-        tx.execute("INSERT INTO thread_heads VALUES(?,?,?)", params![id, initial, snapshot])?;
-        tx.execute("INSERT INTO workspace_views VALUES(?,?)", params![initial, now()])?;
-        tx.execute(
-            "INSERT INTO thread_history_entries SELECT ?,sequence,delta_id FROM thread_history_entries
-            WHERE thread_id=? AND sequence<=? ORDER BY sequence",
-            params![id, parent, inherited],
-        )?;
-        tx.commit()?;
-        Ok(receipt)
+        Ok(StagedFork { receipt, inherited, snapshot })
     }
 
     pub(super) fn thread_children(&self, input: &Value) -> Result<Value> {
@@ -355,4 +351,32 @@ fn page_size(input: &Value) -> Result<i64> {
         return Ok(64);
     }
     Ok(page_index(input, "limit")?.clamp(1, 64))
+}
+
+pub(crate) struct StagedFork {
+    pub receipt: Value,
+    inherited: i64,
+    snapshot: Vec<u8>,
+}
+
+impl StagedFork {
+    pub(crate) fn persist(&self, tx: &Transaction<'_>, operation: &str, fingerprint: &str) -> Result<()> {
+        let id = string(&self.receipt, "thread_id")?;
+        let parent = string(&self.receipt["parent"], "thread_id")?;
+        let base = string(&self.receipt["parent"], "version")?;
+        let initial = string(&self.receipt, "version")?;
+        let workspace = string(&self.receipt, "workspace_id")?;
+        tx.execute(
+            "INSERT INTO thread_forks(thread_id,workspace_id,parent_id,parent_version,initial_version,op_id,fingerprint,receipt)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![id,workspace,parent,base,initial,operation,fingerprint,serde_json::to_string(&self.receipt)?])?;
+        tx.execute("INSERT INTO thread_heads VALUES(?,?,?)", params![id, initial, self.snapshot])?;
+        tx.execute("INSERT INTO workspace_views VALUES(?,?)", params![initial, now()])?;
+        tx.execute(
+            "INSERT INTO thread_history_entries SELECT ?,sequence,delta_id FROM thread_history_entries
+            WHERE thread_id=? AND sequence<=? ORDER BY sequence",
+            params![id, parent, self.inherited],
+        )?;
+        Ok(())
+    }
 }

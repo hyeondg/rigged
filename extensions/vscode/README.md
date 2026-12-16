@@ -53,8 +53,11 @@ Review proposed edits in Neovim or an ACP client.
 
 [Configure native teammates](https://github.com/hyeondg/rigged#native-teammates)
 on the owner. Use **Rigged: Ask Native Teammate** from a synchronized file
-to start a review in a new child Thread. **Rigged: Review Child Changes**
-also finds existing child edits and pending drafts for that file.
+to start a single review in a new child Thread. Profiles with eligible
+recipients also offer **Coordinate**. This lets the reviewer ask peers
+and delegate up to three additional runs in total. Check the listed
+providers before sending the request. Use **Rigged: Review Child Changes**
+to inspect pending Subagent drafts or existing child edits for that file.
 
 Inspect the parent on the left and the proposed result on the right.
 For conflicts, edit the right pane and run **Rigged: Resolve Integration**.

@@ -55,6 +55,7 @@ enum RuntimeMessage {
 
 struct Service {
     profiles: native::Profiles,
+    waiting_native: HashMap<String, native::Waiter>,
     agents: agent::Registry,
     username: String,
     store: Store,
@@ -173,7 +174,13 @@ impl Service {
         }
         if matches!(
             request.method.as_str(),
-            "actor.list" | "agent.start" | "agent.get" | "agent.events" | "agent.cancel"
+            "actor.list"
+                | "agent.start"
+                | "agent.get"
+                | "agent.events"
+                | "agent.cancel"
+                | "task.handoff"
+                | "task.accept"
         ) {
             ensure!(remote_principal.is_none(), "permission_denied: native agents require the owner");
             return self.native_request(request).await;
@@ -204,7 +211,7 @@ impl Service {
                 "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -1077,6 +1084,7 @@ pub async fn serve(
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
         profiles: native::Profiles::load()?,
+        waiting_native: HashMap::new(),
         agents: agent::Registry::load()?,
         username: identity::username(&root).await,
         store,
@@ -1202,6 +1210,7 @@ mod tests {
         let (runtime_tx, _runtime_rx) = mpsc::channel(16);
         let mut service = Service {
             profiles: Default::default(),
+            waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
             username: "tester".into(),
             store,
@@ -1242,6 +1251,7 @@ mod tests {
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
             profiles: Default::default(),
+            waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
             username: "tester".into(),
             store,

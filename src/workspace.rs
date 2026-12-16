@@ -31,6 +31,7 @@ use self::projection::{DocumentSnapshot, WorkspaceSnapshot};
 use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
 mod branch;
+pub(crate) use branch::StagedFork;
 mod context;
 mod integration;
 mod memory;
@@ -571,7 +572,10 @@ impl Workspace {
             // Transport receipt IDs stay local. Replicating a new CRDT event on
             // every import would create an endless synchronization ping-pong.
             if method != "workspace.import" {
-                let delta = self.delta(method, &input, &result, base, actor, run_id)?;
+                let mut delta = self.delta(method, &input, &result, base, actor, run_id)?;
+                if let Some(approval) = approval {
+                    delta.task_id = approval.candidate["draft"]["task_id"].as_str().map(str::to_owned);
+                }
                 insert_record(
                     &self.doc,
                     "operations",

@@ -308,6 +308,34 @@ To exercise the entire native workflow locally with a loopback provider,
 run `cargo build --locked` followed by `python3 tests/protocol.py NativeTeammateTests`.
 The fixture supplies its own test credential.
 
+### Coordinate a review
+
+To let a reviewer consult other profiles, add `peers` and `subagents` to
+its configuration. Each entry names a different configured Actor. For
+example, the following fields refer to profiles named `reader` and `writer`.
+
+```json
+{
+  "peers": ["native:reader", "native:writer"],
+  "subagents": ["native:writer"]
+}
+```
+
+In **Ask Native Teammate** or `:RiggedNativeReview`, select **Coordinate**
+to permit up to three additional runs. Check the listed recipients first.
+Their providers may receive the file, its path, evidence and questions.
+The ordinary single-reviewer choice leaves delegation disabled.
+
+A peer answers the same question with read-only access. A Subagent receives
+a narrower task in a child Thread forked at the selected version. Both the
+coordinator and the recipient profile must permit drafts. In coordinated
+editor reviews only Subagents can draft. Use **Review Child Changes** or
+`:RiggedReviewIntegration` to inspect the results after the coordinator
+finishes. Each draft requires separate human approval.
+
+The [coordination protocol](docs/protocol.md#native-coordination) also
+supports explicit transfers of active work between configured profiles.
+
 ### Review a child Thread
 
 Open a synchronized file in the default Thread. Ask a native teammate to
@@ -526,6 +554,8 @@ existing session search continues to use `memory.search`.
   separate SQLite store version to 3 for native command and tool receipts.
   [Migration 010](migrations/010_integration.sql) advances the store to
   version 4 for reviewed candidates, verification evidence and approvals.
+  [Migration 011](migrations/011_coordination.sql) advances the store to
+  version 5 for coordinated runs. Earlier servers cannot open version 5.
   Restoring only the backup loses subsequent writes.
 
 ## Remote access

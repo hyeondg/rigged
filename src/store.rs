@@ -63,7 +63,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../migrations/001_initial.sql"))?;
             }
-            1..=4 => {}
+            1..=5 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -89,6 +89,9 @@ impl Store {
         }
         if version < 4 {
             connection.execute_batch(include_str!("../migrations/010_integration.sql"))?;
+        }
+        if version < 5 {
+            connection.execute_batch(include_str!("../migrations/011_coordination.sql"))?;
         }
         connection.execute_batch(include_str!("../migrations/005_github.sql"))?;
         let mut store = Self { connection, root };
@@ -470,6 +473,7 @@ impl Store {
             return Ok(current);
         }
         ensure_running(&current)?;
+        native::cancel_dependents(&tx, id)?;
         let event_id = new_id();
         append_event(
             &tx,
@@ -1257,13 +1261,18 @@ mod tests {
 
     #[test]
     fn native_draft_and_receipt_roll_back_together_and_cancellation_fences_retries() -> Result<()> {
-        use super::native::{Command, Invocation, Outcome};
+        use super::native::{Command, Invocation, NativeInput, Outcome};
         let project = Project::new();
         let mut store = project.open();
         drop(crate::workspace::Workspace::open(&project.db, &project.root)?);
         let command = Command { thread: "thread", operation: "start", fingerprint: "one".into() };
         let context = json!({"file_id":"file","thread_id":"thread","version":"base"});
-        let (run, _) = store.start_native(&command, input(""), "native:review", "review".into(), &context)?;
+        let (run, _) = store.start_native(&command, NativeInput {
+            capture: input(""),
+            actor: "native:review".into(),
+            prompt: "review".into(),
+            context: &context,
+        })?;
         let read =
             Invocation { turn: 1, call_id: "r".into(), name: "read_file".into(), arguments: json!({"file_id":"file"}) };
         let result = store.native_result(&run.id, "0", &read, Outcome::Read(json!({"text":"original"})))?;

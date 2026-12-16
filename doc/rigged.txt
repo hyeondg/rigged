@@ -53,7 +53,10 @@ SHARED DOCUMENTS                                            *rigged-workspace*
 :[range]RiggedComment [text] Add a positional comment; @id assigns work.
 :RiggedCommentSelection     Comment on a characterwise visual selection.
 :RiggedForkThread           Fork the synchronized files and discussions.
-:RiggedNativeReview {text}  Start a native review in a fresh child Thread.
+:RiggedNativeReview {text}  Start a single review in a child Thread or select
+                            Coordinate for up to three additional runs.
+                            Check the providers listed before submitting.
+                            Review Subagent drafts from the parent file.
 :RiggedReviewIntegration    Compare a child edit or draft with its parent.
 :RiggedResolveIntegration   Submit the right pane as a new resolution.
 :RiggedApproveIntegration   Confirm the verified diff from the right pane.

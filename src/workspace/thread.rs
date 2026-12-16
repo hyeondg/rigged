@@ -22,7 +22,7 @@ pub(super) struct Delta {
     method: String,
     actor: Option<Actor>,
     run_id: Option<String>,
-    task_id: Option<String>,
+    pub(super) task_id: Option<String>,
     file_id: Option<String>,
     discussion_id: Option<String>,
     base_version: Option<String>,

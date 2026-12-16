@@ -502,6 +502,8 @@ echo octo-test
             ("agent.get", {}),
             ("agent.cancel", {}),
             ("agent.events", {}),
+            ("task.handoff", {}),
+            ("task.accept", {}),
             ("memory.for_file", dict(file_id=self.doc)),
             ("memory.for_thread", {}),
             ("memory.related", dict(query="private")),

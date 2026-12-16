@@ -363,6 +363,47 @@ local function unit()
   end
 end
 
+local function native_review_choices()
+  local buf = source('pinned\n')
+  local entry = { document_id = 'file', path = 'demo.rs', ack = { text = text.from_buffer(buf) } }
+  local state = { ready = true, opts = {}, client = {}, workspace = { entries = { [buf] = entry } } }
+  local requests, selection = {}, 1
+  function state.workspace:flush(_, done)
+    done(nil, entry)
+  end
+  function state.client:request(method, params, done)
+    requests[method] = params
+    local responses = {
+      ['thread.read'] = { thread_id = 'root', version = 'base' },
+      ['document.read'] = { path = entry.path, text = entry.ack.text },
+      ['actor.list'] = { actors = { { actor_id = 'native:a', model = 'fixture', peers = { 'native:b' }, subagents = { 'native:b' } } } },
+      ['thread.fork'] = { thread_id = 'child', version = 'initial' },
+      ['agent.start'] = { thread_id = params.thread_id, run_id = 'run' },
+      ['agent.get'] = { status = 'completed', actor_id = 'native:a', answer = 'Done', dependents = {} },
+    }
+    done(nil, assert(responses[method]))
+  end
+  local select, message, notify = vim.ui.select, require('rigged.ui').message, vim.notify
+  vim.ui.select = function(items, _, done)
+    check(#items == 2 and items[2].label:find('native:b', 1, true), 'review choice identifies additional recipients')
+    done(items[selection], selection)
+  end
+  require('rigged.ui').message, vim.notify = function() end, function() end
+  require('rigged.review').open(state, buf, 'Review')
+  same(requests['agent.start'].thread_id, 'child', 'single reviewer operates on a fresh child')
+  check(not requests['agent.start'].limits, 'single reviewer does not enable delegation')
+  requests, selection = {}, 2
+  require('rigged.review').open(state, buf, 'Review')
+  vim.ui.select, require('rigged.ui').message, vim.notify = select, message, notify
+  check(not requests['thread.fork'], 'the owner forks only for scoped subagents')
+  local start = requests['agent.start']
+  same(
+    { start.thread_id, start.version, start.delegate_drafts_only, start.limits.max_delegations },
+    { 'root', 'base', true, 3 },
+    'coordinator starts on pinned parent and delegates drafts'
+  )
+end
+
 local function service()
   local binary = vim.env.RIGGED_BIN
   if not binary or binary == '' then
@@ -674,6 +715,7 @@ end
 
 local ok, failure = xpcall(function()
   unit()
+  native_review_choices()
   service()
 end, debug.traceback)
 for _, ws in ipairs(workspaces) do

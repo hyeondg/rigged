@@ -336,7 +336,7 @@ A request accepts one live, unambiguous file of up to 256 KiB at a retained
 version and a prompt of up to 64 KiB. The optional limits default to 8 model
 calls and 16 tool calls. Clients may lower either limit, with a minimum of
 one model call and zero tools. The worker has a 180-second deadline and
-requests at most 8,192 output tokens per turn. Tool calls are processed in
+requests at most 8,192 output tokens per turn. The owner admits tool calls in
 provider order. A batch over the remaining tool budget fails before dispatch.
 
 | Tool | Arguments | Owner response |
@@ -366,6 +366,102 @@ a fresh `op_id`. The owner rechecks the generation, Thread, file identity,
 path and text history. Approval updates the shared document. Disk remains
 unchanged. Editor-side `proposal.prepare` is disabled for native drafts.
 Use the reviewed integration path below for a child draft.
+
+### Native coordination
+
+The private owner advertises `native_coordination`. A new `agent.start`
+receipt contains a stable `task_id` and integer `revision` starting at zero.
+Older runs may have null values. Existing clients can continue to run a
+single reviewer. Configure eligible recipients on the owner and explicitly
+enable additional runs in the start request.
+
+```json
+{
+  "v": 1,
+  "id": "request-18",
+  "method": "agent.start",
+  "params": {
+    "op_id": "review-18",
+    "actor_id": "native:review",
+    "thread_id": "parent-id",
+    "file_id": "document-id",
+    "version": "retained-version",
+    "prompt": "Ask two peers about the retry condition. Delegate a minimal correction to a writer.",
+    "limits": { "max_delegations": 3 },
+    "delegate_drafts_only": true
+  }
+}
+```
+
+`actor.list` returns the configured `peers`, `subagents` and
+`accept_handoffs_from` arrays of native Actor IDs. All three default to
+empty. The owner validates each name on startup and rejects self references.
+Only listed targets are eligible. Allow a provider only when it may receive
+the question or task, the pinned file and its evidence. A recipient starts
+with its own instructions and the submitted question or task. The owner
+does not copy the caller's transcript.
+
+| Rig tool | Arguments | Scope and result |
+| --- | --- | --- |
+| `message` | `actor_id`, `question` | A read-only peer answers on the same Task, file, Thread and version. The assignee remains unchanged. |
+| `spawn_agent` | `actor_id`, `task` | A new Subagent and Task work on the same file in an isolated direct child. Both profiles must allow drafts. The response may include a `proposal_id`. |
+
+Questions and tasks must be nonempty and at most 16 KiB. The owner supplies
+the Thread, version, file and permissions. The model cannot pass overrides.
+`delegate_drafts_only` disables the coordinating run's own draft tool. Both
+editors use this flag on the default Thread for coordinated reviews, so a
+Subagent's proposal appears in the direct child's usual review path.
+
+`limits.max_delegations` is a lifetime cap of 0–3 additional runs, default
+zero, shared by the two tools. Each recipient gets at most four model calls
+and four tool calls, capped further by the caller's per-run limits.
+Recipients cannot start other runs. A coordinator with default per-run
+limits and three slots can therefore issue up to 20 model requests and
+28 tool calls across the group. The coordinator's 180-second timeout
+includes waiting. No worker holds a database transaction during inference.
+
+For each admission, a single transaction records `tool.called`, the new
+run and its capture, the link keyed by caller, generation and call ID,
+`coordination.started` and any new Thread. The owner dispatches after commit.
+Calls in one response can run concurrently. The event log records reply
+arrival order. Rig receives paired results in the model's original order.
+Identical retries reuse the receipt without consuming another slot.
+A changed call body under the same ID fails the run.
+
+Use `agent.get` on the parent to inspect `dependents` and the active run IDs
+in `waiting_for`. Each dependent has a handle, `kind`, `call_id` and
+`profile_actor_id`. Inspect its own `agent.get` with its Thread and run IDs
+for the `parent` link. Cancelling a dependent returns a `dependent_cancelled`
+tool error to the caller. Cancelling or failing a coordinator fences every
+running dependent in the same transaction. A restart interrupts active
+runs without repeating provider requests. The owner retains partial
+results. A delegated proposal enters `integration.list` only after both
+runs complete. A clean approval attributes the Delta to the Subagent and
+records the delegator, run and task. A human resolution keeps human authorship.
+
+#### Transfer an active task
+
+Handoff uses two explicit owner requests. The receiving profile must list
+the current Actor in `accept_handoffs_from`. For example, put
+`"accept_handoffs_from": ["native:review"]` on `writer`. The private
+owner accepts on behalf of that configured profile. Neither tool calls
+nor WebSocket guests can authorize a transfer.
+
+1. Send `task.handoff` with the active `thread_id`, `run_id`, `generation`,
+   `task_id`, `revision`, the proposed recipient `actor_id` and a fresh
+   `op_id`. Save the returned `offer_id`. Another offer supersedes it.
+   The original run remains active while the offer is pending.
+2. Send `task.accept` with the same identifiers, the selected `offer_id`
+   and a new `op_id`. The owner checks the current run, generation, revision,
+   latest offer and recipient profile revision. The transaction cancels the
+   predecessor and its live dependents and records the successor before
+   dispatch. Stale acceptance cannot replace a newer assignee.
+3. Use the returned handle. The successor keeps the task ID, original
+   prompt, file and version. Its revision increases by one. It receives a
+   fresh per-run budget, no delegation, and draft permission only if both
+   runs allow it. `agent.get` exposes `handoff` on the old run and
+   `predecessor` on the successor. Dependent runs cannot transfer tasks.
+   Retry either command with its original operation ID for the saved receipt.
 
 ### Reviewed Thread integration
 

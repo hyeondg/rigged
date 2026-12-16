@@ -240,7 +240,19 @@ class NativeTeammateTests(unittest.TestCase):
             json.dumps(
                 {
                     "profiles": {
-                        "review": dict(profile, allow_drafts=True),
+                        "review": dict(
+                            profile,
+                            allow_drafts=True,
+                            peers=["native:reader", "native:writer"],
+                            subagents=["native:writer"],
+                        ),
+                        "writer": dict(
+                            profile,
+                            allow_drafts=True,
+                            peers=["native:reader"],
+                            subagents=["native:reader"],
+                            accept_handoffs_from=["native:review"],
+                        ),
                         "reader": profile,
                     }
                 }
@@ -300,8 +312,8 @@ class NativeTeammateTests(unittest.TestCase):
         self.stream = stream
         return request
 
-    def respond(self, *calls):
-        message = {"role": "assistant", "content": "Review complete."}
+    def respond(self, *calls, answer="Review complete."):
+        message = {"role": "assistant", "content": answer}
         if calls:
             message.update(content=None, tool_calls=calls)
         body = json.dumps(
@@ -358,6 +370,426 @@ class NativeTeammateTests(unittest.TestCase):
                 return events
             self.assertNotEqual(page["next_sequence"], cursor)
             cursor = page["next_sequence"]
+
+    def ask(self, identifier="one", recipient="reader"):
+        return self.call(
+            identifier,
+            "message",
+            actor_id="native:" + recipient,
+            question="Check " + identifier,
+        )
+
+    def spawn(self, identifier="child"):
+        return self.call(
+            identifier,
+            "spawn_agent",
+            actor_id="native:writer",
+            task="Draft a smaller fix.",
+        )
+
+    def get_children(self):
+        return self.client.request("agent.get", self.scope)["dependents"]
+
+    def test_parallel_peers_reply_out_of_order_replay_and_keep_scope(self):
+        self.begin(limits={"max_delegations": 2})
+        first = self.receive()
+        self.assertIn(
+            "native_coordination", self.client.request("hello")["capabilities"]
+        )
+        self.assertIn("message", [tool["function"]["name"] for tool in first["tools"]])
+        self.respond(self.ask(), self.ask("two", "writer"))
+        # Hold both HTTP responses until the owner has dispatched both workers.
+        streams = {}
+        for _ in range(2):
+            request = self.receive()
+            self.assertEqual(
+                [t["function"]["name"] for t in request["tools"]],
+                ["read_file", "memory_for_file"],
+            )
+            self.assertNotIn(self.start["prompt"], json.dumps(request))
+            question = request["messages"][-1]["content"]
+            streams[question] = self.stream
+        self.assertEqual(set(streams), {"Check one", "Check two"})
+        links = self.get_children()
+        self.assertEqual(
+            [link["actor_id"] for link in links], ["native:reader", "native:writer"]
+        )
+        self.assertTrue(
+            all(
+                link["thread_id"] == self.scope["thread_id"]
+                and link["status"] == "running"
+                for link in links
+            )
+        )
+        self.assertEqual(self.client.request("thread.children")["items"], [])
+        self.stream = streams["Check two"]
+        self.respond(self.draft("untrusted"), self.spawn())
+        denied = self.results()
+        self.assertEqual(
+            [item["error"] for item in denied.values()],
+            ["permission_denied", "permission_denied"],
+        )
+        self.respond(answer="Answer two")
+        self.client.wait_for(
+            lambda message: (
+                message.get("event") == "agent.progress"
+                and message["data"]["run_id"] == links[1]["run_id"]
+                and message["data"]["kind"] == "run.completed"
+            )
+        )
+        self.stream = streams["Check one"]
+        self.respond(answer="Answer one")
+        replies = self.results()
+        self.assertEqual(list(replies), ["one", "two"])
+        self.assertEqual(
+            [reply["answer"] for reply in replies.values()],
+            ["Answer one", "Answer two"],
+        )
+        self.respond(self.ask(), self.ask("third"))
+        replay = self.results()
+        self.assertEqual(replay["one"], replies["one"])
+        self.assertEqual(replay["third"]["error"], "budget_exceeded")
+        self.respond()
+        view = self.finish()
+        self.assertEqual(len(view["dependents"]), 2)
+        self.assertEqual(
+            [
+                event["payload"]["call_id"]
+                for event in self.events()
+                if event["kind"] == "tool.result"
+            ],
+            ["two", "one", "third"],
+        )
+        self.client.close()
+        self.connect()
+        self.assertEqual(self.client.request("agent.get", self.scope), view)
+        self.assertEqual(self.client.request("session.list")["sessions"], [])
+
+    def test_subagent_has_isolated_version_and_reviewed_attribution(self):
+        self.begin(limits={"max_delegations": 1}, delegate_drafts_only=True)
+        self.assertNotIn(
+            "propose_patch", [t["function"]["name"] for t in self.receive()["tools"]]
+        )
+        self.client.request(
+            "document.rename",
+            dict(
+                document_id=self.file,
+                op_id="rename",
+                observed_version=self.start["version"],
+                path="moved.rs",
+            ),
+        )
+        self.respond(self.spawn())
+        request = self.receive()
+        self.assertEqual(
+            [tool["function"]["name"] for tool in request["tools"]],
+            ["read_file", "memory_for_file", "propose_patch"],
+        )
+        child = self.get_children()[0]
+        self.assertNotEqual(child["task_id"], self.handle["task_id"])
+        self.assertTrue(child["actor_id"].startswith("native:subagent:"))
+        self.assertEqual(child["profile_actor_id"], "native:writer")
+        self.assertNotEqual(child["thread_id"], self.scope["thread_id"])
+        child_scope = dict(thread_id=child["thread_id"], run_id=child["run_id"])
+        self.assertEqual(
+            self.client.request("agent.get", child_scope)["parent"]["run_id"],
+            self.scope["run_id"],
+        )
+        self.respond(self.read)
+        pinned = self.results()["r"]
+        self.assertEqual(
+            (pinned["version"], pinned["path"]), (child["version"], "demo.rs")
+        )
+        self.respond(self.draft(pinned["receipt_id"]))
+        proposal = self.results()["d"]["proposal_id"]
+        self.respond()
+        result = self.results()["child"]
+        self.assertEqual(result["proposal_id"], proposal)
+        self.assertEqual(result["run_id"], child["run_id"])
+        target = dict(thread_id=self.scope["thread_id"], file_id=self.file)
+        self.assertEqual(self.client.request("integration.list", target)["items"], [])
+        self.respond(self.spawn())
+        self.assertEqual(self.results()["child"], result)
+        self.respond()
+        self.assertEqual(self.finish()["dependents"][0]["proposal_id"], proposal)
+        self.assertEqual(len(self.client.request("thread.children")["items"]), 1)
+        self.assertEqual(
+            self.client.request("document.read", dict(document_id=self.file))["text"],
+            "pinned\n",
+        )
+        self.client.close()
+        self.connect()
+        inbox = self.client.request("integration.list", target)["items"]
+        self.assertEqual([item["proposal_id"] for item in inbox], [proposal])
+        source = dict(target, source_thread_id=child["thread_id"], proposal_id=proposal)
+        candidate = self.client.request("integration.prepare", source)
+        self.assertEqual(
+            (candidate["text"], candidate["path"]), ("fixed\n", "moved.rs")
+        )
+        self.assertEqual(candidate["draft"]["parent"]["run_id"], self.scope["run_id"])
+        self.client.request("integration.commit", self.verify(candidate))
+        history = self.client.request(
+            "thread.history", self.client.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["task_id"], child["task_id"])
+        self.assertEqual(
+            history[-1]["actor"],
+            dict(kind="subagent", id=child["actor_id"], parent_id="native:review"),
+        )
+
+    def test_cancelling_child_fences_pending_draft_and_returns_a_denial(self):
+        self.begin(limits={"max_delegations": 1})
+        self.receive()
+        self.respond(self.spawn())
+        self.receive()
+        self.respond(self.read)
+        receipt = self.results()["r"]["receipt_id"]
+        child = self.get_children()[0]
+        cancel = dict(
+            thread_id=child["thread_id"],
+            run_id=child["run_id"],
+            generation="0",
+            op_id="revoke",
+        )
+        self.client.request("agent.cancel", cancel)
+        try:
+            self.respond(self.draft(receipt))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.assertEqual(self.results()["child"]["error"], "dependent_cancelled")
+        self.respond()
+        self.assertEqual(self.finish()["dependents"][0]["status"], "cancelled")
+        self.assertNotIn("draft", self.client.request("agent.get", cancel))
+        self.assertEqual(
+            self.client.request(
+                "integration.list",
+                dict(thread_id=self.scope["thread_id"], file_id=self.file),
+            )["items"],
+            [],
+        )
+
+    def test_cancelling_parent_fences_all_live_dependents(self):
+        self.begin(limits={"max_delegations": 2})
+        self.receive()
+        self.respond(self.ask(), self.spawn())
+        self.receive()
+        self.receive()
+        cancel = dict(self.scope, generation="0", op_id="cancel-all")
+        self.client.request("agent.cancel", cancel)
+        self.assertEqual(
+            [link["status"] for link in self.finish("cancelled")["dependents"]],
+            ["cancelled", "cancelled"],
+        )
+        self.client.close()
+        self.connect()
+        self.assertEqual(
+            [link["generation"] for link in self.get_children()], ["1", "1"]
+        )
+        self.assertFalse(any(e["kind"] == "tool.result" for e in self.events()))
+
+    def test_restart_during_coordination_interrupts_without_dispatch(self):
+        request = dict(self.start, limits={"max_delegations": 1})
+        self.begin(limits=request["limits"])
+        self.receive()
+        self.respond(self.spawn())
+        self.receive()
+        self.client.close(kill=True)
+        self.connect()
+        self.assertEqual(self.client.request("agent.start", request), self.handle)
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["status"], "interrupted"
+        )
+        self.assertEqual(self.get_children()[0]["status"], "interrupted")
+        self.assertEqual(len(self.client.request("thread.children")["items"]), 1)
+        self.listener.settimeout(0.15)
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_failed_link_insert_rolls_back_fork_and_run(self):
+        self.begin(limits={"max_delegations": 1})
+        self.receive()
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute(
+                "CREATE TRIGGER fail_link BEFORE INSERT ON native_links BEGIN SELECT RAISE(ABORT,'rollback'); END"
+            )
+        self.respond(self.spawn())
+        self.assertEqual(self.finish("failed")["dependents"], [])
+        self.assertEqual(self.client.request("thread.children")["items"], [])
+        with sqlite3.connect(self.root / "state") as database:
+            self.assertEqual(
+                database.execute("SELECT count(*) FROM runs").fetchone()[0], 1
+            )
+        self.assertFalse(any(e["kind"] == "tool.called" for e in self.events()))
+
+    def test_coordination_requires_an_explicit_limit_and_configured_target(self):
+        self.begin()
+        self.receive()
+        self.respond(self.spawn(), self.ask())
+        self.assertEqual(
+            [v["error"] for v in self.results().values()], ["permission_denied"] * 2
+        )
+        self.respond()
+        self.finish()
+        self.assertEqual(
+            self.client.request_raw(
+                "agent.start",
+                dict(self.start, op_id="too-many", limits={"max_delegations": 4}),
+            )["error"]["code"],
+            "invalid_params",
+        )
+        self.begin(op_id="check-policy", limits={"max_delegations": 1})
+        self.receive()
+        self.respond(
+            self.ask("self", "review"),
+            self.call(
+                "forge",
+                "spawn_agent",
+                actor_id="native:writer",
+                task="Do it",
+                thread_id="outside",
+            ),
+            self.call("empty", "message", actor_id="native:writer", question=" "),
+        )
+        failures = self.results()
+        self.assertEqual(
+            [item["error"] for item in failures.values()],
+            ["permission_denied", "invalid_arguments", "invalid_arguments"],
+        )
+        self.respond()
+        self.assertEqual(self.finish()["dependents"], [])
+        self.assertEqual(self.client.request("thread.children")["items"], [])
+
+    def test_handoff_requires_latest_offer_and_fences_predecessor_and_children(self):
+        self.begin(limits={"max_delegations": 1}, delegate_drafts_only=True)
+        self.receive()
+        self.respond(self.ask())
+        self.receive()
+        parent = self.client.request("agent.get", self.scope)
+        self.assertEqual(parent["waiting_for"], [parent["dependents"][0]["run_id"]])
+        request = dict(
+            self.scope,
+            task_id=self.handle["task_id"],
+            revision=0,
+            generation="0",
+            actor_id="native:writer",
+            op_id="offer",
+        )
+        self.assertEqual(
+            self.client.request_raw(
+                "task.handoff", dict(request, actor_id="native:reader")
+            )["error"]["code"],
+            "permission_denied",
+        )
+        self.assertEqual(
+            self.client.request_raw("task.handoff", dict(request, revision=1))["error"][
+                "code"
+            ],
+            "stale_generation",
+        )
+        old = self.client.request("task.handoff", request)
+        self.assertEqual(self.client.request("task.handoff", request), old)
+        offer = self.client.request("task.handoff", dict(request, op_id="replace"))
+        self.assertNotEqual(old["offer_id"], offer["offer_id"])
+        self.assertEqual(self.get_children()[0]["status"], "running")
+        accept = dict(request, op_id="accept", offer_id=offer["offer_id"])
+        self.assertEqual(
+            self.client.request_raw(
+                "task.accept", dict(accept, offer_id=old["offer_id"])
+            )["error"]["code"],
+            "stale_offer",
+        )
+        with sqlite3.connect(self.root / "state") as db:
+            db.execute(
+                "CREATE TRIGGER fail_accept BEFORE INSERT ON native_commands BEGIN SELECT RAISE(ABORT,'rollback'); END"
+            )
+        self.assertIn(
+            "rollback",
+            self.client.request_raw("task.accept", accept)["error"]["message"],
+        )
+        self.assertEqual(self.get_children()[0]["status"], "running")
+        with sqlite3.connect(self.root / "state") as db:
+            db.execute("DROP TRIGGER fail_accept")
+        successor = self.client.request("task.accept", accept)
+        self.assertEqual(self.client.request("task.accept", accept), successor)
+        self.assertEqual(
+            (successor["actor_id"], successor["task_id"], successor["revision"]),
+            ("native:writer", request["task_id"], 1),
+        )
+        self.assertEqual(
+            self.client.request_raw("task.accept", dict(accept, op_id="late"))["error"][
+                "code"
+            ],
+            "stale_generation",
+        )
+        old_run = self.finish("cancelled")
+        self.assertEqual(old_run["handoff"]["successor"], successor)
+        self.assertEqual(old_run["dependents"][0]["status"], "cancelled")
+        self.assertEqual(old_run["waiting_for"], [])
+        self.scope = dict(thread_id=successor["thread_id"], run_id=successor["run_id"])
+        next_request = self.receive()
+        self.assertEqual(next_request["messages"][-1]["content"], self.start["prompt"])
+        self.assertEqual(
+            [tool["function"]["name"] for tool in next_request["tools"]],
+            ["read_file", "memory_for_file"],
+        )
+        self.respond()
+        self.assertEqual(self.finish()["predecessor"]["offer_id"], offer["offer_id"])
+        self.client.close()
+        self.connect()
+        self.assertEqual(self.client.request("task.accept", accept), successor)
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["status"], "completed"
+        )
+
+    def test_cancel_after_subagent_completion_excludes_draft_from_review(self):
+        self.begin(limits={"max_delegations": 1}, delegate_drafts_only=True)
+        self.receive()
+        self.respond(self.spawn())
+        self.receive()
+        self.respond(self.read)
+        self.respond(self.draft(self.results()["r"]["receipt_id"]))
+        draft = self.results()["d"]["proposal_id"]
+        self.respond()
+        child = self.results()["child"]
+        self.client.request(
+            "agent.cancel", dict(self.scope, op_id="stop", generation="0")
+        )
+        self.finish("cancelled")
+        target = dict(thread_id=self.scope["thread_id"], file_id=self.file)
+        self.assertEqual(self.client.request("integration.list", target)["items"], [])
+        source = dict(target, source_thread_id=child["thread_id"], proposal_id=draft)
+        self.assertEqual(
+            self.client.request_raw("integration.prepare", source)["error"]["code"],
+            "stale_approval",
+        )
+
+    def test_version_four_upgrade_preserves_earlier_review_receipts(self):
+        draft = self.prepare_draft()
+        self.client.close()
+        with sqlite3.connect(self.root / "state") as database:
+            database.executescript("""
+                DROP VIEW reviewable_native_drafts;
+                DROP TABLE native_links;
+                DROP INDEX native_event_lookup;
+                PRAGMA user_version = 4;
+                """)
+        for _ in range(2):
+            self.connect()
+            self.assertEqual(
+                self.client.request("agent.get", self.scope)["draft"], draft
+            )
+            self.assertEqual(
+                self.client.request("integration.list", self.target)["items"][0][
+                    "proposal_id"
+                ],
+                draft["id"],
+            )
+            self.client.close()
+        with sqlite3.connect(self.root / "state") as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(
+                database.execute("PRAGMA foreign_key_check").fetchall(), []
+            )
 
     def test_paired_reads_durable_draft_and_human_commit(self):
         actors = self.client.request("actor.list")
