@@ -1164,8 +1164,10 @@ echo octo-test
                 quote="wrong",
                 body="hi",
             )
-        with self.assertRaisesRegex(ValueError, "resnapshot"):
+        with self.assertRaisesRegex(ValueError, "invalid_params"):
             self.a.call("workspace.changes", stream_id="another", after=0)
+        with self.assertRaisesRegex(ValueError, "resnapshot"):
+            self.a.call("workspace.changes", stream_id=fixture_uuid("another"), after=0)
 
 
 if __name__ == "__main__":

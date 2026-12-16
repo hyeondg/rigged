@@ -44,7 +44,7 @@ def discussion(note):
 
 
 def context(stream, args):
-    hello = request(stream, "hello", client_instance_id=uuid.uuid4().hex)
+    hello = request(stream, "hello", client_instance_id=str(uuid.uuid4()))
     if hello["protocol_version"] != 1:
         raise ValueError("unsupported owner protocol")
     result = {"workspace_id": hello["workspace_id"]}
