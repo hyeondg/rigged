@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(items[2]["base_version"], file["version"]);
         assert_eq!(items[3]["base_version"], vscode["authored_version"]);
         assert_eq!(items[3]["after_version"], next["version"]);
-        assert_eq!(instance.workspace.document(doc, Some(string(&items[3], "authored_version")?))?.text, "aV!b");
+        assert_eq!(instance.workspace.document(doc, Some(string(&items[3], "authored_version")?))?.text(), "aV!b");
         instance.restart();
         assert_eq!(next, instance.workspace.request("document.edit_local", third)?);
         assert_eq!(history, instance.workspace.request("thread.history", snapshot.clone())?);
@@ -391,7 +391,7 @@ mod tests {
             assert_eq!(item["discussion_id"], note["annotation_id"]);
             assert_eq!(item["file_id"], doc);
             assert_eq!(item["delta_id"], note["delta_id"]);
-            assert_eq!(instance.workspace.document(doc, Some(string(&file, "version")?))?.text, "before");
+            assert_eq!(instance.workspace.document(doc, Some(string(&file, "version")?))?.text(), "before");
         }
         Ok(())
     }
@@ -418,7 +418,7 @@ mod tests {
         assert_ne!(item["file_id"], replacement["document_id"]);
         let before = instance.workspace.document(id, Some(string(item, "base_version")?))?;
         assert!(!before.retired);
-        assert_eq!(before.text, "a");
+        assert_eq!(before.text(), "a");
         assert!(instance.workspace.document(id, Some(string(item, "authored_version")?))?.retired);
         Ok(())
     }

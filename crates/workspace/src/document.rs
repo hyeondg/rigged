@@ -1,33 +1,51 @@
+use std::fmt;
+use std::ops::{Deref, Range};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use protocol::MAX_BUFFER_BYTES;
-use serde::{Deserialize, Serialize};
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use sha2::{Digest, Sha256};
 use text::{Buffer, BufferId, BufferSnapshot, LineEnding, ReplicaId, Rope};
 use uuid::Uuid;
 
 use super::{hash, validate_text};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A document can be shared by multiple workspace versions.
+#[derive(Clone)]
 pub struct DocumentView {
-    pub document_id: String,
-    pub path: String,
-    pub text: String,
+    pub document: Arc<Document>,
     pub version: String,
-    pub content_hash: String,
-    pub byte_length: usize,
-    pub line_count: usize,
-    pub path_candidates: Vec<String>,
-    #[serde(default)]
-    pub retired: bool,
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct Edit {
-    pub start: usize,
-    pub end: usize,
-    pub text: String,
+impl Deref for DocumentView {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.document
+    }
+}
+
+impl fmt::Debug for DocumentView {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("DocumentView").field("id", &self.id).field("version", &self.version).finish()
+    }
+}
+
+impl Serialize for DocumentView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut view = serializer.serialize_struct("DocumentView", 9)?;
+        view.serialize_field("document_id", &self.id)?;
+        view.serialize_field("path", &self.path)?;
+        view.serialize_field("text", &format_args!("{}", self.rope()))?;
+        view.serialize_field("version", &self.version)?;
+        view.serialize_field("content_hash", &self.content_hash)?;
+        view.serialize_field("byte_length", &self.byte_length())?;
+        view.serialize_field("line_count", &self.line_count())?;
+        view.serialize_field("path_candidates", &self.path_candidates)?;
+        view.serialize_field("retired", &self.retired)?;
+        view.end()
+    }
 }
 
 #[derive(Clone)]
@@ -53,7 +71,7 @@ impl Document {
             path_candidates: paths,
             retired,
             content_hash: hash(text.as_bytes()),
-            buffer: buffer.snapshot().clone(),
+            buffer: buffer.into_snapshot(),
         })
     }
 
@@ -63,6 +81,18 @@ impl Document {
 
     pub fn rope(&self) -> &Rope {
         self.buffer.as_rope()
+    }
+
+    pub fn byte_length(&self) -> usize {
+        self.buffer.len()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.buffer.max_point().row as usize + 1
+    }
+
+    pub fn text(&self) -> String {
+        self.buffer.text()
     }
 
     pub(super) fn validate_range(&self, start: usize, end: usize) -> Result<()> {
@@ -81,22 +111,22 @@ impl Document {
         Ok(self.buffer.text_for_range(start..end).collect())
     }
 
-    pub(super) fn edited(&self, edits: &mut [Edit]) -> Result<Arc<Self>> {
+    pub(super) fn edited(&self, edits: &mut [(Range<usize>, &str)]) -> Result<Arc<Self>> {
         ensure!((1..=1024).contains(&edits.len()), "invalid_params: expected between 1 and 1024 edits");
-        edits.sort_by_key(|edit| (edit.start, edit.end));
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
         let mut length = self.buffer.len();
         let mut previous = None;
-        for edit in edits.iter() {
-            self.validate_range(edit.start, edit.end)?;
-            validate_text(&edit.text, MAX_BUFFER_BYTES, "edit text")?;
+        for (range, replacement) in edits.iter() {
+            self.validate_range(range.start, range.end)?;
+            validate_text(replacement, MAX_BUFFER_BYTES, "edit text")?;
             if let Some((start, end)) = previous {
                 ensure!(
-                    edit.start >= end && edit.start != start,
+                    range.start >= end && range.start != start,
                     "invalid_params: edit ranges overlap or share an ambiguous insertion position"
                 );
             }
-            length = length - (edit.end - edit.start) + edit.text.len();
-            previous = Some((edit.start, edit.end));
+            length = length - range.len() + replacement.len();
+            previous = Some((range.start, range.end));
         }
         ensure!(length <= MAX_BUFFER_BYTES, "invalid_params: resulting document exceeds 1 MiB");
 
@@ -104,17 +134,16 @@ impl Document {
         // visible rope so Zed's local operation log never becomes a second replica.
         let mut rope = self.rope().clone();
         let local_id = self.buffer.remote_id();
-        let buffer = if edits.iter().any(|edit| edit.text.contains('\r')) {
-            // Buffer::edit normalizes lone CR characters, which would change
+        let buffer = if edits.iter().any(|(_, replacement)| replacement.contains('\r')) {
+            // Zed normalizes lone CR characters, which would change
             // the byte offsets of an existing Rigged document.
-            for edit in edits.iter().rev() {
-                rope.replace(edit.start..edit.end, &edit.text);
+            for (range, replacement) in edits.iter().rev() {
+                rope.replace(range.clone(), replacement);
             }
-            Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope)
+            Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope).into_snapshot()
         } else {
             let mut buffer = Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope);
-            buffer.edit(edits.iter().map(|edit| (edit.start..edit.end, edit.text.as_str())));
-            buffer
+            buffer.snapshot_with_edits(edits.iter().cloned()).snapshot
         };
         ensure!(buffer.len() == length, "postimage: unexpected document length");
         let mut digest = Sha256::new();
@@ -127,25 +156,11 @@ impl Document {
             carriage_return = chunk.ends_with('\r');
             digest.update(chunk.as_bytes());
         }
-        Ok(Arc::new(Self {
-            buffer: buffer.snapshot().clone(),
-            content_hash: format!("{:x}", digest.finalize()),
-            ..self.clone()
-        }))
+        Ok(Arc::new(Self { buffer, content_hash: format!("{:x}", digest.finalize()), ..self.clone() }))
     }
 
-    pub(super) fn view(&self, version: String) -> DocumentView {
-        DocumentView {
-            document_id: self.id.to_string(),
-            path: self.path.clone(),
-            path_candidates: self.path_candidates.clone(),
-            retired: self.retired,
-            version,
-            content_hash: self.content_hash.clone(),
-            byte_length: self.buffer.len(),
-            line_count: self.buffer.max_point().row as usize + 1,
-            text: self.buffer.text(),
-        }
+    pub(super) fn view(self: &Arc<Self>, version: String) -> DocumentView {
+        DocumentView { document: Arc::clone(self), version }
     }
 }
 
@@ -157,6 +172,32 @@ mod tests {
     use super::*;
     use crate::string;
     use crate::tests::TestWorkspace;
+
+    #[test]
+    fn views_share_the_pinned_document_and_serialize_the_original_version() -> Result<()> {
+        let mut replica = TestWorkspace::new();
+        let file = replica.create("demo.txt", "a한🙂\n");
+        let id = string(&file, "document_id")?;
+        let view = replica.workspace.document(id, None)?;
+        let original = replica.workspace.document_snapshot(id, None)?;
+        assert!(Arc::ptr_eq(&view.document, &original));
+        assert!(Arc::ptr_eq(&view.clone().document, &original));
+
+        replica.edit(id, 1, 8, "");
+        let head = replica.workspace.document(id, None)?;
+        assert!(!Arc::ptr_eq(&view.document, &head.document));
+        assert_ne!(head.version, view.version);
+        assert_eq!(head.text(), "a\n");
+        assert_eq!(
+            serde_json::to_value(&view)?,
+            json!({
+                "document_id":id, "path":"demo.txt", "path_candidates":["demo.txt"], "retired":false,
+                "text":"a한🙂\n", "version":file["version"], "content_hash":file["content_hash"],
+                "byte_length":9, "line_count":2
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn staged_edits_keep_the_preimage_and_round_trip_through_loro() -> Result<()> {
@@ -201,7 +242,7 @@ mod tests {
         let id = string(&file, "document_id")?;
         replica.edit(id, 5, 5, "\r");
         let before = replica.read(id);
-        assert_eq!(before.text, "hello\r");
+        assert_eq!(before.text(), "hello\r");
         let result = replica.workspace.request(
             "document.edit",
             json!({
@@ -211,7 +252,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(replica.read(id).version, before.version);
-        assert_eq!(replica.read(id).text, before.text);
+        assert_eq!(replica.read(id).text(), before.text());
         Ok(())
     }
 }

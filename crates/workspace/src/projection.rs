@@ -87,7 +87,7 @@ mod tests {
         assert_eq!(original.text_in(1, 8)?, "한🙂");
         assert!(original.text_in(2, 8).is_err());
         assert!(original.text_in(0, 10).is_err());
-        assert_eq!(instance.read(id).line_count, 2);
+        assert_eq!(instance.read(id).line_count(), 2);
         let thread = instance.request(
             "annotation.create",
             json!({
@@ -98,12 +98,12 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &instance.workspace.projected(&instance.workspace.doc, id)?));
         instance.edit(id, 1, 8, "c");
         assert!(Arc::ptr_eq(&unrelated, &instance.workspace.projected(&instance.workspace.doc, other)?));
-        assert_eq!(instance.read(id).text, "ac\n");
+        assert_eq!(instance.read(id).text(), "ac\n");
         assert_eq!(original.text_in(1, 8)?, "한🙂");
         assert_eq!(instance.workspace.capture_range(id, &version, 1, 8)?["quote"], "한🙂");
         instance.restart();
-        assert_eq!(instance.workspace.document(id, Some(&version))?.text, "a한🙂\n");
-        assert_eq!(instance.read(id).text, "ac\n");
+        assert_eq!(instance.workspace.document(id, Some(&version))?.text(), "a한🙂\n");
+        assert_eq!(instance.read(id).text(), "ac\n");
         Ok(())
     }
 
@@ -131,9 +131,9 @@ mod tests {
         assert_eq!(instance.workspace.snapshot.version, document["version"]);
         assert_eq!(instance.workspace.version(), instance.workspace.snapshot.version);
         assert!(Arc::ptr_eq(&before, &instance.workspace.projected(&instance.workspace.doc, id)?));
-        assert_eq!(instance.read(id).text, "before");
+        assert_eq!(instance.read(id).text(), "before");
         instance.restart();
-        assert_eq!(instance.read(id).text, "before");
+        assert_eq!(instance.read(id).text(), "before");
         Ok(())
     }
 }

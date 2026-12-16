@@ -299,7 +299,7 @@ impl Service {
             document.version == input.version && document.path_candidates.len() == 1 && !document.retired,
             "invalid_params: require one live, unambiguous file at the pinned version"
         );
-        ensure!(document.byte_length <= 256 * 1024, "budget_exceeded: native file exceeds 256 KiB");
+        ensure!(document.byte_length() <= 256 * 1024, "budget_exceeded: native file exceeds 256 KiB");
         let actor = self.workspace.agent_actor(&input.actor_id, profile.name.as_deref());
         let context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
@@ -448,7 +448,7 @@ impl Service {
                     || patch.reason.trim().is_empty()
                     || patch.text.contains(['\r', '\0'])
                     || patch.reason.contains('\0')
-                    || patch.text == current.text
+                    || current.rope().chunks().equals_str(&patch.text)
                 {
                     return Ok(Outcome::Denied("invalid_patch"));
                 }

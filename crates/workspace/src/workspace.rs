@@ -781,8 +781,8 @@ impl Workspace {
             .into_iter()
             .map(|d| {
                 json!({
-                    "document_id":d.document_id,"path":d.path,"path_candidates":d.path_candidates,"retired":d.retired,
-                    "content_hash":d.content_hash,"byte_length":d.byte_length,"line_count":d.line_count,
+                    "document_id":d.id,"path":d.path,"path_candidates":d.path_candidates,"retired":d.retired,
+                    "content_hash":d.content_hash,"byte_length":d.byte_length(),"line_count":d.line_count(),
                 })
             })
             .collect())
@@ -1583,7 +1583,7 @@ mod tests {
         assert_eq!(deleted["resolution"]["status"], "deleted");
         assert_eq!(deleted["original"]["quote"], "한🙂");
         assert_eq!(deleted["original"]["start"], 2);
-        assert_eq!(a.workspace.document(id, Some(doc["version"].as_str().unwrap())).unwrap().text, "ab한🙂z");
+        assert_eq!(a.workspace.document(id, Some(doc["version"].as_str().unwrap())).unwrap().text(), "ab한🙂z");
     }
 
     #[test]
@@ -1683,7 +1683,7 @@ mod tests {
         assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한inside🙂");
         assert_eq!(resolved["resolution"]["status"], "present_modified");
         let at_creation = a.workspace.documents_at_version(doc["version"].as_str().unwrap()).unwrap();
-        assert_eq!(at_creation[0].text, "a한🙂z");
+        assert_eq!(at_creation[0].text(), "a한🙂z");
     }
 
     #[test]
@@ -1820,12 +1820,12 @@ mod tests {
         instance.request("document.redo", json!({"document_id":id}));
         assert_eq!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?, shifted);
         instance.edit(id, 4, 7, "bcd");
-        assert_eq!(instance.read(id).text, "한abcde");
+        assert_eq!(instance.read(id).text(), "한abcde");
         assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 0, 8)?.is_empty());
         assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
         instance.request("document.undo", json!({"document_id":id}));
         // Undo restores the bytes using new insertion IDs, not the deleted origins.
-        assert_eq!(instance.read(id).text, "한abcde");
+        assert_eq!(instance.read(id).text(), "한abcde");
         assert_eq!(instance.workspace.annotation(thread_id, None)?["resolution"]["status"], "deleted");
         assert!(instance.workspace.threads_in(id, &instance.workspace.version(), 4, 5)?.is_empty());
         let before = instance.workspace.version();

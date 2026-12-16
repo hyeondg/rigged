@@ -63,7 +63,7 @@ impl Service {
             }
             let document = self.workspace.document(&selection.document_id, Some(&selection.version))?;
             ensure!(
-                document.path == snapshot.path && document.text == text,
+                document.path == snapshot.path && document.rope().chunks().equals_str(&text),
                 "source_mismatch: selection does not match captured buffer"
             );
             return Ok(Some(serde_json::to_value(selection)?));
@@ -71,7 +71,7 @@ impl Service {
         let (id, version) = if let Some((id, version)) = binding {
             let document = self.workspace.document(&id, Some(&version))?;
             ensure!(
-                document.path == snapshot.path && document.text == text,
+                document.path == snapshot.path && document.rope().chunks().equals_str(&text),
                 "source_mismatch: snapshot does not match retained document"
             );
             (id, version)
@@ -169,11 +169,10 @@ impl Service {
             ContextRead::Symbols(args) => {
                 let mut search = Search::new(args);
                 for document in self.workspace.documents_at_version(version)? {
-                    if search.document.as_ref().is_some_and(|id| *id != document.document_id) {
+                    if search.document.as_ref().is_some_and(|id| *id != document.id.to_string()) {
                         continue;
                     }
-                    let parsed =
-                        self.semantics.extract(&document.document_id, &document.path, version, &document.text)?;
+                    let parsed = self.parse_document(&document)?;
                     for item in parsed.occurrences {
                         if item.name.to_lowercase().contains(&search.query) {
                             search.push(serde_json::to_value(item)?)?;

@@ -1,4 +1,3 @@
-use super::document::Edit;
 use super::*;
 
 impl Workspace {
@@ -136,18 +135,23 @@ impl Workspace {
         local: bool,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let mut edits: Vec<Edit> =
-            serde_json::from_value(input.get("edits").cloned().context("invalid_params: missing edits")?)
-                .context("invalid_params: invalid edit list")?;
+        let mut edits = input
+            .get("edits")
+            .context("invalid_params: missing edits")?
+            .as_array()
+            .context("invalid_params: invalid edit list")?
+            .iter()
+            .map(|edit| Ok((integer(edit, "start")?..integer(edit, "end")?, string(edit, "text")?)))
+            .collect::<Result<Vec<_>>>()?;
         let document = current.edited(&mut edits)?;
         if local && document.content_hash != string(input, "after_hash")? {
             bail!("postimage: invalid normalized result");
         }
         self.commit_document(input, document, local, staged, |text| {
             // The request uses coordinates in a single immutable preimage.
-            for edit in edits.iter().rev() {
-                text.delete_utf8(edit.start, edit.end - edit.start)?;
-                text.insert_utf8(edit.start, &edit.text)?;
+            for (range, replacement) in edits.iter().rev() {
+                text.delete_utf8(range.start, range.len())?;
+                text.insert_utf8(range.start, replacement)?;
             }
             Ok(())
         })
@@ -159,7 +163,7 @@ impl Workspace {
         self.validate_base(id, &current, string(input, "base_version")?)?;
         let normalized = string(input, "text")?.replace("\r\n", "\n");
         validate_text(&normalized, MAX_BUFFER_BYTES, "replacement text")?;
-        let document = current.edited(&mut [Edit { start: 0, end: current.rope().len(), text: normalized.clone() }])?;
+        let document = current.edited(&mut [(0..current.byte_length(), normalized.as_str())])?;
         self.commit_document(input, document, false, staged, |text| {
             // A refined diff keeps unchanged insertion IDs and their annotations.
             text.update(&normalized, loro::UpdateOptions { timeout_ms: Some(2000.0), use_refined_diff: true })
@@ -176,8 +180,7 @@ impl Workspace {
         apply: impl FnOnce(&loro::LoroText) -> Result<()>,
     ) -> Result<Value> {
         let id = document.id.to_string();
-        let mut view = document.view(self.version());
-        checked(serde_json::to_value(&view)?)?;
+        let mut result = checked(serde_json::to_value(document.view(self.version()))?)?;
         let is_agent = optional_string(input, "origin")?.is_some_and(|origin| origin.starts_with("agent"));
         if is_agent || local {
             self.pause_undo();
@@ -190,14 +193,14 @@ impl Workspace {
         let text = target.get_text(text_root(&id));
         apply(&text)?;
         target.commit_with(CommitOptions::new().origin("rigged/text"));
-        anyhow::ensure!(text.to_string() == view.text, "postimage: Loro and Zed disagree");
+        anyhow::ensure!(text.to_string() == result["text"], "postimage: Loro and Zed disagree");
         if let Some(branch) = agent_branch {
             self.doc.import_with(&branch.export(ExportMode::updates(&self.doc.oplog_vv()))?, "rigged/import")?;
         }
         self.pause_undo();
-        view.version = self.version();
+        result["version"] = self.version().into();
         *staged = Some(document);
-        Ok(serde_json::to_value(view)?)
+        Ok(result)
     }
 
     pub(super) fn validate_base(&self, id: &str, current: &Document, version: &str) -> Result<()> {
@@ -232,7 +235,7 @@ impl Workspace {
         if self
             .documents()?
             .iter()
-            .any(|d| !d.retired && d.document_id != id && d.path_candidates.iter().any(|p| p == path))
+            .any(|d| !d.retired && d.id.to_string() != id && d.path_candidates.iter().any(|p| p == path))
         {
             bail!("path_conflict: another document uses the destination path");
         }
@@ -338,15 +341,15 @@ mod tests {
         let from_b = b.export();
         a.import(from_b.clone());
         b.import(from_a);
-        assert_eq!(a.read(id).text, b.read(id).text);
-        assert!(a.read(id).text.contains('α'));
-        assert!(a.read(id).text.contains('한'));
-        let before = a.read(id).text;
+        assert_eq!(a.read(id).text(), b.read(id).text());
+        assert!(a.read(id).text().contains('α'));
+        assert!(a.read(id).text().contains('한'));
+        let before = a.read(id).text();
         a.import(from_b);
-        assert_eq!(a.read(id).text, before);
+        assert_eq!(a.read(id).text(), before);
         let replica = a.workspace.replica_id();
         a.restart();
-        assert_eq!(a.read(id).text, before);
+        assert_eq!(a.read(id).text(), before);
         assert_eq!(a.workspace.replica_id(), replica);
         assert_ne!(a.workspace.replica_id(), b.workspace.replica_id());
     }
@@ -373,9 +376,9 @@ mod tests {
         );
         assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));
         assert_eq!(before, a.export());
-        assert_eq!(a.read(id).text, "x🙂b");
+        assert_eq!(a.read(id).text(), "x🙂b");
         a.edit(id, 0, 1, "a");
-        assert_eq!(a.read(id).text, "a🙂b");
+        assert_eq!(a.read(id).text(), "a🙂b");
         assert!(
             a.workspace
                 .validate_text_base(id, doc["version"].as_str().unwrap())
@@ -405,11 +408,11 @@ mod tests {
         b.edit(first_id, 0, 0, "remote");
         a.import(b.export());
         a.request("document.undo", json!({"document_id":first_id}));
-        assert_eq!(a.read(first_id).text, "remoteA");
-        assert_eq!(a.read(second_id).text, "Bother");
+        assert_eq!(a.read(first_id).text(), "remoteA");
+        assert_eq!(a.read(second_id).text(), "Bother");
         assert!(a.workspace.annotation(annotation["annotation_id"].as_str().unwrap(), None).is_ok());
         a.request("document.redo", json!({"document_id":first_id}));
-        assert_eq!(a.read(first_id).text, "remoteAlocal");
+        assert_eq!(a.read(first_id).text(), "remoteAlocal");
         a.restart();
         assert!(
             a.workspace
@@ -441,8 +444,8 @@ mod tests {
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");
         assert_eq!(resolved["resolution"]["targets"][0]["surviving_original_characters"], 4);
         a.request("document.undo", json!({"document_id":id}));
-        assert_eq!(a.read(id).text, "changed KEEP ending");
+        assert_eq!(a.read(id).text(), "changed KEEP ending");
         a.request("document.redo", json!({"document_id":id}));
-        assert_eq!(a.read(id).text, "local changed KEEP ending");
+        assert_eq!(a.read(id).text(), "local changed KEEP ending");
     }
 }

@@ -37,10 +37,10 @@ impl Tool for ReadFile {
     }
 
     async fn call(&self, _: &mut ToolContext, args: ReadArgs) -> std::io::Result<Value> {
-        if args.file_id != self.0.document_id {
+        if args.file_id != self.0.id.to_string() {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        Ok(json!({"file_id":args.file_id,"version":self.0.version,"text":self.0.text}))
+        Ok(json!({"file_id":args.file_id,"version":self.0.version,"text":self.0.text()}))
     }
 }
 

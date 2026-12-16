@@ -274,7 +274,7 @@ mod history_tests {
         }
 
         fn edit(&mut self, instance: &mut TestWorkspace, id: &str, step: usize) {
-            let mut expected = instance.read(id).text;
+            let mut expected = instance.read(id).text();
             let (start, end) = self.range(&expected);
             let fragments = ["한", "🙂", "e\u{301}", "\n", "ab", "", "{}", "\t", "é"];
             let inserted = match step % 7 {
@@ -285,7 +285,7 @@ mod history_tests {
             .to_owned();
             expected.replace_range(start..end, &inserted);
             instance.edit(id, start, end, &inserted);
-            assert_eq!(instance.read(id).text, expected, "step {step}");
+            assert_eq!(instance.read(id).text(), expected, "step {step}");
         }
     }
 
@@ -321,7 +321,7 @@ mod history_tests {
 
     fn check(workspace: &mut Workspace, version: &str, id: &str, ranges: &[(usize, usize)]) -> Result<()> {
         let all = exhaustive(workspace, version, id)?;
-        let text = workspace.document(id, Some(version))?.text;
+        let text = workspace.document(id, Some(version))?.text();
         for &(start, end) in ranges {
             let expected = all
                 .iter()
@@ -377,7 +377,7 @@ mod history_tests {
             let ids = [string(&first, "document_id")?, string(&second, "document_id")?];
             let mut threads = Vec::new();
             for id in ids {
-                let length = instance.read(id).text.len();
+                let length = instance.read(id).byte_length();
                 for (start, end) in [(0, length), (0, 0), (1, 1), (length, length), (0, 1)] {
                     threads.push(annotate(&mut instance, id, start, end)?);
                 }
@@ -388,12 +388,12 @@ mod history_tests {
                 let thread = &threads[history.pick(threads.len())];
                 match step % 9 {
                     1 => {
-                        let (start, end) = history.range(&instance.read(id).text);
+                        let (start, end) = history.range(&instance.read(id).text());
                         threads.push(annotate(&mut instance, id, start, end)?);
                     }
                     3 => {
                         let note = instance.workspace.annotation(thread, None)?;
-                        let (start, end) = history.range(&instance.read(id).text);
+                        let (start, end) = history.range(&instance.read(id).text());
                         instance.request(
                             "annotation.rebind",
                             json!({"document_id":id,"annotation_id":thread,"version":note["version"],
@@ -415,7 +415,7 @@ mod history_tests {
                 }
                 let version = instance.workspace.version();
                 for document in ids {
-                    let text = instance.read(document).text;
+                    let text = instance.read(document).text();
                     let end = text.len();
                     let caret = history.range(&text).0;
                     let ranges = [(0, end), (end, end), (caret, caret), history.range(&text)];
@@ -447,13 +447,13 @@ mod history_tests {
             let base = first.workspace.annotation(&focal, None)?;
             for (side, instance) in [&mut first, &mut second].into_iter().enumerate() {
                 let id = ids[side];
-                let length = instance.read(id).text.len();
+                let length = instance.read(id).byte_length();
                 check(&mut instance.workspace, string(&base, "version")?, id, &[(0, length)])?;
                 for step in 0..3 {
                     history.edit(instance, id, step + round);
                 }
                 instance.edit(ids[0], 0, 0, if side == 0 { "α" } else { "β" });
-                let length = instance.read(id).text.len();
+                let length = instance.read(id).byte_length();
                 instance.request("annotation.rebind",json!({"document_id":id,"annotation_id":focal,
                     "version":instance.workspace.version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
                 instance.request("annotation.reply", json!({"annotation_id":focal,"body":format!("{side}-{round}")}));
@@ -472,8 +472,8 @@ mod history_tests {
             assert_eq!(first.workspace.annotation(&focal, None)?, second.workspace.annotation(&focal, None)?);
             assert_eq!(first.workspace.annotation(&focal, None)?["resolution"]["status"], "ambiguous");
             for id in ids {
-                let text = first.read(id).text;
-                assert_eq!(text, second.read(id).text);
+                let text = first.read(id).text();
+                assert_eq!(text, second.read(id).text());
                 let ranges = [(0, text.len()), (0, 0), history.range(&text)];
                 for instance in [&mut first, &mut second] {
                     check(&mut instance.workspace, &version, id, &ranges)?;

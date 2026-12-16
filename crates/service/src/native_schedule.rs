@@ -160,7 +160,7 @@ impl Service {
             let file = string(input, "file_id")?;
             let document = self.workspace.scoped_thread(thread)?.document(file, None)?;
             ensure!(
-                document.path_candidates.len() == 1 && !document.retired && document.byte_length <= 256 * 1024,
+                document.path_candidates.len() == 1 && !document.retired && document.byte_length() <= 256 * 1024,
                 "invalid_params: expected a live unambiguous file of up to 256 KiB"
             );
             let template = input.get("template_id").map(|_| string(input, "template_id")).transpose()?;
@@ -287,7 +287,7 @@ impl Service {
         profile.grants.allow_drafts &= plan.allow_drafts;
         let branch = self.workspace.scoped_thread(&plan.thread_id)?;
         let document = branch.document(&plan.file_id, Some(&occurrence.source_version))?;
-        if document.retired || document.path_candidates.len() != 1 || document.byte_length > 256 * 1024 {
+        if document.retired || document.path_candidates.len() != 1 || document.byte_length() > 256 * 1024 {
             return Ok(Err("file_unavailable"));
         }
         if validate_source_path(&self.root, &document.path).is_err() {

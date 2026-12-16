@@ -147,9 +147,9 @@ impl Workspace {
         let link = &child.branch.as_ref().context("missing child")?.parent;
         ensure!(link["thread_id"] == target, "thread_mismatch: select a direct child of this target");
         let fork = string(link, "version")?.to_owned();
-        let mut incoming = child.live_file(file)?;
+        let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
-        if let Some(id) = optional_string(input, "proposal_id")? {
+        let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
             let proposal = store.get_proposal(id)?;
             let run = store.get_run(&proposal.run_id)?;
             ensure!(
@@ -166,10 +166,10 @@ impl Workspace {
             );
             child.validate_text_base(file, string(&context, "version")?)?;
             ensure!(
-                proposal.base.path == incoming.path && proposal.base.lines.join("\n") == incoming.text,
+                proposal.base.path == incoming.path
+                    && incoming.rope().chunks().equals_str(&proposal.base.lines.join("\n")),
                 "stale_version: draft no longer matches the child"
             );
-            incoming.text = proposal.replacement_lines.join("\n");
             draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
                 "version":context["version"],"reason":proposal.reason,"generation":run.generation});
             if let Some(actor) = context.get("actor") {
@@ -183,7 +183,10 @@ impl Workspace {
                 draft["parent"] = context["parent"].clone();
                 draft["profile_actor_id"] = context["profile_actor_id"].clone();
             }
-        }
+            proposal.replacement_lines.join("\n")
+        } else {
+            incoming.text()
+        };
         let source_deltas = child
             .connection
             .prepare(
@@ -197,7 +200,7 @@ impl Workspace {
         let base = parent.document(file, Some(&fork))?;
         let current = parent.live_file(file)?;
         ensure!(
-            !base.retired && base.path_candidates.len() == 1 && base.byte_length <= MAX_FILE,
+            !base.retired && base.path_candidates.len() == 1 && base.byte_length() <= MAX_FILE,
             "path_conflict: unavailable or ambiguous fork base"
         );
         let path = if current.path == base.path {
@@ -210,11 +213,13 @@ impl Workspace {
             &current.path
         };
         parent.check_destination(file, path)?;
-        let (text, conflicts) = merge::merge(&base.text, &current.text, &incoming.text)?;
+        let base_text = base.text();
+        let current_text = current.text();
+        let (text, conflicts) = merge::merge(&base_text, &current_text, &incoming_text)?;
         let candidate = json!({"thread_id":target,"source_thread_id":source,"file_id":file,
             "base_version":fork,"source_version":incoming.version,"target_version":current.version,
             "base_path":base.path,"target_path":current.path,"source_path":incoming.path,"path":path,
-            "base_text":base.text,"target_text":current.text,"source_text":incoming.text,"text":text,
+            "base_text":base_text,"target_text":current_text,"source_text":incoming_text,"text":text,
             "source_delta_ids":source_deltas,"draft":draft,"conflicts":conflicts,
             "status":if conflicts.is_empty() {"clean"} else {"conflict"}});
         parent.check_candidate(&candidate)?;
@@ -225,7 +230,7 @@ impl Workspace {
         let document = self.document(file, None)?;
         ensure!(!document.retired && document.path_candidates.len() == 1, "path_conflict: retired or ambiguous file");
         self.check_destination(file, &document.path)?;
-        ensure!(document.byte_length <= MAX_FILE, "budget_exceeded: integration file exceeds 256 KiB");
+        ensure!(document.byte_length() <= MAX_FILE, "budget_exceeded: integration file exceeds 256 KiB");
         Ok(document)
     }
 

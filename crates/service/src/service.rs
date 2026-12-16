@@ -242,9 +242,7 @@ impl Service {
                     .workspace
                     .document(string(&request.params, "document_id")?, Some(string(&request.params, "version")?))?;
                 let snapshot = self.capture_document(string(&request.params, "session_id")?.into(), &doc)?;
-                Ok(
-                    json!({"id":snapshot.id,"document_id":doc.document_id,"version":doc.version,"content_hash":doc.content_hash}),
-                )
+                Ok(json!({"id":snapshot.id,"document_id":doc.id,"version":doc.version,"content_hash":doc.content_hash}))
             }
             "buffer.capture" => {
                 let p: CaptureParams = params(&request.params)?;
@@ -346,12 +344,7 @@ impl Service {
                 }
                 // A local parser selection changes an index projection only. It
                 // neither rewrites replicated text nor loads executable code.
-                let mut profile = serde_json::to_value(self.semantics.extract(
-                    &document.document_id,
-                    &document.path,
-                    &document.version,
-                    &document.text,
-                )?)?;
+                let mut profile = serde_json::to_value(self.parse_document(&document)?)?;
                 profile["binding_revision"] = format!(
                     "{:x}",
                     Sha256::digest(serde_json::to_vec(&json!([
@@ -513,26 +506,21 @@ impl Service {
         Ok(serde_json::to_value(run)?)
     }
 
+    fn parse_document(&self, document: &workspace::DocumentView) -> Result<ParsedDocument> {
+        self.semantics.extract(&document.id.to_string(), &document.path, &document.version, &document.text())
+    }
+
     fn parsed_documents(&self) -> Result<Vec<ParsedDocument>> {
-        self.workspace
-            .documents()?
-            .into_iter()
-            .map(|d| self.semantics.extract(&d.document_id, &d.path, &d.version, &d.text))
-            .collect()
+        self.workspace.documents()?.into_iter().map(|d| self.parse_document(&d)).collect()
     }
 
     fn parsed_documents_at(&self, version: &str) -> Result<Vec<ParsedDocument>> {
-        self.workspace
-            .documents_at_version(version)?
-            .into_iter()
-            .map(|d| self.semantics.extract(&d.document_id, &d.path, &d.version, &d.text))
-            .collect()
+        self.workspace.documents_at_version(version)?.into_iter().map(|d| self.parse_document(&d)).collect()
     }
 
     fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
         let document = self.workspace.document(string(input, "document_id")?, Some(string(input, "version")?))?;
-        let parsed =
-            self.semantics.extract(&document.document_id, &document.path, &document.version, &document.text)?;
+        let parsed = self.parse_document(&document)?;
         let start = input["start"].as_u64().context("invalid_params: start must be a UTF-8 byte offset")? as usize;
         let end = input["end"].as_u64().context("invalid_params: end must be a UTF-8 byte offset")? as usize;
         let selector = semantic::selector(
@@ -582,14 +570,19 @@ impl Service {
     ) -> Result<protocol::Snapshot> {
         self.store.capture_bound(
             self.workspace_capture(session_id, document),
-            Some((&document.document_id, &document.version)),
+            Some((&document.id.to_string(), &document.version)),
         )
     }
 
     fn workspace_capture(&self, session_id: String, document: &workspace::DocumentView) -> CaptureParams {
+        let mut lines = Vec::with_capacity(document.line_count());
+        let mut source = document.rope().chunks().lines();
+        while let Some(line) = source.next() {
+            lines.push(line.to_owned());
+        }
         CaptureParams {
             path: document.path.clone(),
-            lines: document.text.split('\n').map(str::to_owned).collect(),
+            lines,
             endofline: false,
             fileformat: "unix".into(),
             lease: protocol::BufferLease {
@@ -683,7 +676,8 @@ impl Service {
         let targets =
             resolution["targets"].as_array().context("unresolved_target: annotation has no resolved target")?;
         ensure!(targets.len() == 1, "unresolved_target: assignment requires one unambiguous document target");
-        let document = self.workspace.document(string(&targets[0], "document_id")?, None)?;
+        let document_id = string(&targets[0], "document_id")?;
+        let document = self.workspace.document(document_id, None)?;
         ensure!(
             !document.retired && document.path_candidates.len() == 1,
             "unresolved_target: retired or ambiguous document"
@@ -702,7 +696,7 @@ impl Service {
         if mode == "direct" {
             self.assignments.authorize(
                 grant_id.as_deref().context("permission_denied: direct mode needs grant_id")?,
-                &document.document_id,
+                document_id,
                 &agent_id,
             )?;
         }
@@ -714,7 +708,7 @@ impl Service {
             assignee: Some(self.workspace.agent_actor(&agent_id, command.name.as_deref())),
             agent_id,
             executor_replica: self.workspace.replica_id(),
-            document_id: document.document_id.clone(),
+            document_id: document_id.to_owned(),
             base_version: document.version.clone(),
             instruction: instruction.clone(),
             mode: mode.into(),
@@ -813,7 +807,9 @@ impl Service {
             self.workspace.validate_text_base(document_id, expected_version)?;
             let preimage = materialized_text(&proposal.base, &proposal.base.lines);
             ensure!(
-                base.text == current.text && current.text == preimage && current.path == proposal.base.path,
+                base.rope().chunks().equals_str(&preimage)
+                    && current.rope().chunks().equals_str(&preimage)
+                    && current.path == proposal.base.path,
                 "stale_version: proposal preimage no longer matches the shared document"
             );
             let edit = json!({"op_id":format!("proposal:{proposal_id}"),"document_id":document_id,"base_version":expected_version,

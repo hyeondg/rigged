@@ -1,16 +1,9 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
+use text::{Edit, Patch};
 
-#[derive(Debug, PartialEq)]
-struct Edit {
-    start: usize,
-    end: usize,
-    text: String,
-}
-
-fn edits(base: &[&str], version: &str) -> Result<Vec<Edit>> {
-    let lines = version.split_inclusive('\n').collect::<Vec<_>>();
-    let prefix = base.iter().zip(&lines).take_while(|(a, b)| a == b).count();
+fn edits(base: &[&str], lines: &[&str]) -> Result<Vec<Edit<usize>>> {
+    let prefix = base.iter().zip(lines).take_while(|(a, b)| a == b).count();
     let left = base.get(prefix..).unwrap_or_default();
     let right = lines.get(prefix..).unwrap_or_default();
     let suffix = left.iter().rev().zip(right.iter().rev()).take_while(|(a, b)| a == b).count();
@@ -19,41 +12,34 @@ fn edits(base: &[&str], version: &str) -> Result<Vec<Edit>> {
         (left.len() - suffix + 1).saturating_mul(right.len() - suffix + 1) <= 2_000_000,
         "budget_exceeded: narrow the changed region before merging"
     );
-    let mut result = Vec::new();
-    let mut current: Option<Edit> = None;
-    let mut position = 0;
-    for part in diff::slice(base, &lines) {
+    let mut patch = Patch::empty();
+    let (mut old, mut new) = (0, 0);
+    for part in diff::slice(base, lines) {
         match part {
             diff::Result::Both(..) => {
-                if let Some(edit) = current.take() {
-                    result.push(edit);
-                }
-                position += 1;
+                old += 1;
+                new += 1;
             }
             diff::Result::Left(_) => {
-                let edit = current.get_or_insert_with(|| Edit { start: position, end: position, text: String::new() });
-                position += 1;
-                edit.end = position;
+                patch.push(Edit { old: old..old + 1, new: new..new });
+                old += 1;
             }
-            diff::Result::Right(line) => {
-                current
-                    .get_or_insert_with(|| Edit { start: position, end: position, text: String::new() })
-                    .text
-                    .push_str(line);
+            diff::Result::Right(_) => {
+                patch.push(Edit { old: old..old, new: new..new + 1 });
+                new += 1;
             }
         }
     }
-    result.extend(current);
-    Ok(result)
+    Ok(patch.into_inner())
 }
 
-fn render(base: &[&str], start: usize, end: usize, changes: &[Edit]) -> String {
+fn render(base: &[&str], lines: &[&str], start: usize, end: usize, changes: &[Edit<usize>]) -> String {
     let mut output = String::new();
     let mut cursor = start;
     for edit in changes {
-        output.extend(base.get(cursor..edit.start).unwrap_or_default().iter().copied());
-        output.push_str(&edit.text);
-        cursor = edit.end;
+        output.extend(base.get(cursor..edit.old.start).unwrap_or_default().iter().copied());
+        output.extend(lines.get(edit.new.clone()).unwrap_or_default().iter().copied());
+        cursor = edit.old.end;
     }
     output.extend(base.get(cursor..end).unwrap_or_default().iter().copied());
     output
@@ -67,12 +53,14 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
         return Ok((parent.into(), Vec::new()));
     }
     let lines = base.split_inclusive('\n').collect::<Vec<_>>();
-    let mut left = edits(&lines, parent)?.into_iter().peekable();
-    let mut right = edits(&lines, child)?.into_iter().peekable();
+    let parent = parent.split_inclusive('\n').collect::<Vec<_>>();
+    let child = child.split_inclusive('\n').collect::<Vec<_>>();
+    let mut left = edits(&lines, &parent)?.into_iter().peekable();
+    let mut right = edits(&lines, &child)?.into_iter().peekable();
     let mut output = String::new();
     let mut conflicts = Vec::new();
     let mut cursor = 0;
-    while let Some(start) = [left.peek(), right.peek()].into_iter().flatten().map(|edit| edit.start).min() {
+    while let Some(start) = [left.peek(), right.peek()].into_iter().flatten().map(|edit| edit.old.start).min() {
         let mut end = start;
         let mut local = Vec::new();
         let mut incoming = Vec::new();
@@ -80,8 +68,8 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
         loop {
             let previous = end;
             for (queue, group) in [(&mut left, &mut local), (&mut right, &mut incoming)] {
-                while let Some(edit) = queue.next_if(|edit| edit.start == start || edit.start < end) {
-                    end = end.max(edit.end);
+                while let Some(edit) = queue.next_if(|edit| edit.old.start == start || edit.old.start < end) {
+                    end = end.max(edit.old.end);
                     group.push(edit);
                 }
             }
@@ -90,8 +78,8 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
             }
         }
         output.extend(lines.get(cursor..start).unwrap_or_default().iter().copied());
-        let target = render(&lines, start, end, &local);
-        let source = render(&lines, start, end, &incoming);
+        let target = render(&lines, &parent, start, end, &local);
+        let source = render(&lines, &child, start, end, &incoming);
         if local.is_empty() || target == source {
             output.push_str(&source);
         } else if incoming.is_empty() {

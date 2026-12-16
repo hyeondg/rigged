@@ -75,16 +75,16 @@ therefore pin a single retained project frontier.
 
 ```rust
 struct DocumentView {
-    document_id: String,
-    path: String,
-    text: String,
+    document: Arc<Document>,
     version: String,
-    content_hash: String,
-    byte_length: usize,
-    line_count: usize,
-    path_candidates: Vec<String>,
 }
 ```
+
+A view pins the immutable document at a workspace frontier. Unrelated edits
+can advance the frontier while the view and the new head share the same
+document. The [wire representation](../protocol.md) exposes the document
+fields directly. Serialization reads text from the Rope and obtains byte
+and line counts from the buffer summary.
 
 The Loro operation graph establishes insertion identity and causal history.
 A [Document](../../crates/workspace/src/document.rs) binds the full document
@@ -105,13 +105,14 @@ This operation does not rename filesystem materializations.
 
 Mutation ranges are UTF-8 byte offsets with half-open intervals. Every boundary
 must fall between Unicode scalar values. A batch's ranges address its captured
-base text and must not overlap. The owner stages the batch against a shared
-Zed Rope. The [replication layer](../../crates/workspace/src/crdt.rs) applies
+base text and must not overlap. The owner passes byte ranges and borrowed
+replacement strings to Zed’s `Buffer::snapshot_with_edits`. For replacements
+containing a lone carriage return, the owner edits the Zed Rope directly
+to preserve the original bytes. The [replication layer](../../crates/workspace/src/crdt.rs) applies
 the same ranges in descending order to Loro and verifies the postimage.
 Whole-file replacements use Loro’s refined diff to retain insertion IDs.
 After a detached edit rejoins the head, the merged text determines the
-published snapshot. The owner discards the temporary Zed operation history
-after each edit. Loro frontiers remain the version tokens.
+published snapshot. Loro frontiers remain the version tokens.
 
 `document.edit` requires a retained base version. Metadata-only operations do
 not invalidate its text base. Intervening text operations do invalidate it,
