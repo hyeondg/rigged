@@ -3,6 +3,36 @@
 version = 4
 
 [[package]]
+name = "acp"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "futures-util",
+ "protocol",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "agent"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "futures-util",
+ "protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "agent-client-protocol"
 version = "5.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -165,6 +195,19 @@ name = "arref"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ccd462b64c3c72f1be8305905a85d85403d768e8690c9b8bd3b9009a5761679"
+
+[[package]]
+name = "assignment"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+]
 
 [[package]]
 name = "async-stream"
@@ -2272,6 +2315,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "quick_cache"
 version = "0.6.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2661,36 +2712,25 @@ dependencies = [
 name = "rigged"
 version = "0.1.0"
 dependencies = [
- "agent-client-protocol",
+ "acp",
+ "agent",
  "anyhow",
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
+ "assignment",
  "clap",
- "diff",
  "fs2",
  "futures-util",
- "gpui_sum_tree",
- "libloading",
- "loro",
- "reqwest",
+ "protocol",
  "rig-core",
- "rig-reqwest",
- "ropey",
- "rusqlite",
- "rustix",
- "rustls",
+ "semantic",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "service",
+ "store",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
- "tree-sitter",
- "tree-sitter-rust",
- "url",
  "uuid",
+ "workspace",
 ]
 
 [[package]]
@@ -2955,6 +2995,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "semantic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui_sum_tree",
+ "libloading",
+ "ropey",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-rust",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3105,6 +3161,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "service"
+version = "0.1.0"
+dependencies = [
+ "agent",
+ "anyhow",
+ "assignment",
+ "fs2",
+ "futures-util",
+ "protocol",
+ "reqwest",
+ "rig-core",
+ "rig-reqwest",
+ "ropey",
+ "rustix",
+ "rustls",
+ "semantic",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "store",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "uuid",
+ "workspace",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3234,6 +3320,22 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assignment",
+ "chrono",
+ "chrono-tz",
+ "protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
 
 [[package]]
 name = "str_indices"
@@ -4232,6 +4334,29 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "workspace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "diff",
+ "gpui_sum_tree",
+ "loro",
+ "protocol",
+ "ropey",
+ "rusqlite",
+ "rustix",
+ "semantic",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "store",
+ "tempfile",
+ "tree-sitter-rust",
+ "uuid",
+]
 
 [[package]]
 name = "writeable"

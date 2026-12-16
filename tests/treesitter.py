@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Configuration-only language support and parser provenance over the real service.
 
-Run after cargo test/build. The Rust grammar is compiled from its cached pinned
+Run after cargo test --workspace and cargo build. The Rust grammar is compiled from its cached pinned
 dev dependency. Set RIGGED_TEST_PARSER_ROOT to a Neovim parser directory to require
 the independent C grammar test; CI does so using its verified Neovim archive.
 No network access is required.

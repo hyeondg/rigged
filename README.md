@@ -97,7 +97,7 @@ printf 'Project and plugin directory: %s\nSocket: %s\n' "$PWD" "$RIGGED_STATE/ow
 
 Keep this terminal running. Copy the two absolute paths it prints into the
 editor configurations below. For an installed executable, run
-`cargo install --path . --locked` and use `rigged` in place of
+`cargo install --path crates/rigged --locked` and use `rigged` in place of
 `./target/debug/rigged`.
 
 The server holds an exclusive database lock. Closing an editor or ACP adapter
@@ -248,7 +248,7 @@ identities. You can also set `workspace_id` in Neovim to pin initial enrollment.
 The [rigged-context skill](.agents/skills/rigged-context/SKILL.md) lets an agent read
 discussions from a running shared owner. For example, ask “Why does the
 server keep the original selection? Check the Rigged threads for
-`src/workspace.rs` and cite the discussion.”
+`crates/workspace/src/workspace.rs` and cite the discussion.”
 
 For agents that discover project skills in `.agents/skills`, the skill is
 already in this checkout. For another project, copy the entire
@@ -258,7 +258,7 @@ project. With Python 3.9+ you can also inspect the same JSON directly.
 
 ```sh
 export RIGGED_SOCKET="$HOME/.local/state/rigged/demo/owner.sock"
-python3 .agents/skills/rigged-context/scripts/context.py --path src/workspace.rs
+python3 .agents/skills/rigged-context/scripts/context.py --path crates/workspace/src/workspace.rs
 python3 .agents/skills/rigged-context/scripts/context.py --focus '<id-from-list>'
 python3 .agents/skills/rigged-context/scripts/context.py --selection '<document-id>' 12 24
 python3 .agents/skills/rigged-context/scripts/context.py --run '<run-id>'
@@ -807,7 +807,7 @@ must fit a frame. VS Code can page through annotation IDs. See the
 For a private Neovim sidecar, install the executable and omit both `socket` and `server`.
 
 ```sh
-cargo install --path . --locked
+cargo install --path crates/rigged --locked
 ```
 
 ```lua
@@ -837,14 +837,22 @@ Never start a second owner on a running server's database.
 
 ## Development
 
-Run the Rust and process checks from the repository root. Tests launch local
-ACP fixtures. Set `RIGGED_TEST_PARSER_ROOT` to a directory containing
+The [Cargo workspace](Cargo.toml) builds `crates/rigged` by default.
+`cargo build --locked` and `cargo run --locked -- --help` still work from
+the root. Use `--workspace` to include all nine crates in checks and tests.
+For a focused test, run `cargo test --locked -p workspace` or
+`cargo test --locked -p rigged --test rig_native`. See the
+[crate guide](#repository-guide) for dependency boundaries.
+
+Run the following checks from the repository root with
+[nightly rustfmt](FORMAT.md) installed. Tests launch local ACP fixtures.
+Set `RIGGED_TEST_PARSER_ROOT` to a directory containing
 `c.so` to require the additional C-parser regression.
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo +nightly fmt --all -- --check
+./script/clippy
+cargo test --workspace --locked
 cargo build --locked
 export RIGGED_BIN="$PWD/target/debug/rigged"
 python3 tests/protocol.py
@@ -927,25 +935,38 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 
 ### Repository guide
 
-| Path | Responsibility |
-| --- | --- |
-| [Server](src/service/shared.rs) and [service](src/service.rs) | Connections, actor, request routing and supervised tasks |
-| [Workspace](src/workspace.rs) | Documents, retained history, edits, annotation anchors and undo |
-| [Thread tree](src/workspace/branch.rs) | Fork receipts, child checkpoints, scoped synchronization and Worktrees |
-| [Thread history](src/workspace/thread.rs) | Actor identities, Delta provenance, migration and paginated reads |
-| [Store](src/store.rs) and [migrations](migrations/) | SQLite transactions, session history, receipts and publications |
-| [Semantic index](src/semantic.rs) and [registry](src/semantic/registry.rs) | Dynamic grammars, queries and attachment evidence |
-| [Agent](src/agent.rs) and [assignments](src/assignment.rs) | Model tools, task records, permissions and proposal recovery |
-| [ACP](src/acp.rs) | JSON-RPC session and review adapter |
-| [VS Code](extensions/vscode/) | Node workspace extension, Git checks, comments and journal |
-| [Neovim](lua/rigged/) and [help](doc/rigged.txt) | Buffer integration, commands, activity and recovery |
-| [Tests](tests/) | Process, migration and editor integration fixtures |
+Rigged follows the layout of [Zed’s Cargo workspace](https://github.com/zed-industries/zed/blob/1cab1cb9ebe027150c744a112051e60916659a4b/Cargo.toml).
+The [root manifest](Cargo.toml) lists members, dependency versions and the
+release profile. Each member inherits package metadata and declares its
+direct dependencies. Library roots use `crates/<name>/src/<name>.rs`.
+The [CLI](crates/rigged/src/main.rs) and [public library](crates/rigged/src/rigged.rs)
+share the `rigged` package. Existing imports such as `rigged::workspace::Workspace`
+continue to work through re-exports.
 
-The [Teammates implementation plan](docs/design/teammates.md#delivery-plan)
-covers [reviewed integration](src/workspace/integration.rs) and the next
-stage of multi-Actor coordination. See the
-[native coordinator](src/service/native.rs), [Rig loop](src/service/native/model.rs)
-and [receipt storage](src/store/native.rs) for the current implementation.
+| Crate | Responsibility | Direct internal dependencies |
+| --- | --- | --- |
+| [`rigged`](crates/rigged/src/rigged.rs) | CLI, access commands and public Rust API | All eight libraries below |
+| [`service`](crates/service/src/service.rs) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `protocol`, `semantic`, `store`, `workspace` |
+| [`workspace`](crates/workspace/src/workspace.rs) | Replicated documents, [Thread trees](crates/workspace/src/branch.rs), [Delta history](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
+| [`store`](crates/store/src/store.rs) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
+| [`agent`](crates/agent/src/agent.rs) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
+| [`acp`](crates/acp/src/acp.rs) | ACP server adapter for editor sessions and reviews | `protocol` |
+| [`assignment`](crates/assignment/src/assignment.rs) | Local execution grants, assignments and commit journal | None |
+| [`semantic`](crates/semantic/src/semantic.rs) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | None |
+| [`protocol`](crates/protocol/src/protocol.rs) | Shared wire types, limits, responses and notifications | None |
+
+The workspace prepares a branch at a retained version. The store persists
+its [staged fork](crates/store/src/fork.rs) in the same transaction as the
+dependent Run. The service starts the [Rig model loop](crates/service/src/native/model.rs)
+after commit. This keeps the store independent of the CRDT and model clients.
+All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
+and `target/` directory.
+
+The [VS Code extension](extensions/vscode/) and [Neovim plugin](lua/rigged/)
+use the same server. See the [Neovim help](doc/rigged.txt) for commands. Rust integration tests live in [the application crate](crates/rigged/tests/).
+The root [tests](tests/) exercise server processes, migrations and editor
+interoperability. The [Teammates plan](docs/design/teammates.md#delivery-plan)
+tracks the coordination and scheduling milestones.
 
 For further reading, see the [workspace design](docs/design/replicated-workspace.md),
 [selection context design and API](docs/design/selection-context.md),

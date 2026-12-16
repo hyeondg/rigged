@@ -5,14 +5,16 @@ Start at the repository root. For Lua, Python and VS Code, replace the example
 paths with the files you edited. Include new files and tests. Skip generated
 output, dependencies and unrelated files.
 
-## Rust server and ACP adapter (`src/`)
+## Rust workspace (`crates/`)
 
-Use the toolchain and rustfmt component pinned in `rust-toolchain.toml`.
-The second command matches CI.
+Run the nightly formatter from the repository root to apply `rustfmt.toml`
+to every member, including integration tests. Install it with
+`rustup toolchain install nightly --profile minimal --component rustfmt`.
+Use the pinned toolchain in `rust-toolchain.toml` for builds and Clippy.
 
 ```sh
-cargo fmt --all
-cargo fmt --all -- --check
+cargo +nightly fmt --all
+cargo +nightly fmt --all -- --check
 ```
 
 ## Neovim client (`lua/`, `plugin/` and Lua tests)

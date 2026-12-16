@@ -510,16 +510,22 @@ Count every model attempt, including retries, against an explicit model-call bud
 
 ### Current code and proposed changes
 
+For the current Rust crate boundaries, see the [repository guide](../../README.md#repository-guide).
+The [workspace](../../crates/workspace/src/branch.rs) builds an isolated Loro checkpoint.
+The [store](../../crates/store/src/fork.rs) persists it in the transaction that admits
+the dependent Run. The [service](../../crates/service/src/native.rs) dispatches the
+worker only after commit. The implementation stages below describe the original plan.
+
 | Existing implementation | Change to make | Invariant to preserve |
 | --- | --- | --- |
-| [Service](../../src/service.rs) initializes the selected ACP command in `start_run` and receives generation-tagged events | Introduce a native coordinator alongside the external route. Move shared policy checks behind one broker. | The writer never waits on model I/O. Late events cannot commit. |
-| [Agent](../../src/agent.rs) and [registry](../../src/agent/registry.rs) manage process calls, snapshot reads and drafts | Extract reusable permission, read-before-write and durable result logic from transport callbacks. Keep ACP configuration optional for native profiles. | Existing external agents and proposal reviews still work. |
-| [Workspace](../../src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
-| [Projection](../../src/workspace/projection.rs), [range index](../../src/workspace/thread_index.rs) and [context](../../src/workspace/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Preserve `ThreadSpan` as a legacy Discussion span during migration. | A child cannot borrow a parent’s current spans or parser results. |
-| [Semantic index](../../src/semantic/index.rs) and [selection service](../../src/service/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
-| [Store](../../src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
-| [Assignments](../../src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |
-| [Shared owner](../../src/service/shared.rs) and [WebSocket access](../../src/service/shared/websocket.rs) separate owner and guest rights | Derive Actor from connection identity and enforce capabilities on reads, streams, search and effects. | Guests retain only the items and operations explicitly shared. |
+| [Service](../../crates/service/src/service.rs) initializes the selected ACP command in `start_run` and receives generation-tagged events | Introduce a native coordinator alongside the external route. Move shared policy checks behind one broker. | The writer never waits on model I/O. Late events cannot commit. |
+| [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage process calls, snapshot reads and drafts | Extract reusable permission, read-before-write and durable result logic from transport callbacks. Keep ACP configuration optional for native profiles. | Existing external agents and proposal reviews still work. |
+| [Workspace](../../crates/workspace/src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
+| [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/thread_index.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Preserve `ThreadSpan` as a legacy Discussion span during migration. | A child cannot borrow a parent’s current spans or parser results. |
+| [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
+| [Store](../../crates/store/src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
+| [Assignments](../../crates/assignment/src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |
+| [Shared owner](../../crates/service/src/shared.rs) and [WebSocket access](../../crates/service/src/shared/websocket.rs) separate owner and guest rights | Derive Actor from connection identity and enforce capabilities on reads, streams, search and effects. | Guests retain only the items and operations explicitly shared. |
 | [VS Code](../../extensions/vscode/src/core.ts) and [Neovim](../../lua/rigged/workspace.lua) keep client state and offline journals | Namespace attachments, undo, pending operations and cursors by Workspace, Thread and file incarnation. | Switching branches cannot relabel queued edits. |
 
 ### Proposed persistence boundaries
@@ -559,7 +565,7 @@ Both editors provide a Thread tree, fork-at-message, active Worktree label, Disc
 
 Use the existing pinned snapshot and catch-up pattern. The owner publishes committed cursors and minimal identifiers. Fetch authorized details at a specified version. On gaps, acquire a fresh snapshot and replay remaining journal entries against their original branch. An acknowledgement for one mutation does not advance the receive cursor. If access is lost while offline, keep an explicit local recovery copy under the client’s policy and reject remote admission.
 
-Bound transport by the existing [protocol limits](../../src/protocol.rs). Keep the 1 MiB document limit and 8 MiB frame ceiling for the first release. Page history, evidence and diffs. For a larger branch transfer, use a checksummed manifest and bounded resumable chunks, validate the full causal closure in staging and publish only after verification. Until this exists, reject oversized transfers explicitly. Server-side branch storage must not depend on fitting the entire history in a single JSONL response.
+Bound transport by the existing [protocol limits](../../crates/protocol/src/protocol.rs). Keep the 1 MiB document limit and 8 MiB frame ceiling for the first release. Page history, evidence and diffs. For a larger branch transfer, use a checksummed manifest and bounded resumable chunks, validate the full causal closure in staging and publish only after verification. Until this exists, reject oversized transfers explicitly. Server-side branch storage must not depend on fitting the entire history in a single JSONL response.
 
 ## Delivery plan
 
@@ -581,7 +587,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 
 | Suite | Cases to add | Required observation |
 | --- | --- | --- |
-| [Workspace tests](../../src/workspace/tests.rs) and [hardening](../../src/workspace/tests/hardening.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
+| [Workspace tests](../../crates/workspace/src/tests.rs) and [hardening](../../crates/workspace/src/tests/hardening.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
 | [Upgrade](../../tests/upgrade.py) and [workspace](../../tests/workspace.py) | Legacy imports with unknown authors, process kill before and after commit, duplicate operation with changed body | Stable provenance, one receipt per intent, zero dispatch during replay |
 | [Shared server](../../tests/shared.py) and [protocol](../../tests/protocol.py) | Two clients, stale connection, concurrent branch switch, offline journals and invalidation gaps | No cross-branch writes, duplicate edits or lost acknowledged changes |
 | New native Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |

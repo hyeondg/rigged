@@ -57,8 +57,8 @@ comment intent locally while awaiting coordinated registration.
 | Editor integration | Neovim JSONL adapter | Add TypeScript adapter and update both clients for automatic sync |
 | Agent sessions | ACP adapter and canonical proposal admission | Connect adapters to the same server and centralize task admission |
 
-These findings follow from [workspace.rs](../../src/workspace.rs),
-[service.rs](../../src/service.rs), and
+These findings follow from [workspace.rs](../../crates/workspace/src/workspace.rs),
+[service.rs](../../crates/service/src/service.rs), and
 [the Neovim adapter](../../lua/rigged/workspace.lua).
 
 Five backend details require particular attention:
@@ -764,12 +764,12 @@ Server configuration controls native grammar loading and agent execution.
 | `extensions/vscode/src/comments/` | Native threads, captures, submission, workflow actions |
 | `extensions/vscode/src/transport/` | Shared-server connection, framing, requests, subscriptions and reconnect |
 | `extensions/vscode/src/outbox.ts` | Durable offline journal, pending captures and dependency ordering |
-| `src/server/` | Listener, authenticated client contexts, workspace actor routing and connection lifecycle |
-| `src/subscriptions.rs` | Atomic snapshot/subscription, committed event fan-out, resume cursors and backpressure |
-| `src/workspace.rs` and `src/service.rs` | Representation, centralized registration, authored views, per-client undo and retry fix |
+| `crates/service/src/shared.rs` and `crates/service/src/shared/` | Listener, authenticated client contexts, workspace actor routing and connection lifecycle |
+| `crates/service/src/shared.rs` and `crates/workspace/src/branch.rs` | Atomic snapshot/subscription, committed event fan-out, resume cursors and backpressure |
+| `crates/workspace/src/workspace.rs` and `crates/service/src/service.rs` | Representation, centralized registration, authored views, per-client undo and retry fix |
 | `migrations/` | Durable server events, issuer-scoped receipts and client authoring metadata |
 | `lua/rigged/` | Shared-server transport, journal recovery, projection and sync state |
-| `src/acp.rs` | Agent-session adapter connected to the same canonical owner |
+| `crates/acp/src/acp.rs` | Agent-session adapter connected to the same canonical owner |
 | `tests/` and extension tests | Multi-client server and real editor-host verification |
 
 Share versioned JSON schemas or generated wire types between Rust and TypeScript.

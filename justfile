@@ -40,11 +40,11 @@ release:
     cargo build --release --locked
 
 check:
-    cargo fmt --all -- --check
-    cargo clippy --locked --all-targets -- -D warnings
+    cargo +nightly fmt --all -- --check
+    ./script/clippy
 
 test: build
-    cargo test --locked
+    cargo test --workspace --locked
     python3 tests/protocol.py
     python3 tests/workspace.py
     python3 tests/acp.py

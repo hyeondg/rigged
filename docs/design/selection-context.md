@@ -307,7 +307,7 @@ unavailable history, stale responses and large paginated results.
 
 ## Hardening and measurements
 
-The [history tests](../../src/workspace/tests/hardening.rs) compare interval
+The [history tests](../../crates/workspace/src/tests/hardening.rs) compare interval
 results and complete context pages with exhaustive discussion reads after
 each step of two seeded edit histories. Two replicas also exchange concurrent
 changes over five rounds, including duplicate deliveries, rebindings to
@@ -332,10 +332,10 @@ configurable timeout with a default of 1.5 seconds.
 CARGO_PROFILE_RELEASE_LTO=false \
 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 \
-cargo test --release --locked --lib selection_scale -- --ignored --nocapture --test-threads=1
+cargo test -p workspace --release --locked --lib selection_scale -- --ignored --nocapture --test-threads=1
 ```
 
-The [fixture](../../src/workspace/tests/benchmark.rs) batches 100,000 threads
+The [fixture](../../crates/workspace/src/tests/benchmark.rs) batches 100,000 threads
 into Loro across 1,000 small Rust documents. One call has 10,000 overlapping
 threads. The other 90,000 threads are distributed across the remaining 999
 documents. The sparse query matches one thread in a document with 91.

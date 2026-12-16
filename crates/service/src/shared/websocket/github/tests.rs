@@ -1,0 +1,181 @@
+use assignment::Assignments;
+use semantic::SemanticIndex;
+use store::Store;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use workspace::Workspace;
+
+use super::*;
+use crate::shared;
+
+async fn provider(listener: TcpListener) -> Result<()> {
+    for (path, response) in [
+        ("POST /device ", json!({"expires_in":30,"interval":1,"device_code":"secret_device","user_code":"ABCD-1234"})),
+        ("POST /token ", json!({"error":"authorization_pending"})),
+        ("POST /token ", json!({"access_token":"secret_bearer"})),
+        ("GET /user ", json!({"id":42,"login":"octocat"})),
+        ("POST /device ", json!({"expires_in":30,"interval":1,"device_code":"secret_device","user_code":"ABCD-1234"})),
+        ("POST /token ", json!({"error":"access_denied"})),
+    ] {
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            ensure!(stream.read_line(&mut headers).await? > 0, "unexpected EOF");
+        }
+        assert!(headers.starts_with(path));
+        let length = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap_or("0").parse()?;
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await?;
+        let body = String::from_utf8(body)?;
+        match path {
+            "POST /device " => assert_eq!(body, "client_id=test"),
+            "POST /token " => assert!(body.contains("device_code=secret_device")),
+            _ => assert!(headers.contains("authorization: Bearer secret_bearer")),
+        }
+        let text = response.to_string();
+        stream
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len())
+                    .as_bytes(),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn owner(path: &Path, method: &str, params: Value) -> Result<Value> {
+    let mut stream = BufReader::new(UnixStream::connect(path).await?);
+    for (name, args) in [("hello", json!({"client_instance_id":"owner"})), (method, params)] {
+        let request = json!({"v":1,"id":name,"method":name,"params":args});
+        stream.write_all(format!("{request}\n").as_bytes()).await?;
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            let response: Value = serde_json::from_str(&line)?;
+            if response["id"] == name {
+                ensure!(response["error"].is_null(), "{response}");
+                if name == method {
+                    return Ok(response["result"].clone());
+                }
+                break;
+            }
+        }
+    }
+    anyhow::bail!("missing response")
+}
+
+async fn request<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let frame = json!({"v":1,"id":uuid::Uuid::new_v4().to_string(),"method":method,"params":params});
+    socket.send(Message::text(frame.to_string())).await?;
+    let answer = socket.next().await.context("missing response")??;
+    Ok(serde_json::from_str(answer.to_text()?)?)
+}
+
+#[tokio::test]
+async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
+    let root =
+        tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir_in("/tmp")?;
+    let path = root.path().join("owner.sock");
+    let db = root.path().join("state");
+    let store = Store::open(&db, root.path())?;
+    let mut workspace = Workspace::open(&db, root.path())?;
+    let doc = workspace.request("document.open", json!({"op_id":"doc","path":"demo","text":"abc"}))?;
+    let note=workspace.request("annotation.create", json!({"op_id":"note","document_id":doc["document_id"],"version":doc["version"],"start":0,"end":1,"body":"why?"}))?;
+    let thread = &note["annotation_id"];
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let mut github = GitHub::new("test".into())?;
+    github.client = Client::builder().no_proxy().build()?;
+    github.device_url = format!("{base}/device");
+    github.token_url = format!("{base}/token");
+    github.user_url = format!("{base}/user");
+    let mock = tokio::spawn(provider(listener));
+    let endpoint = Endpoint {
+        listener: TcpListener::bind("127.0.0.1:0").await?,
+        members: Arc::default(),
+        github: Some(Arc::new(github)),
+    };
+    let url = format!("ws://{}/rpc", endpoint.listener.local_addr()?);
+    let server = shared::listen(
+        path.clone(),
+        store,
+        workspace,
+        Assignments::open(&db)?,
+        root.path().into(),
+        SemanticIndex::default(),
+        Some(endpoint),
+    );
+    let scenario = async {
+        let mut upgrade = url.as_str().into_client_request()?;
+        upgrade.headers_mut().insert("authorization", "Rigged-GitHub".parse()?);
+        let (mut socket, _) = connect_async_with_config(upgrade, None, true).await?;
+        let prompt = socket.next().await.context("no code")??.into_text()?;
+        assert!(!prompt.contains("secret"));
+        assert_eq!(serde_json::from_str::<Value>(&prompt)?["data"]["user_code"], "ABCD-1234");
+        let ready = socket.next().await.context("not ready")??.into_text()?;
+        assert!(!ready.contains("secret"));
+        assert_eq!(serde_json::from_str::<Value>(&ready)?["event"], "auth.ready");
+        let hello = request(&mut socket, "hello", json!({"client_instance_id":"guest","username":"fake"})).await?;
+        assert_eq!(hello["result"]["principal_id"], "github:42");
+        assert_eq!(hello["result"]["username"], "octocat");
+        assert_eq!(request(&mut socket, "shared.list", json!({})).await?["result"]["items"], json!([]));
+        let access = json!({"id":42,"access":{"threads":[thread],"reply":true}});
+        assert_eq!(request(&mut socket, "access.grant", access.clone()).await?["error"]["code"], "permission_denied");
+        assert_eq!(owner(&path, "access.list", json!({})).await?["accounts"][0]["login"], "octocat");
+        owner(&path, "access.grant", json!({"id":42,"access":{"threads":[thread]}})).await?;
+        let unauthorized = json!({"id":thread,"op_id":"denied","body":"denied"});
+        assert_eq!(request(&mut socket, "shared.reply", unauthorized).await?["error"]["code"], "permission_denied");
+        owner(&path, "access.grant", access).await?;
+        assert_eq!(request(&mut socket, "shared.list", json!({})).await?["result"]["items"][0]["id"], *thread);
+        let reply = json!({"id":thread,"body":"new reply","op_id":"reply","author":"fake"});
+        assert_eq!(request(&mut socket, "shared.reply", reply).await?["result"]["posted"], true);
+        let head = owner(&path, "thread.read", json!({})).await?;
+        let history = owner(&path, "thread.history", head.clone()).await?;
+        let last = history["items"].as_array().and_then(|items| items.last()).context("missing reply Delta")?;
+        assert_eq!(last["actor"], json!({"kind":"human","id":"github:42"}));
+        assert_eq!(last["discussion_id"], *thread);
+        assert_eq!(request(&mut socket, "thread.history", head).await?["error"]["code"], "permission_denied");
+        let query = json!({"query":"new reply"});
+        let memory = owner(&path, "memory.related", query.clone()).await?;
+        assert_eq!(memory["items"][0]["evidence"][0]["actor_id"], "github:42");
+        assert_eq!(request(&mut socket, "memory.related", query.clone()).await?["error"]["code"], "permission_denied");
+        let read = json!({"id":thread,"kind":"thread"});
+        let text = request(&mut socket, "shared.read", read.clone()).await?;
+        assert!(text["result"]["text"].as_str().is_some_and(|s| s.contains("github:octocat\nnew reply")));
+        owner(&path, "access.revoke", json!({"id":42})).await?;
+        assert_eq!(request(&mut socket, "memory.related", query).await?["error"]["code"], "permission_denied");
+        assert_eq!(request(&mut socket, "shared.read", read).await?["error"]["code"], "permission_denied");
+        let mut upgrade = url.into_client_request()?;
+        upgrade.headers_mut().insert("authorization", "Rigged-GitHub".parse()?);
+        let (mut denied, _) = connect_async_with_config(upgrade, None, true).await?;
+        assert!(wait_for_login(&mut denied).await.is_err());
+        mock.await??;
+        Ok(())
+    };
+    tokio::select! {
+        result=server=>result,
+        result=timeout(Duration::from_secs(15),scenario)=>result?,
+    }
+}
+
+#[test]
+fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("state");
+    let store = Store::open(&db, root.path())?;
+    let grant = Grants { sessions: vec!["one".into()], ..Grants::default() };
+    assert!(store.set_github_access(42, None).is_err());
+    store.github_login(42, "before")?;
+    store.set_github_access(42, Some(grant))?;
+    drop(store);
+    let store = Store::open(&db, root.path())?;
+    store.github_login(42, "renamed")?;
+    store.github_login(43, "before")?;
+    assert_eq!(store.github_access(42)?.sessions, ["one"]);
+    assert!(store.github_access(43)?.sessions.is_empty());
+    Ok(())
+}

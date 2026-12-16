@@ -1,6 +1,6 @@
 """Local native parser fixtures; never download grammars during a process test.
 
-The pinned Rust dev dependency supplies generated C sources after ``cargo test``.
+The Rust grammar sources come from ``cargo test --workspace``.
 An independent C parser comes from the pinned Neovim installation used by CI.
 Set RIGGED_TEST_PARSER_ROOT to its parser directory to require that additional
 language check, or RIGGED_TEST_RUST_SOURCE to an explicit cached crate directory.
@@ -41,7 +41,8 @@ def rust_source() -> Path:
         matches = sorted((cargo / "registry" / "src").glob(f"*/{RUST_CRATE}/src"))
         if not matches:
             raise RuntimeError(
-                f"Cached {RUST_CRATE} sources are required. Run cargo test first, "
+                f"Cached {RUST_CRATE} sources are required. "
+                "Run cargo test --workspace first, "
                 "and set CARGO_HOME or RIGGED_TEST_RUST_SOURCE if using a custom Cargo directory."
             )
         source = matches[0]

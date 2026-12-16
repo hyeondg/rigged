@@ -20,8 +20,8 @@ The same endpoint accepts rigged acp --socket PATH --root DIR.
 
 STANDALONE MODE                                            *rigged-standalone*
 
-Build the Rust sidecar with `cargo install --path . --locked` from the plugin
-directory, then configure:
+From the plugin root, run `cargo install --path crates/rigged --locked`.
+Then configure the sidecar as follows.
 >lua
     require('rigged').setup({ agent_id = 'reviewer' })
 <

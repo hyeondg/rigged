@@ -159,7 +159,7 @@ Plain HTTP to remote hosts is rejected.
 
 ### Connect each editor
 
-Install `rigged` with `cargo install --path . --locked` on each editor host.
+Install `rigged` with `cargo install --path crates/rigged --locked` on each editor host.
 For GitHub sign-in, leave `RIGGED_TOKEN` unset and enter the server URL.
 To use a legacy token instead, read it into the environment in Bash before
 launching a fresh editor process. An existing token takes precedence.

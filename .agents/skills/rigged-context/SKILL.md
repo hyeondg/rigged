@@ -22,7 +22,7 @@ Start with the most specific evidence available.
   python3 scripts/context.py --focus "$THREAD_ID"
   ```
 - With only a file path, list summaries with
-  `python3 scripts/context.py --path src/workspace.rs --limit 5`.
+  `python3 scripts/context.py --path crates/workspace/src/workspace.rs --limit 5`.
   Repeat the filter with `--version` and `--offset` from the result to continue.
   For an individual discussion use `--thread "$THREAD_ID" --version "$VERSION"`.
 

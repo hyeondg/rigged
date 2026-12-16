@@ -143,7 +143,7 @@ first two commands.
 ```sh
 git clone https://github.com/hyeondg/rigged.git
 cd rigged
-cargo install --path . --locked
+cargo install --path crates/rigged --locked
 export PATH="$HOME/.cargo/bin:$PATH"
 unset RIGGED_TOKEN
 command -v rigged
@@ -152,7 +152,7 @@ rigged connect --help
 
 Check for `rigged connect --server <SERVER>` in the usage text. If an
 older executable is still active, check `command -v rigged` and reinstall
-from the current checkout with `cargo install --path . --locked --force`.
+from the current checkout with `cargo install --path crates/rigged --locked --force`.
 On macOS, add the PATH export to `~/.zshrc` if needed.
 
 A nonempty legacy `RIGGED_TOKEN` takes precedence by default.
