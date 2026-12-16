@@ -342,42 +342,6 @@ process runs with the owner's OS permissions and environment in the project
 directory. ACP checks do not sandbox it. Check where each agent sends data
 before sharing private code or comments.
 
-### Rig-backed agents
-
-Install the optional [Rig](https://github.com/0xPlaygrounds/rig) adapter on
-the owner machine with `cargo install --locked --path agents/rig`. The server
-and editors build independently of Rig. Add an entry to the existing
-`agents` object in `~/.config/rigged/agents.json`. A minimal configuration is
-
-```json
-{
-  "agents": {
-    "reviewer": {
-      "command": "rigged-rig",
-      "args": ["openai-chat", "gpt-4.1-mini", "8"]
-    }
-  }
-}
-```
-
-The arguments select the provider, model ID and optional maximum model turns
-(default 8). Allow a subsequent turn for the model to interpret tool results.
-Use `openai` for Rig's default OpenAI route or `openai-chat` for Chat
-Completions with `OPENAI_API_KEY` and optional `OPENAI_BASE_URL`. Use
-`anthropic` with `ANTHROPIC_API_KEY`. Set credentials in the owner's
-environment and restart it. All registered agent processes inherit this
-environment, so run only trusted agents together.
-
-Mention `@reviewer` or select the configured ID in either editor. The adapter
-sends the request, history, captured context and tool results to the configured
-provider. Rig drives the model loop. The owner handles `read_buffer`,
-`propose_edit`, `query_threads`, `read_thread`, `find_symbols` and
-`read_context_region`. The adapter binds reads and proposals to the captured
-path. Normal review and direct-grant rules still apply.
-
-Run `just test-rig` to exercise the owner and adapter with a local HTTP
-fixture. The test requires no provider account.
-
 ### ACP sessions
 
 Configure an [Agent Client Protocol](https://agentclientprotocol.com/) client

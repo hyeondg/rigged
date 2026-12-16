@@ -12,4 +12,3 @@ nvim.log
 /extensions/vscode/dist/
 /extensions/vscode/*.vsix
 /extensions/vscode/.vscode-test/
-/agents/rig/target/

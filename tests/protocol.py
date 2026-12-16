@@ -35,16 +35,11 @@ class Client:
     """Pipe client with bounded reads and a queue shared with one reader thread."""
 
     def __init__(
-        self,
-        root: Path,
-        database: Path,
-        treesitter_config: Path | None = None,
-        *,
-        agents_config: Path | None = None,
+        self, root: Path, database: Path, treesitter_config: Path | None = None
     ) -> None:
         environment = os.environ.copy()
         environment["RIGGED_ACP_CONFIG"] = str(
-            agents_config or Path(__file__).with_name("agents.json").resolve()
+            Path(__file__).with_name("agents.json").resolve()
         )
         self.plan = database.with_suffix(".fixture.json")
         environment["RIGGED_FIXTURE_PLAN"] = str(self.plan)

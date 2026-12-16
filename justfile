@@ -4,10 +4,6 @@ default:
 build:
     cargo build --locked
 
-test-rig: build
-    cargo build --locked --manifest-path agents/rig/Cargo.toml
-    python3 tests/rig_agent.py
-
 # Host this checkout on a private socket and a loopback WebSocket port.
 serve port='8787':
     #!/bin/sh
