@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use protocol::MAX_BUFFER_BYTES;
 use uuid::Uuid;
 
 use super::{
-    Document, DocumentRecord, claim_ids, read_map, read_record, require_record, string, text_root, validate_path,
+    Document, DocumentRecord, read_map, read_record, require_record, string, text_root, unsuperseded, validate_path,
     validate_text,
 };
 
@@ -16,29 +16,19 @@ use super::{
 pub(super) struct WorkspaceSnapshot {
     pub version: String,
     pub attachments: super::thread_index::ThreadDirectory,
-    pub documents: BTreeMap<String, Arc<Document>>,
+    pub documents: BTreeMap<Uuid, Arc<Document>>,
 }
 
 impl Document {
     pub(super) fn project(doc: &LoroDoc, id: &str, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         let record: DocumentRecord = serde_json::from_value(require_record(doc, "documents", id)?)?;
-        if record.document_id != id {
+        if record.document_id.to_string() != id {
             bail!("invalid_params: document identity mismatch");
         }
         let renames: Vec<_> =
             read_map(doc, "renames")?.into_iter().filter(|(_, r)| r["document_id"].as_str() == Some(id)).collect();
-        let superseded: BTreeSet<String> = renames
-            .iter()
-            .map(|(_, v)| claim_ids(v, "supersedes"))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        let mut paths: Vec<PathBuf> = renames
-            .iter()
-            .filter(|(id, _)| !superseded.contains(id))
-            .map(|(_, v)| string(v, "path").map(PathBuf::from))
-            .collect::<Result<_>>()?;
+        let mut paths: Vec<PathBuf> =
+            unsuperseded(renames)?.iter().map(|(_, v)| string(v, "path").map(PathBuf::from)).collect::<Result<_>>()?;
         if paths.is_empty() {
             paths.push(record.path);
         }
@@ -66,9 +56,7 @@ impl Document {
             document.retired = retired;
             return Ok(Arc::new(document));
         }
-        let uuid = Uuid::parse_str(id).context("invalid_params: invalid document UUID")?;
-        anyhow::ensure!(uuid.to_string() == id, "invalid_params: noncanonical document UUID");
-        Ok(Arc::new(Self::new(uuid, path, paths, retired, &text)?))
+        Ok(Arc::new(Self::new(record.document_id, path, paths, retired, &text)?))
     }
 }
 
@@ -126,7 +114,7 @@ mod tests {
             .request(
                 "document.edit",
                 json!({
-                    "op_id":"failed-edit", "document_id":id, "base_version":document["version"],
+                    "op_id":protocol::stable_uuid("test","failed-edit"), "document_id":id, "base_version":document["version"],
                     "edits":[{"start":0,"end":6,"text":"after"}]
                 }),
             )

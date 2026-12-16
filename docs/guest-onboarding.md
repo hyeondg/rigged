@@ -303,7 +303,7 @@ The bridge waits for input after authorization. Paste this single line and
 press Enter.
 
 ```json
-{"v":1,"id":"1","method":"hello","params":{"client_instance_id":"guest-check"}}
+{"v":1,"id":"1","method":"hello","params":{"client_instance_id":"ec1ed783-ece5-5865-805e-2a3354977578"}}
 ```
 
 Check the result for your `username`, a `github:<numeric-id>` principal and

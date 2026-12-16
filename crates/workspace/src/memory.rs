@@ -8,10 +8,11 @@ use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::thread_index::ThreadDirectory;
 use super::{
-    Workspace, check_identifier, checked, hash, read_map, read_record, string, validate_path, validate_text,
+    Workspace, checked, hash, parse_uuid, read_map, read_record, string, validate_path, validate_text,
     version_frontiers,
 };
 
@@ -24,21 +25,21 @@ const MAX_SEARCH_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pin {
-    thread_id: String,
+    thread_id: Uuid,
     version: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    workspace_id: Option<String>,
-    root_id: Option<String>,
-    thread_id: Option<String>,
+    workspace_id: Option<Uuid>,
+    root_id: Option<Uuid>,
+    thread_id: Option<Uuid>,
     version: Option<String>,
     scope: Option<String>,
     #[serde(default)]
     threads: Vec<Pin>,
-    file_id: Option<String>,
+    file_id: Option<Uuid>,
     path: Option<PathBuf>,
     query: Option<String>,
     #[serde(default)]
@@ -55,13 +56,13 @@ pub(super) struct Cache {
 struct View {
     pin: Pin,
     through: i64,
-    files: HashMap<String, File>,
-    paths: HashMap<PathBuf, BTreeSet<String>>,
+    files: HashMap<Uuid, File>,
+    paths: HashMap<PathBuf, BTreeSet<Uuid>>,
     names: HashMap<OsString, BTreeSet<PathBuf>>,
-    discussions: HashMap<String, BTreeSet<String>>,
-    actors: HashMap<String, BTreeMap<String, String>>,
-    discussion_origins: HashMap<String, String>,
-    reply_origins: HashMap<String, String>,
+    discussions: HashMap<Uuid, BTreeSet<Uuid>>,
+    actors: HashMap<String, BTreeMap<Uuid, Uuid>>,
+    discussion_origins: HashMap<Uuid, Uuid>,
+    reply_origins: HashMap<Uuid, Uuid>,
     search: Option<Search>,
 }
 
@@ -69,12 +70,12 @@ struct View {
 struct File {
     paths: Vec<PathBuf>,
     retired: bool,
-    discussions: BTreeSet<String>,
-    renames: HashMap<PathBuf, String>,
-    created: Option<String>,
-    last_edit: Option<String>,
-    last_integration: Option<String>,
-    last_delta: Option<String>,
+    discussions: BTreeSet<Uuid>,
+    renames: HashMap<PathBuf, Uuid>,
+    created: Option<Uuid>,
+    last_edit: Option<Uuid>,
+    last_integration: Option<Uuid>,
+    last_delta: Option<Uuid>,
 }
 
 #[derive(Default)]
@@ -83,20 +84,27 @@ struct Hit {
     reasons: BTreeSet<&'static str>,
     excerpt: Option<Value>,
     symbol: Option<Value>,
-    delta: Option<String>,
+    delta: Option<Uuid>,
 }
 
-type Hits = BTreeMap<String, Hit>;
+type Hits = BTreeMap<Uuid, Hit>;
 
 impl Workspace {
     pub fn memory(&mut self, method: &str, input: &Value, semantics: &SemanticIndex) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input.clone() };
+        super::validate_ids(&input)?;
+        for pin in input["threads"].as_array().into_iter().flatten() {
+            super::validate_ids(pin)?;
+        }
         let request: Request = serde_json::from_value(input).context("invalid_params: malformed Memory request")?;
         ensure!(
             request.workspace_id.as_ref().is_none_or(|id| id == &self.workspace_id),
             "workspace_mismatch: wrong Workspace"
         );
-        ensure!(request.root_id.as_ref().is_none_or(|id| id == &self.root_id()), "root_mismatch: unknown root");
+        ensure!(
+            request.root_id.as_ref().is_none_or(|id| id.to_string() == self.root_id()),
+            "root_mismatch: unknown root"
+        );
         let scope = request.scope.as_deref().unwrap_or("active");
         ensure!(
             (scope == "active" && request.threads.is_empty())
@@ -104,9 +112,7 @@ impl Workspace {
             "invalid_params: select active or supply 1-3 additional pinned Threads with selected"
         );
         match (method, &request.file_id, &request.path, &request.query) {
-            ("memory.for_file", Some(id), None, None) => {
-                check_identifier(id, "file_id")?;
-            }
+            ("memory.for_file", Some(_), None, None) => {}
             ("memory.for_file", None, Some(path), None) => {
                 validate_path(path)?;
             }
@@ -117,28 +123,28 @@ impl Workspace {
             _ => bail!("invalid_params: expected file_id or path for file lookup, query for related search"),
         };
         ensure!(request.offset == 0 || request.version.is_some(), "invalid_params: pin the version before paging");
-        let active = request.thread_id.unwrap_or_else(|| self.default_thread_id());
+        let active = request.thread_id.unwrap_or(parse_uuid(&self.default_thread_id(), "thread_id")?);
         let version = match request.version {
             Some(version) => version,
-            None => self.scoped_thread(&active)?.version(),
+            None => self.scoped_thread(&active.to_string())?.version(),
         };
         let revision = hash(&serde_json::to_vec(&semantics.status())?);
         ensure!(
             request.index_revision.is_none_or(|value| value == revision),
             "resnapshot: parser configuration changed"
         );
-        let primary = Pin { thread_id: active.clone(), version: version.clone() };
+        let primary = Pin { thread_id: active, version: version.clone() };
         let mut selected = BTreeSet::new();
         let mut results = Vec::new();
         let mut coverage = Vec::new();
         let mut ambiguous = false;
         for pin in std::iter::once(primary).chain(request.threads) {
-            ensure!(selected.insert(pin.thread_id.clone()), "invalid_params: duplicate Thread");
+            ensure!(selected.insert(pin.thread_id), "invalid_params: duplicate Thread");
             let view = self.memory_view(pin, (method == "memory.related").then_some((semantics, &revision)))?;
             let mut report = json!({"thread_id":view.pin.thread_id, "version":view.pin.version,"through":view.through});
             let hits = match method {
-                "memory.for_thread" => view.files.keys().map(|id| (id.clone(), Hit::exact("binding"))).collect(),
-                "memory.for_file" => view.exact(request.file_id.as_deref(), request.path.as_deref()),
+                "memory.for_thread" => view.files.keys().map(|id| (*id, Hit::exact("binding"))).collect(),
+                "memory.for_file" => view.exact(request.file_id, request.path.as_deref()),
                 _ => view.related(request.query.as_deref().context("missing search query")?.trim(), &mut report)?,
             };
             if method == "memory.for_file" {
@@ -147,7 +153,7 @@ impl Workspace {
             }
             coverage.push(report);
             for (id, hit) in hits {
-                results.push((view.pin.thread_id.clone(), id, hit));
+                results.push((view.pin.thread_id, id, hit));
             }
         }
         if request.path.is_some()
@@ -167,7 +173,7 @@ impl Workspace {
         let mut items = Vec::new();
         for (thread, id, hit) in results.into_iter().skip(request.offset).take(request.limit.unwrap_or(10).clamp(1, 30))
         {
-            items.push(self.memory_item(&thread, &id, hit)?);
+            items.push(self.memory_item(thread, id, hit)?);
         }
         let next = request.offset + items.len();
         checked(json!({"workspace_id":self.workspace_id,"root_id":self.root_id(),"thread_id":active,
@@ -175,10 +181,10 @@ impl Workspace {
             "items":items,"next":next,"done":next == count}))
     }
 
-    fn memory_item(&mut self, thread: &str, id: &str, hit: Hit) -> Result<Value> {
+    fn memory_item(&mut self, thread: Uuid, id: Uuid, hit: Hit) -> Result<Value> {
         let view =
             self.memory.views.iter().rev().find(|view| view.pin.thread_id == thread).context("missing Memory view")?;
-        let file = view.files.get(id).context("missing Memory file")?;
+        let file = view.files.get(&id).context("missing Memory file")?;
         let mut item = json!({"thread_id":thread,"version":view.pin.version,"file_id":id,
                 "path":file.paths.first(),"path_candidates":file.paths,"retired":file.retired,
                 "match":hit.reasons,"score":hit.score,"excerpt":hit.excerpt,"symbol":hit.symbol,
@@ -187,33 +193,27 @@ impl Workspace {
         let version = view.pin.version.clone();
         let message = hit.excerpt.as_ref().and_then(|excerpt| {
             if let Some(reply) = excerpt["reply_id"].as_str() {
-                view.reply_origins.get(reply)
+                view.reply_origins.get(&Uuid::parse_str(reply).ok()?)
             } else {
-                view.discussion_origins.get(excerpt["discussion_id"].as_str()?)
+                view.discussion_origins.get(&Uuid::parse_str(excerpt["discussion_id"].as_str()?).ok()?)
             }
         });
         let through = view.through;
-        let citations = [
-            hit.delta,
-            message.cloned(),
-            file.last_delta.clone(),
-            file.last_edit.clone(),
-            file.last_integration.clone(),
-            file.created.clone(),
-        ];
-        let branch = self.scoped_thread(thread)?;
+        let citations =
+            [hit.delta, message.copied(), file.last_delta, file.last_edit, file.last_integration, file.created];
+        let branch = self.scoped_thread(&thread.to_string())?;
         let doc = branch.at_version(&version)?;
-        let document = branch.projected(&doc, id)?;
+        let document = branch.projected(&doc, &id.to_string())?;
         item["content_hash"] = document.content_hash.clone().into();
-        let mut spans = branch.threads_in(id, &version, 0, document.rope().len())?;
+        let mut spans = branch.threads_in(&id.to_string(), &version, 0, document.rope().len())?;
         item["more_spans"] = (spans.len() > MAX_SOURCES).into();
         spans.truncate(MAX_SOURCES);
         item["spans"] = serde_json::to_value(spans)?;
         let mut evidence = Vec::new();
         let mut seen = BTreeSet::new();
         for delta in citations.into_iter().flatten() {
-            if seen.insert(delta.clone()) {
-                evidence.push(branch.memory_citation(&delta, &doc, through)?);
+            if seen.insert(delta) {
+                evidence.push(branch.memory_citation(&delta.to_string(), &doc, through)?);
             }
         }
         item["evidence"] = evidence.into();
@@ -229,7 +229,7 @@ impl Workspace {
         let mut view = match cached {
             Some(index) => self.memory.views.remove(index).context("missing Memory cache entry")?,
             None => {
-                let branch = self.scoped_thread(&pin.thread_id)?;
+                let branch = self.scoped_thread(&pin.thread_id.to_string())?;
                 version_frontiers(branch.scope(), &pin.version)?;
                 let through = branch.history_bound(&pin.version)?;
                 View::replay(branch, pin, through)?
@@ -238,7 +238,7 @@ impl Workspace {
         if let Some((semantics, revision)) = search
             && view.search.as_ref().is_none_or(|index| index.revision != revision)
         {
-            let branch = self.scoped_thread(&view.pin.thread_id)?;
+            let branch = self.scoped_thread(&view.pin.thread_id.to_string())?;
             view.search = Some(Search::build(branch, &view, semantics, revision)?);
         }
         if self.memory.views.len() >= MAX_VIEWS {
@@ -259,7 +259,7 @@ impl Workspace {
         )?;
         // Inherited checkpoints keep the origin's version namespace. Only use
         // frontiers present in this pinned descendant, never the parent's head.
-        let scope = if origin == self.default_thread_id() { &self.workspace_id } else { &origin };
+        let scope = if origin == self.default_thread_id() { self.workspace_id.to_string() } else { origin.clone() };
         let checkpoint = doc.fork_at(&version_frontiers(scope, &version)?)?;
         let mut metadata: Value = serde_json::from_str(&metadata)?;
         super::actor::upgrade(&mut metadata)?;
@@ -290,26 +290,26 @@ impl View {
             search: None,
         };
         for (id, record) in read_map(&doc, "documents")? {
-            let document = workspace.projected(&doc, &id)?;
-            view.paths.entry(string(&record, "path")?.into()).or_default().insert(id.clone());
+            let document = workspace.projected(&doc, &id.to_string())?;
+            view.paths.entry(string(&record, "path")?.into()).or_default().insert(id);
             let file = File { paths: document.path_candidates.clone(), retired: document.retired, ..File::default() };
             view.files.insert(id, file);
         }
         let mut renames = HashMap::new();
         for (operation, rename) in read_map(&doc, "renames")? {
-            let id = string(&rename, "document_id")?;
+            let id = parse_uuid(string(&rename, "document_id")?, "document_id")?;
             let path = Path::new(string(&rename, "path")?);
-            if view.files.contains_key(id) {
-                view.paths.entry(path.into()).or_default().insert(id.to_owned());
-                if let Some(delta) = operation_delta(&doc, &operation)? {
-                    renames.insert(delta, (id.to_owned(), path.to_owned()));
+            if view.files.contains_key(&id) {
+                view.paths.entry(path.into()).or_default().insert(id);
+                if let Some(delta) = operation_delta(&doc, &operation.to_string())? {
+                    renames.insert(delta, (id, path.to_owned()));
                 }
             }
         }
         let mut replies = HashMap::new();
         for (operation, reply) in read_map(&doc, "replies")? {
-            if let Some(delta) = operation_delta(&doc, &operation)? {
-                replies.insert(delta, (operation, string(&reply, "annotation_id")?.to_owned()));
+            if let Some(delta) = operation_delta(&doc, &operation.to_string())? {
+                replies.insert(delta, (operation, parse_uuid(string(&reply, "annotation_id")?, "annotation_id")?));
             }
         }
         for path in view.paths.keys() {
@@ -320,10 +320,10 @@ impl View {
             }
         }
         for (id, note) in read_map(&doc, "annotations")? {
-            view.link_discussion(string(&note["original"], "document_id")?, &id)?;
+            view.link_discussion(parse_uuid(string(&note["original"], "document_id")?, "document_id")?, id)?;
         }
         for (file, discussion) in ThreadDirectory::historical(&doc)?.associations() {
-            view.link_discussion(&file.to_string(), discussion)?;
+            view.link_discussion(file, discussion)?;
         }
         let mut statement = workspace.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
@@ -331,58 +331,60 @@ impl View {
              FROM thread_history_entries e JOIN thread_deltas d USING(delta_id) LEFT JOIN integrations i USING(delta_id)
              WHERE e.thread_id=? AND e.sequence<=? ORDER BY e.sequence",
         )?;
-        let mut rows = statement.query(params![view.pin.thread_id, through])?;
+        let mut rows = statement.query(params![view.pin.thread_id.to_string(), through])?;
         while let Some(row) = rows.next()? {
             let Some(id) = row.get::<_, Option<String>>(2)? else { continue };
+            let id = parse_uuid(&id, "file_id")?;
             let Some(file) = view.files.get_mut(&id) else { continue };
-            let delta: String = row.get(0)?;
+            let delta = parse_uuid(row.get_ref(0)?.as_str()?, "delta_id")?;
             let method = row.get_ref(1)?.as_str()?;
             if let Some((target, path)) = renames.remove(&delta)
                 && target == id
             {
-                file.renames.insert(path, delta.clone());
+                file.renames.insert(path, delta);
             }
             if let Some(discussion) = row.get::<_, Option<String>>(4)? {
+                let discussion = parse_uuid(&discussion, "discussion_id")?;
                 if method == "annotation.create" {
-                    view.discussion_origins.insert(discussion, delta.clone());
+                    view.discussion_origins.insert(discussion, delta);
                 } else if method == "annotation.reply"
                     && let Some((reply, target)) = replies.remove(&delta)
                     && target == discussion
                 {
-                    view.reply_origins.insert(reply, delta.clone());
+                    view.reply_origins.insert(reply, delta);
                 }
             }
             if method == "document.open" && file.created.is_none() {
-                file.created = Some(delta.clone());
+                file.created = Some(delta);
             }
             if method.starts_with("document.") {
-                file.last_edit = Some(delta.clone());
+                file.last_edit = Some(delta);
             }
             if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
                 let actor: super::Actor = serde_json::from_str(record)?;
-                view.actors.entry(actor.id).or_default().insert(id.clone(), delta.clone());
-                view.actors.entry(actor.uuid.to_string()).or_default().insert(id, delta.clone());
+                view.actors.entry(actor.id).or_default().insert(id, delta);
+                view.actors.entry(actor.uuid.to_string()).or_default().insert(id, delta);
             }
             if row.get_ref(5)?.as_str_or_null()?.is_some() {
-                file.last_integration = Some(delta.clone());
+                file.last_integration = Some(delta);
             }
             file.last_delta = Some(delta);
         }
         Ok(view)
     }
 
-    fn link_discussion(&mut self, file: &str, discussion: &str) -> Result<()> {
-        self.files.get_mut(file).context("missing discussion file")?.discussions.insert(discussion.to_owned());
-        self.discussions.entry(discussion.into()).or_default().insert(file.to_owned());
+    fn link_discussion(&mut self, file: Uuid, discussion: Uuid) -> Result<()> {
+        self.files.get_mut(&file).context("missing discussion file")?.discussions.insert(discussion);
+        self.discussions.entry(discussion).or_default().insert(file);
         Ok(())
     }
 
-    fn exact(&self, file_id: Option<&str>, path: Option<&Path>) -> Hits {
+    fn exact(&self, file_id: Option<Uuid>, path: Option<&Path>) -> Hits {
         let mut hits = Hits::new();
         if let Some(id) = file_id
-            && self.files.contains_key(id)
+            && self.files.contains_key(&id)
         {
-            hits.insert(id.into(), Hit::exact("file_id"));
+            hits.insert(id, Hit::exact("file_id"));
         }
         if let Some(path) = path
             && let Some(ids) = self.paths.get(path)
@@ -396,7 +398,7 @@ impl View {
                     } else {
                         "historical_path"
                     };
-                    hits.insert(id.clone(), Hit { delta: file.renames.get(path).cloned(), ..Hit::exact(reason) });
+                    hits.insert(*id, Hit { delta: file.renames.get(path).cloned(), ..Hit::exact(reason) });
                 }
             }
         }
@@ -404,9 +406,10 @@ impl View {
     }
 }
 
-fn operation_delta(doc: &LoroDoc, operation: &str) -> Result<Option<String>> {
-    Ok(read_record(doc, "operations", operation)?
-        .and_then(|record| record["delta"]["delta_id"].as_str().map(str::to_owned)))
+fn operation_delta(doc: &LoroDoc, operation: &str) -> Result<Option<Uuid>> {
+    read_record(doc, "operations", operation)?
+        .and_then(|record| record["delta"]["delta_id"].as_str().map(|id| parse_uuid(id, "delta_id")))
+        .transpose()
 }
 
 impl Hit {
@@ -418,8 +421,8 @@ impl Hit {
 struct Search {
     revision: String,
     corpus: Connection,
-    symbols: BTreeMap<String, BTreeMap<String, Symbol>>,
-    by_file: BTreeMap<String, BTreeSet<String>>,
+    symbols: BTreeMap<String, BTreeMap<Uuid, Symbol>>,
+    by_file: BTreeMap<Uuid, BTreeSet<String>>,
     indexed: usize,
     definitions: usize,
     references: usize,
@@ -457,7 +460,7 @@ impl Search {
             let mut ids = view.files.keys().collect::<Vec<_>>();
             ids.sort();
             for id in ids {
-                let file = workspace.projected(&doc, id)?;
+                let file = workspace.projected(&doc, &id.to_string())?;
                 if file.retired {
                     continue;
                 }
@@ -469,15 +472,18 @@ impl Search {
                 }
                 budget -= size;
                 let text = file.snapshot().text();
-                insert.execute(params![id, None::<String>, None::<String>, path, text])?;
+                insert.execute(params![id.to_string(), None::<String>, None::<String>, path, text])?;
                 search.indexed += 1;
                 if file.path_candidates.len() != 1 {
                     continue;
                 }
                 // Child syntax uses startup grammar rules without inheriting a
                 // live editor's per-document language override or LSP state.
-                let key =
-                    if workspace.branch.is_some() { format!("{}/{}", view.pin.thread_id, id) } else { id.clone() };
+                let key = if workspace.branch.is_some() {
+                    protocol::stable_uuid("semantic-file", format!("{}/{}", view.pin.thread_id, id)).to_string()
+                } else {
+                    id.to_string()
+                };
                 let parsed = semantics.extract(&key, path, &view.pin.version, &text)?;
                 if parsed.coverage["complete"] != true {
                     continue;
@@ -488,12 +494,12 @@ impl Search {
                     if name.is_empty() || name.len() > 512 {
                         return;
                     }
-                    search.by_file.entry(id.clone()).or_default().insert(name.into());
+                    search.by_file.entry(*id).or_default().insert(name.into());
                     search
                         .symbols
                         .entry(name.into())
                         .or_default()
-                        .entry(id.clone())
+                        .entry(*id)
                         .or_insert_with(|| Symbol { definition, range: range.clone() });
                 };
                 for symbol in &parsed.occurrences {
@@ -517,8 +523,8 @@ impl Search {
                 for (key, message) in read_map(&doc, namespace)? {
                     let discussion = string(&message, "annotation_id")?;
                     let body = string(&message, "body")?;
-                    let reply = (namespace == "replies").then_some(&key);
-                    for id in view.discussions.get(discussion).into_iter().flatten() {
+                    let reply = (namespace == "replies").then(|| key.to_string());
+                    for id in view.discussions.get(&parse_uuid(discussion, "annotation_id")?).into_iter().flatten() {
                         if view.files.get(id).is_none_or(|file| file.retired) {
                             continue;
                         }
@@ -527,7 +533,7 @@ impl Search {
                             continue;
                         }
                         budget -= body.len();
-                        insert.execute(params![id, discussion, reply, None::<String>, body])?;
+                        insert.execute(params![id.to_string(), discussion, reply, None::<String>, body])?;
                     }
                 }
             }
@@ -559,7 +565,7 @@ impl Search {
             if scanned > MAX_EXPANSION {
                 return Ok(true);
             }
-            let id: String = row.get(0)?;
+            let id = parse_uuid(row.get_ref(0)?.as_str()?, "file_id")?;
             if hits.get(&id).is_some_and(|hit| hit.excerpt.is_some()) {
                 continue;
             }
@@ -585,7 +591,7 @@ impl Search {
     }
 
     fn expand(&self, hits: &mut Hits) -> bool {
-        let mut seeds = hits.iter().map(|(file, hit)| (file.clone(), hit.score)).collect::<Vec<_>>();
+        let mut seeds = hits.iter().map(|(file, hit)| (*file, hit.score)).collect::<Vec<_>>();
         seeds.sort_by(|(a, first), (b, second)| second.total_cmp(first).then_with(|| a.cmp(b)));
         let mut visited = 0;
         for (seed, score) in seeds.iter().take(MAX_SEEDS) {
@@ -607,7 +613,7 @@ impl Search {
                             "range":target.range,"confidence":"name_only","definition":target.definition})),
                         ..Hit::default()
                     };
-                    hits.insert(id.clone(), candidate);
+                    hits.insert(*id, candidate);
                 }
             }
         }
@@ -619,27 +625,31 @@ impl View {
     fn related(&self, query: &str, report: &mut Value) -> Result<Hits> {
         let search = self.search.as_ref().context("missing search index")?;
         let path = Path::new(query);
-        let mut hits = self.exact(Some(query), validate_path(path).is_ok().then_some(path));
+        let mut hits = self.exact(parse_uuid(query, "file_id").ok(), validate_path(path).is_ok().then_some(path));
         for path in self.names.get(OsStr::new(query)).into_iter().flatten() {
             for (id, mut hit) in self.exact(None, Some(path)) {
                 hit.reasons.insert("filename");
                 hits.entry(id).or_insert(hit);
             }
         }
-        for id in self.discussions.get(query).into_iter().flatten() {
-            let hit = Hit { delta: self.discussion_origins.get(query).cloned(), ..Hit::exact("discussion_id") };
-            hits.insert(id.clone(), hit);
+        for id in parse_uuid(query, "discussion_id").ok().and_then(|id| self.discussions.get(&id)).into_iter().flatten()
+        {
+            let hit = Hit {
+                delta: parse_uuid(query, "discussion_id").ok().and_then(|id| self.discussion_origins.get(&id)).cloned(),
+                ..Hit::exact("discussion_id")
+            };
+            hits.insert(*id, hit);
         }
         if let Some(files) = self.actors.get(query) {
             for (id, delta) in files {
-                hits.insert(id.clone(), Hit { delta: Some(delta.clone()), ..Hit::exact("actor_id") });
+                hits.insert(*id, Hit { delta: Some(*delta), ..Hit::exact("actor_id") });
             }
         }
         let mut limited = search.lexical(query, &mut hits)?;
         if let Some(symbols) = search.symbols.get(query) {
             limited |= symbols.len() > MAX_SEEDS;
             for (rank, (id, symbol)) in symbols.iter().take(MAX_SEEDS).enumerate() {
-                let hit = hits.entry(id.clone()).or_default();
+                let hit = hits.entry(*id).or_default();
                 hit.score += 2.0 / (61 + rank) as f64;
                 hit.reasons.insert(if symbol.definition { "definition" } else { "reference_candidate" });
                 hit.symbol = Some(json!({"name":query,"range":symbol.range,"definition":symbol.definition,

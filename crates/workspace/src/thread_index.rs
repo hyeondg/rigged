@@ -15,8 +15,8 @@ use super::{Document, OriginalRange, Workspace, integer, read_map, require_recor
 pub struct ThreadSpan {
     pub start: usize,
     pub end: usize,
-    pub annotation_id: String,
-    pub claim_id: Option<String>,
+    pub annotation_id: Uuid,
+    pub claim_id: Option<Uuid>,
     pub ambiguous: bool,
 }
 
@@ -71,8 +71,8 @@ impl ThreadIndex {
 }
 
 struct Attachment {
-    annotation_id: String,
-    claim_id: Option<String>,
+    annotation_id: Uuid,
+    claim_id: Option<Uuid>,
     ambiguous: bool,
 }
 
@@ -82,17 +82,20 @@ struct Attachment {
 pub(super) struct ThreadDirectory(BTreeMap<Uuid, Vec<Attachment>>);
 
 impl ThreadDirectory {
-    pub(super) fn original(&mut self, document: Uuid, annotation_id: String) {
+    pub(super) fn original(&mut self, document: Uuid, annotation_id: Uuid) {
         self.0.entry(document).or_default().push(Attachment { annotation_id, claim_id: None, ambiguous: false });
     }
 
-    pub(super) fn bind(&mut self, records: BTreeMap<String, Value>) -> Result<()> {
+    pub(super) fn bind(&mut self, records: BTreeMap<Uuid, Value>) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
-        let mut bindings = BTreeMap::<String, Vec<_>>::new();
+        let mut bindings = BTreeMap::<Uuid, Vec<_>>::new();
         for (key, claim) in records {
-            bindings.entry(string(&claim, "annotation_id")?.to_owned()).or_default().push((key, claim));
+            bindings
+                .entry(protocol::parse_uuid(string(&claim, "annotation_id")?, "annotation_id")?)
+                .or_default()
+                .push((key, claim));
         }
         for entries in self.0.values_mut() {
             entries.retain(|entry| !bindings.contains_key(&entry.annotation_id));
@@ -103,18 +106,14 @@ impl ThreadDirectory {
             let ambiguous = active.len() > 1;
             for (key, claim) in active {
                 let document = Uuid::parse_str(string(&claim["target"], "document_id")?)?;
-                self.0.entry(document).or_default().push(Attachment {
-                    annotation_id: annotation_id.clone(),
-                    claim_id: Some(key),
-                    ambiguous,
-                });
+                self.0.entry(document).or_default().push(Attachment { annotation_id, claim_id: Some(key), ambiguous });
             }
         }
         Ok(())
     }
 
-    pub(super) fn associations(&self) -> impl Iterator<Item = (Uuid, &str)> {
-        self.0.iter().flat_map(|(file, entries)| entries.iter().map(move |entry| (*file, entry.annotation_id.as_str())))
+    pub(super) fn associations(&self) -> impl Iterator<Item = (Uuid, Uuid)> {
+        self.0.iter().flat_map(|(file, entries)| entries.iter().map(move |entry| (*file, entry.annotation_id)))
     }
 
     pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
@@ -139,16 +138,16 @@ impl Workspace {
         let mut spans = Vec::new();
         for entry in directory.0.get(&document.id).into_iter().flatten() {
             let value = match &entry.claim_id {
-                Some(key) => require_record(doc, "bindings", key)?["target"].take(),
-                None => require_record(doc, "annotations", &entry.annotation_id)?["original"].take(),
+                Some(key) => require_record(doc, "bindings", &key.to_string())?["target"].take(),
+                None => require_record(doc, "annotations", &entry.annotation_id.to_string())?["original"].take(),
             };
             let range: OriginalRange = serde_json::from_value(value)?;
             let target = self.resolve_in(doc, &range, document)?;
             if matches!(target["status"].as_str(), Some("present_unchanged" | "present_modified" | "partially_deleted"))
             {
                 spans.push(ThreadSpan {
-                    annotation_id: entry.annotation_id.clone(),
-                    claim_id: entry.claim_id.clone(),
+                    annotation_id: entry.annotation_id,
+                    claim_id: entry.claim_id,
                     ambiguous: entry.ambiguous,
                     start: integer(&target, "start")?,
                     end: integer(&target, "end")?,
@@ -173,22 +172,17 @@ impl Workspace {
         if document.retired {
             return Ok(Vec::new());
         }
-        Ok(self.thread_index(&doc, document_id, &document)?.intersecting(start, end))
+        Ok(self.thread_index(&doc, &document)?.intersecting(start, end))
     }
 
-    pub(super) fn thread_index(
-        &mut self,
-        doc: &LoroDoc,
-        document_id: &str,
-        document: &Document,
-    ) -> Result<ThreadIndex> {
+    pub(super) fn thread_index(&mut self, doc: &LoroDoc, document: &Document) -> Result<ThreadIndex> {
         let current = super::version_of(self.scope(), doc) == self.snapshot.version;
-        if current && let Some(index) = self.thread_indexes.get(document_id) {
+        if current && let Some(index) = self.thread_indexes.get(&document.id) {
             return Ok(index.clone());
         }
         let index = self.build_thread_index(doc, document, current)?;
         if current {
-            self.thread_indexes.insert(document_id.to_owned(), index.clone());
+            self.thread_indexes.insert(document.id, index.clone());
         }
         Ok(index)
     }
@@ -199,8 +193,8 @@ impl Workspace {
             // A rebind can supersede any number of claims in different documents.
             "workspace.import" | "annotation.rebind" => self.thread_indexes.clear(),
             _ => {
-                if let Some(id) = document_id {
-                    self.thread_indexes.remove(id);
+                if let Some(id) = document_id.and_then(|id| Uuid::parse_str(id).ok()) {
+                    self.thread_indexes.remove(&id);
                 } else {
                     self.thread_indexes.clear();
                 }
@@ -221,7 +215,7 @@ mod tests {
                 ThreadSpan {
                     start,
                     end: start + (i * 17) % 49,
-                    annotation_id: i.to_string(),
+                    annotation_id: Uuid::from_u128(i as u128 + 1),
                     claim_id: None,
                     ambiguous: false,
                 }
@@ -306,8 +300,8 @@ mod history_tests {
                     continue;
                 }
                 spans.push(ThreadSpan {
-                    annotation_id: string(note, "annotation_id")?.into(),
-                    claim_id: claims.get(position).and_then(Value::as_str).map(str::to_owned),
+                    annotation_id: Uuid::parse_str(string(note, "annotation_id")?)?,
+                    claim_id: claims.get(position).and_then(Value::as_str).map(Uuid::parse_str).transpose()?,
                     ambiguous: resolution["status"] == "ambiguous",
                     start: integer(target, "start")?,
                     end: integer(target, "end")?,
@@ -384,7 +378,7 @@ mod history_tests {
         for version in [&before, &after] {
             let spans = instance.workspace.threads_in(id, version, 0, 4)?;
             assert_eq!(spans.len(), 1);
-            assert_eq!(spans.first().context("missing attachment")?.annotation_id, note);
+            assert_eq!(spans.first().context("missing attachment")?.annotation_id.to_string(), note);
         }
         let other = string(&second, "document_id")?;
         assert!(instance.workspace.threads_in(other, &after, 0, 4)?.is_empty());

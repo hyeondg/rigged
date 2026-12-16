@@ -49,8 +49,8 @@ Replicated text and annotations remain Rigged extension operations.
 | Loro peer ID | Native operation-producing identity | Fresh native peer on startup and on canonical agent forks |
 | Version | One local causal view of the whole project | Workspace UUID plus encoded Loro frontiers |
 | Annotation ID | Immutable discussion root | UUID in the annotation map |
-| Claim ID | One immutable rebinding or status decision | Caller operation ID |
-| Operation ID | Idempotency identity for one mutation | Canonical request fingerprint plus result receipt |
+| Claim ID | One immutable rebinding or status decision | Operation UUID |
+| Operation ID | Idempotency identity for one mutation | UUID bound to the request fingerprint and result receipt |
 | Occurrence ID | A declaration in one parse and view | Digest of document, version, syntax kind, and byte range |
 | Tracked symbol ID | Identity introduced for an annotation's tracked owner | Introduction-operation identity, independent of name/path/body hashes |
 | Assignment ID | Explicit execution request with one executor | UUID and immutable replicated assignment record |
@@ -151,8 +151,8 @@ An annotation separates original evidence, live attachment, and discussion state
 
 ```rust
 struct OriginalRange {
-    document_id: String,
-    path: String,
+    document_id: Uuid,
+    path: PathBuf,
     version: String,
     start: usize,
     end: usize,
@@ -163,7 +163,7 @@ struct OriginalRange {
 }
 
 struct AnnotationRecord {
-    annotation_id: String,
+    annotation_id: Uuid,
     body: String,
     author: String,
     original: OriginalRange,

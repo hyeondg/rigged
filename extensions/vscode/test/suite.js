@@ -91,7 +91,7 @@ exports.run = async () => {
     console.log("Cross-editor convergence verified", doc.getText());
     const parent = await r.wire.request("workspace.subscribe");
     const child = await r.wire.request("thread.fork", {
-      op_id: "editor-fork",
+      op_id: require("node:crypto").randomUUID(),
       version: parent.version,
     });
     fs.writeFileSync(path.join(home, "child.tmp"), child.thread_id);

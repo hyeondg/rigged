@@ -155,6 +155,9 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
+        if request.method == "hello" || request.params.get("op_id").is_some() {
+            workspace::validate_ids(&request.params)?;
+        }
         // Only authenticated editor channels reach this entry point. Shared sessions
         // have already been restricted to their permitted resources by the transport.
         let role = remote_actor.as_ref().map_or(Role::Human, |actor| actor.role);
@@ -756,12 +759,11 @@ impl Service {
         }
         task.status = status.into();
         task.detail = detail;
-        let event_id = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(
-                &json!({"task_id":task.id,"run_id":run_id,"status":status,"detail":task.detail})
-            )?)
-        );
+        let event_id = protocol::stable_uuid(
+            "task-event",
+            serde_json::to_vec(&json!({"task_id":task.id,"run_id":run_id,"status":status,"detail":task.detail}))?,
+        )
+        .to_string();
         self.workspace.put_record("task_events",&event_id,json!({"id":event_id,"task_id":task.id,"run_id":run_id,"executor_replica":task.executor_replica,"status":status,"detail":task.detail}))?;
         self.assignments.save(&task)?;
         Ok(Some(task))
@@ -812,7 +814,7 @@ impl Service {
                     && current.path_str()? == proposal.base.path,
                 "stale_version: proposal preimage no longer matches the shared document"
             );
-            let edit = json!({"op_id":format!("proposal:{proposal_id}"),"document_id":document_id,"base_version":expected_version,
+            let edit = json!({"op_id":protocol::stable_uuid("proposal",proposal_id),"document_id":document_id,"base_version":expected_version,
                     "text":materialized_text(&proposal.base,&proposal.replacement_lines),"origin":"agent"});
             self.store.prepare_canonical_proposal(proposal_id, op_id, input, &edit)?
         };
@@ -926,7 +928,7 @@ impl Service {
                                                 &task.document_id,
                                                 &task.agent_id,
                                             )?;
-                                            self.commit_proposal(&json!({"proposal_id":proposal.id,"document_id":task.document_id,"expected_version":task.base_version,"op_id":format!("direct:{}",proposal.id)}))
+                                            self.commit_proposal(&json!({"proposal_id":proposal.id,"document_id":task.document_id,"expected_version":task.base_version,"op_id":protocol::stable_uuid("direct",&proposal.id)}))
                                         })();
                                         match result {
                                             Ok(_) => {
@@ -1253,12 +1255,15 @@ mod tests {
         };
         let document = service
             .workspace
-            .request("document.open", json!({"op_id":"open","path":"main.rs","text":"fn main() {}"}))
+            .request(
+                "document.open",
+                json!({"op_id":protocol::stable_uuid("test","open"),"path":"main.rs","text":"fn main() {}"}),
+            )
             .unwrap();
-        let annotation=service.workspace.request("annotation.create",json!({"op_id":"comment","document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
+        let annotation=service.workspace.request("annotation.create",json!({"op_id":protocol::stable_uuid("test","comment"),"document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
         let task = service
             .assign(
-                &json!({"op_id":"assignment","annotation_id":annotation["annotation_id"],"agent_id":"rigged"}),
+                &json!({"op_id":protocol::stable_uuid("test","assignment"),"annotation_id":annotation["annotation_id"],"agent_id":"rigged"}),
                 None,
             )
             .unwrap();

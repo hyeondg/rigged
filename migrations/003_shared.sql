@@ -2,10 +2,10 @@
 CREATE TABLE IF NOT EXISTS shared_operations (
  op_id TEXT PRIMARY KEY REFERENCES workspace_receipts(op_id),
  client TEXT NOT NULL, external_id TEXT NOT NULL, document_id TEXT, annotation_id TEXT,
- authored_version TEXT, chain_sequence INTEGER,
- UNIQUE(client, external_id)
+ authored_version TEXT, chain_sequence INTEGER, thread_id TEXT NOT NULL,
+ UNIQUE(thread_id, client, external_id)
 );
-CREATE INDEX IF NOT EXISTS shared_document_chain ON shared_operations(client,document_id,chain_sequence);
+CREATE INDEX IF NOT EXISTS shared_document_chain ON shared_operations(thread_id,client,document_id,chain_sequence);
 CREATE TABLE IF NOT EXISTS annotation_inputs (
  op_id TEXT PRIMARY KEY REFERENCES workspace_receipts(op_id),
  fingerprint TEXT NOT NULL

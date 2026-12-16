@@ -9,6 +9,7 @@ from pathlib import Path
 import json
 import tempfile
 import unittest
+from protocol import fixture_uuid
 import uuid
 import sqlite3
 from protocol import Client
@@ -213,7 +214,9 @@ class WorkspaceTests(unittest.TestCase):
             stale = self.a.request_raw(
                 "integration.commit",
                 dict(
-                    **handle, op_id="attempt", verification_id=proof["verification_id"]
+                    **handle,
+                    op_id=fixture_uuid("attempt"),
+                    verification_id=proof["verification_id"],
                 ),
             )
             self.assertEqual(stale["error"]["code"], "stale_approval")
@@ -223,7 +226,9 @@ class WorkspaceTests(unittest.TestCase):
         )
         proof = self.a.request("integration.verify", handle)
         command = dict(
-            **handle, op_id="approved", verification_id=proof["verification_id"]
+            **handle,
+            op_id=fixture_uuid("approved"),
+            verification_id=proof["verification_id"],
         )
         self.assertEqual(
             self.a.request("integration.commit", command),
@@ -327,7 +332,8 @@ class WorkspaceTests(unittest.TestCase):
         note = self.annotate(doc, "main", body="Review this function.")
         target = {"annotation_id": note["annotation_id"]}
         rejected = self.a.request_raw(
-            "annotation.assign", dict(target, op_id="invalid", command="./unregistered")
+            "annotation.assign",
+            dict(target, op_id=fixture_uuid("invalid"), command="./unregistered"),
         )
         self.assertEqual(rejected["error"]["code"], "agent_configuration")
         self.assertEqual(self.a.request("task.list")["tasks"], [])

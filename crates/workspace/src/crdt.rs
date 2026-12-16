@@ -34,7 +34,7 @@ impl Workspace {
         let text = text.replace("\r\n", "\n");
         let document = Arc::new(Document::new(Uuid::new_v4(), path.into(), vec![path.into()], false, &text)?);
         let id = document.id.to_string();
-        let record = DocumentRecord { document_id: id.clone(), path: path.into(), created_at: now() };
+        let record = DocumentRecord { document_id: document.id, path: path.into(), created_at: now() };
         insert_record(&self.doc, "documents", &id, &serde_json::to_value(record)?)?;
         self.doc.get_text(text_root(&id)).insert_utf8(0, &text)?;
         self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
@@ -55,12 +55,12 @@ impl Workspace {
         let client = string(input, "_client")?;
         let id = string(input, "document_id")?;
         let seq = integer(input, "sequence")?;
-        let previous:i64=self.connection.query_row("SELECT coalesce(max(chain_sequence),0) FROM shared_operations WHERE client=? AND document_id=? AND authored_version IS NOT NULL",params![client,id],|r|r.get(0))?;
+        let previous:i64=self.connection.query_row("SELECT coalesce(max(chain_sequence),0) FROM shared_operations WHERE thread_id=? AND client=? AND document_id=? AND authored_version IS NOT NULL",params![self.thread_id(),client,id],|r|r.get(0))?;
         if seq != previous as usize + 1 {
             bail!("dependency: expected sequence {}", previous + 1)
         }
         let base = if let Some(dep) = optional_string(input, "previous_op")? {
-            self.connection.query_row("SELECT authored_version FROM shared_operations WHERE client=? AND document_id=? AND external_id=? AND chain_sequence=?",params![client,id,dep,previous],|r|r.get::<_,String>(0)).context("dependency: missing preceding authored edit")?
+            self.connection.query_row("SELECT authored_version FROM shared_operations WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",params![self.thread_id(),client,id,dep,previous],|r|r.get::<_,String>(0)).context("dependency: missing preceding authored edit")?
         } else {
             string(input, "base_version")?.to_owned()
         };
@@ -78,9 +78,9 @@ impl Workspace {
         }
         let owned: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
-              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=?)
+              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=? AND thread_id=?)
               OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND initial_version=?)",
-            params![base, self.branch.as_ref().map(|b| &b.id), base, client, id, self.thread_id(), base],
+            params![base, self.branch.as_ref().map(|b| b.id.to_string()), base, client, id, self.thread_id(), self.thread_id(), base],
             |r| r.get(0),
         )?;
         if !owned {
@@ -103,7 +103,7 @@ impl Workspace {
         let authored = self.version();
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
-        let key = (client.to_owned(), id.to_owned());
+        let key = (parse_uuid(client, "client")?, parse_uuid(id, "document_id")?);
         if self.ledgers.len() >= 128 && !self.ledgers.contains_key(&key) {
             self.ledgers.pop_first();
         }
@@ -185,7 +185,7 @@ impl Workspace {
         if is_agent || local {
             self.pause_undo();
         } else {
-            self.enable_text_undo(&id);
+            self.enable_text_undo(document.id);
         }
         // A separate peer lets user undo transform over agent edits.
         let agent_branch = is_agent.then(|| self.doc.fork());
@@ -257,7 +257,7 @@ impl Workspace {
     ) -> Result<()> {
         let existing = read_map(observed, "renames")?;
         let supersedes: Vec<_> =
-            existing.iter().filter(|(_, v)| v["document_id"].as_str() == Some(id)).map(|(id, _)| id.clone()).collect();
+            existing.iter().filter(|(_, v)| v["document_id"].as_str() == Some(id)).map(|(id, _)| *id).collect();
         insert_record(
             target,
             "renames",
@@ -268,9 +268,9 @@ impl Workspace {
         )
     }
 
-    fn enable_text_undo(&mut self, id: &str) {
+    fn enable_text_undo(&mut self, id: Uuid) {
         self.pause_undo();
-        let manager = self.undo.entry(id.into()).or_insert_with(|| {
+        let manager = self.undo.entry(id).or_insert_with(|| {
             let mut manager = UndoManager::new(&self.doc);
             manager.set_merge_interval(0);
             manager.set_max_undo_steps(100);
@@ -288,12 +288,12 @@ impl Workspace {
 
     pub(super) fn undo_document(&mut self, input: &Value, redo: bool) -> Result<Value> {
         let id = string(input, "document_id")?.to_owned();
-        self.document_view(&self.doc, &id)?;
+        let key = self.document_view(&self.doc, &id)?.id;
         self.pause_undo();
         if let Some(client) = input["_client"].as_str() {
             let ledger = self
                 .ledgers
-                .get_mut(&(client.into(), id.clone()))
+                .get_mut(&(parse_uuid(client, "client")?, key))
                 .context("undo_unavailable: history resets on server restart")?;
             let (from, to) =
                 if redo { (&mut ledger.redo, &mut ledger.undo) } else { (&mut ledger.undo, &mut ledger.redo) };
@@ -309,7 +309,7 @@ impl Workspace {
             return Ok(serde_json::to_value(self.document_view(&self.doc, &id)?)?);
         }
         let manager =
-            self.undo.get_mut(&id).context("undo_unavailable: no local text history in this service session")?;
+            self.undo.get_mut(&key).context("undo_unavailable: no local text history in this service session")?;
         if (redo && !manager.can_redo()) || (!redo && !manager.can_undo()) {
             bail!("undo_unavailable: no local text step is available");
         }
@@ -362,7 +362,7 @@ mod tests {
         let before = a.export();
         let bad = a.workspace.request(
             "document.edit",
-            json!({"op_id":"invalid-boundary","document_id":id,
+            json!({"op_id":protocol::stable_uuid("test","invalid-boundary"),"document_id":id,
             "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}),
         );
         assert!(bad.unwrap_err().to_string().contains("UTF-8"));
@@ -371,7 +371,7 @@ mod tests {
         let before = a.export();
         let stale = a.workspace.request(
             "document.edit",
-            json!({"op_id":"stale","document_id":id,
+            json!({"op_id":protocol::stable_uuid("test","stale"),"document_id":id,
             "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"z"}]}),
         );
         assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));

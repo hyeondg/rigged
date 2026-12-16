@@ -565,7 +565,7 @@ Edits in either Thread then advance independently.
 {
   "rigged.socket": "/private/rigged/owner.sock",
   "rigged.threadIds": {
-    "/projects/demo": "thread-54bbf747-f522-4d6a-b7c0-b91cc2055d4b"
+    "/projects/demo": "54bbf747-f522-4d6a-b7c0-b91cc2055d4b"
   }
 }
 ```
@@ -574,7 +574,7 @@ Edits in either Thread then advance independently.
 require('rigged').setup({
   root = '/projects/demo',
   socket = '/private/rigged/owner.sock',
-  thread_id = 'thread-54bbf747-f522-4d6a-b7c0-b91cc2055d4b',
+  thread_id = '54bbf747-f522-4d6a-b7c0-b91cc2055d4b',
 })
 ```
 
@@ -614,19 +614,12 @@ existing session search continues to use `memory.search`.
 - VS Code stores journals by root, endpoint and Thread. Neovim preserves
   `shared-v2.journal` for the default Thread and adds a separate file per
   child. Preserve older pending JSON files for standalone recovery.
-- **Before upgrading**, stop the owner and back up the database and any
-  SQLite WAL files together. On first open, [migration 007](migrations/007_thread_deltas.sql)
-  indexes schema 1 receipts. [Migration 008](migrations/008_thread_tree.sql)
-  upgrades schema 2 to 3 and preserves default Thread cursors. Older servers
-  reject schema 3. [Migration 009](migrations/009_native.sql) advances the
-  separate SQLite store version to 3 for native command and tool receipts.
-  [Migration 010](migrations/010_integration.sql) advances the store to
-  version 4 for reviewed candidates, verification evidence and approvals.
-  [Migration 011](migrations/011_coordination.sql) advances the store to
-  version 5 for coordinated runs. [Migration 012](migrations/012_responsibilities.sql)
-  advances the store to version 6 for responsibilities, occurrences and
-  notifications. Earlier servers cannot open version 6.
-  Restoring only the backup loses subsequent writes.
+- **Workspace format v2 requires a new database and new client journals.**
+  Stop the owner and back up the database, SQLite WAL files and journals
+  together. Keep the previous binary to read v1 history and export work.
+  The new binary rejects v1 databases and replication packets. There is no
+  in-place conversion. Update all clients and use the bare UUID returned
+  by `thread.fork` when configuring a child Thread.
 
 ## Remote access
 
@@ -920,7 +913,7 @@ nvim --headless -u NONE -l tests/neovim_offline.lua
 
 To check an upgrade, build the earlier revision separately and run
 `python3 tests/upgrade.py /path/to/old/rigged`. The test creates a temporary
-database and checks legacy receipts, reply identity and historical reads.
+database, checks that v2 rejects v1 state and verifies the original owner can reopen it.
 
 ### Debug the VS Code extension
 

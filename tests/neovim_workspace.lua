@@ -686,10 +686,10 @@ local function service()
   same(vim.fn.readfile(path), { 'fn main() { println!("disk"); }' }, 'shared editing leaves disk materialization untouched')
   vim.api.nvim_set_current_buf(buf)
   local parent = rpc('thread.read', {})
-  local child = rpc('thread.fork', { op_id = 'review-fork', version = parent.version })
+  local child = rpc('thread.fork', { op_id = Workspace.operation_id(), version = parent.version })
   local reviewed = '// child edit 🌐\n' .. edited
   rpc('document.replace', {
-    op_id = 'review-edit',
+    op_id = Workspace.operation_id(),
     thread_id = child.thread_id,
     document_id = document_id,
     base_version = child.version,
@@ -719,11 +719,14 @@ local function service()
   edited = reviewed
   vim.cmd('tabclose')
   local base = rpc('thread.read', {})
-  local competing = rpc('thread.fork', { op_id = 'other-fork', version = base.version })
-  rpc(
-    'document.replace',
-    { thread_id = competing.thread_id, op_id = 'competing', document_id = document_id, base_version = competing.version, text = '// incoming\n' .. edited }
-  )
+  local competing = rpc('thread.fork', { op_id = Workspace.operation_id(), version = base.version })
+  rpc('document.replace', {
+    thread_id = competing.thread_id,
+    op_id = Workspace.operation_id(),
+    document_id = document_id,
+    base_version = competing.version,
+    text = '// incoming\n' .. edited,
+  })
   vim.api.nvim_buf_set_lines(buf, 0, 0, true, { '// local' })
   local ready = false
   rigged.flush(function(err)

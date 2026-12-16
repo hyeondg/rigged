@@ -9,7 +9,7 @@ local counter = 0
 local function operation_id()
   counter = counter + 1
   local hash = vim.fn.sha256(buffers.editor_id .. ':' .. tostring(uv.hrtime()) .. ':' .. counter)
-  return hash:sub(1, 8) .. '-' .. hash:sub(9, 12) .. '-' .. hash:sub(13, 16) .. '-' .. hash:sub(17, 20) .. '-' .. hash:sub(21, 32)
+  return hash:sub(1, 8) .. '-' .. hash:sub(9, 12) .. '-' .. '8' .. hash:sub(14, 16) .. '-8' .. hash:sub(18, 20) .. '-' .. hash:sub(21, 32)
 end
 
 local function error_text(err)

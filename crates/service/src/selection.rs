@@ -81,7 +81,7 @@ impl Service {
             }) else {
                 return Ok(None);
             };
-            (id.to_owned(), self.workspace.head_version().to_owned())
+            (id.to_string(), self.workspace.head_version().to_owned())
         };
         Ok(Some(json!({"version":version,"document_id":id,"start":0,"end":text.len()})))
     }
@@ -251,11 +251,13 @@ mod tests {
             runtime_tx,
             output: Output::Single(output),
         };
-        let doc =
-            service.workspace.request("document.open", json!({"op_id":"open","path":"source.rs","text":"call()"}))?;
+        let doc = service.workspace.request(
+            "document.open",
+            json!({"op_id":protocol::stable_uuid("test","open"),"path":"source.rs","text":"call()"}),
+        )?;
         let note = service.workspace.request(
             "annotation.create",
-            json!({"op_id":"first","document_id":doc["document_id"],
+            json!({"op_id":protocol::stable_uuid("test","first"),"document_id":doc["document_id"],
             "version":doc["version"],"start":0,"end":4,"body":"original decision"}),
         )?;
         let seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":0,"end":4,"max_depth":0});
@@ -270,11 +272,11 @@ mod tests {
         let run = service.store.start_with_context(&input, &pinned)?;
         service.workspace.request(
             "annotation.reply",
-            json!({"op_id":"later","annotation_id":note["annotation_id"],"body":"new reply"}),
+            json!({"op_id":protocol::stable_uuid("test","later"),"annotation_id":note["annotation_id"],"body":"new reply"}),
         )?;
         service.workspace.request(
             "document.edit",
-            json!({"op_id":"edit","document_id":doc["document_id"],
+            json!({"op_id":protocol::stable_uuid("test","edit"),"document_id":doc["document_id"],
             "base_version":note["version"],"edits":[{"start":0,"end":4,"text":"changed"}]}),
         )?;
         let region = |index| ContextRead::Region { provider: Some("lsp".into()), index: Some(index), offset: 0 };

@@ -4,29 +4,33 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::{Actor, LoroDoc, Workspace, check_identifier, checked, hash, require_record, string, version_frontiers};
+use super::{
+    Actor, LoroDoc, Workspace, check_identifier, checked, parse_uuid, require_record, stable_uuid, string,
+    version_frontiers,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Delta {
-    pub(super) delta_id: String,
+    pub(super) delta_id: Uuid,
     method: String,
     actor: Option<Actor>,
-    run_id: Option<String>,
-    pub(super) task_id: Option<String>,
-    file_id: Option<String>,
-    discussion_id: Option<String>,
+    run_id: Option<Uuid>,
+    pub(super) task_id: Option<Uuid>,
+    file_id: Option<Uuid>,
+    discussion_id: Option<Uuid>,
     base_version: Option<String>,
     authored_version: Option<String>,
 }
 
 fn root_thread(workspace: &str) -> String {
-    format!("thread:{}", hash(workspace.as_bytes()))
+    stable_uuid("thread", workspace).to_string()
 }
 
-fn delta_id(workspace: &str, operation: &str) -> String {
-    format!("delta:{}", hash(format!("{workspace}\0{operation}").as_bytes()))
+fn delta_id(workspace: &str, operation: &str) -> Uuid {
+    stable_uuid("delta", format!("{workspace}/{operation}"))
 }
 
 impl Delta {
@@ -34,34 +38,18 @@ impl Delta {
         check_identifier(operation, "op_id")?;
         let id = delta_id(workspace, operation);
         let method = string(record, "method")?;
-        check_identifier(method, "method")?;
-        // An older replica can still send a v1 operation after the owner has upgraded.
-        let Some(metadata) = record.get("delta") else {
-            return Ok(Self {
-                delta_id: id,
-                method: method.to_owned(),
-                file_id: record["document_id"].as_str().map(str::to_owned),
-                actor: None,
-                run_id: None,
-                task_id: None,
-                discussion_id: None,
-                base_version: None,
-                authored_version: None,
-            });
-        };
+        ensure!(
+            !method.is_empty() && method.len() <= 256 && !method.chars().any(char::is_control),
+            "invalid_params: invalid method"
+        );
+        let metadata = record.get("delta").context("invalid_params: missing Delta")?;
         let delta: Self = serde_json::from_value(metadata.clone()).context("invalid_params: invalid Delta")?;
         ensure!(delta.delta_id == id && delta.method == method, "invalid_params: inconsistent Delta identity");
-        if let Some(run) = &delta.run_id {
-            check_identifier(run, "run_id")?;
-        }
-        if let Some(task) = &delta.task_id {
-            check_identifier(task, "task_id")?;
-        }
         if let Some(file) = &delta.file_id {
-            require_record(remote, "documents", file)?;
+            require_record(remote, "documents", &file.to_string())?;
         }
         if let Some(discussion) = &delta.discussion_id {
-            require_record(remote, "annotations", discussion)?;
+            require_record(remote, "annotations", &discussion.to_string())?;
         }
         let base =
             version_frontiers(workspace, delta.base_version.as_deref().context("invalid_params: missing Delta base")?)?;
@@ -87,7 +75,7 @@ impl Delta {
         tx.execute(
             "INSERT INTO thread_deltas(thread_id,delta_id,change_sequence,source,metadata)
                     VALUES (?,?,?,?,?)",
-            params![thread, self.delta_id, change, source, serde_json::to_string(self)?],
+            params![thread, self.delta_id.to_string(), change, source, serde_json::to_string(self)?],
         )?;
         Ok(())
     }
@@ -114,8 +102,12 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
             actor: None,
             run_id: None,
             task_id: None,
-            file_id: row.get(3)?,
-            discussion_id: row.get(4)?,
+            file_id: row.get::<_, Option<String>>(3)?.as_deref().map(|id| parse_uuid(id, "file_id")).transpose()?,
+            discussion_id: row
+                .get::<_, Option<String>>(4)?
+                .as_deref()
+                .map(|id| parse_uuid(id, "discussion_id"))
+                .transpose()?,
             base_version: None,
             authored_version: row.get(5)?,
         };
@@ -126,7 +118,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
 
 impl Workspace {
     pub fn default_thread_id(&self) -> String {
-        root_thread(&self.workspace_id)
+        root_thread(&self.workspace_id.to_string())
     }
 
     pub fn check_thread_scope(&self, input: &Value) -> Result<()> {
@@ -153,13 +145,13 @@ impl Workspace {
         let file = result["document_id"].as_str().or_else(|| result["original"]["document_id"].as_str());
         let file = if method == "annotation.rebind" { input["document_id"].as_str() } else { file };
         let mut delta = Delta {
-            delta_id: delta_id(self.scope(), string(input, "op_id")?),
+            delta_id: delta_id(&self.scope().to_string(), string(input, "op_id")?),
             method: method.to_owned(),
             actor,
-            run_id: run.map(str::to_owned),
+            run_id: run.map(|id| parse_uuid(id, "run_id")).transpose()?,
             task_id: None,
-            file_id: file.map(str::to_owned),
-            discussion_id: result["annotation_id"].as_str().map(str::to_owned),
+            file_id: file.map(|id| parse_uuid(id, "file_id")).transpose()?,
+            discussion_id: result["annotation_id"].as_str().map(|id| parse_uuid(id, "annotation_id")).transpose()?,
             base_version: Some(base),
             authored_version: Some(
                 result["authored_version"].as_str().map(str::to_owned).unwrap_or_else(|| self.version()),
@@ -168,12 +160,13 @@ impl Workspace {
         if method == "workspace.record" {
             let record = &input["value"];
             if input["namespace"] == "assignments" {
-                delta.task_id = input["record_id"].as_str().map(str::to_owned);
-                delta.file_id = record["document_id"].as_str().map(str::to_owned);
-                delta.discussion_id = record["annotation_id"].as_str().map(str::to_owned);
+                delta.task_id = input["record_id"].as_str().map(|id| parse_uuid(id, "record_id")).transpose()?;
+                delta.file_id = record["document_id"].as_str().map(|id| parse_uuid(id, "document_id")).transpose()?;
+                delta.discussion_id =
+                    record["annotation_id"].as_str().map(|id| parse_uuid(id, "annotation_id")).transpose()?;
             } else {
-                delta.task_id = record["task_id"].as_str().map(str::to_owned);
-                delta.run_id = record["run_id"].as_str().map(str::to_owned);
+                delta.task_id = record["task_id"].as_str().map(|id| parse_uuid(id, "task_id")).transpose()?;
+                delta.run_id = record["run_id"].as_str().map(|id| parse_uuid(id, "run_id")).transpose()?;
             }
         }
         Ok(delta)
@@ -247,14 +240,14 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("demo.rs", "ab");
         let doc = string(&file, "document_id")?;
-        let first = json!({"_client":"neovim","_external":"one","op_id":"nvim-1","document_id":doc,
+        let first = json!({"_client":protocol::stable_uuid("test","neovim"),"_external":protocol::stable_uuid("test","one"),"op_id":protocol::stable_uuid("test","nvim-1"),"document_id":doc,
             "base_version":file["version"],"sequence":1,"before_hash":hash(b"ab"),"after_hash":hash(b"aNb"),
             "edits":[{"start":1,"end":1,"text":"N"}]});
-        let second = json!({"_client":"vscode","_external":"one","op_id":"code-1","document_id":doc,
+        let second = json!({"_client":protocol::stable_uuid("test","vscode"),"_external":protocol::stable_uuid("test","one"),"op_id":protocol::stable_uuid("test","code-1"),"document_id":doc,
             "base_version":file["version"],"sequence":1,"before_hash":hash(b"ab"),"after_hash":hash(b"aVb"),
             "edits":[{"start":1,"end":1,"text":"V"}]});
-        let third = json!({"_client":"vscode","_external":"two","op_id":"code-2","document_id":doc,
-            "previous_op":"one","sequence":2,"before_hash":hash(b"aVb"),"after_hash":hash(b"aV!b"),
+        let third = json!({"_client":protocol::stable_uuid("test","vscode"),"_external":protocol::stable_uuid("test","two"),"op_id":protocol::stable_uuid("test","code-2"),"document_id":doc,
+            "previous_op":protocol::stable_uuid("test","one"),"sequence":2,"before_hash":hash(b"aVb"),"after_hash":hash(b"aV!b"),
             "edits":[{"start":2,"end":2,"text":"!"}]});
         let nvim = instance.workspace.request("document.edit_local", first)?;
         let vscode = instance.workspace.request("document.edit_local", second)?;
@@ -328,7 +321,7 @@ mod tests {
     fn delta_admission_rolls_back_the_entire_mutation() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let before = instance.workspace.request("thread.read", json!({}))?;
-        let input = json!({"op_id":"test","path":"demo","text":"original"});
+        let input = json!({"op_id":protocol::stable_uuid("test","test"),"path":"demo","text":"original"});
         let mut wrong = input.clone();
         wrong["thread_id"] = json!("unrelated");
         assert!(instance.workspace.request("document.open", wrong).is_err());
@@ -361,8 +354,7 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("demo.rs", "before");
         let doc = string(&file, "document_id")?;
-        let input =
-            json!({"op_id":"comment","version":file["version"],"document_id":doc,"start":0,"end":2,"body":"why?"});
+        let input = json!({"op_id":protocol::stable_uuid("test","comment"),"version":file["version"],"document_id":doc,"start":0,"end":2,"body":"why?"});
         let note = instance.workspace.request("annotation.create", input.clone())?;
         let cursor = instance.workspace.cursor()?;
         instance.workspace.connection.execute_batch(
@@ -404,7 +396,7 @@ mod tests {
         let retired = instance.request("document.retire", json!({"document_id":id, "base_version":file["version"]}));
         let replacement = instance.create("demo.rs", "other");
         let snapshot = instance.workspace.request("thread.read", json!({}))?;
-        let delayed = json!({"_client":"editor","_external":"first","op_id":"edit-1","document_id":id,
+        let delayed = json!({"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","first"),"op_id":protocol::stable_uuid("test","edit-1"),"document_id":id,
             "sequence":1, "base_version":file["version"], "before_hash":hash(b"a"),"after_hash":hash(b"ab"),
             "edits":[{"start":1,"end":1,"text":"b"}]});
         let error =
@@ -428,15 +420,25 @@ mod tests {
         let mut first = TestWorkspace::new();
         let mut second = TestWorkspace::new();
         let original = second.workspace.request("thread.read", json!({}))?;
-        first.request("document.open", json!({"op_id":"seed","path":"demo.rs","text":"a"}));
-        let record = require_record(&first.workspace.doc, "operations", "seed")?;
+        first.request(
+            "document.open",
+            json!({"op_id":"815b6a67-9450-55f4-b152-99850cdf8f00","path":"demo.rs","text":"a"}),
+        );
+        let record = require_record(&first.workspace.doc, "operations", "815b6a67-9450-55f4-b152-99850cdf8f00")?;
         for key in ["delta_id", "base_version", "authored_version"] {
             let mut altered = record.clone();
             altered["delta"][key] = json!("wrong");
-            first.workspace.doc.get_map(map_root("operations")).insert("seed", serde_json::to_string(&altered)?)?;
+            first
+                .workspace
+                .doc
+                .get_map(map_root("operations"))
+                .insert("815b6a67-9450-55f4-b152-99850cdf8f00", serde_json::to_string(&altered)?)?;
             first.workspace.doc.commit();
             let packet = first.export();
-            let result = second.workspace.request("workspace.import", json!({"op_id":"attempt","envelope":packet}));
+            let result = second.workspace.request(
+                "workspace.import",
+                json!({"op_id":protocol::stable_uuid("test","attempt"),"envelope":packet}),
+            );
             assert!(result.expect_err("invalid Delta must fail").to_string().starts_with("invalid_params:"));
             assert_eq!(original, second.workspace.request("thread.read", json!({}))?);
             assert!(second.workspace.documents()?.is_empty());

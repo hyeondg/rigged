@@ -23,7 +23,7 @@ impl Workspace {
     }
 
     pub fn human_actor(&self, principal: &str, name: &str) -> Actor {
-        Actor::human(&self.replica_id, principal, name)
+        Actor::human(&self.replica_id.to_string(), principal, name)
     }
 
     pub fn local_actor(&self) -> Actor {
@@ -31,7 +31,7 @@ impl Workspace {
     }
 
     pub fn agent_actor(&self, agent: &str, name: Option<&str>) -> Actor {
-        Actor::agent(&self.replica_id, agent, name)
+        Actor::agent(&self.replica_id.to_string(), agent, name)
     }
 
     pub(super) fn draft_actor(&self, draft: &Value) -> Result<Actor> {

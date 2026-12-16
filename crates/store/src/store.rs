@@ -48,6 +48,22 @@ impl Store {
         }
         let mut connection = Connection::open(db).context("storage: could not open database")?;
         connection.busy_timeout(Duration::from_secs(3))?;
+        // Reject incompatible workspaces before migrations make the database
+        // unreadable by the binary that created it.
+        let has_workspace: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_meta')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_workspace {
+            let schema: String =
+                connection
+                    .query_row("SELECT value FROM workspace_meta WHERE key='schema_version'", [], |row| row.get(0))?;
+            ensure!(
+                schema == protocol::WORKSPACE_SCHEMA,
+                "unsupported_format: incompatible workspace schema {schema}. Retain the original database and open a new one"
+            );
+        }
         connection.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; \
              PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",

@@ -79,11 +79,14 @@ async fn model_and_typed_tool_round_trip_use_only_the_pinned_file() -> Result<()
     let database = directory.path().join("state");
     drop(Store::open(&database, directory.path())?);
     let mut workspace = Workspace::open(&database, directory.path())?;
-    let file = workspace.request("document.open", json!({"op_id":"open","path":"demo.rs","text":"pinned"}))?;
+    let file = workspace.request(
+        "document.open",
+        json!({"op_id":protocol::stable_uuid("test","open"),"path":"demo.rs","text":"pinned"}),
+    )?;
     let id = file["document_id"].as_str().context("file id")?;
     workspace.request(
         "document.replace",
-        json!({"op_id":"edit","document_id":id,"base_version":file["version"],"text":"newer"}),
+        json!({"op_id":protocol::stable_uuid("test","edit"),"document_id":id,"base_version":file["version"],"text":"newer"}),
     )?;
     let tool = ReadFile(workspace.document(id, Some(file["version"].as_str().context("version")?))?);
     let mut context = ToolContext::new();

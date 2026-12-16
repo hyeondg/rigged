@@ -23,6 +23,10 @@ import unittest
 import uuid
 
 
+def fixture_uuid(label):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, label))
+
+
 REPOSITORY = Path(__file__).resolve().parents[1]
 BINARY = Path(
     os.environ.get("RIGGED_BIN", REPOSITORY / "target/debug/rigged")
@@ -266,11 +270,12 @@ class NativeTeammateTests(unittest.TestCase):
         )
         self.connect()
         self.document = self.client.request(
-            "document.open", {"op_id": "open", "path": "demo.rs", "text": "pinned\n"}
+            "document.open",
+            {"op_id": fixture_uuid("open"), "path": "demo.rs", "text": "pinned\n"},
         )
         self.file = self.document["document_id"]
         self.start = dict(
-            op_id="start",
+            op_id=fixture_uuid("start"),
             actor_id="native:review",
             thread_id=self.client.request("thread.read")["thread_id"],
             version=self.document["version"],
@@ -531,7 +536,7 @@ class NativeTeammateTests(unittest.TestCase):
             "document.rename",
             dict(
                 document_id=self.file,
-                op_id="rename",
+                op_id=fixture_uuid("rename"),
                 observed_version=self.start["version"],
                 path="moved.rs",
             ),
@@ -615,7 +620,7 @@ class NativeTeammateTests(unittest.TestCase):
             thread_id=child["thread_id"],
             run_id=child["run_id"],
             generation="0",
-            op_id="revoke",
+            op_id=fixture_uuid("revoke"),
         )
         self.client.request("agent.cancel", cancel)
         try:
@@ -640,7 +645,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.respond(self.ask(), self.spawn())
         self.receive()
         self.receive()
-        cancel = dict(self.scope, generation="0", op_id="cancel-all")
+        cancel = dict(self.scope, generation="0", op_id=fixture_uuid("cancel-all"))
         self.client.request("agent.cancel", cancel)
         self.assertEqual(
             [link["status"] for link in self.finish("cancelled")["dependents"]],
@@ -699,11 +704,15 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertEqual(
             self.client.request_raw(
                 "agent.start",
-                dict(self.start, op_id="too-many", limits={"max_delegations": 4}),
+                dict(
+                    self.start,
+                    op_id=fixture_uuid("too-many"),
+                    limits={"max_delegations": 4},
+                ),
             )["error"]["code"],
             "invalid_params",
         )
-        self.begin(op_id="check-policy", limits={"max_delegations": 1})
+        self.begin(op_id=fixture_uuid("check-policy"), limits={"max_delegations": 1})
         self.receive()
         self.respond(
             self.ask("self", "review"),
@@ -750,7 +759,7 @@ class NativeTeammateTests(unittest.TestCase):
             revision=0,
             generation="0",
             actor_id="native:writer",
-            op_id="offer",
+            op_id=fixture_uuid("offer"),
         )
         self.assertEqual(
             self.client.request_raw(
@@ -766,10 +775,12 @@ class NativeTeammateTests(unittest.TestCase):
         )
         old = self.client.request("task.handoff", request)
         self.assertEqual(self.client.request("task.handoff", request), old)
-        offer = self.client.request("task.handoff", dict(request, op_id="replace"))
+        offer = self.client.request(
+            "task.handoff", dict(request, op_id=fixture_uuid("replace"))
+        )
         self.assertNotEqual(old["offer_id"], offer["offer_id"])
         self.assertEqual(self.get_children()[0]["status"], "running")
-        accept = dict(request, op_id="accept", offer_id=offer["offer_id"])
+        accept = dict(request, op_id=fixture_uuid("accept"), offer_id=offer["offer_id"])
         self.assertEqual(
             self.client.request_raw(
                 "task.accept", dict(accept, offer_id=old["offer_id"])
@@ -796,9 +807,9 @@ class NativeTeammateTests(unittest.TestCase):
             ("native:writer", request["task_id"], 1),
         )
         self.assertEqual(
-            self.client.request_raw("task.accept", dict(accept, op_id="late"))["error"][
-                "code"
-            ],
+            self.client.request_raw(
+                "task.accept", dict(accept, op_id=fixture_uuid("late"))
+            )["error"]["code"],
             "stale_generation",
         )
         old_run = self.finish("cancelled")
@@ -832,7 +843,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.respond()
         child = self.results()["child"]
         self.client.request(
-            "agent.cancel", dict(self.scope, op_id="stop", generation="0")
+            "agent.cancel", dict(self.scope, op_id=fixture_uuid("stop"), generation="0")
         )
         self.finish("cancelled")
         target = dict(thread_id=self.scope["thread_id"], file_id=self.file)
@@ -847,7 +858,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.parent = dict(thread_id=self.start["thread_id"])
         params = dict(
             self.parent,
-            op_id="schedule",
+            op_id=fixture_uuid("schedule"),
             actor_id="native:review",
             file_id=self.file,
             template_id="reliability",
@@ -864,7 +875,7 @@ class NativeTeammateTests(unittest.TestCase):
     def control(self, action, plan, **options):
         params = dict(
             self.identity,
-            op_id=action + str(plan["revision"]),
+            op_id=fixture_uuid(action + str(plan["revision"])),
             expected_revision=plan["revision"],
         )
         params.update(options)
@@ -954,7 +965,7 @@ class NativeTeammateTests(unittest.TestCase):
                 "responsibility.approve_feedback",
                 dict(
                     self.identity,
-                    op_id="replay",
+                    op_id=fixture_uuid("replay"),
                     expected_revision=revised["revision"],
                     **correction,
                 ),
@@ -1009,13 +1020,13 @@ class NativeTeammateTests(unittest.TestCase):
             dict(
                 document_id=self.file,
                 observed_version=self.start["version"],
-                op_id="rename-before",
+                op_id=fixture_uuid("rename-before"),
                 path="before.rs",
             ),
         )
         self.control("activate", plan)
         child = self.client.request(
-            "thread.fork", dict(op_id="fork", version=renamed["version"])
+            "thread.fork", dict(op_id=fixture_uuid("fork"), version=renamed["version"])
         )
         self.client.request(
             "document.replace",
@@ -1023,26 +1034,27 @@ class NativeTeammateTests(unittest.TestCase):
                 thread_id=child["thread_id"],
                 document_id=self.file,
                 base_version=child["version"],
-                op_id="sibling",
+                op_id=fixture_uuid("sibling"),
                 text="private",
             ),
         )
         other = self.client.request(
-            "document.open", dict(op_id="other", path="other.rs", text="test")
+            "document.open",
+            dict(op_id=fixture_uuid("other"), path="other.rs", text="test"),
         )
         changed = self.client.request(
             "document.replace",
             dict(
                 document_id=other["document_id"],
                 base_version=other["version"],
-                op_id="other-edit",
+                op_id=fixture_uuid("other-edit"),
                 text="other",
             ),
         )
         rename = dict(
             document_id=self.file,
             observed_version=changed["version"],
-            op_id="rename",
+            op_id=fixture_uuid("rename"),
             path="after.rs",
         )
         pinned = self.client.request("document.rename", rename)
@@ -1060,7 +1072,7 @@ class NativeTeammateTests(unittest.TestCase):
                 dict(
                     document_id=self.file,
                     base_version=pinned["version"],
-                    op_id=content,
+                    op_id=fixture_uuid(content),
                     text=content,
                 ),
             )
@@ -1091,12 +1103,15 @@ class NativeTeammateTests(unittest.TestCase):
         self.addCleanup(replica.close)
         replica.request(
             "workspace.import",
-            dict(op_id="import", envelope=self.client.request("workspace.export")),
+            dict(
+                op_id=fixture_uuid("import"),
+                envelope=self.client.request("workspace.export"),
+            ),
         )
         replica.request(
             "document.replace",
             dict(
-                op_id="external",
+                op_id=fixture_uuid("external"),
                 document_id=self.file,
                 base_version=replica.request("thread.read")["version"],
                 text="imported",
@@ -1105,20 +1120,21 @@ class NativeTeammateTests(unittest.TestCase):
         packet = replica.request("workspace.export")
         for operation in ["incoming", "duplicate"]:
             self.client.request(
-                "workspace.import", dict(op_id=operation, envelope=packet)
+                "workspace.import", dict(op_id=fixture_uuid(operation), envelope=packet)
             )
         self.client.close(kill=True)
         self.connect()
         self.client.request(
             "document.retire",
             dict(
-                op_id="retire",
+                op_id=fixture_uuid("retire"),
                 document_id=self.file,
                 base_version=self.client.request("thread.read")["version"],
             ),
         )
         replacement = self.client.request(
-            "document.open", dict(op_id="replacement", path="demo.rs", text="new")
+            "document.open",
+            dict(op_id=fixture_uuid("replacement"), path="demo.rs", text="new"),
         )
         self.assertNotEqual(replacement["document_id"], self.file)
         event = self.client.wait_for(
@@ -1142,7 +1158,7 @@ class NativeTeammateTests(unittest.TestCase):
     def test_schedule_worker_limit_and_paged_recovery(self):
         identities = []
         for index in range(17):
-            self.schedule(op_id=str(index), trigger=dict(kind="manual"))
+            self.schedule(op_id=fixture_uuid(str(index)), trigger=dict(kind="manual"))
             identities.append(self.identity)
         page = self.client.request("responsibility.list", self.parent)
         self.assertFalse(page["done"])
@@ -1157,17 +1173,21 @@ class NativeTeammateTests(unittest.TestCase):
         for index, identity in enumerate(identities[:4]):
             self.client.request(
                 "responsibility.run",
-                dict(identity, op_id="run" + str(index), expected_revision=1),
+                dict(
+                    identity,
+                    op_id=fixture_uuid("run" + str(index)),
+                    expected_revision=1,
+                ),
             )
             self.receive()
-        fifth = dict(identities[4], op_id="fifth", expected_revision=1)
+        fifth = dict(identities[4], op_id=fixture_uuid("fifth"), expected_revision=1)
         self.assertEqual(
             self.client.request_raw("responsibility.run", fifth)["error"]["code"],
             "busy",
         )
         self.client.request(
             "responsibility.pause",
-            dict(identities[0], op_id="free", expected_revision=1),
+            dict(identities[0], op_id=fixture_uuid("free"), expected_revision=1),
         )
         self.client.request("responsibility.run", fifth)
         self.receive()
@@ -1210,7 +1230,7 @@ class NativeTeammateTests(unittest.TestCase):
             )["items"],
             [plan],
         )
-        command = dict(self.identity, op_id="run1", expected_revision=1)
+        command = dict(self.identity, op_id=fixture_uuid("run1"), expected_revision=1)
         with sqlite3.connect(self.root / "state") as database:
             database.execute(
                 "CREATE TRIGGER fail_occurrence BEFORE INSERT ON responsibility_occurrences BEGIN SELECT RAISE(ABORT,'rollback'); END"
@@ -1228,7 +1248,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertIn(
             "error",
             self.client.request_raw(
-                "responsibility.run", dict(command, op_id="overlap")
+                "responsibility.run", dict(command, op_id=fixture_uuid("overlap"))
             ),
         )
         self.respond(self.read)
@@ -1239,7 +1259,9 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertEqual(paused["last"]["status"], "cancelled")
         self.assertIn(
             "error",
-            self.client.request_raw("responsibility.run", dict(command, op_id="stale")),
+            self.client.request_raw(
+                "responsibility.run", dict(command, op_id=fixture_uuid("stale"))
+            ),
         )
         self.assertEqual(
             self.client.request(
@@ -1360,7 +1382,7 @@ class NativeTeammateTests(unittest.TestCase):
             "permission_denied",
         )
         args = dict(
-            op_id="approve",
+            op_id=fixture_uuid("approve"),
             proposal_id=proposal,
             document_id=self.file,
             expected_version=self.start["version"],
@@ -1393,7 +1415,8 @@ class NativeTeammateTests(unittest.TestCase):
 
     def prepare_draft(self):
         child = self.client.request(
-            "thread.fork", dict(op_id="fork", version=self.start["version"])
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
         )
         self.begin(thread_id=child["thread_id"], version=child["version"])
         self.receive()
@@ -1420,7 +1443,9 @@ class NativeTeammateTests(unittest.TestCase):
         verified = self.client.request("integration.verify", handle)
         self.assertEqual(verified["evidence"]["content_hash"], candidate["result_hash"])
         return dict(
-            handle, verification_id=verified["verification_id"], op_id="integrate"
+            handle,
+            verification_id=verified["verification_id"],
+            op_id=fixture_uuid("integrate"),
         )
 
     def test_native_review_survives_rename_restart_rollback_and_recall(self):
@@ -1428,7 +1453,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.client.request(
             "document.rename",
             dict(
-                op_id="rename",
+                op_id=fixture_uuid("rename"),
                 document_id=self.file,
                 observed_version=self.start["version"],
                 path="renamed.rs",
@@ -1446,7 +1471,8 @@ class NativeTeammateTests(unittest.TestCase):
         self.connect()
         self.assertEqual(
             self.client.request_raw(
-                "integration.commit", dict(command, verification_id="fake")
+                "integration.commit",
+                dict(command, verification_id=fixture_uuid("fake")),
             )["error"]["code"],
             "verification_required",
         )
@@ -1491,7 +1517,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertEqual(self.client.request("integration.commit", command), receipt)
         self.assertEqual(
             self.client.request_raw(
-                "integration.commit", dict(command, op_id="duplicate")
+                "integration.commit", dict(command, op_id=fixture_uuid("duplicate"))
             )["error"]["code"],
             "already_integrated",
         )
@@ -1521,7 +1547,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.client.request(
             "document.replace",
             dict(
-                op_id="after",
+                op_id=fixture_uuid("after"),
                 document_id=self.file,
                 base_version=receipt["version"],
                 text="follow-up\n",
@@ -1539,7 +1565,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.client.request(
             "document.replace",
             dict(
-                op_id="concurrent",
+                op_id=fixture_uuid("concurrent"),
                 document_id=self.file,
                 base_version=self.start["version"],
                 text="local\n",
@@ -1608,7 +1634,8 @@ class NativeTeammateTests(unittest.TestCase):
 
     def test_child_draft_cannot_enter_default_thread(self):
         child = self.client.request(
-            "thread.fork", dict(op_id="fork", version=self.start["version"])
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
         )
         self.begin(thread_id=child["thread_id"], version=child["version"])
         self.receive()
@@ -1618,7 +1645,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.respond()
         self.assertEqual(self.finish()["draft"]["thread_id"], child["thread_id"])
         args = dict(
-            op_id="wrong-target",
+            op_id=fixture_uuid("wrong-target"),
             proposal_id=proposal,
             document_id=self.file,
             expected_version=self.start["version"],
@@ -1648,7 +1675,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.receive()
         self.respond(self.read)
         reads = self.results()
-        cancel = dict(self.scope, generation="0", op_id="stop")
+        cancel = dict(self.scope, generation="0", op_id=fixture_uuid("stop"))
         self.assertEqual(
             self.client.request_raw("agent.cancel", dict(cancel, generation="1"))[
                 "error"
@@ -1669,7 +1696,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.client.request(
             "document.replace",
             dict(
-                op_id="edit",
+                op_id=fixture_uuid("edit"),
                 document_id=self.file,
                 base_version=self.start["version"],
                 text="newer",
@@ -1693,7 +1720,8 @@ class NativeTeammateTests(unittest.TestCase):
 
     def test_child_scope_and_read_only_profile(self):
         child = self.client.request(
-            "thread.fork", dict(op_id="fork", version=self.start["version"])
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
         )
         self.begin(
             thread_id=child["thread_id"],
@@ -1722,7 +1750,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.respond(self.read, self.memory)
         self.finish("failed")
         self.assertFalse(any(event["kind"] == "tool.called" for event in self.events()))
-        self.begin(op_id="interrupt")
+        self.begin(op_id=fixture_uuid("interrupt"))
         self.receive()
         self.client.close(kill=True)
         self.connect()
@@ -1730,7 +1758,9 @@ class NativeTeammateTests(unittest.TestCase):
             self.client.request("agent.get", self.scope)["status"], "interrupted"
         )
         self.assertEqual(
-            self.client.request("agent.start", dict(self.start, op_id="interrupt")),
+            self.client.request(
+                "agent.start", dict(self.start, op_id=fixture_uuid("interrupt"))
+            ),
             self.handle,
         )
         self.assertEqual(self.events()[-1]["kind"], "run.interrupted")

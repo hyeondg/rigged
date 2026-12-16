@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from protocol import fixture_uuid
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parents[1] / "target/debug/rigged"
@@ -27,7 +28,9 @@ class Client:
         self.sock.connect(str(endpoint))
         self.io = self.sock.makefile("rwb")
         self.seq = 0
-        self.hello = self.call("hello", client_instance_id=client, **scope)
+        self.hello = self.call(
+            "hello", client_instance_id=fixture_uuid(client), **scope
+        )
 
     def call(self, method, **params):
         self.seq += 1
@@ -63,7 +66,9 @@ class Remote(Client):
         self.io = self
         self.seq = 0
         try:
-            self.hello = self.call("hello", client_instance_id="same-client")
+            self.hello = self.call(
+                "hello", client_instance_id=fixture_uuid("same-client")
+            )
         except Exception:
             self.close()
             raise
@@ -118,13 +123,13 @@ class DebugServer(unittest.TestCase):
                             )
                             doc = client.call(
                                 "document.open",
-                                op_id="open",
+                                op_id=fixture_uuid("open"),
                                 path="example",
                                 text="source",
                             )
                             client.call(
                                 "annotation.create",
-                                op_id="note",
+                                op_id=fixture_uuid("note"),
                                 document_id=doc["document_id"],
                                 version=doc["version"],
                                 start=0,
@@ -190,7 +195,9 @@ class Shared(unittest.TestCase):
         self.server.wait(5)
 
     def open(self):
-        view = self.a.call("document.open", op_id="open", path="file", text="abc\r\n")
+        view = self.a.call(
+            "document.open", op_id=fixture_uuid("open"), path="file", text="abc\r\n"
+        )
         self.doc = view["document_id"]
         self.assertEqual(view["text"], "abc\n")
         return view
@@ -213,7 +220,7 @@ class Shared(unittest.TestCase):
         thread = self.a.call("thread.read")["thread_id"]
         plan = self.a.call(
             "responsibility.set",
-            op_id="set",
+            op_id=fixture_uuid("set"),
             expected_revision=0,
             actor_id="native:reviewer",
             template_id="explain_change",
@@ -224,11 +231,14 @@ class Shared(unittest.TestCase):
         identity = dict(thread_id=thread, responsibility_id=plan["responsibility_id"])
         self.assertEqual(self.b.call("responsibility.get", **identity), plan)
         active = self.b.call(
-            "responsibility.activate", **identity, op_id="activate", expected_revision=1
+            "responsibility.activate",
+            **identity,
+            op_id=fixture_uuid("activate"),
+            expected_revision=1,
         )
         self.a.call(
             "document.replace",
-            op_id="edit",
+            op_id=fixture_uuid("edit"),
             document_id=self.doc,
             base_version=view["version"],
             text="new",
@@ -251,11 +261,13 @@ class Shared(unittest.TestCase):
     def test_one_client_prepares_another_approves_with_one_publication(self):
         view = self.open()
         parent = self.b.call("thread.read")
-        child = self.a.call("thread.fork", op_id="fork", version=view["version"])
+        child = self.a.call(
+            "thread.fork", op_id=fixture_uuid("fork"), version=view["version"]
+        )
         self.a.call(
             "document.replace",
             thread_id=child["thread_id"],
-            op_id="edit",
+            op_id=fixture_uuid("edit"),
             document_id=self.doc,
             base_version=child["version"],
             text="child\n",
@@ -273,7 +285,9 @@ class Shared(unittest.TestCase):
         self.assertEqual(self.b.call("integration.get", **handle)["text"], "child\n")
         proof = self.b.call("integration.verify", **handle)
         command = dict(
-            **handle, op_id="approve", verification_id=proof["verification_id"]
+            **handle,
+            op_id=fixture_uuid("approve"),
+            verification_id=proof["verification_id"],
         )
         before = self.a.call("workspace.subscribe")
         receipt = self.b.call("integration.commit", **command)
@@ -288,7 +302,9 @@ class Shared(unittest.TestCase):
     def test_child_enrollment_offline_chains_and_publication_isolation(self):
         view = self.open()
         original = self.a.call("workspace.subscribe")
-        child = self.a.call("thread.fork", op_id="fork", version=view["version"])
+        child = self.a.call(
+            "thread.fork", op_id=fixture_uuid("fork"), version=view["version"]
+        )
         scope = {"thread_id": child["thread_id"]}
         editor = Client(self.path, "editor", **scope)
         self.addCleanup(editor.close)
@@ -301,7 +317,7 @@ class Shared(unittest.TestCase):
             editor.call("document.read", document_id=self.doc)
         command = {
             **scope,
-            "op_id": "offline",
+            "op_id": fixture_uuid("offline"),
             "document_id": self.doc,
             "sequence": 1,
             "before_hash": sha("abc\n"),
@@ -327,14 +343,16 @@ class Shared(unittest.TestCase):
             "workspace.changes", **scope, stream_id=cursor["stream_id"], after=0
         )
         self.assertEqual(len(updates["events"]), 1)
-        self.assertEqual(updates["events"][0]["client_instance_id"], "b")
-        self.assertEqual(updates["events"][0]["op_id"], "offline")
+        self.assertEqual(updates["events"][0]["client_instance_id"], fixture_uuid("b"))
+        self.assertEqual(updates["events"][0]["op_id"], fixture_uuid("offline"))
 
     def test_memory_honors_bound_children_and_pinned_source_versions(self):
         view = self.open()
         self.assertIn("thread_memory", self.a.hello["capabilities"])
         root = self.a.call("thread.read")
-        child = self.a.call("thread.fork", op_id="fork", version=view["version"])
+        child = self.a.call(
+            "thread.fork", op_id=fixture_uuid("fork"), version=view["version"]
+        )
         scope = {"thread_id": child["thread_id"]}
         editor = Client(self.path, "child", **scope)
         self.addCleanup(editor.close)
@@ -342,7 +360,7 @@ class Shared(unittest.TestCase):
         note = editor.call(
             "annotation.create",
             **scope,
-            op_id="child-note",
+            op_id=fixture_uuid("child-note"),
             document_id=self.doc,
             version=child["version"],
             start=0,
@@ -410,7 +428,7 @@ echo octo-test
         self.assertEqual(self.b.hello["principal_id"], f"uid:{os.geteuid()}")
         view = self.open()
         create = dict(
-            op_id="note",
+            op_id=fixture_uuid("note"),
             document_id=self.doc,
             version=view["version"],
             start=0,
@@ -421,7 +439,11 @@ echo octo-test
         )
         note = self.a.call("annotation.create", **create)
         self.assertEqual(note["author"], "octo-test")
-        reply = dict(op_id="reply", annotation_id=note["annotation_id"], body="Because")
+        reply = dict(
+            op_id=fixture_uuid("reply"),
+            annotation_id=note["annotation_id"],
+            body="Because",
+        )
         saved = self.b.call("annotation.reply", **reply)
         self.assertEqual(saved["replies"][0]["author"], "octo-test")
 
@@ -433,7 +455,9 @@ echo octo-test
         self.assertEqual(self.b.call("annotation.reply", **reply), saved)
         with self.assertRaisesRegex(ValueError, "idempotency_conflict"):
             self.b.call("annotation.reply", **dict(reply, body="changed"))
-        updated = self.b.call("annotation.reply", **dict(reply, op_id="next"))
+        updated = self.b.call(
+            "annotation.reply", **dict(reply, op_id=fixture_uuid("next"))
+        )
         self.assertCountEqual(
             [item["author"] for item in updated["replies"]], ["octo-test", "Local Name"]
         )
@@ -470,7 +494,7 @@ echo octo-test
                 version=view["version"],
                 start=0,
                 end=1,
-                op_id=op,
+                op_id=fixture_uuid(op),
                 body="Why " + op + "?",
             )["annotation_id"]
 
@@ -593,13 +617,18 @@ echo octo-test
                 client.call("shared.read", kind=kind, id=hidden)
         for client, forbidden in [(bob, key), (alice, private)]:
             with self.assertRaisesRegex(ValueError, "permission_denied"):
-                client.call("shared.reply", id=forbidden, body="Denied", op_id="post")
+                client.call(
+                    "shared.reply",
+                    id=forbidden,
+                    body="Denied",
+                    op_id=fixture_uuid("post"),
+                )
         for _ in range(2):
             alice.call(
                 "shared.reply",
                 id=key,
                 body="For compatibility.",
-                op_id="post",
+                op_id=fixture_uuid("post"),
                 author="forged",
             )
         note = self.a.call("annotation.read", annotation_id=key)
@@ -632,7 +661,7 @@ echo octo-test
                 start=start,
                 end=start + 1,
                 body=body,
-                op_id=op,
+                op_id=fixture_uuid(op),
             )
 
         note = post("included", 0, "why a")
@@ -680,7 +709,7 @@ echo octo-test
             document_id=self.doc,
             base_version=version,
             edits=[dict(start=0, end=1, text="X")],
-            op_id="change",
+            op_id=fixture_uuid("change"),
         )
         self.server.kill()
         self.server.wait(5)
@@ -704,7 +733,7 @@ echo octo-test
             document_id=self.doc,
             base_version=view["version"],
             edits=[dict(start=0, end=3, text="xyz")],
-            op_id="changed",
+            op_id=fixture_uuid("changed"),
         )
         acp = AcpClient(self.root, self.root / "state.sqlite3", socket_path=self.path)
         self.addCleanup(acp.close)
@@ -753,13 +782,13 @@ echo octo-test
             version=view["version"],
             start=0,
             end=1,
-            op_id="post",
+            op_id=fixture_uuid("post"),
             body="Keep this prefix?",
         )
         key = post["annotation_id"]
         self.b.call(
             "annotation.reply",
-            op_id="reply",
+            op_id=fixture_uuid("reply"),
             annotation_id=key,
             body="Yes, for compatibility.",
         )
@@ -803,7 +832,7 @@ echo octo-test
         def edit(c, letter):
             return c.call(
                 "document.edit_local",
-                op_id="same",
+                op_id=fixture_uuid("same"),
                 sequence=1,
                 document_id=self.doc,
                 before_hash=sha("abc\n"),
@@ -825,8 +854,8 @@ echo octo-test
         z = self.b.call(
             "document.edit_local",
             sequence=2,
-            previous_op="same",
-            op_id="next",
+            previous_op=fixture_uuid("same"),
+            op_id=fixture_uuid("next"),
             document_id=self.doc,
             before_hash=sha("aYc\n"),
             after_hash=sha("aY!c\n"),
@@ -834,17 +863,24 @@ echo octo-test
         )
         self.assertCountEqual(z["text"], "aXY!c\n")
         for i in range(2):
-            u = self.b.call("document.undo", op_id="u" + str(i), document_id=self.doc)
+            u = self.b.call(
+                "document.undo", op_id=fixture_uuid("u" + str(i)), document_id=self.doc
+            )
         self.assertEqual(u["text"], "aXc\n")
         for i in range(2):
-            u = self.b.call("document.redo", op_id="r" + str(i), document_id=self.doc)
+            u = self.b.call(
+                "document.redo", op_id=fixture_uuid("r" + str(i)), document_id=self.doc
+            )
         self.assertEqual(u["text"], z["text"])
         self.stop()
         self.start()
         self.assertEqual(edit(self.b, "Y"), y)
         with self.assertRaisesRegex(ValueError, "dependency"):
             self.b.call(
-                "document.edit_local", sequence=4, op_id="bad", document_id=self.doc
+                "document.edit_local",
+                sequence=4,
+                op_id=fixture_uuid("bad"),
+                document_id=self.doc,
             )
         self.assertEqual(
             self.b.call("document.read", document_id=self.doc)["text"], z["text"]
@@ -853,7 +889,9 @@ echo octo-test
     def test_cursor_and_causality(self):
         v = self.open()
         head = self.a.call("workspace.subscribe")
-        b = self.b.call("document.open", op_id="open", path="file", text="different")
+        b = self.b.call(
+            "document.open", op_id=fixture_uuid("open"), path="file", text="different"
+        )
         self.assertEqual(b["document_id"], self.doc)
         self.assertFalse(b["created"])
         p = dict(
@@ -861,7 +899,7 @@ echo octo-test
             version=v["version"],
             start=0,
             end=1,
-            op_id="post",
+            op_id=fixture_uuid("post"),
             body="hey",
         )
         post = self.a.call("annotation.create", **p)
@@ -869,12 +907,15 @@ echo octo-test
         key = post["annotation_id"]
         for c in (self.a, self.b):
             reply = c.call(
-                "annotation.reply", op_id="reply", annotation_id=key, body="reply"
+                "annotation.reply",
+                op_id=fixture_uuid("reply"),
+                annotation_id=key,
+                body="reply",
             )
         self.assertEqual(len({r["reply_id"] for r in reply["replies"]}), 2)
         result = self.a.call(
             "annotation.set_status",
-            op_id="resolve",
+            op_id=fixture_uuid("resolve"),
             annotation_id=key,
             status="resolved",
             observed_version=post["version"],
@@ -883,7 +924,9 @@ echo octo-test
         events = self.a.call(
             "workspace.changes", after=head["sequence"], stream_id=head["stream_id"]
         )["events"]
-        self.assertEqual([e["client_instance_id"] for e in events], list("baaba"))
+        self.assertEqual(
+            [e["client_instance_id"] for e in events], list(map(fixture_uuid, "baaba"))
+        )
         self.connect("a")
         with self.assertRaisesRegex(ValueError, "fenced"):
             self.a.call("document.list")
@@ -893,7 +936,7 @@ echo octo-test
         v = self.open()
         self.a.call(
             "document.edit_local",
-            op_id="insert",
+            op_id=fixture_uuid("insert"),
             sequence=1,
             document_id=self.doc,
             before_hash=sha(v["text"]),
@@ -902,13 +945,15 @@ echo octo-test
             edits=[dict(start=0, end=0, text="!")],
         )
         self.assertEqual(
-            self.a.call("document.undo", op_id="undo", document_id=self.doc)["text"],
+            self.a.call(
+                "document.undo", op_id=fixture_uuid("undo"), document_id=self.doc
+            )["text"],
             v["text"],
         )
         with self.assertRaisesRegex(ValueError, "stale_version"):
             self.b.call(
                 "document.replace",
-                op_id="old",
+                op_id=fixture_uuid("old"),
                 document_id=self.doc,
                 base_version=v["version"],
                 text="stale",
@@ -918,7 +963,7 @@ echo octo-test
         v = self.open()
         ann = self.a.call(
             "annotation.create",
-            op_id="ann",
+            op_id=fixture_uuid("ann"),
             document_id=self.doc,
             version=v["version"],
             body="review",
@@ -928,7 +973,7 @@ echo octo-test
         for c, n in [(self.a, 0), (self.b, 1)]:
             r = c.call(
                 "annotation.rebind",
-                op_id="bind",
+                op_id=fixture_uuid("bind"),
                 annotation_id=ann["annotation_id"],
                 document_id=self.doc,
                 start=n,
@@ -941,7 +986,7 @@ echo octo-test
         with self.assertRaises(ValueError):
             self.a.call(
                 "annotation.rebind",
-                op_id="invalid",
+                op_id=fixture_uuid("invalid"),
                 annotation_id=ann["annotation_id"],
                 document_id=self.doc,
                 start=0,
@@ -953,7 +998,7 @@ echo octo-test
         for c, name in [(self.a, "left"), (self.b, "right")]:
             moved = c.call(
                 "document.rename",
-                op_id="move",
+                op_id=fixture_uuid("move"),
                 document_id=self.doc,
                 path=name,
                 observed_version=v["version"],
@@ -961,7 +1006,7 @@ echo octo-test
         self.assertEqual(moved["path_candidates"], ["left", "right"])
         final = self.a.call(
             "document.rename",
-            op_id="pick",
+            op_id=fixture_uuid("pick"),
             document_id=self.doc,
             path="file",
             observed_version=moved["version"],
@@ -969,10 +1014,12 @@ echo octo-test
         self.a.call(
             "document.retire",
             document_id=self.doc,
-            op_id="delete",
+            op_id=fixture_uuid("delete"),
             base_version=final["version"],
         )
-        new = self.b.call("document.open", op_id="new", path="file", text="")
+        new = self.b.call(
+            "document.open", op_id=fixture_uuid("new"), path="file", text=""
+        )
         self.assertNotEqual(new["document_id"], self.doc)
         self.assertEqual(
             self.a.call("document.read", document_id=self.doc, version=v["version"])[
@@ -996,14 +1043,14 @@ echo octo-test
             "annotation.create",
             document_id=self.doc,
             version=v["version"],
-            op_id="p",
+            op_id=fixture_uuid("p"),
             start=0,
             end=1,
             body="make edit",
         )
         params = dict(
             annotation_id=anchor["annotation_id"],
-            op_id="assign",
+            op_id=fixture_uuid("assign"),
             agent_id="rigged",
         )
         task = self.a.call("annotation.assign", **params)
@@ -1033,7 +1080,7 @@ echo octo-test
             "CREATE TRIGGER fail BEFORE INSERT ON publications BEGIN SELECT RAISE(ABORT,'simulated disk error'); END"
         )
         args = dict(
-            op_id="p",
+            op_id=fixture_uuid("p"),
             version=v["version"],
             document_id=self.doc,
             start=0,
@@ -1069,7 +1116,7 @@ echo octo-test
             post = pool.submit(
                 self.b.call,
                 "annotation.create",
-                op_id="p",
+                op_id=fixture_uuid("p"),
                 version=v["version"],
                 document_id=self.doc,
                 start=0,
@@ -1092,7 +1139,7 @@ echo octo-test
         for i in range(110):
             self.b.call(
                 "annotation.set_status",
-                op_id="s" + str(i),
+                op_id=fixture_uuid("s" + str(i)),
                 annotation_id=key,
                 observed_version=post.result()["version"],
                 status="open",
@@ -1110,7 +1157,7 @@ echo octo-test
             self.a.call(
                 "annotation.create",
                 document_id=self.doc,
-                op_id="quote",
+                op_id=fixture_uuid("quote"),
                 version=v["version"],
                 start=0,
                 end=1,

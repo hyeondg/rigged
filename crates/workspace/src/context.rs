@@ -8,9 +8,10 @@ use loro::LoroDoc;
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::thread_index::ThreadIndex;
-use super::{Document, ThreadSpan, Workspace, checked, hash, integer, require_record, string};
+use super::{Document, ThreadSpan, Workspace, checked, integer, require_record, string};
 
 const PAGE_BYTES: usize = 128 * 1024;
 const PAGE_SIZE: usize = 64;
@@ -18,8 +19,8 @@ const PAGE_SIZE: usize = 64;
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Seed {
-    Selection { version: String, document_id: String, start: usize, end: usize },
-    Thread { version: String, annotation_id: String },
+    Selection { version: String, document_id: Uuid, start: usize, end: usize },
+    Thread { version: String, annotation_id: Uuid },
 }
 
 impl Seed {
@@ -29,36 +30,39 @@ impl Seed {
         }
     }
 
-    fn digest(&self) -> Result<String> {
-        Ok(hash(&serde_json::to_vec(&("native-v1", self))?))
+    fn digest(&self) -> Result<Uuid> {
+        Ok(protocol::stable_uuid("context", serde_json::to_vec(self)?))
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Handle {
-    context_id: String,
+    context_id: Uuid,
     seed: Seed,
 }
 
 struct Region {
-    document_id: String,
+    document_id: Uuid,
     start: usize,
     end: usize,
 }
 
 struct Discussion {
-    id: String,
+    id: Uuid,
     matches: Vec<ThreadSpan>,
 }
 
 impl Handle {
     fn from_request(method: &str, input: &Value) -> Result<Self> {
         if method == "context.selection" {
+            super::validate_ids(input)?;
             let seed: Seed = serde_json::from_value(input.clone())
                 .context("invalid_params: expected version and either document_id/start/end or annotation_id")?;
             Ok(Self { context_id: seed.digest()?, seed })
         } else {
+            super::validate_ids(&input["context"])?;
+            super::validate_ids(&input["context"]["seed"])?;
             let handle: Handle = serde_json::from_value(input["context"].clone())
                 .context("invalid_params: missing or invalid context handle")?;
             ensure!(handle.context_id == handle.seed.digest()?, "invalid_params: context seed mismatch");
@@ -70,13 +74,13 @@ impl Handle {
 #[derive(Default)]
 struct Discussions {
     items: Vec<Discussion>,
-    grouped: BTreeMap<String, usize>,
+    grouped: BTreeMap<Uuid, usize>,
 }
 
 impl Discussions {
-    fn group(&mut self, id: &str) -> Result<&mut Discussion> {
-        let index = *self.grouped.entry(id.to_owned()).or_insert_with(|| {
-            self.items.push(Discussion { id: id.into(), matches: Vec::new() });
+    fn group(&mut self, id: Uuid) -> Result<&mut Discussion> {
+        let index = *self.grouped.entry(id).or_insert_with(|| {
+            self.items.push(Discussion { id, matches: Vec::new() });
             self.items.len() - 1
         });
         self.items.get_mut(index).context("invalid context thread index")
@@ -88,9 +92,9 @@ impl Discussions {
             // Only concurrent claims can repeat an ID, apart from the
             // focal discussion already inserted by a thread seed.
             if span.ambiguous || self.grouped.contains_key(&span.annotation_id) {
-                self.group(&span.annotation_id)?.matches.push(span);
+                self.group(span.annotation_id)?.matches.push(span);
             } else {
-                self.items.push(Discussion { id: span.annotation_id.clone(), matches: vec![span] });
+                self.items.push(Discussion { id: span.annotation_id, matches: vec![span] });
             }
         }
         Ok(())
@@ -118,15 +122,15 @@ impl Workspace {
         let mut semantic = None;
         let region = match &handle.seed {
             Seed::Selection { document_id, start, end, .. } => {
-                Some(Region { document_id: document_id.clone(), start: *start, end: *end })
+                Some(Region { document_id: *document_id, start: *start, end: *end })
             }
             Seed::Thread { annotation_id, .. } => {
-                let thread = self.annotation_view(&doc, annotation_id)?;
+                let thread = self.annotation_view(&doc, &annotation_id.to_string())?;
                 let resolution = &thread["resolution"];
                 let status = string(resolution, "status")?;
                 focus = Some(json!({"annotation_id":annotation_id, "status":status}));
                 // Keep the original evidence even if no current target is safe to expand.
-                discussions.group(annotation_id)?;
+                discussions.group(*annotation_id)?;
                 if matches!(status, "present_unchanged" | "present_modified" | "partially_deleted") {
                     let target = &resolution["targets"][0];
                     let id = string(target, "document_id")?;
@@ -136,7 +140,7 @@ impl Workspace {
                         None
                     } else {
                         Some(Region {
-                            document_id: id.into(),
+                            document_id: view.id,
                             start: integer(target, "start")?,
                             end: integer(target, "end")?,
                         })
@@ -147,11 +151,11 @@ impl Workspace {
             }
         };
         let root = if let Some(region) = region {
-            let id = &region.document_id;
-            let view = self.projected(&doc, id)?;
+            let id = region.document_id;
+            let view = self.projected(&doc, &id.to_string())?;
             ensure!(!view.retired, "retired: select a retained version before retirement");
             let text = view.text_in(region.start, region.end)?;
-            let threads = self.thread_index(&doc, id, &view)?;
+            let threads = self.thread_index(&doc, &view)?;
             discussions.extend(threads.intersecting(region.start, region.end))?;
             if let Some(provider) = provider {
                 let scope = Scope { doc: &doc, version, view: &view, threads: &threads };
@@ -169,7 +173,10 @@ impl Workspace {
 
         if method == "context.read" {
             let id = string(input, "annotation_id")?;
-            ensure!(discussions.items.iter().any(|item| item.id == id), "not_found: thread outside the pinned context");
+            ensure!(
+                discussions.items.iter().any(|item| item.id.to_string() == id),
+                "not_found: thread outside the pinned context"
+            );
             return checked(self.annotation_view(&doc, id)?);
         }
         let offset = match method {
@@ -198,7 +205,7 @@ impl Discussions {
         let mut threads = Vec::new();
         let mut bytes = 0;
         for discussion in self.items.iter().skip(offset).take(PAGE_SIZE) {
-            let note = require_record(doc, "annotations", &discussion.id)?;
+            let note = require_record(doc, "annotations", &discussion.id.to_string())?;
             let original = &note["original"];
             let item = json!({
                 "annotation_id":discussion.id,"author":note["author"],"body":note["body"],
@@ -232,9 +239,9 @@ struct Scope<'a> {
 
 impl Scope<'_> {
     fn expand(&self, provider: &SemanticIndex, region: &Region) -> Result<Value> {
-        let id = &region.document_id;
+        let id = region.document_id;
         let parsed = provider.for_selection(
-            id,
+            &id.to_string(),
             self.view.path_str()?,
             self.version,
             self.view.rope(),
@@ -254,7 +261,7 @@ impl Scope<'_> {
             // The root page has priority. Deferred targets remain addressable
             // without recursively expanding the same declaration.
             if end - start <= remaining {
-                let seed = Seed::Selection { document_id: id.clone(), version: self.version.into(), start, end };
+                let seed = Seed::Selection { document_id: id, version: self.version.into(), start, end };
                 let handle = Handle { context_id: seed.digest()?, seed };
                 let mut discussions = Discussions::default();
                 discussions.extend(self.threads.intersecting(start, end))?;
@@ -285,6 +292,26 @@ impl Scope<'_> {
 mod tests {
     use crate::tests::TestWorkspace;
     use crate::*;
+
+    #[test]
+    fn context_rejects_noncanonical_keys_even_inside_continuations() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let doc = instance.create("a", "code");
+        let id = Uuid::parse_str(string(&doc, "document_id")?)?;
+        let seed = json!({"version":doc["version"],"document_id":id,"start":0,"end":1});
+        let page = instance.workspace.request("context.selection", seed)?;
+        let mut handle = page["context"].clone();
+        parse_uuid(string(&handle, "context_id")?, "context_id")?;
+        handle["seed"]["document_id"] = id.simple().to_string().into();
+        assert!(instance.workspace.request("context.page", json!({"context":handle,"offset":0})).is_err());
+        for invalid in [
+            json!({"version":doc["version"],"annotation_id":"note"}),
+            json!({"version":doc["version"],"document_id":"file","start":0,"end":1}),
+        ] {
+            assert!(instance.workspace.selection_context(invalid, &semantic::SemanticIndex::default()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn context_pages_and_detail_reads_survive_edits_and_restart() -> Result<()> {
@@ -502,7 +529,8 @@ mod benchmark {
             workspace.doc.get_text(text_root(&id)).insert_utf8(0, &source)?;
         }
         workspace.doc.commit();
-        workspace.snapshot = workspace.validate_project_at(&workspace.doc, &workspace.workspace_id, None, |_| true)?;
+        workspace.snapshot =
+            workspace.validate_project_at(&workspace.doc, &workspace.workspace_id.to_string(), None, |_| true)?;
         let call = SOURCE.rfind("retry").context("missing call")?;
         let mut records = Vec::with_capacity(threads);
         for number in 0..documents {
@@ -541,7 +569,8 @@ mod benchmark {
         }
         workspace.doc.commit();
         let started = Instant::now();
-        workspace.snapshot = workspace.validate_project_at(&workspace.doc, &workspace.workspace_id, None, |_| true)?;
+        workspace.snapshot =
+            workspace.validate_project_at(&workspace.doc, &workspace.workspace_id.to_string(), None, |_| true)?;
         println!("projection_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
         Ok(())
     }
@@ -591,7 +620,7 @@ mod benchmark {
             loop {
                 let threads = page["threads"].as_array().context("missing page")?;
                 for thread in threads {
-                    seen.push(string(thread, "annotation_id")?.to_owned());
+                    seen.push(protocol::parse_uuid(string(thread, "annotation_id")?, "annotation_id")?);
                 }
                 if page["next"].is_null() {
                     break;
@@ -603,7 +632,7 @@ mod benchmark {
             assert!(seen.iter().eq(spans.iter().map(|span| &span.annotation_id)));
             let last = seen.last().context("missing final thread")?;
             let detail = workspace.request("context.read", json!({"context":page["context"],"annotation_id":last}))?;
-            assert_eq!(detail["annotation_id"], *last);
+            assert_eq!(detail["annotation_id"], last.to_string());
             let cold = Instant::now();
             let page = workspace.selection_context(seed.clone(), &provider)?;
             println!(

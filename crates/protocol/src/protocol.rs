@@ -3,7 +3,27 @@ mod actor;
 pub use actor::{Actor, Grants, Permission, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::{Builder, Uuid};
 
+pub fn parse_uuid(value: &str, field: &str) -> anyhow::Result<Uuid> {
+    let invalid = || anyhow::anyhow!("invalid_params: {field} must be a canonical UUID");
+    let id = Uuid::parse_str(value).map_err(|_| invalid())?;
+    if id.is_nil() || id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != value {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+/// Domain separation keeps deterministic UUIDs distinct across kinds of records.
+pub fn stable_uuid(domain: &str, key: impl AsRef<[u8]>) -> Uuid {
+    let digest = Sha256::new().chain_update(domain).chain_update([0]).chain_update(key).finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+pub const WORKSPACE_SCHEMA: &str = "4";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;

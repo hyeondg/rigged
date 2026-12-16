@@ -158,7 +158,11 @@ pub async fn serve(
         Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     ) = if let Some(socket) = socket {
         let (read, mut write) = tokio::net::UnixStream::connect(socket).await?.into_split();
-        write_frame(&mut write,&json!({"v":1,"method":"hello","id":"enroll","params":{"client_instance_id":format!("acp-{}",uuid::Uuid::new_v4())}})).await?;
+        write_frame(
+            &mut write,
+            &json!({"v":1,"method":"hello","id":"enroll","params":{"client_instance_id":uuid::Uuid::new_v4()}}),
+        )
+        .await?;
         (Box::new(write), Box::new(read))
     } else {
         let mut command = Command::new(std::env::current_exe()?);
@@ -833,7 +837,7 @@ impl Adapter {
                     "proposal_id":proposal["id"],
                     "document_id":binding.document_id,
                     "expected_version":binding.version,
-                    "op_id":format!("acp-commit-{}", proposal["id"].as_str().context("missing proposal id")?)
+                    "op_id":protocol::stable_uuid("acp-commit",proposal["id"].as_str().context("missing proposal id")?)
                 });
                 self.request_owner("proposal.commit", commit, Pending::Commit(session)).await
             } else {

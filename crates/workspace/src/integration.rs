@@ -56,6 +56,7 @@ impl Workspace {
     }
 
     pub fn integration(&mut self, method: &str, input: &Value, store: &mut Store) -> Result<Value> {
+        validate_ids(input)?;
         let target = string(input, "thread_id")?;
         if method == "integration.prepare" {
             return self.prepare_integration(input, store);
@@ -237,7 +238,7 @@ impl Workspace {
     fn check_destination(&self, file: &str, path: &Path) -> Result<()> {
         validate_path(path)?;
         ensure!(
-            !self.snapshot.documents.iter().any(|(id, other)| id != file
+            !self.snapshot.documents.iter().any(|(id, other)| id.to_string() != file
                 && !other.retired
                 && other.path_candidates.iter().any(|claim| claim == path)),
             "path_conflict: destination already occupied"
@@ -257,7 +258,7 @@ impl Workspace {
         body["result_hash"] = hash(text.as_bytes()).into();
         body.as_object_mut().context("malformed candidate")?.remove("candidate_id");
         let encoded = serde_json::to_string(&body)?;
-        let id = hash(encoded.as_bytes());
+        let id = stable_uuid("candidate", &encoded).to_string();
         body["candidate_id"] = id.clone().into();
         let candidate = checked(body)?;
         self.connection.execute(
@@ -284,7 +285,7 @@ impl Workspace {
             )
             .optional()?
             .context("not_found: no candidate in this target")?;
-        ensure!(hash(bytes.as_bytes()) == id, "storage: invalid integration digest");
+        ensure!(stable_uuid("candidate", &bytes).to_string() == id, "storage: invalid integration digest");
         let mut body: Value = serde_json::from_str(&bytes)?;
         ensure!(body["thread_id"] == self.thread_id(), "storage: wrong target");
         body["candidate_id"] = id.into();
@@ -323,7 +324,10 @@ impl Workspace {
             })
             .optional()?;
         let Some((verification, evidence)) = saved else { return Ok(None) };
-        ensure!(hash(evidence.as_bytes()) == verification, "storage: invalid verification digest");
+        ensure!(
+            stable_uuid("verification", &evidence).to_string() == verification,
+            "storage: invalid verification digest"
+        );
         let evidence: Value = serde_json::from_str(&evidence)?;
         ensure!(evidence["candidate_id"] == id, "storage: wrong verification record");
         Ok(Some((verification, evidence)))
@@ -345,7 +349,7 @@ impl Workspace {
             })
             .map_err(|_| anyhow!("verification_failed: candidate cannot be applied"))?;
         if candidate["target_path"] != candidate["path"] {
-            self.write_rename(&staged, &self.doc, file, path, &format!("preview-{id}"), "review")?;
+            self.write_rename(&staged, &self.doc, file, path, &stable_uuid("preview", id).to_string(), "review")?;
         }
         staged.commit();
         let reopened = LoroDoc::new();
@@ -362,7 +366,7 @@ impl Workspace {
         let evidence = json!({"candidate_id":id,"check":"loro_snapshot_roundtrip_v1","path":path,
             "content_hash":result.content_hash,"byte_length":result.rope().len()});
         let encoded = serde_json::to_string(&evidence)?;
-        let verification = hash(encoded.as_bytes());
+        let verification = stable_uuid("verification", &encoded).to_string();
         self.connection.execute(
             "INSERT INTO integration_checks(id,candidate_id,evidence) VALUES(?,?,?)
             ON CONFLICT(id) DO NOTHING",

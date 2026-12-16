@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from protocol import fixture_uuid
 
 from shared import BIN, Client
 
@@ -191,20 +192,23 @@ class LanguageServerTests(unittest.TestCase):
         self.b = Client(socket, "editor-two")
         self.addCleanup(self.b.close)
         self.source = self.a.call(
-            "document.open", path="main.fx", text="🙂 run()", op_id="source"
+            "document.open",
+            path="main.fx",
+            text="🙂 run()",
+            op_id=fixture_uuid("source"),
         )["document_id"]
         target = self.a.call(
             "document.open",
             path="lib file.fx",
             text="fn run(){ work() }",
-            op_id="target",
+            op_id=fixture_uuid("target"),
         )
         self.target = target["document_id"]
         self.note = self.a.call(
             "annotation.create",
             document_id=self.target,
             version=target["version"],
-            op_id="comment",
+            op_id=fixture_uuid("comment"),
             start=10,
             end=14,
             body="why work?",
@@ -219,7 +223,7 @@ class LanguageServerTests(unittest.TestCase):
     def edit(self):
         return self.b.call(
             "document.edit",
-            op_id="change",
+            op_id=fixture_uuid("change"),
             document_id=self.target,
             base_version=self.seed["version"],
             edits=[{"start": 0, "end": 0, "text": " "}],
@@ -267,14 +271,17 @@ class LanguageServerTests(unittest.TestCase):
 
     def test_assignment_pins_cross_file_context_before_task_record(self):
         focal = self.a.call(
-            "annotation.create", **self.seed, op_id="focal", body="explain run"
+            "annotation.create",
+            **self.seed,
+            op_id=fixture_uuid("focal"),
+            body="explain run",
         )
         seed = dict(annotation_id=focal["annotation_id"], version=focal["version"])
         page = self.a.call("context.selection", **seed)
         task = self.a.call(
             "annotation.assign",
             annotation_id=focal["annotation_id"],
-            op_id="assign",
+            op_id=fixture_uuid("assign"),
             agent_id="rigged",
         )
         self.assertEqual(task["base_version"], focal["version"])
@@ -292,7 +299,10 @@ class LanguageServerTests(unittest.TestCase):
 
     def test_changed_assignment_rejects_before_recording_task(self):
         focal = self.a.call(
-            "annotation.create", **self.seed, op_id="focal", body="explain run"
+            "annotation.create",
+            **self.seed,
+            op_id=fixture_uuid("focal"),
+            body="explain run",
         )
         delay = self.root / "delay"
         delay.touch()
@@ -301,7 +311,7 @@ class LanguageServerTests(unittest.TestCase):
                 self.a.call,
                 "annotation.assign",
                 annotation_id=focal["annotation_id"],
-                op_id="assign",
+                op_id=fixture_uuid("assign"),
                 agent_id="rigged",
             )
             for _ in range(200):

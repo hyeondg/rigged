@@ -123,7 +123,7 @@ function M.setup(opts)
   opts = opts or {}
   if opts.thread_id ~= nil then
     assert(
-      opts.socket and type(opts.thread_id) == 'string' and #opts.thread_id == 43 and opts.thread_id:match('^thread%-%x[%x%-]+$'),
+      opts.socket and type(opts.thread_id) == 'string' and opts.thread_id:match('^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$'),
       'Expected a private socket and a child Thread ID'
     )
   end

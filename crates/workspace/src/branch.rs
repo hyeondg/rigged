@@ -6,33 +6,37 @@ use loro::{CommitOptions, ExportMode, LoroDoc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use store::StagedFork;
+use uuid::Uuid;
 
 use super::{
     Workspace, WorkspaceSnapshot, check_identifier, checked, hash, insert_record, integer, optional_string, read_map,
-    require_record, string, uuid, version_frontiers, version_of,
+    require_record, stable_uuid, string, version_frontiers, version_of,
 };
 
 pub(super) struct Branch {
-    pub(super) id: String,
+    pub(super) id: Uuid,
     pub(super) parent: Value,
     initial: String,
 }
 
 impl Workspace {
-    pub(super) fn scope(&self) -> &str {
-        self.branch.as_ref().map_or(&self.workspace_id, |branch| &branch.id)
+    pub(super) fn scope(&self) -> Uuid {
+        self.branch.as_ref().map_or(self.workspace_id, |branch| branch.id)
     }
 
     pub(super) fn thread_id(&self) -> String {
-        self.branch.as_ref().map_or_else(|| self.default_thread_id(), |branch| branch.id.clone())
+        self.branch.as_ref().map_or_else(|| self.default_thread_id(), |branch| branch.id.to_string())
     }
 
     pub(super) fn root_id(&self) -> String {
-        format!("root:{}", hash(self.workspace_id.as_bytes()))
+        stable_uuid("root", self.workspace_id).to_string()
     }
 
     pub(super) fn stream_id(&self) -> String {
-        self.branch.as_ref().map_or_else(|| self.replica_id(), |branch| format!("{}:{}", self.replica_id, branch.id))
+        self.branch.as_ref().map_or_else(
+            || self.replica_id(),
+            |branch| stable_uuid("stream", format!("{}/{}", self.replica_id, branch.id)).to_string(),
+        )
     }
 
     pub fn is_child_request(&self, input: &Value) -> Result<bool> {
@@ -50,11 +54,12 @@ impl Workspace {
     }
 
     pub fn branch_mut(&mut self, id: &str) -> Result<&mut Self> {
-        if !self.branches.contains_key(id) {
+        let key = protocol::parse_uuid(id, "thread_id")?;
+        if !self.branches.contains_key(&key) {
             let child = self.load_branch(id)?;
-            self.branches.insert(id.to_owned(), child);
+            self.branches.insert(key, child);
         }
-        self.branches.get_mut(id).context("thread_mismatch: unavailable child")
+        self.branches.get_mut(&key).context("thread_mismatch: unavailable child")
     }
 
     fn load_branch(&self, id: &str) -> Result<Self> {
@@ -63,7 +68,7 @@ impl Workspace {
             .query_row(
                 "SELECT parent_id,parent_version,initial_version,version,snapshot
              FROM thread_forks JOIN thread_heads USING(thread_id) WHERE thread_id=? AND workspace_id=?",
-                params![id, self.workspace_id],
+                params![id, self.workspace_id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?
@@ -81,13 +86,13 @@ impl Workspace {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let mut child = Self {
             memory: super::memory::Cache::default(),
-            branch: Some(Branch { id: id.to_owned(), parent, initial }),
+            branch: Some(Branch { id: protocol::parse_uuid(id, "thread_id")?, parent, initial }),
             branches: BTreeMap::new(),
             connection,
             root: self.root.clone(),
-            workspace_id: self.workspace_id.clone(),
+            workspace_id: self.workspace_id,
             local_name: self.local_name.clone(),
-            replica_id: self.replica_id(),
+            replica_id: self.replica_id,
             doc,
             snapshot: WorkspaceSnapshot::default(),
             thread_indexes: BTreeMap::new(),
@@ -95,7 +100,8 @@ impl Workspace {
             ledgers: BTreeMap::new(),
         };
         child.check_lineage(&child.doc)?;
-        child.snapshot = child.validate_project_at(&child.doc, &child.workspace_id, None, |_| true)?;
+        super::validate_stored_ids(&child.doc)?;
+        child.snapshot = child.validate_project_at(&child.doc, &child.workspace_id.to_string(), None, |_| true)?;
         Ok(child)
     }
 
@@ -140,17 +146,8 @@ impl Workspace {
     pub(super) fn qualify_mutation(&self, input: &mut Value) -> Result<()> {
         let operation = string(input, "op_id")?;
         check_identifier(operation, "op_id")?;
-        if self.branch.is_none() {
-            ensure!(!operation.starts_with("branch/thread-"), "invalid_params: reserved operation namespace");
-            if let Some(client) = input["_client"].as_str() {
-                ensure!(!client.starts_with("branch/thread-"), "invalid_params: reserved client namespace");
-            }
-        }
         if let Some(branch) = &self.branch {
-            input["op_id"] = format!("branch/{}/{}", branch.id, hash(operation.as_bytes())).into();
-            if let Some(client) = input["_client"].as_str() {
-                input["_client"] = format!("branch/{}/{client}", branch.id).into();
-            }
+            input["op_id"] = json!(stable_uuid("branch-operation", format!("{}/{operation}", branch.id)));
         }
         Ok(())
     }
@@ -158,7 +155,7 @@ impl Workspace {
     pub(super) fn check_packet_scope(&self, packet: &Value, workspace: &str) -> Result<()> {
         if let Some(branch) = &self.branch {
             ensure!(
-                workspace == self.workspace_id && packet["thread_id"] == branch.id,
+                workspace == self.workspace_id.to_string() && packet["thread_id"] == branch.id.to_string(),
                 "thread_mismatch: foreign branch packet"
             );
         } else {
@@ -170,10 +167,13 @@ impl Workspace {
     pub(super) fn check_lineage(&self, document: &LoroDoc) -> Result<()> {
         // Check the native markers as well as the envelope. Relabelling a sibling
         // packet must never make its unrestricted text eligible for import.
-        let identities = read_map(document, "identity")?;
+        let identities = super::read_raw_map(document, "identity")?;
         if let Some(branch) = &self.branch {
-            ensure!(identities == read_map(&self.doc, "identity")?, "thread_mismatch: different fork ancestry");
-            let initial = version_frontiers(&branch.id, &branch.initial)?;
+            ensure!(
+                identities == super::read_raw_map(&self.doc, "identity")?,
+                "thread_mismatch: different fork ancestry"
+            );
+            let initial = version_frontiers(branch.id, &branch.initial)?;
             ensure!(
                 matches!(
                     document.cmp_frontiers(&initial, &document.state_frontiers()),
@@ -197,7 +197,7 @@ impl Workspace {
             || self.branch.as_ref().is_some_and(|b| b.initial == base)
             || self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ? AND (after_version=? OR before_version=?))",
-                params![self.branch.as_ref().map(|b| &b.id), base,base],
+                params![self.branch.as_ref().map(|b| b.id.to_string()), base,base],
                 |row| row.get::<_, bool>(0),
             )?;
         ensure!(retained, "unavailable_history: expected an admitted Thread version");
@@ -209,7 +209,7 @@ impl Workspace {
              JOIN thread_deltas d USING(delta_id) JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE e.thread_id=? AND (d.thread_id<>? OR c.sequence<=coalesce(
                 (SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ? AND after_version=?),0))",
-            params![parent, parent, self.branch.as_ref().map(|b| &b.id), base],
+            params![parent, parent, self.branch.as_ref().map(|b| b.id.to_string()), base],
             |row| row.get(0),
         )?;
         Ok(inherited)
@@ -256,7 +256,7 @@ impl Workspace {
         let inherited = self.history_bound(base)?;
         let child = self.doc.fork_at(&frontier).context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
-        let id = format!("thread-{}", uuid());
+        let id = uuid::Uuid::new_v4().to_string();
         let link = json!({"thread_id":parent,"version":base});
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id, &marker)?;
@@ -304,7 +304,7 @@ impl Workspace {
         ensure!(offset <= ids.len(), "invalid_params: invalid Worktree offset");
         let mut files = Vec::new();
         for id in ids.keys().skip(offset).take(page_size(input)? as usize) {
-            let view = self.projected(&doc, id)?;
+            let view = self.projected(&doc, &id.to_string())?;
             files.push(json!({"file_id":id,"path":view.path,"path_candidates":view.path_candidates,
                  "content_hash":view.content_hash,"byte_length":view.rope().len(),"retired":view.retired}));
         }
@@ -316,7 +316,7 @@ impl Workspace {
     pub(super) fn branch_cursor(&self, branch: &Branch) -> Result<Value> {
         let sequence: i64 = self.connection.query_row(
             "SELECT coalesce(max(sequence),0) FROM thread_updates WHERE thread_id=?",
-            [&branch.id],
+            [branch.id.to_string()],
             |row| row.get(0),
         )?;
         Ok(json!({"thread_id":branch.id,"workspace_id":self.workspace_id,"stream_id":self.stream_id(),
@@ -328,14 +328,15 @@ impl Workspace {
             "SELECT u.sequence,c.method,c.after_version,s.client,coalesce(s.external_id,c.op_id),s.document_id,s.annotation_id
              FROM thread_updates u JOIN workspace_changes c USING(op_id) LEFT JOIN shared_operations s USING(op_id)
              WHERE u.thread_id=? AND u.sequence>? ORDER BY u.sequence LIMIT 64")?;
-        let prefix = format!("branch/{}/", branch.id);
-        let events=sql.query_map(params![branch.id,after],|row|{
-            let client:Option<String>=row.get(3)?;
-            Ok(json!({"sequence":row.get::<_,i64>(0)?,"method":row.get::<_,String>(1)?,
-                "version":row.get::<_,String>(2)?,"client_instance_id":client.as_deref().and_then(|s|s.strip_prefix(&prefix)),
+        let events = sql
+            .query_map(params![branch.id.to_string(), after], |row| {
+                let client: Option<String> = row.get(3)?;
+                Ok(json!({"sequence":row.get::<_,i64>(0)?,"method":row.get::<_,String>(1)?,
+                "version":row.get::<_,String>(2)?,"client_instance_id":client,
                 "op_id":row.get::<_,String>(4)?,"document_id":row.get::<_,Option<String>>(5)?,
                 "annotation_id":row.get::<_,Option<String>>(6)?}))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         head["events"] = events.into();
         checked(head)
     }
@@ -363,7 +364,7 @@ mod tests {
     fn fork(owner: &mut Workspace, parent: &Value, operation: &str) -> Result<Value> {
         owner.request(
             "thread.fork",
-            json!({"op_id":operation,"thread_id":parent["thread_id"],"version":parent["version"]}),
+            json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":parent["thread_id"],"version":parent["version"]}),
         )
     }
 
@@ -374,7 +375,7 @@ mod tests {
     fn replace(owner: &mut Workspace, branch: &Value, file: &Value, text: &str) -> Result<Value> {
         owner.request(
             "document.replace",
-            json!({"thread_id":branch["thread_id"],"op_id":"same-command",
+            json!({"thread_id":branch["thread_id"],"op_id":protocol::stable_uuid("test","same-command"),
             "document_id":file["document_id"],"base_version":branch["version"],"text":text}),
         )
     }
@@ -405,13 +406,13 @@ mod tests {
         replace(owner, &leaf, &file, "leaf")?;
         let reply = owner.request(
             "annotation.reply",
-            json!({"thread_id":left["thread_id"],"annotation_id":note["annotation_id"],"op_id":"late","body":"later"}),
+            json!({"thread_id":left["thread_id"],"annotation_id":note["annotation_id"],"op_id":protocol::stable_uuid("test","late"),"body":"later"}),
         )?;
         assert_eq!(reply["replies"].as_array().context("replies")?.len(), 1);
         let left_renamed = owner.request(
             "document.rename",
             json!({"thread_id":left["thread_id"],"document_id":file["document_id"],
-            "observed_version":reply["version"],"op_id":"rename","path":"b.rs"}),
+            "observed_version":reply["version"],"op_id":protocol::stable_uuid("test","rename"),"path":"b.rs"}),
         )?;
         assert_eq!(left_renamed["path"], "b.rs");
         assert_eq!(owner.cursor()?, root_cursor);
@@ -463,13 +464,13 @@ mod tests {
         let b = fork(owner, &base, "b")?;
         let cursor = owner.request("workspace.subscribe", a.clone())?;
         let first = |branch: &Value, text: &str| {
-            json!({"thread_id":branch["thread_id"],"op_id":"edit-1","_client":"editor","_external":"one",
+            json!({"thread_id":branch["thread_id"],"op_id":protocol::stable_uuid("test","edit-1"),"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","one"),
             "base_version":branch["version"],"sequence":1,"document_id":file["document_id"],"before_hash":hash(b"ab"),
             "after_hash":hash(format!("a{text}b").as_bytes()),"edits":[{"start":1,"end":1,"text":text}]})
         };
         let first_a = owner.request("document.edit_local", first(&a, "A"))?;
         let other = owner.request("document.edit_local", first(&b, "B"))?;
-        let next = json!({"thread_id":a["thread_id"],"op_id":"edit-2","_client":"editor","_external":"two","previous_op":"one",
+        let next = json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","edit-2"),"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","two"),"previous_op":protocol::stable_uuid("test","one"),
             "sequence":2,"document_id":file["document_id"],"before_hash":hash(b"aAb"),"after_hash":hash(b"aA!b"),
             "edits":[{"start":2,"end":2,"text":"!"}]});
         let second = owner.request("document.edit_local", next.clone())?;
@@ -482,8 +483,8 @@ mod tests {
             json!({"thread_id":a["thread_id"],"after":0,"stream_id":cursor["stream_id"]}),
         )?;
         assert_eq!(events["sequence"], 2);
-        assert_eq!(events["events"][0]["client_instance_id"], "editor");
-        assert_eq!(events["events"][1]["op_id"], "two");
+        assert_eq!(events["events"][0]["client_instance_id"], protocol::stable_uuid("test", "editor").to_string());
+        assert_eq!(events["events"][1]["op_id"], protocol::stable_uuid("test", "two").to_string());
         assert!(
             owner
                 .request(
@@ -492,7 +493,7 @@ mod tests {
                 )
                 .is_err()
         );
-        owner.request("document.undo",json!({"thread_id":a["thread_id"],"op_id":"undo","document_id":file["document_id"],"_client":"editor","_external":"undo"}))?;
+        owner.request("document.undo",json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","undo"),"document_id":file["document_id"],"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","undo")}))?;
         assert_eq!(read(owner, &a, &file)?["text"], "aAb");
         assert_eq!(read(owner, &b, &file)?["text"], "aBb");
         instance.restart();
@@ -523,7 +524,7 @@ mod tests {
         let writer = |replica: &mut Workspace, operation: &str, position: usize| -> Result<Value> {
             replica.request(
                 "document.edit",
-                json!({"op_id":operation,"thread_id":child["thread_id"],"base_version":child["version"],
+                json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":child["thread_id"],"base_version":child["version"],
                 "document_id":file["document_id"],"edits":[{"start":position,"end":position,"text":operation}]}),
             )?;
             replica.request("workspace.export", json!({"thread_id":child["thread_id"]}))
@@ -534,7 +535,7 @@ mod tests {
             for (index, packet) in packets.into_iter().enumerate() {
                 target.request(
                     "workspace.import",
-                    json!({"thread_id":child["thread_id"],"op_id":format!("import-{index}"),"envelope":packet}),
+                    json!({"thread_id":child["thread_id"],"op_id":protocol::stable_uuid("import",index.to_string()),"envelope":packet}),
                 )?;
             }
             let head = target.request("thread.read", child.clone())?;
@@ -551,7 +552,7 @@ mod tests {
                     target
                         .request(
                             "workspace.import",
-                            json!({"thread_id":wrong["thread_id"],"op_id":"forged","envelope":packet})
+                            json!({"thread_id":wrong["thread_id"],"op_id":protocol::stable_uuid("test","forged"),"envelope":packet})
                         )
                         .is_err()
                 );
@@ -586,16 +587,28 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let owner = &mut instance.workspace;
         let empty = owner.request("thread.read", json!({}))?;
-        owner.request("document.open", json!({"op_id":"first","path":"a","text":"hello"}))?;
+        owner.request(
+            "document.open",
+            json!({"op_id":protocol::stable_uuid("test","first"),"path":"a","text":"hello"}),
+        )?;
         assert!(fork(owner, &empty, "first").is_err());
         let child = fork(owner, &empty, "fork")?;
-        assert!(owner.request("document.open", json!({"op_id":"fork","path":"b","text":"no"})).is_err());
+        assert!(
+            owner
+                .request("document.open", json!({"op_id":protocol::stable_uuid("test","fork"),"path":"b","text":"no"}))
+                .is_err()
+        );
         assert_eq!(owner.request("worktree.list", child.clone())?["files"], json!([]));
         let head = owner.request("thread.read", child.clone())?;
         assert_eq!(head["through"], 0);
         assert!(owner.request("worktree.list", json!({"thread_id":child["thread_id"],"root_id":"absent"})).is_err());
         assert!(
-            owner.request("document.open", json!({"thread_id":child["thread_id"],"op_id":"open","path":"a"})).is_err()
+            owner
+                .request(
+                    "document.open",
+                    json!({"thread_id":child["thread_id"],"op_id":protocol::stable_uuid("test","open"),"path":"a"})
+                )
+                .is_err()
         );
         assert!(owner.request("annotation.assign", child).is_err());
         Ok(())

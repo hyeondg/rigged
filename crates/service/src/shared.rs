@@ -341,8 +341,9 @@ fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &m
     if let Some(op) = p.get("op_id") {
         let external =
             op.as_str().filter(|s| !s.is_empty() && s.len() <= 256).context("invalid_params: op_id")?.to_owned();
+        protocol::parse_uuid(&external, "op_id")?;
         let issuer = json!([uid, client, external]);
-        p["op_id"] = format!("shared:{:x}", Sha256::digest(serde_json::to_vec(&issuer)?)).into();
+        p["op_id"] = json!(protocol::stable_uuid("shared-operation", serde_json::to_vec(&issuer)?));
         if method.starts_with("responsibility.")
             || matches!(method, "agent.start" | "agent.cancel" | "task.handoff" | "task.accept" | "integration.commit")
         {
@@ -438,16 +439,14 @@ impl Session {
         } else {
             if self.client.is_empty() {
                 ensure!(request.method == "hello" && request.v == 1, "hello required");
-                self.client = string(&request.params, "client_instance_id")?.into();
-                ensure!(!self.client.is_empty() && self.client.len() <= 128, "invalid client");
-                if let Some(member) = &self.member {
-                    self.client = format!("{}:{}", member.principal(), self.client);
-                } else {
-                    ensure!(
-                        !self.client.starts_with("member:") && !self.client.starts_with("github:"),
-                        "reserved client prefix"
-                    );
-                }
+                let client = string(&request.params, "client_instance_id")?;
+                protocol::parse_uuid(client, "client_instance_id")?;
+                self.client = match &self.member {
+                    Some(member) => {
+                        protocol::stable_uuid("member-client", format!("{}/{client}", member.principal())).to_string()
+                    }
+                    None => client.to_owned(),
+                };
             } else {
                 ensure!(request.method != "hello", "already enrolled");
             }

@@ -1,5 +1,21 @@
 # Rigged protocol v1
 
+## Workspace UUIDs
+
+Workspace format `rigged-workspace-v2` requires canonical lowercase,
+hyphenated, non-nil UUIDs. This includes `client_instance_id`, `op_id`,
+`previous_op`, file and discussion IDs, claim IDs, thread and stream IDs,
+context handles and integration IDs. Keep the same operation UUID for
+retries. Each independent operation needs a fresh UUID. Prefixes such as
+`thread-`, unhyphenated hexadecimal strings and arbitrary labels are invalid.
+
+The owner uses UUIDv4 for new entities and derives reproducible UUIDv8
+values from domain-separated SHA-256 inputs for deterministic identities.
+The JSONL envelope still uses `v: 1` and per-connection request IDs.
+Version tokens, content hashes, native Loro cursors, actor principal names
+and provider aliases retain their own formats. Start with a new database
+and journal. The owner rejects v1 workspace databases and sync packets.
+
 ## Shared owner
 
 Start `rigged serve --socket PATH --db FILE --root DIR`. VS Code, Neovim
@@ -42,7 +58,7 @@ The owner socket methods below are unavailable on WebSocket connections.
 Send a fresh request ID per connection. The first frame is
 
 ```json
-{"v":1,"id":"1","method":"hello","params":{"client_instance_id":"stable-journal-uuid"}}
+{"v":1,"id":"1","method":"hello","params":{"client_instance_id":"0ec9ef73-8eea-531b-8385-086724607428"}}
 ```
 
 The response includes `workspace_id`, `stream_id`, `principal_id`, `username`,
@@ -247,7 +263,7 @@ entries were visible. An unpublished version returns `unavailable_history`.
 
 The default `scope` is `active`. An unbound owner can request
 `"scope":"selected"` and supply `threads` as an array of one to three
-additional, distinct `{"thread_id":"…","version":"…"}` pairs. Each
+additional, distinct `{"thread_id":"693d64aa-645c-5128-a17b-bc608b9546e2","version":"…"}` pairs. Each
 pair needs its own published version. A socket bound to a child must
 include that child's ID on each request and omit `threads`. An inherited
 citation can identify a parent checkpoint without searching its later work.
@@ -321,11 +337,11 @@ different endpoint, model, credential, instructions or tool policy.
   "id": "request-17",
   "method": "agent.start",
   "params": {
-    "op_id": "review-17",
+    "op_id": "bb4787c6-a6fb-5c57-8ed0-a24942da81ac",
     "actor_id": "native:review",
-    "thread_id": "thread-id",
+    "thread_id": "2462e2e0-5c56-5c0b-a964-418de3e52c31",
     "version": "retained-version",
-    "file_id": "file-id",
+    "file_id": "d2fef2e1-7d4f-58e6-89da-5319ce0ce6ee",
     "prompt": "Check whether the latest change preserves retry behavior.",
     "limits": { "max_model_calls": 4, "max_tool_calls": 6 }
   }
@@ -405,10 +421,10 @@ enable additional runs in the start request.
   "id": "request-18",
   "method": "agent.start",
   "params": {
-    "op_id": "review-18",
+    "op_id": "a79327f9-19ec-55f5-9875-525b583431fb",
     "actor_id": "native:review",
-    "thread_id": "parent-id",
-    "file_id": "document-id",
+    "thread_id": "c1635e96-bbef-54ad-849c-68f79d6c4dc6",
+    "file_id": "fd8f0076-6fa3-5ab5-9056-044b52ad98cd",
     "version": "retained-version",
     "prompt": "Ask two peers about the retry condition. Delegate a minimal correction to a writer.",
     "limits": { "max_delegations": 3 },
@@ -511,10 +527,10 @@ at 09:00 in Seoul. Substitute the IDs from `thread.read` and `document.read`.
   "id": "save-1",
   "method": "responsibility.set",
   "params": {
-    "op_id": "save-friday",
+    "op_id": "6b46a005-7373-5420-a7a9-ef1c63bcabce",
     "expected_revision": 0,
-    "thread_id": "<thread_id>",
-    "file_id": "<document_id>",
+    "thread_id": "b00b766c-f323-510f-8d0b-bf753bc2d25e",
+    "file_id": "30fb6bb7-a8c4-5031-bca3-01182b1f456e",
     "actor_id": "native:review",
     "template_id": "reliability",
     "trigger": { "kind": "weekly", "timezone": "Asia/Seoul", "weekday": 5, "hour": 9, "minute": 0 },
@@ -589,7 +605,7 @@ members cannot call these methods.
 | Method | Other parameters | Result |
 | --- | --- | --- |
 | `integration.list` | `file_id`, optional integer `after` | Direct children with pending completed native proposals or document history for the file. Follow `next` until `done`. Each live page has up to 50 entries. |
-| `integration.prepare` | `source_thread_id`, `file_id`, optional `proposal_id` | Immutable three-way comparison and SHA-256 `candidate_id` |
+| `integration.prepare` | `source_thread_id`, `file_id`, optional `proposal_id` | Immutable three-way comparison and deterministic UUID `candidate_id` |
 | `integration.get` | `candidate_id` | Original comparison with verification and commit receipt when available |
 | `integration.resolve` | `candidate_id`, `text` | New candidate from the complete LF resolution, with `resolver` and `resolved_from` |
 | `integration.verify` | `candidate_id` | `verification_id` and evidence from a scratch Loro snapshot round trip |
@@ -606,7 +622,7 @@ history, generation and run status. No child data is mutated.
 The comparison contains `base_text` at the original fork, `target_text` at
 the current parent, `source_text`, all three paths and versions, the
 destination `path`, `source_delta_ids`, optional `draft` metadata, proposed
-`text`, `result_hash`, `status` and `conflicts`. The digest covers those fields.
+`text`, `result_hash`, `status` and `conflicts`. The candidate UUID derives from those fields.
 A rename in either Thread follows the File ID. A missing or retired file,
 ambiguous path, occupied destination or divergent rename requires separate
 reconciliation. The first release handles one existing file up to 256 KiB
@@ -627,7 +643,7 @@ After explicit approval, send the two IDs from the verified preview with
 a stable operation ID. For example, the final JSONL request has this shape.
 
 ```json
-{"v":1,"id":"approve-1","method":"integration.commit","params":{"thread_id":"parent-id","candidate_id":"reviewed-digest","verification_id":"verification-digest","op_id":"review-17-approve"}}
+{"v":1,"id":"approve-1","method":"integration.commit","params":{"thread_id":"c1635e96-bbef-54ad-849c-68f79d6c4dc6","candidate_id":"122c1644-a850-5338-84d7-fe8f8abfdb08","verification_id":"a6d08615-cb26-5118-bfab-8fd756b05fac","op_id":"2ed3b532-3645-5063-a76b-534db9348e18"}}
 ```
 
 Any advance of either Thread, including a change followed by undo, requires
@@ -791,7 +807,7 @@ explicit error rather than a silently truncated payload.
 ## Replicated workspace values
 
 `DocumentView = {document_id,path,text,version,content_hash,byte_length,line_count,
-path_candidates}`. Text is UTF-8, ranges are half-open byte ranges, and hashes
+path_candidates,retired}`. Text is UTF-8, ranges are half-open byte ranges, and hashes
 cover the entire canonical text, including any final LF. Unlike legacy snapshots,
 the shared text does not store its final LF outside the text. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
@@ -1004,7 +1020,7 @@ target. For a versioned range, set `_meta.rigged.selection` alongside it.
 {
   "_meta": {
     "rigged": {
-      "document_id": "<document-id>",
+      "document_id": "dbb8c2f9-468a-5aef-b4db-30e30fb0bb1d",
       "selection": { "version": "<workspace-version>", "start": 12, "end": 24 }
     }
   }

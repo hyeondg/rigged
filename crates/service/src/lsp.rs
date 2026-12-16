@@ -147,6 +147,7 @@ impl Manager {
         let mut bytes = 0;
         for (id, path, hash, rope) in service.workspace.unambiguous_documents() {
             let path = path.to_str()?;
+            let id = id.to_string();
             if !self.provider(path).is_some_and(|other| Arc::ptr_eq(other, provider))
                 || validate_source_path(&service.root, path).is_err()
             {
@@ -165,7 +166,7 @@ impl Manager {
                 page["coverage"]["lsp"] = "unavailable_path".into();
                 return None;
             }
-            documents.insert(uri, Document { id: id.into(), path: path.into(), hash: hash.into(), rope: rope.clone() });
+            documents.insert(uri, Document { id, path: path.into(), hash: hash.into(), rope: rope.clone() });
         }
         let Some(uri) = source_uri else {
             page["coverage"]["lsp"] = "unavailable_path".into();
