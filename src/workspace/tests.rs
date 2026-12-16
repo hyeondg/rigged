@@ -705,6 +705,7 @@ fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -
 mod benchmark;
 mod branches;
 mod hardening;
+mod memory;
 
 #[test]
 fn thread_history_tracks_authored_bases_across_client_chains_and_restarts() -> Result<()> {

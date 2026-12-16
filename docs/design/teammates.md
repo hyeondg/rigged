@@ -181,6 +181,13 @@ Use a reviewed **three-way patch** for the first release. This is an intentional
 
 ## Memory
 
+**Implemented in stage 3.** The [owner protocol](../protocol.md#thread-memory)
+supports exact traversal, search and source citations. The implementation
+replays committed snapshots and Delta prefixes on demand. It caches four
+views, partitions full-text search by view and expands one syntax link.
+Cross-Thread discovery requires explicit pinned versions. The broader graph,
+incremental indexing, embeddings and guest retrieval remain proposals.
+
 Memory answers two different questions. **Which Thread gives this file its current context?** And **which files and Threads explain the entity in this query?** Both must work without a model call.
 
 ### Exact traversal

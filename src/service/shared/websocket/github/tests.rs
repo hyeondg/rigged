@@ -139,10 +139,15 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         assert_eq!(last["actor"], json!({"kind":"human","id":"github:42"}));
         assert_eq!(last["discussion_id"], *thread);
         assert_eq!(request(&mut socket, "thread.history", head).await?["error"]["code"], "permission_denied");
+        let query = json!({"query":"new reply"});
+        let memory = owner(&path, "memory.related", query.clone()).await?;
+        assert_eq!(memory["items"][0]["evidence"][0]["actor_id"], "github:42");
+        assert_eq!(request(&mut socket, "memory.related", query.clone()).await?["error"]["code"], "permission_denied");
         let read = json!({"id":thread,"kind":"thread"});
         let text = request(&mut socket, "shared.read", read.clone()).await?;
         assert!(text["result"]["text"].as_str().is_some_and(|s| s.contains("github:octocat\nnew reply")));
         owner(&path, "access.revoke", json!({"id":42})).await?;
+        assert_eq!(request(&mut socket, "memory.related", query).await?["error"]["code"], "permission_denied");
         assert_eq!(request(&mut socket, "shared.read", read).await?["error"]["code"], "permission_denied");
         let mut upgrade = url.into_client_request()?;
         upgrade.headers_mut().insert("authorization", "Rigged-GitHub".parse()?);

@@ -221,14 +221,14 @@ impl Actor {
                         "protocol_version":1, "workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],
                         "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.username,
                         "connection_id":*call.connection,"undo":"session_only",
-                        "capabilities":["thread_tree","thread_history","automatic_sync","edit_local","normalized_lf_v1"]
+                        "capabilities":["thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
                     })
                 })
             } else {
                 Ok(json!({
                     "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
-                    "capabilities":["thread_tree","thread_history","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
+                    "capabilities":["thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {
@@ -437,7 +437,8 @@ impl Session {
                 ensure!(request.method != "hello", "already enrolled");
             }
             if let Some(bound) = &self.bound_child
-                && request.params["thread_id"] != *bound
+                && (request.params["thread_id"] != *bound
+                    || (request.method.starts_with("memory.") && request.params.get("threads").is_some()))
             {
                 return Ok(protocol::error(&id, "thread_mismatch", "reconnect to switch Threads"));
             }

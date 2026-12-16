@@ -12,7 +12,7 @@ import unittest
 import uuid
 import sqlite3
 from protocol import Client
-from parser_fixtures import rust_language, write_config
+from parser_fixtures import RUST_QUERY, rust_language, write_config
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -97,6 +97,55 @@ class WorkspaceTests(unittest.TestCase):
             **extra,
         )
         return self.a.request("annotation.assign", request), request
+
+    def test_memory_reopens_the_source_after_path_reuse(self):
+        original = self.open("fn retry_request() {}\n", "src/client.rs")
+        note = self.annotate(original, "retry_request", body="Cancel before backoff.")
+        self.mutate(
+            self.a,
+            "document.rename",
+            {"document_id": original["document_id"], "path": "src/transport.rs"},
+        )
+        other = self.open("fn unrelated() {}\n", "src/client.rs")
+        found = self.a.request("memory.related", {"query": "client.rs"})
+        self.assertEqual(
+            {item["file_id"] for item in found["items"]},
+            {original["document_id"], other["document_id"]},
+        )
+        by_path = self.a.request("memory.for_file", {"path": "src/transport.rs"})[
+            "items"
+        ][0]
+        self.assertEqual(by_path["file_id"], original["document_id"])
+        lexical = self.a.request("memory.related", {"query": "retry_request"})
+        self.assertEqual(lexical["coverage"][0]["search"]["definition_coverage"], 0)
+        self.assertIsNone(lexical["items"][0]["symbol"])
+        self.a.close()
+        write_config(self.treesitter_config, [rust_language(query=RUST_QUERY)])
+        self.a = self.client("a")
+        ranked = self.a.request("memory.related", {"query": "retry_request"})
+        self.assertNotEqual(ranked["index_revision"], lexical["index_revision"])
+        current = ranked["items"][0]
+        self.assertEqual(current["symbol"]["confidence"], "syntax")
+        self.assertEqual(current["file_id"], by_path["file_id"])
+        evidence = self.a.request("memory.related", {"query": "backoff"})["items"][0][
+            "evidence"
+        ][0]
+        self.assertEqual(evidence["delta_id"], note["delta_id"])
+        self.assertEqual(evidence["path"], "src/client.rs")
+        source = self.a.request(
+            "document.read",
+            {
+                "document_id": evidence["file_id"],
+                "thread_id": evidence["thread_id"],
+                "version": evidence["version"],
+            },
+        )
+        self.assertEqual(source["text"], original["text"])
+        self.assertEqual(source["path"], original["path"])
+        self.assertEqual(
+            self.a.request("memory.search", {"query": "backoff"}), {"events": []}
+        )
+        self.assertEqual(self.a.request("memory.for_thread")["next"], 2)
 
     def test_assign_two_agents_to_one_thread(self):
         doc = self.open("fn main() {}\n")

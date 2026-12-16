@@ -240,6 +240,65 @@ class Shared(unittest.TestCase):
         self.assertEqual(updates["events"][0]["client_instance_id"], "b")
         self.assertEqual(updates["events"][0]["op_id"], "offline")
 
+    def test_memory_honors_bound_children_and_pinned_source_versions(self):
+        view = self.open()
+        self.assertIn("thread_memory", self.a.hello["capabilities"])
+        root = self.a.call("thread.read")
+        child = self.a.call("thread.fork", op_id="fork", version=view["version"])
+        scope = {"thread_id": child["thread_id"]}
+        editor = Client(self.path, "child", **scope)
+        self.addCleanup(editor.close)
+        self.assertIn("thread_memory", editor.hello["capabilities"])
+        note = editor.call(
+            "annotation.create",
+            **scope,
+            op_id="child-note",
+            document_id=self.doc,
+            version=child["version"],
+            start=0,
+            end=2,
+            body="restricted evidence",
+        )
+        private = dict(thread_id=child["thread_id"], version=note["version"])
+        self.assertEqual(self.a.call("memory.related", query="restricted")["items"], [])
+        self.assertEqual(
+            editor.call(
+                "memory.related", **scope, version=child["version"], query="restricted"
+            )["items"],
+            [],
+        )
+        result = editor.call("memory.related", **scope, query="restricted")
+        self.assertEqual(
+            result["items"][0]["excerpt"]["discussion_id"], note["annotation_id"]
+        )
+        self.assertEqual(
+            result["items"][0]["evidence"][0]["delta_id"], note["delta_id"]
+        )
+        with self.assertRaisesRegex(ValueError, "thread_mismatch"):
+            editor.call("memory.for_file", file_id=self.doc)
+        with self.assertRaisesRegex(ValueError, "thread_mismatch"):
+            editor.call(
+                "memory.for_thread",
+                **scope,
+                scope="selected",
+                threads=[dict(thread_id=root["thread_id"], version=root["version"])],
+            )
+        both = self.a.call(
+            "memory.for_file", file_id=self.doc, scope="selected", threads=[private]
+        )
+        self.assertEqual(
+            [item["thread_id"] for item in both["items"]],
+            [root["thread_id"], child["thread_id"]],
+        )
+        self.assertEqual(both["items"][0]["discussion_ids"], [])
+        self.assertEqual(both["items"][1]["discussion_ids"], [note["annotation_id"]])
+        self.assertEqual(self.a.call("thread.read"), root)
+        self.stop()
+        self.start()
+        self.assertEqual(
+            self.a.call("memory.related", **private, query="restricted"), result
+        )
+
     def test_local_username_and_replay(self):
         self.stop()
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
@@ -395,6 +454,9 @@ echo octo-test
         for hidden in ["Why private?", private, "abc", handle["context_id"]]:
             self.assertNotIn(hidden, json.dumps(conversation))
         for method, params in [
+            ("memory.for_file", dict(file_id=self.doc)),
+            ("memory.for_thread", {}),
+            ("memory.related", dict(query="private")),
             ("context.selection", seed),
             ("context.page", dict(context=handle, offset=0)),
             ("context.read", dict(context=handle, annotation_id=key)),

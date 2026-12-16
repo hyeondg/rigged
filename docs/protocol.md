@@ -197,6 +197,90 @@ administration can exchange snapshots between replicas of the same child
 with a common fork checkpoint. The envelope and native ancestry must agree.
 A child packet cannot bootstrap a sibling or publish into its parent.
 
+### Thread Memory
+
+The local JSONL service and private socket advertise `thread_memory`.
+These methods read registered files, Discussions and committed history.
+They make no model calls, scan no checkout files and never advance a
+publication cursor. The separate `memory.search` method still returns
+private session events. WebSocket guests cannot query either index.
+
+| Method | Required input | What a match means |
+| --- | --- | --- |
+| `memory.for_file` | Exactly one of `file_id` or `path` | The File ID exists in this view, or the full relative path is a current, historical or retired spelling. |
+| `memory.for_thread` | None | Each registered File ID in the selected view, including inherited and retired files. |
+| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor ID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
+
+For example, after `src/client.rs` moves to `src/transport.rs`, these
+requests can find the original File ID by either path or by a discussion
+about cancellation.
+
+```jsonl
+{"v":1,"id":"m1","method":"memory.for_file","params":{"path":"src/client.rs"}}
+{"v":1,"id":"m2","method":"memory.for_file","params":{"path":"src/transport.rs"}}
+{"v":1,"id":"m3","method":"memory.related","params":{"query":"cancellation backoff","limit":5}}
+```
+
+**Select a view.** Omit `thread_id` for the default Thread. Supply a
+published `version` from `thread.read` to pin the view, or omit it to
+use that Thread's head. The owner checks optional `workspace_id` and
+`root_id`. A detached authored version alone cannot prove which history
+entries were visible. An unpublished version returns `unavailable_history`.
+
+The default `scope` is `active`. An unbound owner can request
+`"scope":"selected"` and supply `threads` as an array of one to three
+additional, distinct `{"thread_id":"…","version":"…"}` pairs. Each
+pair needs its own published version. A socket bound to a child must
+include that child's ID on each request and omit `threads`. An inherited
+citation can identify a parent checkpoint without searching its later work.
+
+**Read a result.** Each entry in `items` identifies a File–Thread pair
+at a specific `version`. Inspect `match`, `path_candidates` and `retired`.
+A reused path can yield multiple IDs. When `memory.for_file` returns
+`ambiguous: true`, inspect all pages and select by ID. A query by ID also
+preserves concurrent path candidates. Never use the first path as proof
+of identity.
+
+- Open a hit with `document.read` using its `thread_id`, `version` and
+  `file_id` as `document_id`. Spans use UTF-8 byte offsets. The first 16
+  Discussion IDs and spans are included with independent overflow flags.
+  Use `annotation.list` at that version for the complete association list.
+- When an `excerpt` names a Discussion, pass its `discussion_id` as
+  `annotation_id` to `annotation.read` at the hit's version. The optional
+  `reply_id` identifies the matching reply. A Discussion can associate
+  both its original file and a later binding.
+- Each `evidence` entry has its own origin Thread, File ID, path, Delta ID
+  and publication version. Use that tuple to reopen the source. After
+  rebinding, the cited File ID may differ from the hit's. The owner
+  includes available matching, latest and creation receipts, deduplicated
+  by Delta ID per hit. Legacy authors may be null. Imported attribution
+  remains a claim. For the complete sequence use `thread.history`.
+- The response includes `coverage` for each requested view with the
+  inclusive history bound `through`. For search, compare `indexed_files`,
+  `definition_coverage` and `reference_coverage` with `active_files`.
+  Coverage counts files. Missing or incomplete syntax queries leave
+  lexical lookup available. A `name_only` symbol link is a candidate.
+  Reopen both byte ranges before relying on a cross-file connection.
+
+**Page and replay.** The default `limit` is 10, clamped to 1–30. While
+`done` is false, resubmit the same query and scope with the returned
+`version`, `index_revision` and `next` as `offset`. A nonzero offset
+requires a version. A changed parser revision returns `resnapshot` when
+the caller supplies the old revision.
+
+The owner lazily rebuilds up to four cached views from committed Loro
+checkpoints and their SQLite history prefixes. Each has an independent
+in-memory FTS5 corpus so another Thread cannot change its BM25 statistics.
+Exact lookup includes retired file identities. Full-text and syntax
+indexing cover live files, with a 16 MiB source and message budget per
+view. `index_truncated` signals a budget omission. Search treats up to
+32 alphanumeric terms as literal alternatives. Ranking adds reciprocal
+ranks with offset 60 and weights 3 for exact identity, 2 for syntax and
+1 for lexical hits. One step from a definition to a possible reference
+or vice versa earns half the seed score. The owner uses up to 30 seeds
+and examines up to 100 links per view. `results_truncated` signals that
+a retrieval limit was reached. Pagination covers the resulting set.
+
 ### Shared mutations and source references
 
 | Request | Shared behavior |

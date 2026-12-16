@@ -32,6 +32,7 @@ use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
 mod branch;
 mod context;
+mod memory;
 mod projection;
 mod thread;
 mod thread_index;
@@ -128,6 +129,7 @@ struct Ledger {
 }
 
 pub struct Workspace {
+    memory: memory::Cache,
     branch: Option<branch::Branch>,
     branches: BTreeMap<String, Workspace>,
     ledgers: BTreeMap<(String, String), Ledger>,
@@ -207,6 +209,7 @@ impl Workspace {
         }
         tx.commit()?;
         let mut this = Self {
+            memory: memory::Cache::default(),
             branch: None,
             branches: BTreeMap::new(),
             connection,

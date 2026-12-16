@@ -430,6 +430,24 @@ Child Threads support text edits, positional discussions, undo and history.
 Agent execution, LSP context and guest access remain on the default Thread.
 There is no automatic integration of child edits into the parent.
 
+### Look up a file in Memory
+
+Use the owner's [Thread Memory API](docs/protocol.md#thread-memory) to
+trace an edit across a rename or fork. The lookup runs locally without a
+model or embedding service.
+
+- `memory.for_file` finds the Thread and evidence for a File ID or a
+  current or earlier path. If another file reused the path, inspect the
+  distinct File IDs before choosing one.
+- `memory.for_thread` lists file associations at a published version.
+- `memory.related` searches names, source text and Discussions. Configured
+  Tree-sitter queries add definitions and possible references. Each
+  citation carries the version and path needed to reopen its source.
+
+Queries stay on the active Thread unless an unbound owner explicitly
+selects additional versions. These are server methods. The editors'
+existing session search continues to use `memory.search`.
+
 ### Data and upgrades
 
 - The owner stores full Loro history, annotations, captured source, prompts,
@@ -799,7 +817,7 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
 The [Teammates implementation plan](docs/design/teammates.md#delivery-plan)
-describes the next stages, starting with file and entity lookup in Memory.
+describes the next stage, a native teammate that can read evidence and draft changes.
 The [native Rig test](tests/rig_native.rs) uses a local model fixture and
 a typed read tool. Run it with `cargo test --locked --test rig_native`.
 Production assignments still use the configured ACP agents.

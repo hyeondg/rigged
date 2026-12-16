@@ -112,7 +112,13 @@ impl ThreadDirectory {
         Ok(())
     }
 
-    fn historical(doc: &LoroDoc) -> Result<Self> {
+    pub(super) fn associations(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .flat_map(|(file, entries)| entries.iter().map(move |entry| (file.as_str(), entry.annotation_id.as_str())))
+    }
+
+    pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
         let mut directory = Self::default();
         for (id, annotation) in read_map(doc, "annotations")? {
             directory.original(string(&annotation["original"], "document_id")?.into(), id);

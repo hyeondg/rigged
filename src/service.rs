@@ -153,6 +153,10 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
+        if matches!(request.method.as_str(), "memory.for_file" | "memory.for_thread" | "memory.related") {
+            ensure!(remote_principal.is_none(), "permission_denied: Memory requires the owner");
+            return self.workspace.memory(&request.method, &request.params, &self.semantics);
+        }
         if self.workspace.is_child_request(&request.params)? {
             ensure!(remote_principal.is_none(), "permission_denied: child access requires the owner");
             let id = string(&request.params, "thread_id")?;
@@ -175,7 +179,7 @@ impl Service {
                 "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["thread_tree","thread_history","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;

@@ -74,6 +74,7 @@ impl Workspace {
         connection.busy_timeout(Duration::from_secs(3))?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let mut child = Self {
+            memory: super::memory::Cache::default(),
             branch: Some(Branch { id: id.to_owned(), parent, initial }),
             branches: BTreeMap::new(),
             connection,
@@ -182,6 +183,31 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn history_bound(&self, base: &str) -> Result<i64> {
+        // A detached edit can lack its operation metadata. Use only published
+        // checkpoints so the inherited prefix always includes its provenance.
+        let retained = base == self.version()
+            || self.branch.as_ref().is_some_and(|b| b.initial == base)
+            || self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ? AND (after_version=? OR before_version=?))",
+                params![self.branch.as_ref().map(|b| &b.id), base,base],
+                |row| row.get::<_, bool>(0),
+            )?;
+        ensure!(retained, "unavailable_history: expected an admitted Thread version");
+        // One integration can account for several imported Deltas. Select a
+        // prefix by the owner's published checkpoint, never by wall-clock time.
+        let parent = self.thread_id();
+        let inherited: i64 = self.connection.query_row(
+            "SELECT coalesce(max(e.sequence),0) FROM thread_history_entries e
+             JOIN thread_deltas d USING(delta_id) JOIN workspace_changes c ON c.sequence=d.change_sequence
+             WHERE e.thread_id=? AND (d.thread_id<>? OR c.sequence<=coalesce(
+                (SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ? AND after_version=?),0))",
+            params![parent, parent, self.branch.as_ref().map(|b| &b.id), base],
+            |row| row.get(0),
+        )?;
+        Ok(inherited)
+    }
+
     pub(super) fn fork_thread(&mut self, input: &Value) -> Result<Value> {
         let mut qualified = input.clone();
         self.qualify_mutation(&mut qualified)?;
@@ -211,16 +237,7 @@ impl Workspace {
             return Ok(serde_json::from_str(&receipt)?);
         }
         let frontier = version_frontiers(self.scope(), base)?;
-        // A detached edit can lack its operation metadata. Fork only at published
-        // checkpoints so the inherited prefix always includes its provenance.
-        let retained = base == self.version()
-            || self.branch.as_ref().is_some_and(|b| b.initial == base)
-            || self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ? AND (after_version=? OR before_version=?))",
-                params![self.branch.as_ref().map(|b| &b.id), base,base],
-                |row| row.get::<_, bool>(0),
-            )?;
-        ensure!(retained, "unavailable_history: fork requires an admitted Thread version");
+        let inherited = self.history_bound(base)?;
         let child = self.doc.fork_at(&frontier).context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
         let id = format!("thread-{}", uuid());
@@ -239,16 +256,6 @@ impl Workspace {
             params![id,self.workspace_id,parent,base,initial,operation,fingerprint,serde_json::to_string(&receipt)?])?;
         tx.execute("INSERT INTO thread_heads VALUES(?,?,?)", params![id, initial, snapshot])?;
         tx.execute("INSERT INTO workspace_views VALUES(?,?)", params![initial, now()])?;
-        // One integration can account for several imported Deltas. Select a
-        // prefix by the owner's published checkpoint, never by wall-clock time.
-        let inherited: i64 = tx.query_row(
-            "SELECT coalesce(max(e.sequence),0) FROM thread_history_entries e
-             JOIN thread_deltas d USING(delta_id) JOIN workspace_changes c ON c.sequence=d.change_sequence
-             WHERE e.thread_id=? AND (d.thread_id<>? OR c.sequence<=coalesce(
-                (SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ? AND after_version=?),0))",
-            params![parent, parent, self.branch.as_ref().map(|b| &b.id), base],
-            |row| row.get(0),
-        )?;
         tx.execute(
             "INSERT INTO thread_history_entries SELECT ?,sequence,delta_id FROM thread_history_entries
             WHERE thread_id=? AND sequence<=? ORDER BY sequence",
