@@ -61,7 +61,7 @@ struct View {
     paths: HashMap<PathBuf, BTreeSet<Uuid>>,
     names: HashMap<OsString, BTreeSet<PathBuf>>,
     discussions: HashMap<Uuid, BTreeSet<Uuid>>,
-    actors: HashMap<String, BTreeMap<Uuid, Uuid>>,
+    actors: HashMap<Uuid, BTreeMap<Uuid, Uuid>>,
     discussion_origins: HashMap<Uuid, Uuid>,
     reply_origins: HashMap<Uuid, Uuid>,
     search: Option<Search>,
@@ -462,10 +462,6 @@ impl View {
             if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
                 let actor: super::Actor = serde_json::from_str(record)?;
                 view.actors.entry(actor.id).or_default().insert(id, delta);
-                view.actors
-                    .entry(actor.uuid.to_string())
-                    .or_default()
-                    .insert(id, delta);
             }
             if row.get_ref(5)?.as_str_or_null()?.is_some() {
                 file.last_integration = Some(delta);
@@ -790,32 +786,28 @@ impl View {
     fn related(&self, query: &str, report: &mut Value) -> Result<Hits> {
         let search = self.search.as_ref().context("missing search index")?;
         let path = Path::new(query);
-        let mut hits = self.exact(
-            parse_uuid(query, "file_id").ok(),
-            validate_path(path).is_ok().then_some(path),
-        );
+        let query_id = parse_uuid(query, "id").ok();
+        let mut hits = self.exact(query_id, validate_path(path).is_ok().then_some(path));
         for path in self.names.get(OsStr::new(query)).into_iter().flatten() {
             for (id, mut hit) in self.exact(None, Some(path)) {
                 hit.reasons.insert("filename");
                 hits.entry(id).or_insert(hit);
             }
         }
-        for id in parse_uuid(query, "discussion_id")
-            .ok()
+        for id in query_id
             .and_then(|id| self.discussions.get(&id))
             .into_iter()
             .flatten()
         {
             let hit = Hit {
-                delta: parse_uuid(query, "discussion_id")
-                    .ok()
+                delta: query_id
                     .and_then(|id| self.discussion_origins.get(&id))
                     .cloned(),
                 ..Hit::exact("discussion_id")
             };
             hits.insert(*id, hit);
         }
-        if let Some(files) = self.actors.get(query) {
+        if let Some(files) = query_id.and_then(|id| self.actors.get(&id)) {
             for (id, delta) in files {
                 hits.insert(
                     *id,
@@ -1052,16 +1044,8 @@ mod tests {
             json!({"query":actor,"thread_id":child["thread_id"]}),
         )?;
         assert_eq!(item(&actors, &file)?["match"], json!(["actor_id"]));
-        let uuid = &hit["evidence"][0]["actor"]["uuid"];
-        let by_uuid = lookup(
-            &mut instance,
-            Method::MemoryRelated,
-            json!({"query":uuid,"thread_id":child["thread_id"]}),
-        )?;
-        assert_eq!(
-            item(&by_uuid, &file)?["evidence"],
-            item(&actors, &file)?["evidence"]
-        );
+        assert_eq!(actor, hit["evidence"][0]["actor"]["id"]);
+        assert!(hit["evidence"][0]["actor"].get("uuid").is_none());
         instance.restart();
         assert_eq!(
             lookup(&mut instance, Method::MemoryRelated, query.clone())?,

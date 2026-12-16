@@ -176,7 +176,10 @@ impl Workspace {
         run: &protocol::Run,
         name: Option<&str>,
     ) -> Result<Value> {
-        let actor = self.agent_actor(&run.agent_id, name);
+        let actor = run
+            .actor
+            .clone()
+            .unwrap_or_else(|| self.agent_actor(&run.agent_id, name));
         self.request_with_receipt(
             Method::DocumentReplace,
             edit,

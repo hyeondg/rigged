@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Actor, Workspace};
 
@@ -44,9 +44,15 @@ impl Workspace {
         let agent = super::string(draft, "actor_id")?;
         if draft["parent"]["kind"] == "spawn_agent" {
             let parent = super::string(&draft["parent"], "actor_id")?;
-            return Ok(serde_json::from_value(
-                json!({"kind":"agent","id":agent,"parent_id":parent}),
-            )?);
+            let id = agent
+                .strip_prefix("native:subagent:")
+                .ok_or_else(|| anyhow::anyhow!("invalid delegated agent route"))?;
+            return Ok(Actor {
+                role: protocol::Role::Agent,
+                id: protocol::parse_uuid(id, "id")?,
+                name: "Subagent".into(),
+                parent_id: Some(self.agent_actor(parent, None).id),
+            });
         }
         Ok(self.agent_actor(agent, None))
     }
@@ -58,25 +64,22 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn actor_identity_survives_renames_and_legacy_records() -> Result<()> {
+    fn actor_identity_survives_renames_and_restart() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let reviewer = instance
             .workspace
             .agent_actor("native:review", Some("First name"));
-        let legacy: Actor = serde_json::from_value(json!({"kind":"ai_agent","id":reviewer.id}))?;
-        assert_eq!(legacy.uuid, reviewer.uuid);
-        assert_eq!(legacy.name, "review");
         instance.restart();
         let renamed = instance
             .workspace
             .agent_actor("native:review", Some("Second name"));
-        assert_eq!(reviewer.uuid, renamed.uuid);
+        assert_eq!(reviewer.id, renamed.id);
         assert_ne!(reviewer.name, renamed.name);
-        let first = Actor::delegated_agent("Reviewer", "native:review");
-        let second = Actor::delegated_agent("Reviewer", "native:review");
-        assert_ne!(first.uuid, second.uuid);
+        let first = Actor::delegated_agent("Reviewer", reviewer.id);
+        let second = Actor::delegated_agent("Reviewer", reviewer.id);
+        assert_ne!(first.id, second.id);
         let mut forged = json!(first);
-        forged["uuid"] = json!(second.uuid);
+        forged["uuid"] = json!(second.id);
         assert!(serde_json::from_value::<Actor>(forged).is_err());
         let mut invalid = json!(reviewer);
         invalid["name"] = "bad\nname".into();

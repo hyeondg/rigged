@@ -324,7 +324,8 @@ For example, replace the endpoint and model in this profile.
 
 Use `actor.list` and `agent.start` over JSONL to run `native:review`.
 The optional `name` appears in both editors and defaults to the profile key.
-Changing the display name preserves the actor's UUID and earlier attributions.
+Changing the display name preserves the UUID in `actor.id` and earlier attributions.
+A delegated agent’s `parent_id` is the UUID of the actor that spawned it.
 The orchestrator can give each subagent a name in `spawn_agent`. Each spawn
 receives its own UUID, even when two subagents share a name.
 A draft remains in SQLite until a person reviews it. Only a completed

@@ -342,7 +342,7 @@ class WorkspaceTests(unittest.TestCase):
             for agent in ("review", "teammates")
         ]
         self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
-        self.assertNotEqual(tasks[0]["assignee"]["uuid"], tasks[1]["assignee"]["uuid"])
+        self.assertNotEqual(tasks[0]["assignee"]["id"], tasks[1]["assignee"]["id"])
         self.assertEqual(tasks[0]["assignee"]["name"], "Code Reviewer")
         for task, status in zip(tasks, ("completed", "awaiting_review")):
             run = self.a.event("run.completed", task["run_id"])

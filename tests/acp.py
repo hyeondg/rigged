@@ -393,7 +393,7 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(result["stopReason"], "end_turn")
         actor = result["_meta"]["teammates"]["actor"]
         self.assertEqual(actor["name"], "teammates")
-        self.assertTrue(uuid.UUID(actor["uuid"]).int)
+        self.assertTrue(uuid.UUID(actor["id"]).int)
         self.assertEqual(
             permission["params"]["toolCall"]["_meta"]["teammates"]["actor"], actor
         )

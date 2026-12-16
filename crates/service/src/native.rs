@@ -131,7 +131,7 @@ impl Profiles {
             .map(|(id, profile)| {
                 let actor_id = format!("native:{id}");
                 let actor = workspace.agent_actor(&actor_id, profile.name.as_deref());
-                Ok(json!({"actor_id":actor_id,"name":actor.name,"uuid":actor.uuid,"model":profile.model,
+                Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
                 "profile_revision":profile.revision()?,"kind":actor.role,
                 "allow_read_file":profile.grants.allow_read_file,"allow_read_context":profile.grants.allow_read_context,
                 "allow_drafts":Role::Agent.allows(Permission::ProposeEdit, profile.grants),"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
@@ -640,13 +640,11 @@ impl Service {
         let document = branch.document(&file, Some(version))?;
         let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
         let (identity, child_actor, fork) = if spawn {
-            let child = Actor::delegated_agent(
-                name.as_deref().unwrap_or(&profile_actor.name),
-                &parent.agent_id,
-            );
-            let author = serde_json::from_value(context["actor"].clone())?;
+            let author: Actor = serde_json::from_value(context["actor"].clone())?;
+            let child =
+                Actor::delegated_agent(name.as_deref().unwrap_or(&profile_actor.name), author.id);
             (
-                child.id.clone(),
+                format!("native:subagent:{}", child.id),
                 child,
                 Some(branch.stage_fork(version, author)?),
             )

@@ -162,8 +162,8 @@ mod tests {
         let info = named.info_for("owner");
         assert_eq!(info["actors"]["one"]["name"], "Code Reviewer");
         assert_eq!(
-            info["actors"]["one"]["uuid"],
-            single.info_for("owner")["actors"]["one"]["uuid"]
+            info["actors"]["one"]["id"],
+            single.info_for("owner")["actors"]["one"]["id"]
         );
         assert!(!info.to_string().contains("secret"));
         assert!(read(json!({"agents":{"one":{"name":" ","command":"runner"}}})).is_err());

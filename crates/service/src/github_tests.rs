@@ -111,6 +111,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
     )?;
     let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"version":doc["version"],"start":0,"end":1,"body":"why?"}))?;
     let thread = &note["annotation_id"];
+    let expected_actor = workspace.human_actor("github:42", "octocat");
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     let mut github = GitHub::new("test".into())?;
@@ -201,11 +202,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             .as_array()
             .and_then(|items| items.last())
             .context("missing reply Delta")?;
-        assert_eq!(last["actor"]["kind"], "human");
-        assert_eq!(last["actor"]["id"], "github:42");
-        assert_eq!(last["actor"]["name"], "octocat");
-        let uuid: uuid::Uuid = serde_json::from_value(last["actor"]["uuid"].clone())?;
-        assert!(!uuid.is_nil());
+        assert_eq!(last["actor"], json!(expected_actor));
         assert_eq!(last["discussion_id"], *thread);
         assert_eq!(
             request(&mut socket, Method::ThreadHistory, head).await?["error"]["code"],
@@ -213,7 +210,10 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         );
         let query = json!({"query":"new reply"});
         let memory = owner(&path, Method::MemoryRelated, query.clone()).await?;
-        assert_eq!(memory["items"][0]["evidence"][0]["actor_id"], "github:42");
+        assert_eq!(
+            memory["items"][0]["evidence"][0]["actor_id"],
+            last["actor"]["id"]
+        );
         assert_eq!(memory["items"][0]["evidence"][0]["actor"], last["actor"]);
         assert_eq!(
             request(&mut socket, Method::MemoryRelated, query.clone()).await?["error"]["code"],
@@ -269,12 +269,9 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
     store.github_login(43, "before")?;
     let workspace = Workspace::open(&db, root.path())?;
     let renamed = workspace.human_actor("github:42", "renamed");
-    assert_eq!(original.uuid, renamed.uuid);
+    assert_eq!(original.id, renamed.id);
     assert_eq!(renamed.name, "renamed");
-    assert_ne!(
-        workspace.human_actor("github:43", "before").uuid,
-        original.uuid
-    );
+    assert_ne!(workspace.human_actor("github:43", "before").id, original.id);
     assert_eq!(store.github_access(42)?.sessions, ["one"]);
     assert!(store.github_access(43)?.sessions.is_empty());
     Ok(())

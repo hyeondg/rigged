@@ -142,15 +142,15 @@ discussion grants and cannot enumerate the owner's history.
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
-| `actor` | An identity with `kind` (role), `id`, `name` and `uuid`. A spawned agent also has `parent_id`. Unknown authorship and server status events use null. |
+| `actor` | An identity with `kind` (role), `id` (UUID) and `name`. A spawned agent also has `parent_id` (the delegating actor’s UUID). Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
 | `before_version`, `after_version` | The owner's versions around local integration. Multiple imported Deltas can share this pair. |
 | `sequence`, `source` | Local admission order and provenance (`local`, `imported` or `legacy`). Use the native versions for causal relationships. |
 
-The `kind` field carries one of two roles, `human` or `agent`. Readers accept
-legacy `ai_agent` and `subagent` values as `agent` and preserve their UUIDs.
+The `kind` field carries one of two roles, `human` or `agent`. Only an agent
+can have a parent. Actors without a parent omit `parent_id`.
 The parent link describes delegation. It grants no permissions. Imported
 identities and historical records cannot confer local authority.
 
@@ -162,10 +162,12 @@ task, peer question or spawned run can use only the read grants common to
 the source and destination profiles.
 
 An Actor's `name` records its display name at the time of the operation.
-Use `uuid` for identity across renames. The owner derives a stable UUID from
-the original identity namespace and scoped ID for humans and configured agents. Each spawned
-subagent gets a fresh UUID. History and Memory derive missing fields for
-older identified actors without rewriting the original records.
+Use `actor.id` for identity across renames. This is the UUID previously
+returned in `actor.uuid`. Records with the old string ID and separate `uuid`
+field must be converted before deserialization.
+The owner derives a stable UUID from the principal or configured agent key.
+Each spawned agent gets a fresh UUID and uses its delegator’s `actor.id`
+as `parent_id`. In Memory evidence, `actor_id` equals the author’s `actor.id`.
 
 Two local editors running under the same UID share a Human Actor and retain
 separate edit journals. GitHub replies use the numeric account ID. Changing
@@ -243,7 +245,7 @@ private session events. WebSocket guests cannot query either index.
 | --- | --- | --- |
 | `memory.for_file` | Exactly one of `file_id` or `path` | The File ID exists in this view, or the full relative path is a current, historical or retired spelling. |
 | `memory.for_thread` | None | Each registered File ID in the selected view, including inherited and retired files. |
-| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor ID or UUID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
+| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor UUID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
 
 For example, after `src/client.rs` moves to `src/transport.rs`, these
 requests can find the original File ID by either path or by a discussion
@@ -325,7 +327,7 @@ HTTPS or a loopback IP over HTTP. Redirects are disabled. The owner reads
 the credential by environment variable name. Requests cannot select a
 different endpoint, model, credential, instructions or tool policy.
 
-1. Call `actor.list` to get `actors` with `actor_id`, `name`, `uuid`, `model`, `profile_revision`,
+1. Call `actor.list` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
    `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
 2. Use `thread.read` to get `thread_id` and `version`. Take the `file_id`
    from `memory.for_thread` or the `document_id` of a known document.
@@ -349,7 +351,8 @@ different endpoint, model, credential, instructions or tool policy.
 ```
 
 The owner can set a display `name` on a native profile. It defaults to the
-profile key. Send `actor_id` for routing and permission checks. The start
+profile key. Send the profile route in `actor_id` (for example, `native:review`)
+for routing and permission checks. The `id` field is the actor UUID. The start
 receipt and `agent.get` include the `actor` captured at launch. An approved
 draft retains that identity even if the profile changes before approval.
 
@@ -434,7 +437,7 @@ enable additional runs in the start request.
 ```
 
 `actor.list` returns the configured `peers`, `subagents` and
-`accept_handoffs_from` arrays of native Actor IDs. All three default to
+`accept_handoffs_from` arrays of native profile routes. All three default to
 empty. The owner validates each name on startup and rejects self references.
 Only listed targets are eligible. Allow a provider only when it may receive
 the question or task, the pinned file and its evidence. A recipient starts
@@ -775,8 +778,8 @@ page of direct thread summaries. Additional tool results are available in
 `session.events`. Replaying evidence makes no new language server requests.
 
 Private clients receive the same registry through `hello.acp` and `agent.list`.
-The `actors` map associates each configured ID with its display name, UUID
-and scoped identity. Runs capture the actor on admission so a later rename
+The `actors` map associates each configured agent key with its display name,
+role and UUID. Runs capture the actor on admission so a later rename
 leaves prior responses and approved edits attributed to the original name.
 Only the owner loads [executable names and arguments](../README.md#agent-review).
 Omitting `agent_id` selects the default, implicit for a single agent. An empty

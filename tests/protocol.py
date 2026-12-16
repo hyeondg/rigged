@@ -552,11 +552,11 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertTrue(child["actor_id"].startswith("native:subagent:"))
         self.assertEqual(child["profile_actor_id"], "native:writer")
         self.assertEqual(child["actor"]["name"], "Patch Author")
-        self.assertEqual(child["actor_id"], "native:subagent:" + child["actor"]["uuid"])
-        self.assertEqual(uuid.UUID(child["actor"]["uuid"]).version, 4)
-        self.assertEqual(child["actor"]["parent_id"], "native:review")
+        self.assertEqual(child["actor_id"], "native:subagent:" + child["actor"]["id"])
+        self.assertEqual(uuid.UUID(child["actor"]["id"]).version, 4)
+        self.assertEqual(child["actor"]["parent_id"], self.handle["actor"]["id"])
         self.assertEqual(child["actor"]["kind"], "agent")
-        self.assertEqual(child["actor"]["id"], child["actor_id"])
+        self.assertEqual(set(child["actor"]), {"kind", "id", "parent_id", "name"})
         self.assertEqual(
             self.client.request("thread.children")["items"][0]["actor"],
             self.handle["actor"],
@@ -801,7 +801,7 @@ class NativeTeammateTests(unittest.TestCase):
         successor = self.client.request("task.accept", accept)
         self.assertEqual(self.client.request("task.accept", accept), successor)
         self.assertEqual(successor["actor"]["name"], "writer")
-        self.assertNotEqual(successor["actor"]["uuid"], self.handle["actor"]["uuid"])
+        self.assertNotEqual(successor["actor"]["id"], self.handle["actor"]["id"])
         self.assertEqual(
             (successor["actor_id"], successor["task_id"], successor["revision"]),
             ("native:writer", request["task_id"], 1),
@@ -1314,10 +1314,10 @@ class NativeTeammateTests(unittest.TestCase):
             item for item in actors["actors"] if item["actor_id"] == "native:review"
         )
         self.assertEqual(reviewer["name"], "Code Reviewer")
-        self.assertTrue(uuid.UUID(reviewer["uuid"]).int)
+        self.assertTrue(uuid.UUID(reviewer["id"]).int)
         self.begin()
         self.assertEqual(self.handle["actor"]["name"], reviewer["name"])
-        self.assertEqual(self.handle["actor"]["uuid"], reviewer["uuid"])
+        self.assertEqual(self.handle["actor"]["id"], reviewer["id"])
         self.assertEqual(self.client.request("agent.start", self.start), self.handle)
         self.assertEqual(
             self.client.request_raw("agent.start", dict(self.start, prompt="changed"))[
@@ -1371,7 +1371,7 @@ class NativeTeammateTests(unittest.TestCase):
             for item in self.client.request("actor.list")["actors"]
             if item["actor_id"] == "native:review"
         )
-        self.assertEqual(renamed["uuid"], reviewer["uuid"])
+        self.assertEqual(renamed["id"], reviewer["id"])
         self.assertEqual(renamed["name"], "Renamed Reviewer")
         self.assertEqual(self.events(), events)
         self.assertEqual(self.client.request("agent.start", self.start), self.handle)
@@ -1397,7 +1397,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertEqual(
             history[0]["actor"]["name"], self.client.request("hello")["username"]
         )
-        self.assertNotEqual(history[0]["actor"]["uuid"], reviewer["uuid"])
+        self.assertNotEqual(history[0]["actor"]["id"], reviewer["id"])
 
     def test_forged_receipt_and_repeated_call_id(self):
         self.begin()
@@ -2003,8 +2003,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(listing["default"], "teammates")
         reviewer = listing["actors"]["review"]
         self.assertEqual(reviewer["name"], "Code Reviewer")
-        self.assertTrue(uuid.UUID(reviewer["uuid"]).int)
-        self.assertNotEqual(reviewer["uuid"], listing["actors"]["teammates"]["uuid"])
+        self.assertTrue(uuid.UUID(reviewer["id"]).int)
+        self.assertNotEqual(reviewer["id"], listing["actors"]["teammates"]["id"])
         self.assertEqual(self.client.request("hello")["acp"], listing)
         session, snapshot = self.capture()
         first, _ = self.complete_agent(session, snapshot)
