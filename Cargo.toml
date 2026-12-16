@@ -33,6 +33,7 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+rig = { package = "rig-core", version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 tree-sitter-rust = "=0.24.2"
 
 [profile.release]

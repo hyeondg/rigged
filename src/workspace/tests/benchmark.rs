@@ -151,3 +151,53 @@ fn benchmark_fixture_includes_dense_pagination_and_symbol_edges() -> Result<()> 
 fn selection_scale() -> Result<()> {
     exercise(DOCUMENTS, THREADS, DENSE, 200)
 }
+
+#[test]
+fn retained_forks_isolate_text_and_preserve_ancestry() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let file = instance.create("demo.rs", "base");
+    let id = string(&file, "document_id")?;
+    let root = text_root(id);
+    let base = instance.workspace.doc.state_frontiers();
+    instance.edit(id, 4, 4, " parent");
+    let parent = &instance.workspace.doc;
+    let child = parent.fork_at(&base)?;
+    let sibling = parent.fork_at(&base)?;
+    child.get_text(root.as_str()).insert_utf8(4, " child")?;
+    child.commit();
+    let grandchild = child.fork_at(&child.state_frontiers())?;
+    child.get_text(root.as_str()).insert_utf8(10, " later")?;
+    child.commit();
+    grandchild.get_text(root.as_str()).insert_utf8(10, " trial")?;
+    grandchild.commit();
+    assert_eq!(parent.get_text(root.as_str()).to_string(), "base parent");
+    assert_eq!(sibling.get_text(root.as_str()).to_string(), "base");
+    assert_eq!(child.get_text(root.as_str()).to_string(), "base child later");
+    assert_eq!(grandchild.get_text(root.as_str()).to_string(), "base child trial");
+    let restored = LoroDoc::new();
+    restored.import(&grandchild.export(ExportMode::Snapshot)?)?;
+    assert_eq!(restored.fork_at(&base)?.get_text(root.as_str()).to_string(), "base");
+    assert_eq!(restored.get_text(root.as_str()).to_string(), "base child trial");
+    Ok(())
+}
+
+#[test]
+#[ignore = "measure retained history and fork costs on demand"]
+fn retained_fork_growth() -> Result<()> {
+    let mut instance = TestWorkspace::new();
+    let file = instance.create("demo.rs", "base");
+    let id = string(&file, "document_id")?;
+    let mut count = 0;
+    for edits in [1, 10, 100, 500] {
+        while count < edits {
+            instance.edit(id, 0, 0, "x");
+            count += 1;
+        }
+        let parent = &instance.workspace.doc;
+        let head = parent.state_frontiers();
+        let bytes = parent.export(ExportMode::Snapshot)?.len();
+        println!("edits={edits} snapshot_bytes={bytes}");
+        measure("fork_at", 20, || Ok(parent.fork_at(&head)?))?;
+    }
+    Ok(())
+}
