@@ -702,9 +702,13 @@ fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -
     Ok(())
 }
 
+#[path = "tests_benchmark.rs"]
 mod benchmark;
+#[path = "tests_branches.rs"]
 mod branches;
+#[path = "tests_hardening.rs"]
 mod hardening;
+#[path = "tests_memory.rs"]
 mod memory;
 
 #[test]

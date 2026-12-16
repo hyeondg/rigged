@@ -1,3 +1,4 @@
+#[path = "integration_merge.rs"]
 mod merge;
 
 use anyhow::ensure;
