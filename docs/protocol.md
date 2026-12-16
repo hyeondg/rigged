@@ -364,8 +364,76 @@ completed default Thread run, send `proposal.commit` with `proposal_id`,
 `document_id`, `expected_version` equal to the draft's `base_version` and
 a fresh `op_id`. The owner rechecks the generation, Thread, file identity,
 path and text history. Approval updates the shared document. Disk remains
-unchanged. Editor-side `proposal.prepare` and cross-Thread application are
-disabled for native drafts.
+unchanged. Editor-side `proposal.prepare` is disabled for native drafts.
+Use the reviewed integration path below for a child draft.
+
+### Reviewed Thread integration
+
+The owner advertises `thread_integration` over local JSONL and its private
+socket. Every request supplies `thread_id` for the **target parent**. Select
+a direct child by `source_thread_id`. An editor enrolled in a child must
+reconnect to the parent to approve a change into that parent. WebSocket
+members cannot call these methods.
+
+| Method | Other parameters | Result |
+| --- | --- | --- |
+| `integration.list` | `file_id`, optional integer `after` | Direct children with pending completed native proposals or document history for the file. Follow `next` until `done`. Each live page has up to 50 entries. |
+| `integration.prepare` | `source_thread_id`, `file_id`, optional `proposal_id` | Immutable three-way comparison and SHA-256 `candidate_id` |
+| `integration.get` | `candidate_id` | Original comparison with verification and commit receipt when available |
+| `integration.resolve` | `candidate_id`, `text` | New candidate from the complete LF resolution, with `resolver` and `resolved_from` |
+| `integration.verify` | `candidate_id` | `verification_id` and evidence from a scratch Loro snapshot round trip |
+| `integration.commit` | `candidate_id`, `verification_id`, `op_id` | Durable receipt with approver, source version, target version, file ID, path, content hash and target Delta ID |
+| `integration.reject` | `candidate_id` | Reject the associated native proposal. For ordinary child edits simply close the review. |
+
+A typical review uses `thread.read` and the current document ID to locate the
+parent and file. Run `integration.list`, then pass the selected item to
+`integration.prepare` using its source and proposal IDs. Omit `proposal_id`
+to consider only the child's published edits. Including it overlays the
+draft on the child in memory after checking its original file, path, text
+history, generation and run status. No child data is mutated.
+
+The comparison contains `base_text` at the original fork, `target_text` at
+the current parent, `source_text`, all three paths and versions, the
+destination `path`, `source_delta_ids`, optional `draft` metadata, proposed
+`text`, `result_hash`, `status` and `conflicts`. The digest covers those fields.
+A rename in either Thread follows the File ID. A missing or retired file,
+ambiguous path, occupied destination or divergent rename requires separate
+reconciliation. The first release handles one existing file up to 256 KiB
+and up to 1,024 child document Deltas. No child discussions or unrelated
+files enter the parent. Candidate snapshots are private to the owner database.
+
+Clean changes use a line-based three-way merge preserving LF boundaries.
+The unmatched region of each comparison is limited to two million LCS
+matrix cells. Conflicts include one-based `start_line` and `end_line_exclusive`
+in the base plus competing text. Edit the marker-filled `text` and call
+`integration.resolve`. Review and verify the new ID. The old verification
+cannot authorize a resolution. `integration.verify` stages the edit on a fork,
+exports a snapshot, reopens it and checks the file identity, path and text
+digest. The check covers representability and integrity. It runs no project
+commands and makes no claim about compilation or test outcomes.
+
+After explicit approval, send the two IDs from the verified preview with
+a stable operation ID. For example, the final JSONL request has this shape.
+
+```json
+{"v":1,"id":"approve-1","method":"integration.commit","params":{"thread_id":"parent-id","candidate_id":"reviewed-digest","verification_id":"verification-digest","op_id":"review-17-approve"}}
+```
+
+Any advance of either Thread, including a change followed by undo, requires
+a fresh comparison. The owner rechecks the heads and draft status, then
+commits the parent CRDT change, Delta, publication, receipt and any native
+proposal transition in one SQLite transaction. A failed commit restores
+the previous in-memory state. Retry the same operation and IDs after a lost
+acknowledgement. The original receipt survives restart. After success the
+source remains readable and editable but cannot be integrated a second
+time. Fork again for further integrations.
+
+Follow `candidate_id` in the parent `thread.history` or `memory.for_file`
+evidence to `integration.get` for the reviewed change. The target Delta
+attributes a clean native change to the agent and a manual resolution to
+the Human, with the approving Human recorded separately. The trusted
+receipt stays on the owner. Replication of the target text cannot grant
+access to the source or import an approval.
 
 ### Shared mutations and source references
 

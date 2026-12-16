@@ -300,12 +300,40 @@ For example, replace the endpoint and model in this profile.
 
 Use `actor.list` and `agent.start` over JSONL to run `native:review`.
 A draft remains in SQLite until a person reviews it. Only a completed
-default Thread run can be approved with `proposal.commit`. Child drafts
-are available for inspection. Existing editor assignment commands use ACP.
+default Thread run can be approved with `proposal.commit`. Both editors
+can review a child draft through the integration workflow below.
+Existing editor assignment commands continue to use ACP.
 
 To exercise the entire native workflow locally with a loopback provider,
 run `cargo build --locked` followed by `python3 tests/protocol.py NativeTeammateTests`.
 The fixture supplies its own test credential.
+
+### Review a child Thread
+
+Open a synchronized file in the default Thread. Ask a native teammate to
+review it in a new child or select changes from an existing child. A second
+editor connected to the same owner can perform the review.
+
+| Step | VS Code command | Neovim command |
+| --- | --- | --- |
+| Start a child review | Ask Native Teammate | `:RiggedNativeReview <prompt>` |
+| Select a child edit or draft | Review Child Changes | `:RiggedReviewIntegration` |
+| Submit edited conflict text | Resolve Integration | `:RiggedResolveIntegration` |
+| Approve the verified diff | Approve Integration | `:RiggedApproveIntegration` |
+| Decline a native draft | Reject Native Draft | `:RiggedRejectIntegration` |
+
+The left pane shows the parent and the right pane shows the proposed result.
+Resolve overlaps in the right pane, then inspect the newly verified diff.
+Use the approval command from the right pane and confirm the action.
+Verification checks a Loro snapshot round trip. Run project tests separately.
+If either Thread advances, reopen the comparison. A rename follows the same
+File ID, and a retired file or conflicting rename blocks integration.
+
+[Integration](docs/protocol.md#reviewed-thread-integration) accepts one
+existing file of up to 256 KiB per direct child. Approval updates the
+shared parent and closes that child to further integrations. Both histories
+remain readable. Other child files and discussions stay private. The owner
+never writes the working tree during approval.
 
 ## Agent review
 
@@ -496,6 +524,8 @@ existing session search continues to use `memory.search`.
   upgrades schema 2 to 3 and preserves default Thread cursors. Older servers
   reject schema 3. [Migration 009](migrations/009_native.sql) advances the
   separate SQLite store version to 3 for native command and tool receipts.
+  [Migration 010](migrations/010_integration.sql) advances the store to
+  version 4 for reviewed candidates, verification evidence and approvals.
   Restoring only the backup loses subsequent writes.
 
 ## Remote access
@@ -853,7 +883,8 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
 The [Teammates implementation plan](docs/design/teammates.md#delivery-plan)
-covers the next stage of review and cross-Thread integration. See the
+covers [reviewed integration](src/workspace/integration.rs) and the next
+stage of multi-Actor coordination. See the
 [native coordinator](src/service/native.rs), [Rig loop](src/service/native/model.rs)
 and [receipt storage](src/store/native.rs) for the current implementation.
 

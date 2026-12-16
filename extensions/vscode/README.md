@@ -49,5 +49,19 @@ to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
 `@editor` in one submitted comment or reply to request separate reviews.
 Review proposed edits in Neovim or an ACP client.
 
+## Review child changes
+
+[Configure native teammates](https://github.com/hyeondg/rigged#native-teammates)
+on the owner. Use **Rigged: Ask Native Teammate** from a synchronized file
+to start a review in a new child Thread. **Rigged: Review Child Changes**
+also finds existing child edits and pending drafts for that file.
+
+Inspect the parent on the left and the proposed result on the right.
+For conflicts, edit the right pane and run **Rigged: Resolve Integration**.
+Inspect the new diff. With the right pane focused, use **Rigged: Approve
+Integration** or **Rigged: Reject Native Draft**. Verification checks
+snapshot integrity. Approval updates the shared document without saving it
+to disk and closes that child to further integrations.
+
 Review the [server and recovery guide](https://github.com/hyeondg/rigged/blob/main/docs/shared-server.md)
 before enabling the extension. Start a separate owner for each workspace.

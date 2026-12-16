@@ -171,6 +171,12 @@ Initially accept full-history fork cost and measure it by bytes retained, peak m
 
 ### Bringing a branch back
 
+**Implemented in milestone 5.** The [review protocol](../protocol.md#reviewed-thread-integration)
+supports one existing file per direct child, manual edits or a completed
+native draft, conflict resolution, verification and approval in both editors.
+Verification stages an isolated Loro snapshot. Project test execution,
+per-hunk attribution and multi-file integration remain future work.
+
 Use a reviewed **three-way patch** for the first release. This is an intentional choice for selective disclosure and review. Loro handles same-Thread concurrency. The integration broker handles independent branches.
 
 1. Select source `S`, target `T` and the original fork base `B`. Initially support direct child to parent. Resolve each selected File ID in all three views, including paths, retirements, representation and native edit history.
@@ -355,8 +361,8 @@ For browser, terminal or desktop work, allocate a separately isolated execution 
 **Implemented in milestone 4.** The [native API](../protocol.md#native-teammates)
 runs one inline prompt against one pinned file using Rig 0.47.2. Each run
 creates a dedicated session. A human can approve a default Thread draft.
-Child drafts are inspectable. The Task-based request below, cross-Thread
-integration and editor review surfaces remain design targets.
+Child drafts use the integration path above. The Task-based request below
+remains a design target.
 
 ### Component ownership
 

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import queue
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -437,6 +438,220 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertNotIn("draft", self.finish("failed"))
         self.assertEqual(
             sum(event["kind"] == "tool.result" for event in self.events()), 1
+        )
+
+    def prepare_draft(self):
+        child = self.client.request(
+            "thread.fork", dict(op_id="fork", version=self.start["version"])
+        )
+        self.begin(thread_id=child["thread_id"], version=child["version"])
+        self.receive()
+        self.respond(self.read, self.memory)
+        reads = self.results()
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        self.results()
+        self.respond()
+        draft = self.finish()["draft"]
+        self.target = dict(thread_id=self.start["thread_id"], file_id=self.file)
+        pending = self.client.request("integration.list", self.target)
+        self.assertEqual(
+            [item["proposal_id"] for item in pending["items"]], [draft["id"]]
+        )
+        self.source = dict(
+            self.target, source_thread_id=child["thread_id"], proposal_id=draft["id"]
+        )
+        return draft
+
+    def verify(self, candidate):
+        handle = dict(
+            thread_id=self.start["thread_id"], candidate_id=candidate["candidate_id"]
+        )
+        verified = self.client.request("integration.verify", handle)
+        self.assertEqual(verified["evidence"]["content_hash"], candidate["result_hash"])
+        return dict(
+            handle, verification_id=verified["verification_id"], op_id="integrate"
+        )
+
+    def test_native_review_survives_rename_restart_rollback_and_recall(self):
+        draft = self.prepare_draft()
+        self.client.request(
+            "document.rename",
+            dict(
+                op_id="rename",
+                document_id=self.file,
+                observed_version=self.start["version"],
+                path="renamed.rs",
+            ),
+        )
+        candidate = self.client.request("integration.prepare", self.source)
+        self.assertEqual(candidate["status"], "clean")
+        self.assertEqual(candidate["path"], "renamed.rs")
+        self.assertEqual(candidate["text"], "fixed\n")
+        self.assertEqual(
+            self.client.request("integration.prepare", self.source), candidate
+        )
+        command = self.verify(candidate)
+        self.client.close()
+        self.connect()
+        self.assertEqual(
+            self.client.request_raw(
+                "integration.commit", dict(command, verification_id="fake")
+            )["error"]["code"],
+            "verification_required",
+        )
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute(
+                "CREATE TRIGGER fail_integration BEFORE INSERT ON integrations BEGIN SELECT RAISE(ABORT,'rollback'); END"
+            )
+        self.assertIn(
+            "rollback",
+            self.client.request_raw("integration.commit", command)["error"]["message"],
+        )
+        self.assertEqual(
+            self.client.request("document.read", dict(document_id=self.file))["text"],
+            "pinned\n",
+        )
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["draft"]["status"], "proposed"
+        )
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute("DROP TRIGGER fail_integration")
+        receipt = self.client.request("integration.commit", command)
+        self.assertEqual(receipt["approver"]["kind"], "human")
+        self.assertEqual(
+            self.client.request("document.read", dict(document_id=self.file))["text"],
+            "fixed\n",
+        )
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["draft"]["status"], "applied"
+        )
+        self.assertEqual(
+            self.client.request("integration.list", self.target)["items"], []
+        )
+        self.assertEqual(
+            self.client.request(
+                "document.read",
+                dict(document_id=self.file, thread_id=draft["thread_id"]),
+            )["text"],
+            "pinned\n",
+        )
+        self.client.close()
+        self.connect()
+        self.assertEqual(self.client.request("integration.commit", command), receipt)
+        self.assertEqual(
+            self.client.request_raw(
+                "integration.commit", dict(command, op_id="duplicate")
+            )["error"]["code"],
+            "already_integrated",
+        )
+        evidence = self.client.request("memory.for_file", dict(path="renamed.rs"))[
+            "items"
+        ][0]["evidence"]
+        citation = next(
+            item for item in evidence if item["delta_id"] == receipt["delta_id"]
+        )
+        self.assertEqual(citation["candidate_id"], candidate["candidate_id"])
+        self.assertEqual(citation["actor"]["kind"], "ai_agent")
+        review = self.client.request(
+            "integration.get",
+            dict(
+                thread_id=self.start["thread_id"],
+                candidate_id=citation["candidate_id"],
+            ),
+        )
+        self.assertEqual(review["receipt"], receipt)
+        self.assertEqual(review["draft"]["run_id"], self.scope["run_id"])
+        history = self.client.request(
+            "thread.history", self.client.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["candidate_id"], candidate["candidate_id"])
+        self.assertEqual(history[-1]["delta_id"], receipt["delta_id"])
+        self.client.request(
+            "document.replace",
+            dict(
+                op_id="after",
+                document_id=self.file,
+                base_version=receipt["version"],
+                text="follow-up\n",
+            ),
+        )
+        later = self.client.request("memory.for_file", dict(file_id=self.file))[
+            "items"
+        ][0]["evidence"]
+        self.assertTrue(any(item["delta_id"] == receipt["delta_id"] for item in later))
+
+    def test_competing_parent_edit_requires_resolution_and_new_verification(self):
+        self.prepare_draft()
+        first = self.client.request("integration.prepare", self.source)
+        approval = self.verify(first)
+        self.client.request(
+            "document.replace",
+            dict(
+                op_id="concurrent",
+                document_id=self.file,
+                base_version=self.start["version"],
+                text="local\n",
+            ),
+        )
+        self.assertEqual(
+            self.client.request_raw("integration.commit", approval)["error"]["code"],
+            "stale_approval",
+        )
+        conflict = self.client.request("integration.prepare", self.source)
+        self.assertEqual(conflict["status"], "conflict")
+        self.assertEqual(conflict["conflicts"][0]["target"], "local\n")
+        self.assertEqual(conflict["conflicts"][0]["source"], "fixed\n")
+        handle = dict(
+            thread_id=self.start["thread_id"], candidate_id=conflict["candidate_id"]
+        )
+        self.assertEqual(
+            self.client.request_raw("integration.verify", handle)["error"]["code"],
+            "unresolved_conflict",
+        )
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "integration.resolve", dict(handle, text=conflict["text"])
+            ),
+        )
+        resolved = self.client.request(
+            "integration.resolve", dict(handle, text="combined\n")
+        )
+        self.assertEqual(resolved["resolved_from"], conflict["candidate_id"])
+        command = self.verify(resolved)
+        self.assertEqual(
+            self.client.request_raw(
+                "integration.commit",
+                dict(command, verification_id=approval["verification_id"]),
+            )["error"]["code"],
+            "verification_required",
+        )
+        self.client.request("integration.commit", command)
+        self.assertEqual(
+            self.client.request("document.read", dict(document_id=self.file))["text"],
+            "combined\n",
+        )
+        history = self.client.request(
+            "thread.history", self.client.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["actor"]["kind"], "human")
+
+    def test_rejection_fences_a_verified_draft(self):
+        draft = self.prepare_draft()
+        command = self.verify(self.client.request("integration.prepare", self.source))
+        declined = self.client.request(
+            "integration.reject",
+            dict(thread_id=command["thread_id"], candidate_id=command["candidate_id"]),
+        )
+        self.assertEqual(declined["proposal_id"], draft["id"])
+        self.assertEqual(declined["status"], "rejected")
+        self.assertEqual(
+            self.client.request_raw("integration.commit", command)["error"]["code"],
+            "stale_approval",
+        )
+        self.assertEqual(
+            self.client.request("document.read", dict(document_id=self.file))["text"],
+            "pinned\n",
         )
 
     def test_child_draft_cannot_enter_default_thread(self):

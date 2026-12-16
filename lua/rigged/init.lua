@@ -915,6 +915,16 @@ function M.comment(body, range)
   end
 end
 
+function M.native_review(prompt)
+  ensure_setup()
+  require('rigged.review').open(state, source_buffer(), prompt)
+end
+
+function M.review_integration()
+  ensure_setup()
+  require('rigged.review').open(state, source_buffer())
+end
+
 function M.fork_thread()
   ensure_setup()
   if not state.opts.socket or not state.ready or #state.workspace.shared.queue > 0 then

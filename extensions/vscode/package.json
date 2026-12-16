@@ -143,6 +143,31 @@
         "category": "Rigged"
       },
       {
+        "command": "rigged.nativeReview",
+        "title": "Ask Native Teammate",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.reviewIntegration",
+        "title": "Review Child Changes",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.resolveIntegration",
+        "title": "Resolve Integration",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.approveIntegration",
+        "title": "Approve Integration",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.rejectIntegration",
+        "title": "Reject Native Draft",
+        "category": "Rigged"
+      },
+      {
         "command": "rigged.forkThread",
         "title": "Fork Synchronized Thread",
         "category": "Rigged"

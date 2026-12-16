@@ -255,6 +255,9 @@ impl Workspace {
         while let Some(row) = rows.next()? {
             let mut item: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
             next = row.get(0)?;
+            if let Some(id) = self.integration_id(string(&item, "delta_id")?)? {
+                item["candidate_id"] = id.into();
+            }
             item["sequence"] = next.into();
             item["source"] = row.get::<_, String>(1)?.into();
             item["before_version"] = row.get::<_, String>(3)?.into();

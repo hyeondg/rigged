@@ -11,6 +11,7 @@ agent-client-protocol = "5.9"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+diff = "=0.1.13"
 fs2 = "0.4"
 futures-util = { version = "0.3", features = ["sink"] }
 libloading = "0.8"

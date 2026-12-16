@@ -172,3 +172,26 @@ impl Store {
         Ok(result)
     }
 }
+
+pub(crate) fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Value) -> Result<()> {
+    let draft = load_proposal(transaction, id)?;
+    let run = load_run(transaction, &draft.run_id)?;
+    ensure!(
+        run.status == "completed" && run.generation == draft.run_generation && draft.status == "proposed",
+        "stale_approval: native draft is no longer available"
+    );
+    let event = new_id();
+    append_event(
+        transaction,
+        &event,
+        &run.session_id,
+        Some(&run.id),
+        "proposal.integrated",
+        &json!({"proposal_id":id,"integration":receipt}),
+        &[proposal_last_event(transaction, id)?, run_last_event(transaction, &run.id)?],
+    )?;
+    require_cas(transaction.execute(
+        "UPDATE proposals SET status='applied',apply_token=?,receipt_json=?,last_event_id=? WHERE id=? AND status='proposed'",
+        params![new_id(),serde_json::to_string(receipt)?,event,id])?)?;
+    Ok(())
+}

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import * as path from "node:path";
+import { Reviews, Target } from "./review";
 import { Sidebar } from "./sidebar";
 import { avatarUri } from "./avatar";
 import { startDevelopmentOwner } from "./development";
@@ -700,6 +701,52 @@ export async function activate(context: v.ExtensionContext) {
     v.commands.executeCommand("rigged.connection.focus"),
   );
   command("disconnect", () => sidebar.remote.disconnect());
+  const reviews = new Reviews(context);
+  function reviewTarget(start = false): Target {
+    const document = v.window.activeTextEditor?.document;
+    if (!document) throw Error("Open a synchronized file first.");
+    const root = route(document),
+      binding = root.bindings.get(document);
+    if (start && root.threadId)
+      throw Error("Start a teammate from the default Thread.");
+    const wire = root.wire,
+      file = binding && root.j.state.docs[binding.key]?.id;
+    if (!wire || !file || !binding)
+      throw Error("Wait for this file to synchronize.");
+    const epoch = root.epoch;
+    const check = () => {
+      const state = root.j.state.docs[binding.key];
+      if (
+        !root.ready ||
+        root.wire !== wire ||
+        root.fenced ||
+        root.stopped ||
+        root.epoch !== epoch ||
+        root.j.state.queue.length ||
+        state?.blocked ||
+        state?.id !== file ||
+        document.isClosed ||
+        root.bindings.get(document) !== binding ||
+        binding.expected ||
+        state.text !== normalize(document.getText())
+      )
+        throw Error("Synchronize this file and reopen the review.");
+    };
+    check();
+    return {
+      wire,
+      file,
+      check,
+      language: document.languageId,
+      source: document,
+      path: binding.key,
+    };
+  }
+  command("nativeReview", () => reviews.start(reviewTarget(true)));
+  command("reviewIntegration", () => reviews.choose(reviewTarget()));
+  command("resolveIntegration", () => reviews.resolve());
+  command("approveIntegration", () => reviews.decide(true));
+  command("rejectIntegration", () => reviews.decide(false));
   command("forkThread", async () => {
     const doc = v.window.activeTextEditor?.document;
     if (!doc) throw Error("Open a tracked file first");

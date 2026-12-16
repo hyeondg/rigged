@@ -63,7 +63,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../migrations/001_initial.sql"))?;
             }
-            1..=3 => {}
+            1..=4 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -86,6 +86,9 @@ impl Store {
         }
         if version < 3 {
             connection.execute_batch(include_str!("../migrations/009_native.sql"))?;
+        }
+        if version < 4 {
+            connection.execute_batch(include_str!("../migrations/010_integration.sql"))?;
         }
         connection.execute_batch(include_str!("../migrations/005_github.sql"))?;
         let mut store = Self { connection, root };

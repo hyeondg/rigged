@@ -383,6 +383,11 @@ local function service()
   rigged.setup({ root = project, db = database, binary = binary })
   for _, command in ipairs({
     'RiggedAttach',
+    'RiggedNativeReview',
+    'RiggedReviewIntegration',
+    'RiggedApproveIntegration',
+    'RiggedResolveIntegration',
+    'RiggedRejectIntegration',
     'RiggedContext',
     'RiggedAskSelection',
     'RiggedContextSelection',
@@ -580,6 +585,82 @@ local function service()
     return rigged.status().last_grant == nil
   end, 'the most recent direct-edit permission can be revoked from Lua')
   same(vim.fn.readfile(path), { 'fn main() { println!("disk"); }' }, 'shared editing leaves disk materialization untouched')
+  vim.api.nvim_set_current_buf(buf)
+  local parent = rpc('thread.read', {})
+  local child = rpc('thread.fork', { op_id = 'review-fork', version = parent.version })
+  local reviewed = '// child edit 🌐\n' .. edited
+  rpc('document.replace', {
+    op_id = 'review-edit',
+    thread_id = child.thread_id,
+    document_id = document_id,
+    base_version = child.version,
+    text = reviewed,
+  })
+  vim.cmd('RiggedReviewIntegration')
+  await(function()
+    return vim.api.nvim_buf_get_name(0):match('/verified$')
+  end, 'review opens the verified child diff')
+  same(text.from_buffer(vim.api.nvim_get_current_buf()), reviewed, 'preview preserves Unicode and final newline')
+  same(text.from_buffer(buf), edited, 'opening review leaves the parent unchanged')
+  local select = vim.ui.select
+  vim.ui.select = function(items, _, done)
+    done(items[1], 1)
+  end
+  vim.cmd('RiggedApproveIntegration')
+  same(rpc('document.read', { document_id = document_id }).text, edited, 'cancelling approval is a no-op')
+  vim.ui.select = function(items, _, done)
+    done(items[2], 2)
+  end
+  vim.cmd('RiggedApproveIntegration')
+  vim.ui.select = select
+  await(function()
+    return text.from_buffer(buf) == reviewed
+  end, 'explicit approval updates the parent buffer')
+  same(vim.fn.readfile(path), { 'fn main() { println!("disk"); }' }, 'integration leaves disk unchanged')
+  edited = reviewed
+  vim.cmd('tabclose')
+  local base = rpc('thread.read', {})
+  local competing = rpc('thread.fork', { op_id = 'other-fork', version = base.version })
+  rpc(
+    'document.replace',
+    { thread_id = competing.thread_id, op_id = 'competing', document_id = document_id, base_version = competing.version, text = '// incoming\n' .. edited }
+  )
+  vim.api.nvim_buf_set_lines(buf, 0, 0, true, { '// local' })
+  local ready = false
+  rigged.flush(function(err)
+    assert(not err, vim.inspect(err))
+    ready = true
+  end, buf)
+  await(function()
+    return ready
+  end, 'competing parent edit acknowledged')
+  vim.cmd('RiggedReviewIntegration')
+  await(function()
+    return vim.api.nvim_buf_get_name(0):match('/resolve$')
+  end, 'conflict opens an editable buffer')
+  local resolution = vim.api.nvim_get_current_buf()
+  check(vim.bo[resolution].modifiable and text.from_buffer(resolution):find('<<<<<<< Rigged parent', 1, true), 'unresolved preview includes parent marker')
+  local resolved = '// reconciled\n' .. edited
+  local lines, eol = text.lines(resolved)
+  vim.api.nvim_buf_set_lines(resolution, 0, -1, true, lines)
+  vim.bo[resolution].endofline = eol
+  vim.cmd('RiggedResolveIntegration')
+  await(function()
+    return vim.api.nvim_buf_get_name(0):match('/verified$')
+  end, 'resolved candidate gets a new verified preview')
+  same(text.from_buffer(vim.api.nvim_get_current_buf()), resolved, 'resolution survives verification')
+  same(text.from_buffer(buf), '// local\n' .. edited, 'resolution needs separate approval')
+  vim.ui.select = function(items, _, done)
+    done(items[2], 2)
+  end
+  vim.cmd('RiggedApproveIntegration')
+  vim.ui.select = select
+  await(function()
+    return text.from_buffer(buf) == resolved
+  end, 'approved resolution reached the parent')
+  edited = resolved
+  vim.cmd('tabclose')
+  vim.cmd('tabclose')
   local pid = rigged.status().sidecar_pid
   rigged.stop()
   await(function()

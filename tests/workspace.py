@@ -98,6 +98,181 @@ class WorkspaceTests(unittest.TestCase):
         )
         return self.a.request("annotation.assign", request), request
 
+    def test_integration_composes_rename_and_disjoint_edits_without_child_discussions(
+        self,
+    ):
+        document = self.open("a\nb\nc\n")
+        root = self.a.request("thread.read")
+        child = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        file = document["document_id"]
+        branch = dict(thread_id=child["thread_id"], document_id=file)
+        renamed = self.mutate(
+            self.a,
+            "document.rename",
+            dict(**branch, observed_version=child["version"], path="moved.rs"),
+        )
+        edited = self.mutate(
+            self.a,
+            "document.replace",
+            dict(**branch, base_version=renamed["version"], text="a\nb\n한\n"),
+        )
+        self.mutate(
+            self.a,
+            "annotation.create",
+            dict(
+                **branch, version=edited["version"], start=0, end=1, body="child only"
+            ),
+        )
+        self.mutate(
+            self.a,
+            "document.replace",
+            dict(document_id=file, base_version=root["version"], text="parent\nb\nc\n"),
+        )
+        scope = dict(
+            thread_id=root["thread_id"],
+            source_thread_id=child["thread_id"],
+            file_id=file,
+        )
+        preview = self.a.request("integration.prepare", scope)
+        self.assertEqual(preview["text"], "parent\nb\n한\n")
+        self.assertEqual(preview["path"], "moved.rs")
+        self.assertEqual(
+            preview["source_delta_ids"], [renamed["delta_id"], edited["delta_id"]]
+        )
+        handle = dict(thread_id=root["thread_id"], candidate_id=preview["candidate_id"])
+        check = self.a.request("integration.verify", handle)
+        self.mutate(
+            self.a,
+            "integration.commit",
+            dict(**handle, verification_id=check["verification_id"]),
+        )
+        current = self.read(document)
+        self.assertEqual(current["text"], preview["text"])
+        self.assertEqual(current["path"], "moved.rs")
+        self.assertEqual(self.a.request("annotation.list")["annotations"], [])
+        self.assertEqual(
+            self.a.request("annotation.list", dict(thread_id=child["thread_id"]))[
+                "annotations"
+            ][0]["body"],
+            "child only",
+        )
+        self.assertFalse((self.root / "a" / "moved.rs").exists())
+        replica = self.client("integration-replica")
+        self.sync(self.a, replica)
+        self.assertEqual(self.read(document, replica)["text"], preview["text"])
+        self.assertEqual(self.read(document, replica)["path"], "moved.rs")
+        self.assertEqual(replica.request("annotation.list")["annotations"], [])
+
+    def test_branch_fencing_and_direct_parent_only(self):
+        document = self.open("old")
+        file = document["document_id"]
+        root = self.a.request("thread.read")
+        parent = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        source = self.mutate(
+            self.a,
+            "thread.fork",
+            dict(thread_id=parent["thread_id"], version=parent["version"]),
+        )
+        child = dict(thread_id=source["thread_id"], document_id=file)
+        changed = self.mutate(
+            self.a,
+            "document.replace",
+            dict(**child, base_version=source["version"], text="new"),
+        )
+        scope = dict(
+            thread_id=parent["thread_id"],
+            source_thread_id=source["thread_id"],
+            file_id=file,
+        )
+        self.assertEqual(
+            self.a.request_raw(
+                "integration.prepare", dict(scope, thread_id=root["thread_id"])
+            )["error"]["code"],
+            "thread_mismatch",
+        )
+        for side in (source["thread_id"], parent["thread_id"]):
+            candidate = self.a.request("integration.prepare", scope)
+            handle = dict(
+                thread_id=parent["thread_id"], candidate_id=candidate["candidate_id"]
+            )
+            proof = self.a.request("integration.verify", handle)
+            original = self.a.request(
+                "document.read", dict(thread_id=side, document_id=file)
+            )
+            write = dict(thread_id=side, document_id=file)
+            middle = self.mutate(
+                self.a,
+                "document.replace",
+                dict(**write, base_version=original["version"], text="other"),
+            )
+            self.mutate(
+                self.a,
+                "document.replace",
+                dict(**write, base_version=middle["version"], text=original["text"]),
+            )
+            stale = self.a.request_raw(
+                "integration.commit",
+                dict(
+                    **handle, op_id="attempt", verification_id=proof["verification_id"]
+                ),
+            )
+            self.assertEqual(stale["error"]["code"], "stale_approval")
+        candidate = self.a.request("integration.prepare", scope)
+        handle = dict(
+            thread_id=parent["thread_id"], candidate_id=candidate["candidate_id"]
+        )
+        proof = self.a.request("integration.verify", handle)
+        command = dict(
+            **handle, op_id="approved", verification_id=proof["verification_id"]
+        )
+        self.assertEqual(
+            self.a.request("integration.commit", command),
+            self.a.request("integration.commit", command),
+        )
+        self.assertEqual(self.read(document)["text"], "old")
+        self.assertEqual(
+            self.a.request(
+                "document.read", dict(thread_id=parent["thread_id"], document_id=file)
+            )["text"],
+            changed["text"],
+        )
+
+    def test_divergent_renames_and_retirement_require_reconciliation(self):
+        document = self.open("old")
+        root = self.a.request("thread.read")
+        child = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        file = document["document_id"]
+        branch = dict(thread_id=child["thread_id"], document_id=file)
+        self.mutate(
+            self.a,
+            "document.rename",
+            dict(**branch, observed_version=child["version"], path="different.rs"),
+        )
+        parent = self.mutate(
+            self.a,
+            "document.rename",
+            dict(document_id=file, observed_version=root["version"], path="another.rs"),
+        )
+        scope = dict(
+            thread_id=root["thread_id"],
+            source_thread_id=child["thread_id"],
+            file_id=file,
+        )
+        self.assertEqual(
+            self.a.request_raw("integration.prepare", scope)["error"]["code"],
+            "path_conflict",
+        )
+        self.mutate(
+            self.a,
+            "document.retire",
+            dict(document_id=file, base_version=parent["version"]),
+        )
+        self.open("replacement", "another.rs")
+        self.assertEqual(
+            self.a.request_raw("integration.prepare", scope)["error"]["code"],
+            "path_conflict",
+        )
+
     def test_memory_reopens_the_source_after_path_reuse(self):
         original = self.open("fn retry_request() {}\n", "src/client.rs")
         note = self.annotate(original, "retry_request", body="Cancel before backoff.")

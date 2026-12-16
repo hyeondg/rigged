@@ -222,14 +222,14 @@ impl Actor {
                         "protocol_version":1, "workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],
                         "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.username,
                         "connection_id":*call.connection,"undo":"session_only",
-                        "capabilities":["native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
+                        "capabilities":["thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
                     })
                 })
             } else {
                 Ok(json!({
                     "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
-                    "capabilities":["native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
+                    "capabilities":["thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {
@@ -340,7 +340,7 @@ fn normalize(service: &Service, client: &str, uid: u32, principal: &str, req: &m
             op.as_str().filter(|s| !s.is_empty() && s.len() <= 256).context("invalid_params: op_id")?.to_owned();
         let issuer = json!([uid, client, external]);
         p["op_id"] = format!("shared:{:x}", Sha256::digest(serde_json::to_vec(&issuer)?)).into();
-        if matches!(method, "agent.start" | "agent.cancel") {
+        if matches!(method, "agent.start" | "agent.cancel" | "integration.commit") {
             return Ok(());
         }
         p["_external"] = external.into();

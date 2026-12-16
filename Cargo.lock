@@ -2637,6 +2637,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
+ "diff",
  "fs2",
  "futures-util",
  "gpui_sum_tree",

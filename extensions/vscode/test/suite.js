@@ -108,6 +108,35 @@ exports.run = async () => {
     assert.deepEqual(await r.wire.request("workspace.subscribe"), parent);
     assert.equal(fs.readFileSync(doc.uri.fsPath, "utf8"), "A한😀éZ\n");
     console.log("Verified isolated Neovim edit on the VS Code fork");
+    await v.window.showTextDocument(doc, v.ViewColumn.One);
+    const candidateId = await v.commands.executeCommand(
+      "rigged.reviewIntegration",
+    );
+    assert.match(candidateId, /^[a-f0-9]{64}$/);
+    const head = await r.wire.request("thread.read");
+    const candidate = await r.wire.request("integration.get", {
+      thread_id: head.thread_id,
+      candidate_id: candidateId,
+    });
+    assert.equal(candidate.text, scoped.text);
+    assert.equal(candidate.target_text, doc.getText());
+    assert.equal(
+      candidate.verification.evidence.content_hash,
+      candidate.result_hash,
+    );
+    await until(
+      () =>
+        v.window.visibleTextEditors.some(
+          (view) =>
+            view.document.uri.scheme === "rigged-review" &&
+            view.document.getText() === scoped.text,
+        ),
+      "Neovim child diff in VS Code",
+    );
+    assert.deepEqual(await r.wire.request("workspace.subscribe"), parent);
+    await v.commands.executeCommand("workbench.action.closeActiveEditor");
+    await v.window.showTextDocument(doc, v.ViewColumn.One);
+    console.log("Verified child change review leaves parent unchanged");
     const target = await v.workspace.openTextDocument(
       path.join(root, "target.txt"),
     );

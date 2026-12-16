@@ -71,6 +71,7 @@ struct File {
     renames: HashMap<String, String>,
     created: Option<String>,
     last_edit: Option<String>,
+    last_integration: Option<String>,
     last_delta: Option<String>,
 }
 
@@ -193,8 +194,14 @@ impl Workspace {
             }
         });
         let through = view.through;
-        let citations =
-            [hit.delta, message.cloned(), file.last_delta.clone(), file.last_edit.clone(), file.created.clone()];
+        let citations = [
+            hit.delta,
+            message.cloned(),
+            file.last_delta.clone(),
+            file.last_edit.clone(),
+            file.last_integration.clone(),
+            file.created.clone(),
+        ];
         let branch = self.scoped_thread(thread)?;
         let doc = branch.at_version(&version)?;
         let document = branch.projected(&doc, id)?;
@@ -258,9 +265,12 @@ impl Workspace {
         let metadata: Value = serde_json::from_str(&metadata)?;
         let file = string(&metadata, "file_id")?;
         let document = super::DocumentSnapshot::project(&checkpoint, file, None)?;
-        Ok(json!({"thread_id":origin,"version":version,"path":document.path,"file_id":file,"delta_id":delta,
+        let integration = self.integration_id(delta)?;
+        Ok(
+            json!({"thread_id":origin,"version":version,"path":document.path,"file_id":file,"delta_id":delta,"candidate_id":integration,
             "source":source,"method":metadata["method"],"discussion_id":metadata["discussion_id"],
-            "actor":metadata["actor"],"actor_id":metadata["actor"]["id"]}))
+            "actor":metadata["actor"],"actor_id":metadata["actor"]["id"]}),
+        )
     }
 }
 
@@ -315,8 +325,8 @@ impl View {
         }
         let mut statement = workspace.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
-                    json_extract(d.metadata,'$.actor.id'),json_extract(d.metadata,'$.discussion_id')
-             FROM thread_history_entries e JOIN thread_deltas d USING(delta_id)
+                    json_extract(d.metadata,'$.actor.id'),json_extract(d.metadata,'$.discussion_id'),i.candidate_id
+             FROM thread_history_entries e JOIN thread_deltas d USING(delta_id) LEFT JOIN integrations i USING(delta_id)
              WHERE e.thread_id=? AND e.sequence<=? ORDER BY e.sequence",
         )?;
         let mut rows = statement.query(params![view.pin.thread_id, through])?;
@@ -325,8 +335,7 @@ impl View {
             let Some(file) = view.files.get_mut(&id) else { continue };
             let delta: String = row.get(0)?;
             let method = row.get_ref(1)?.as_str()?;
-            if method == "document.rename"
-                && let Some((target, path)) = renames.remove(&delta)
+            if let Some((target, path)) = renames.remove(&delta)
                 && target == id
             {
                 file.renames.insert(path, delta.clone());
@@ -349,6 +358,9 @@ impl View {
             }
             if let Some(actor) = row.get::<_, Option<String>>(3)? {
                 view.actors.entry(actor).or_default().insert(id, delta.clone());
+            }
+            if row.get_ref(5)?.as_str_or_null()?.is_some() {
+                file.last_integration = Some(delta.clone());
             }
             file.last_delta = Some(delta);
         }

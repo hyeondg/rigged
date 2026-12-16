@@ -32,6 +32,7 @@ use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
 mod branch;
 mod context;
+mod integration;
 mod memory;
 mod projection;
 mod thread;
@@ -141,6 +142,13 @@ pub struct Workspace {
     snapshot: WorkspaceSnapshot,
     thread_indexes: BTreeMap<String, thread_index::ThreadIndex>,
     undo: BTreeMap<String, UndoManager>,
+}
+
+struct Admission<'a> {
+    display_author: Option<&'a str>,
+    actor: Option<Actor>,
+    run_id: Option<&'a str>,
+    approval: Option<&'a integration::Approval<'a>>,
 }
 
 impl Workspace {
@@ -404,6 +412,17 @@ impl Workspace {
         run_id: Option<&str>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
+        self.admit(method, input, Admission { display_author, actor, run_id, approval: None }, enrich)
+    }
+
+    fn admit(
+        &mut self,
+        method: &str,
+        input: Value,
+        admission: Admission<'_>,
+        enrich: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<Value> {
+        let Admission { display_author, actor, run_id, approval } = admission;
         let input = if input.is_null() { json!({}) } else { input };
         if !input.is_object() {
             bail!("invalid_params: params must be an object");
@@ -542,6 +561,13 @@ impl Workspace {
                 "workspace.import" => self.import(&input, &mut deltas)?,
                 _ => self.mutate(method, &input, &mut base)?,
             };
+            if let Some(approval) = approval {
+                if result["path"] != approval.candidate["path"] {
+                    result = self.rename_document(&json!({"op_id":op_id,"document_id":input["document_id"],
+                        "observed_version":before_version,"path":approval.candidate["path"],"author":input["author"]}))?;
+                }
+                approval.validate_result(&result)?;
+            }
             // Transport receipt IDs stay local. Replicating a new CRDT event on
             // every import would create an endless synchronization ping-pong.
             if method != "workspace.import" {
@@ -584,6 +610,23 @@ impl Workspace {
             let after_version = self.version();
             let thread = self.thread_id();
             let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(approval) = approval {
+                let current: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_heads WHERE thread_id=? AND version=?) AND
+                     COALESCE((SELECT version FROM thread_heads WHERE thread_id=?),
+                     (SELECT version FROM workspace_state WHERE singleton=1))=?",
+                    params![
+                        string(approval.candidate, "source_thread_id")?,
+                        string(approval.candidate, "source_version")?,
+                        thread,
+                        before_version
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    bail!("stale_approval: review preconditions changed");
+                }
+            }
             if let Some(branch) = &self.branch {
                 let changed = tx.execute(
                     "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=? AND version=?",
@@ -611,6 +654,9 @@ impl Workspace {
             let source = if method == "workspace.import" { "imported" } else { "local" };
             for delta in deltas {
                 delta.append(&tx, &thread, change, source)?;
+            }
+            if let Some(approval) = approval {
+                approval.record(&tx, &op_id, &result)?;
             }
             if method == "annotation.create" {
                 tx.execute("INSERT INTO annotation_inputs VALUES (?,?)", params![
@@ -998,19 +1044,31 @@ impl Workspace {
         }
         let observed = self.observed(input)?;
         self.document_view(&observed, id)?;
-        let existing = read_map(&observed, "renames")?;
+        self.write_rename(&self.doc, &observed, id, path, string(input, "op_id")?, &author(input)?)?;
+        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?)
+    }
+
+    fn write_rename(
+        &self,
+        target: &LoroDoc,
+        observed: &LoroDoc,
+        id: &str,
+        path: &str,
+        operation: &str,
+        author: &str,
+    ) -> Result<()> {
+        let existing = read_map(observed, "renames")?;
         let supersedes: Vec<_> =
             existing.iter().filter(|(_, v)| v["document_id"].as_str() == Some(id)).map(|(id, _)| id.clone()).collect();
         insert_record(
-            &self.doc,
+            target,
             "renames",
-            string(input, "op_id")?,
+            operation,
             &json!({
-                "document_id":id,"path":path,"supersedes":supersedes,"author":author(input)?,
+                "document_id":id,"path":path,"supersedes":supersedes,"author":author,
             }),
-        )?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
-        Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?)
+        )
     }
 
     fn enable_text_undo(&mut self, id: &str) {

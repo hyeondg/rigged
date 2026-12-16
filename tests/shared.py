@@ -195,6 +195,42 @@ class Shared(unittest.TestCase):
         self.assertEqual(view["text"], "abc\n")
         return view
 
+    def test_one_client_prepares_another_approves_with_one_publication(self):
+        view = self.open()
+        parent = self.b.call("thread.read")
+        child = self.a.call("thread.fork", op_id="fork", version=view["version"])
+        self.a.call(
+            "document.replace",
+            thread_id=child["thread_id"],
+            op_id="edit",
+            document_id=self.doc,
+            base_version=child["version"],
+            text="child\n",
+        )
+        scope = dict(thread_id=parent["thread_id"])
+        self.assertIn("thread_integration", self.b.hello["capabilities"])
+        candidate = self.a.call(
+            "integration.prepare",
+            **scope,
+            source_thread_id=child["thread_id"],
+            file_id=self.doc,
+        )
+        handle = dict(**scope, candidate_id=candidate["candidate_id"])
+        self.assertEqual(self.b.call("integration.get", **handle)["text"], "child\n")
+        proof = self.b.call("integration.verify", **handle)
+        command = dict(
+            **handle, op_id="approve", verification_id=proof["verification_id"]
+        )
+        before = self.a.call("workspace.subscribe")
+        receipt = self.b.call("integration.commit", **command)
+        self.assertEqual(self.b.call("integration.commit", **command), receipt)
+        self.assertEqual(
+            self.a.call("workspace.subscribe")["sequence"], before["sequence"] + 1
+        )
+        self.assertEqual(
+            self.a.call("document.read", document_id=self.doc)["text"], "child\n"
+        )
+
     def test_child_enrollment_offline_chains_and_publication_isolation(self):
         view = self.open()
         original = self.a.call("workspace.subscribe")
@@ -454,6 +490,13 @@ echo octo-test
         for hidden in ["Why private?", private, "abc", handle["context_id"]]:
             self.assertNotIn(hidden, json.dumps(conversation))
         for method, params in [
+            ("integration.list", {}),
+            ("integration.prepare", {}),
+            ("integration.reject", {}),
+            ("integration.resolve", {}),
+            ("integration.verify", {}),
+            ("integration.get", {}),
+            ("integration.commit", {}),
             ("actor.list", {}),
             ("agent.start", {}),
             ("agent.get", {}),

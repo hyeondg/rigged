@@ -53,6 +53,11 @@ SHARED DOCUMENTS                                            *rigged-workspace*
 :[range]RiggedComment [text] Add a positional comment; @id assigns work.
 :RiggedCommentSelection     Comment on a characterwise visual selection.
 :RiggedForkThread           Fork the synchronized files and discussions.
+:RiggedNativeReview {text}  Start a native review in a fresh child Thread.
+:RiggedReviewIntegration    Compare a child edit or draft with its parent.
+:RiggedResolveIntegration   Submit the right pane as a new resolution.
+:RiggedApproveIntegration   Confirm the verified diff from the right pane.
+:RiggedRejectIntegration    Decline the native draft in this preview.
                             Keep the current editor on its existing Thread.
                             To open the child, pass its thread_id alongside
                             socket in setup. A separate journal is used.
