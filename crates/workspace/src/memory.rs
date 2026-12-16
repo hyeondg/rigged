@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
@@ -37,7 +39,7 @@ struct Request {
     #[serde(default)]
     threads: Vec<Pin>,
     file_id: Option<String>,
-    path: Option<String>,
+    path: Option<PathBuf>,
     query: Option<String>,
     #[serde(default)]
     offset: usize,
@@ -54,8 +56,8 @@ struct View {
     pin: Pin,
     through: i64,
     files: HashMap<String, File>,
-    paths: HashMap<String, BTreeSet<String>>,
-    names: HashMap<String, BTreeSet<String>>,
+    paths: HashMap<PathBuf, BTreeSet<String>>,
+    names: HashMap<OsString, BTreeSet<PathBuf>>,
     discussions: HashMap<String, BTreeSet<String>>,
     actors: HashMap<String, BTreeMap<String, String>>,
     discussion_origins: HashMap<String, String>,
@@ -65,10 +67,10 @@ struct View {
 
 #[derive(Default)]
 struct File {
-    paths: Vec<String>,
+    paths: Vec<PathBuf>,
     retired: bool,
     discussions: BTreeSet<String>,
-    renames: HashMap<String, String>,
+    renames: HashMap<PathBuf, String>,
     created: Option<String>,
     last_edit: Option<String>,
     last_integration: Option<String>,
@@ -101,19 +103,16 @@ impl Workspace {
                 || (scope == "selected" && (1..MAX_VIEWS).contains(&request.threads.len())),
             "invalid_params: select active or supply 1-3 additional pinned Threads with selected"
         );
-        let query = match (method, &request.file_id, &request.path, &request.query) {
+        match (method, &request.file_id, &request.path, &request.query) {
             ("memory.for_file", Some(id), None, None) => {
                 check_identifier(id, "file_id")?;
-                id.as_str()
             }
             ("memory.for_file", None, Some(path), None) => {
                 validate_path(path)?;
-                path.as_str()
             }
-            ("memory.for_thread", None, None, None) => "",
+            ("memory.for_thread", None, None, None) => {}
             ("memory.related", None, None, Some(text)) if !text.trim().is_empty() => {
                 validate_text(text, 4096, "query")?;
-                text.trim()
             }
             _ => bail!("invalid_params: expected file_id or path for file lookup, query for related search"),
         };
@@ -139,8 +138,8 @@ impl Workspace {
             let mut report = json!({"thread_id":view.pin.thread_id, "version":view.pin.version,"through":view.through});
             let hits = match method {
                 "memory.for_thread" => view.files.keys().map(|id| (id.clone(), Hit::exact("binding"))).collect(),
-                "memory.for_file" => view.exact(query, request.file_id.is_some(), request.path.is_some()),
-                _ => view.related(query, &mut report)?,
+                "memory.for_file" => view.exact(request.file_id.as_deref(), request.path.as_deref()),
+                _ => view.related(request.query.as_deref().context("missing search query")?.trim(), &mut report)?,
             };
             if method == "memory.for_file" {
                 ambiguous |=
@@ -299,7 +298,7 @@ impl View {
         let mut renames = HashMap::new();
         for (operation, rename) in read_map(&doc, "renames")? {
             let id = string(&rename, "document_id")?;
-            let path = string(&rename, "path")?;
+            let path = Path::new(string(&rename, "path")?);
             if view.files.contains_key(id) {
                 view.paths.entry(path.into()).or_default().insert(id.to_owned());
                 if let Some(delta) = operation_delta(&doc, &operation)? {
@@ -314,7 +313,9 @@ impl View {
             }
         }
         for path in view.paths.keys() {
-            if let Some((_, name)) = path.rsplit_once('/') {
+            if path.components().count() > 1
+                && let Some(name) = path.file_name()
+            {
                 view.names.entry(name.into()).or_default().insert(path.clone());
             }
         }
@@ -322,7 +323,7 @@ impl View {
             view.link_discussion(string(&note["original"], "document_id")?, &id)?;
         }
         for (file, discussion) in ThreadDirectory::historical(&doc)?.associations() {
-            view.link_discussion(file, discussion)?;
+            view.link_discussion(&file.to_string(), discussion)?;
         }
         let mut statement = workspace.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
@@ -376,22 +377,26 @@ impl View {
         Ok(())
     }
 
-    fn exact(&self, query: &str, by_id: bool, by_path: bool) -> Hits {
+    fn exact(&self, file_id: Option<&str>, path: Option<&Path>) -> Hits {
         let mut hits = Hits::new();
-        if by_id && self.files.contains_key(query) {
-            hits.insert(query.into(), Hit::exact("file_id"));
+        if let Some(id) = file_id
+            && self.files.contains_key(id)
+        {
+            hits.insert(id.into(), Hit::exact("file_id"));
         }
-        if by_path && let Some(ids) = self.paths.get(query) {
+        if let Some(path) = path
+            && let Some(ids) = self.paths.get(path)
+        {
             for id in ids {
                 if let Some(file) = self.files.get(id) {
                     let reason = if file.retired {
                         "retired_path"
-                    } else if file.paths.iter().any(|path| path == query) {
+                    } else if file.paths.iter().any(|candidate| candidate == path) {
                         "current_path"
                     } else {
                         "historical_path"
                     };
-                    hits.insert(id.clone(), Hit { delta: file.renames.get(query).cloned(), ..Hit::exact(reason) });
+                    hits.insert(id.clone(), Hit { delta: file.renames.get(path).cloned(), ..Hit::exact(reason) });
                 }
             }
         }
@@ -456,14 +461,15 @@ impl Search {
                 if file.retired {
                     continue;
                 }
-                let size = file.rope().len() + file.path.len();
+                let path = file.path_str()?;
+                let size = file.rope().len() + path.len();
                 if size > budget {
                     search.truncated = true;
                     continue;
                 }
                 budget -= size;
                 let text = file.snapshot().text();
-                insert.execute(params![id, None::<String>, None::<String>, file.path, text])?;
+                insert.execute(params![id, None::<String>, None::<String>, path, text])?;
                 search.indexed += 1;
                 if file.path_candidates.len() != 1 {
                     continue;
@@ -472,7 +478,7 @@ impl Search {
                 // live editor's per-document language override or LSP state.
                 let key =
                     if workspace.branch.is_some() { format!("{}/{}", view.pin.thread_id, id) } else { id.clone() };
-                let parsed = semantics.extract(&key, &file.path, &view.pin.version, &text)?;
+                let parsed = semantics.extract(&key, path, &view.pin.version, &text)?;
                 if parsed.coverage["complete"] != true {
                     continue;
                 }
@@ -612,9 +618,10 @@ impl Search {
 impl View {
     fn related(&self, query: &str, report: &mut Value) -> Result<Hits> {
         let search = self.search.as_ref().context("missing search index")?;
-        let mut hits = self.exact(query, true, true);
-        for path in self.names.get(query).into_iter().flatten() {
-            for (id, mut hit) in self.exact(path, false, true) {
+        let path = Path::new(query);
+        let mut hits = self.exact(Some(query), validate_path(path).is_ok().then_some(path));
+        for path in self.names.get(OsStr::new(query)).into_iter().flatten() {
+            for (id, mut hit) in self.exact(None, Some(path)) {
                 hit.reasons.insert("filename");
                 hits.entry(id).or_insert(hit);
             }
@@ -665,6 +672,24 @@ mod tests {
             .iter()
             .find(|entry| entry["file_id"] == file["document_id"])
             .context("missing File ID")
+    }
+
+    #[test]
+    fn reject_aliases_before_matching_paths() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("src/main.rs", "code");
+        for path in ["src//main.rs", "src/./main.rs", "src/main.rs/", "../src/main.rs", "/src/main.rs"] {
+            let result = instance
+                .workspace
+                .request("document.open", json!({"op_id":Uuid::new_v4(), "path":path, "text":"code"}));
+            assert!(result.is_err(), "{path}");
+            assert!(lookup(&mut instance, "memory.for_file", json!({"path":path})).is_err(), "{path}");
+        }
+        let page = lookup(&mut instance, "memory.related", json!({"query":"main.rs"}))?;
+        assert!(
+            item(&page, &file)?["match"].as_array().context("match reasons")?.iter().any(|reason| reason == "filename")
+        );
+        Ok(())
     }
 
     #[test]

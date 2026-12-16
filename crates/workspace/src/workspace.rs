@@ -65,14 +65,14 @@ const MAPS: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DocumentRecord {
     document_id: String,
-    path: String,
+    path: PathBuf,
     created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OriginalRange {
     document_id: String,
-    path: String,
+    path: PathBuf,
     version: String,
     start: usize,
     end: usize,
@@ -238,7 +238,7 @@ impl Workspace {
         &self.snapshot.version
     }
 
-    pub fn unambiguous_documents(&self) -> impl Iterator<Item = (&str, &str, &str, &text::Rope)> {
+    pub fn unambiguous_documents(&self) -> impl Iterator<Item = (&str, &Path, &str, &text::Rope)> {
         let mut claimed = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
         for document in self.snapshot.documents.values().filter(|doc| !doc.retired) {
@@ -251,7 +251,7 @@ impl Workspace {
         self.snapshot.documents.iter().filter_map(move |(id, doc)| {
             (!doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)).then_some((
                 id.as_str(),
-                doc.path.as_str(),
+                doc.path.as_path(),
                 doc.content_hash.as_str(),
                 doc.rope(),
             ))
@@ -1061,10 +1061,12 @@ impl Workspace {
             if annotation.annotation_id != id {
                 bail!("invalid_params: annotation identity mismatch");
             }
-            require_record(doc, "documents", &annotation.original.document_id)?;
+            let document = documents
+                .get(&annotation.original.document_id)
+                .context("invalid_params: annotation references a missing document")?;
             validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
             validate_original_range(doc, workspace_id, &annotation.original)?;
-            attachments.original(annotation.original.document_id, id);
+            attachments.original(document.id, id);
         }
         for namespace in ["bindings", "statuses", "replies"] {
             let records = read_map(doc, namespace)?;
@@ -1168,13 +1170,15 @@ fn check_identifier(id: &str, label: &str) -> Result<()> {
     }
     Ok(())
 }
-fn validate_path(path: &str) -> Result<()> {
-    if path.is_empty()
-        || path.len() > 4096
-        || path.contains('\\')
-        || path.contains('\0')
-        || path.split('/').any(|part| part.is_empty() || part == ".")
-        || Path::new(path).components().any(|c| !matches!(c, Component::Normal(_)))
+fn validate_path(path: &Path) -> Result<()> {
+    let raw = path.to_str().context("invalid_params: document path must be UTF-8")?;
+    // Path::components normalizes repeated separators and interior dots.
+    if raw.is_empty()
+        || raw.len() > 4096
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.split('/').any(|part| part.is_empty() || part == ".")
+        || path.components().any(|c| !matches!(c, Component::Normal(_)))
     {
         bail!("invalid_params: path must be a clean relative project path");
     }
@@ -1531,8 +1535,8 @@ mod tests {
             self.workspace.request(method, input).unwrap()
         }
 
-        pub(super) fn create(&mut self, path: &str, text: &str) -> Value {
-            self.request("document.open", json!({"path":path,"text":text}))
+        pub(super) fn create(&mut self, path: impl AsRef<Path>, text: &str) -> Value {
+            self.request("document.open", json!({"path":path.as_ref(),"text":text}))
         }
 
         pub(super) fn read(&self, id: &str) -> DocumentView {

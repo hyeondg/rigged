@@ -233,8 +233,13 @@ struct Scope<'a> {
 impl Scope<'_> {
     fn expand(&self, provider: &SemanticIndex, region: &Region) -> Result<Value> {
         let id = &region.document_id;
-        let parsed =
-            provider.for_selection(id, &self.view.path, self.version, self.view.rope(), &self.view.content_hash)?;
+        let parsed = provider.for_selection(
+            id,
+            self.view.path_str()?,
+            self.version,
+            self.view.rope(),
+            &self.view.content_hash,
+        )?;
         let selection = parsed.selection(&ByteRange { start: region.start, end: region.end });
         let mut regions = Vec::new();
         let mut remaining = PAGE_BYTES;

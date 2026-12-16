@@ -1,8 +1,9 @@
 use std::fmt;
 use std::ops::{Deref, Range};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use protocol::MAX_BUFFER_BYTES;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use sha2::{Digest, Sha256};
@@ -51,15 +52,15 @@ impl Serialize for DocumentView {
 #[derive(Clone)]
 pub struct Document {
     pub id: Uuid,
-    pub path: String,
-    pub path_candidates: Vec<String>,
+    pub path: PathBuf,
+    pub path_candidates: Vec<PathBuf>,
     pub retired: bool,
     pub content_hash: String,
     buffer: BufferSnapshot,
 }
 
 impl Document {
-    pub(super) fn new(id: Uuid, path: String, paths: Vec<String>, retired: bool, text: &str) -> Result<Self> {
+    pub(super) fn new(id: Uuid, path: PathBuf, paths: Vec<PathBuf>, retired: bool, text: &str) -> Result<Self> {
         validate_text(text, MAX_BUFFER_BYTES, "document text")?;
         // Zed requires a nonzero u64 for local anchors. The full UUID remains
         // the only key used for persistence, replication and external requests.
@@ -77,6 +78,10 @@ impl Document {
 
     pub(crate) fn snapshot(&self) -> &BufferSnapshot {
         &self.buffer
+    }
+
+    pub fn path_str(&self) -> Result<&str> {
+        self.path.to_str().context("invalid_params: document path must be UTF-8")
     }
 
     pub fn rope(&self) -> &Rope {

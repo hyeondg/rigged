@@ -96,6 +96,11 @@ at the requested frontier. Identical text can reuse the previous snapshot.
 Parser nodes, rope leaves, SQLite sequences, paths, and
 Neovim changedticks never serve as durable annotation identities.
 
+The workspace stores project-relative paths as `PathBuf` and borrows them
+as `&Path`. Protocol messages retain UTF-8 strings with slash separators.
+The thread directory indexes attachments by document UUID so that a new
+file at a previously used path cannot inherit the old file’s discussions.
+
 `document.rename` appends a catalog decision. The document ID and its text
 container stay intact. Concurrent path decisions are exposed as candidates;
 independently created documents with the same path are not silently conflated.

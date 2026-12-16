@@ -290,7 +290,7 @@ impl Service {
         if document.retired || document.path_candidates.len() != 1 || document.byte_length() > 256 * 1024 {
             return Ok(Err("file_unavailable"));
         }
-        if validate_source_path(&self.root, &document.path).is_err() {
+        if validate_source_path(&self.root, document.path_str()?).is_err() {
             return Ok(Err("path_unavailable"));
         }
         let actor = branch.agent_actor(&plan.actor_id, profile.name.as_deref());
@@ -312,6 +312,6 @@ impl Service {
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
                 "occurrence_id":occurrence.id,"source_version":occurrence.source_version,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});
-        Ok(Ok(Prepared { profile, key, context, capture: self.workspace_capture(String::new(), &document), fork }))
+        Ok(Ok(Prepared { profile, key, context, capture: self.workspace_capture(String::new(), &document)?, fork }))
     }
 }

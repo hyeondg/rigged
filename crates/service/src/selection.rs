@@ -63,7 +63,7 @@ impl Service {
             }
             let document = self.workspace.document(&selection.document_id, Some(&selection.version))?;
             ensure!(
-                document.path == snapshot.path && document.rope().chunks().equals_str(&text),
+                document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
                 "source_mismatch: selection does not match captured buffer"
             );
             return Ok(Some(serde_json::to_value(selection)?));
@@ -71,16 +71,14 @@ impl Service {
         let (id, version) = if let Some((id, version)) = binding {
             let document = self.workspace.document(&id, Some(&version))?;
             ensure!(
-                document.path == snapshot.path && document.rope().chunks().equals_str(&text),
+                document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
                 "source_mismatch: snapshot does not match retained document"
             );
             (id, version)
         } else {
-            let Some((id, ..)) = self
-                .workspace
-                .unambiguous_documents()
-                .find(|(_, path, _, rope)| *path == snapshot.path && rope.chunks().equals_str(&text))
-            else {
+            let Some((id, ..)) = self.workspace.unambiguous_documents().find(|(_, path, _, rope)| {
+                path.to_str() == Some(snapshot.path.as_str()) && rope.chunks().equals_str(&text)
+            }) else {
                 return Ok(None);
             };
             (id.to_owned(), self.workspace.head_version().to_owned())

@@ -146,6 +146,7 @@ impl Manager {
         let mut source_uri = None;
         let mut bytes = 0;
         for (id, path, hash, rope) in service.workspace.unambiguous_documents() {
+            let path = path.to_str()?;
             if !self.provider(path).is_some_and(|other| Arc::ptr_eq(other, provider))
                 || validate_source_path(&service.root, path).is_err()
             {

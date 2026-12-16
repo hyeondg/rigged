@@ -306,7 +306,7 @@ impl Service {
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "grants":profile.grants,"allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
-        let capture = self.workspace_capture(String::new(), &document);
+        let capture = self.workspace_capture(String::new(), &document)?;
         let (run, receipt) = self.store.start_native(&command, NativeInput {
             capture,
             actor_id: input.actor_id,
@@ -437,7 +437,7 @@ impl Service {
                 let current = branch.document(file, None)?;
                 if current.retired
                     || current.path_candidates.len() != 1
-                    || context["path"] != current.path
+                    || context["path"] != current.path_str()?
                     || context["content_hash"] != current.content_hash
                     || branch.validate_text_base(file, version).is_err()
                 {
@@ -530,7 +530,7 @@ impl Service {
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
         });
         let input = NativeInput {
-            capture: self.workspace_capture(String::new(), &document),
+            capture: self.workspace_capture(String::new(), &document)?,
             actor_id: identity,
             prompt,
             context: &child_context,
@@ -634,7 +634,7 @@ impl Service {
         let turns = serde_json::from_value(next["limits"]["max_model_calls"].clone())?;
         let tools = serde_json::from_value(next["limits"]["max_tool_calls"].clone())?;
         let input = NativeInput {
-            capture: self.workspace_capture(String::new(), &document),
+            capture: self.workspace_capture(String::new(), &document)?,
             actor_id: actor.to_owned(),
             prompt: run.prompt.clone(),
             context: &next,

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -33,21 +34,24 @@ impl Document {
             .into_iter()
             .flatten()
             .collect();
-        let mut paths: Vec<String> = renames
+        let mut paths: Vec<PathBuf> = renames
             .iter()
             .filter(|(id, _)| !superseded.contains(id))
-            .map(|(_, v)| string(v, "path").map(str::to_owned))
+            .map(|(_, v)| string(v, "path").map(PathBuf::from))
             .collect::<Result<_>>()?;
         if paths.is_empty() {
             paths.push(record.path);
         }
-        paths.sort();
+        for candidate in &paths {
+            validate_path(candidate)?;
+        }
+        // Keep the wire protocol's lexical ordering across concurrent renames.
+        paths.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
         paths.dedup();
 
         let path = paths.first().context("invalid_params: missing document path")?.clone();
         let retired = read_record(doc, "retired", id)?.is_some();
         let text = doc.get_text(text_root(id)).to_string();
-        validate_path(&path)?;
         validate_text(&text, MAX_BUFFER_BYTES, "replicated document")?;
 
         // Sharing text is safe across identical replacements. Attachment survival

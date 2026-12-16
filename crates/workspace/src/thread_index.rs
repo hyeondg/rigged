@@ -5,6 +5,7 @@ use loro::LoroDoc;
 use serde::Serialize;
 use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
+use uuid::Uuid;
 
 use super::{Document, OriginalRange, Workspace, integer, read_map, require_record, string, unsuperseded};
 
@@ -78,10 +79,10 @@ struct Attachment {
 // Keep only keys at the published frontier. Quotes, origins and cursors
 // remain in Loro until a document actually needs an interval index.
 #[derive(Default)]
-pub(super) struct ThreadDirectory(BTreeMap<String, Vec<Attachment>>);
+pub(super) struct ThreadDirectory(BTreeMap<Uuid, Vec<Attachment>>);
 
 impl ThreadDirectory {
-    pub(super) fn original(&mut self, document: String, annotation_id: String) {
+    pub(super) fn original(&mut self, document: Uuid, annotation_id: String) {
         self.0.entry(document).or_default().push(Attachment { annotation_id, claim_id: None, ambiguous: false });
     }
 
@@ -101,8 +102,8 @@ impl ThreadDirectory {
             // Count candidates before partitioning by document.
             let ambiguous = active.len() > 1;
             for (key, claim) in active {
-                let document = string(&claim["target"], "document_id")?;
-                self.0.entry(document.to_owned()).or_default().push(Attachment {
+                let document = Uuid::parse_str(string(&claim["target"], "document_id")?)?;
+                self.0.entry(document).or_default().push(Attachment {
                     annotation_id: annotation_id.clone(),
                     claim_id: Some(key),
                     ambiguous,
@@ -112,16 +113,14 @@ impl ThreadDirectory {
         Ok(())
     }
 
-    pub(super) fn associations(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0
-            .iter()
-            .flat_map(|(file, entries)| entries.iter().map(move |entry| (file.as_str(), entry.annotation_id.as_str())))
+    pub(super) fn associations(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.0.iter().flat_map(|(file, entries)| entries.iter().map(move |entry| (*file, entry.annotation_id.as_str())))
     }
 
     pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
         let mut directory = Self::default();
         for (id, annotation) in read_map(doc, "annotations")? {
-            directory.original(string(&annotation["original"], "document_id")?.into(), id);
+            directory.original(Uuid::parse_str(string(&annotation["original"], "document_id")?)?, id);
         }
         directory.bind(read_map(doc, "bindings")?)?;
         Ok(directory)
@@ -129,7 +128,7 @@ impl ThreadDirectory {
 }
 
 impl Workspace {
-    fn build_thread_index(&self, doc: &LoroDoc, id: &str, document: &Document, current: bool) -> Result<ThreadIndex> {
+    fn build_thread_index(&self, doc: &LoroDoc, document: &Document, current: bool) -> Result<ThreadIndex> {
         let historical;
         let directory = if current {
             &self.snapshot.attachments
@@ -138,7 +137,7 @@ impl Workspace {
             &historical
         };
         let mut spans = Vec::new();
-        for entry in directory.0.get(id).into_iter().flatten() {
+        for entry in directory.0.get(&document.id).into_iter().flatten() {
             let value = match &entry.claim_id {
                 Some(key) => require_record(doc, "bindings", key)?["target"].take(),
                 None => require_record(doc, "annotations", &entry.annotation_id)?["original"].take(),
@@ -187,7 +186,7 @@ impl Workspace {
         if current && let Some(index) = self.thread_indexes.get(document_id) {
             return Ok(index.clone());
         }
-        let index = self.build_thread_index(doc, document_id, document, current)?;
+        let index = self.build_thread_index(doc, document, current)?;
         if current {
             self.thread_indexes.insert(document_id.to_owned(), index.clone());
         }
@@ -365,6 +364,31 @@ mod history_tests {
             "version":instance.workspace.version(),"start":start,"end":end,"body":"reason"}),
         );
         Ok(string(&note, "annotation_id")?.into())
+    }
+
+    #[test]
+    fn attachments_follow_document_identity_after_path_reuse() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let original = Path::new("src/한글.rs");
+        let renamed = Path::new("lib/한글.rs");
+        let first = instance.create(original, "code");
+        let id = string(&first, "document_id")?;
+        let note = annotate(&mut instance, id, 0, 4)?;
+        let before = instance.workspace.version();
+        instance.request("document.rename", json!({"document_id":id, "path":renamed}));
+        let second = instance.create(original, "code");
+        instance.restart();
+        let after = instance.workspace.version();
+        assert_eq!(instance.workspace.document(id, Some(&before))?.path, original);
+        assert_eq!(instance.read(id).path, renamed);
+        for version in [&before, &after] {
+            let spans = instance.workspace.threads_in(id, version, 0, 4)?;
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans.first().context("missing attachment")?.annotation_id, note);
+        }
+        let other = string(&second, "document_id")?;
+        assert!(instance.workspace.threads_in(other, &after, 0, 4)?.is_empty());
+        Ok(())
     }
 
     #[test]

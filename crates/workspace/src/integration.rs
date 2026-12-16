@@ -166,7 +166,7 @@ impl Workspace {
             );
             child.validate_text_base(file, string(&context, "version")?)?;
             ensure!(
-                proposal.base.path == incoming.path
+                proposal.base.path == incoming.path_str()?
                     && incoming.rope().chunks().equals_str(&proposal.base.lines.join("\n")),
                 "stale_version: draft no longer matches the child"
             );
@@ -234,7 +234,7 @@ impl Workspace {
         Ok(document)
     }
 
-    fn check_destination(&self, file: &str, path: &str) -> Result<()> {
+    fn check_destination(&self, file: &str, path: &Path) -> Result<()> {
         validate_path(path)?;
         ensure!(
             !self.snapshot.documents.iter().any(|(id, other)| id != file
@@ -334,7 +334,7 @@ impl Workspace {
         ensure!(candidate["status"] != "conflict", "unresolved_conflict: submit a resolution before verification");
         let file = string(candidate, "file_id")?;
         let id = string(candidate, "candidate_id")?;
-        let path = string(candidate, "path")?;
+        let path = Path::new(string(candidate, "path")?);
         self.check_destination(file, path)?;
         let staged = self.doc.fork();
         staged
@@ -344,7 +344,7 @@ impl Workspace {
                 use_refined_diff: true,
             })
             .map_err(|_| anyhow!("verification_failed: candidate cannot be applied"))?;
-        if candidate["target_path"] != path {
+        if candidate["target_path"] != candidate["path"] {
             self.write_rename(&staged, &self.doc, file, path, &format!("preview-{id}"), "review")?;
         }
         staged.commit();

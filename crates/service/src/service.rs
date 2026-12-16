@@ -507,7 +507,7 @@ impl Service {
     }
 
     fn parse_document(&self, document: &workspace::DocumentView) -> Result<ParsedDocument> {
-        self.semantics.extract(&document.id.to_string(), &document.path, &document.version, &document.text())
+        self.semantics.extract(&document.id.to_string(), document.path_str()?, &document.version, &document.text())
     }
 
     fn parsed_documents(&self) -> Result<Vec<ParsedDocument>> {
@@ -569,19 +569,19 @@ impl Service {
         document: &workspace::DocumentView,
     ) -> Result<protocol::Snapshot> {
         self.store.capture_bound(
-            self.workspace_capture(session_id, document),
+            self.workspace_capture(session_id, document)?,
             Some((&document.id.to_string(), &document.version)),
         )
     }
 
-    fn workspace_capture(&self, session_id: String, document: &workspace::DocumentView) -> CaptureParams {
+    fn workspace_capture(&self, session_id: String, document: &workspace::DocumentView) -> Result<CaptureParams> {
         let mut lines = Vec::with_capacity(document.line_count());
         let mut source = document.rope().chunks().lines();
         while let Some(line) = source.next() {
             lines.push(line.to_owned());
         }
-        CaptureParams {
-            path: document.path.clone(),
+        Ok(CaptureParams {
+            path: document.path_str()?.to_owned(),
             lines,
             endofline: false,
             fileformat: "unix".into(),
@@ -592,7 +592,7 @@ impl Service {
                 changedtick: "1".into(),
             },
             session_id,
-        }
+        })
     }
 
     async fn workspace_changed(&mut self) -> Result<()> {
@@ -809,7 +809,7 @@ impl Service {
             ensure!(
                 base.rope().chunks().equals_str(&preimage)
                     && current.rope().chunks().equals_str(&preimage)
-                    && current.path == proposal.base.path,
+                    && current.path_str()? == proposal.base.path,
                 "stale_version: proposal preimage no longer matches the shared document"
             );
             let edit = json!({"op_id":format!("proposal:{proposal_id}"),"document_id":document_id,"base_version":expected_version,

@@ -2,7 +2,7 @@ use super::*;
 
 impl Workspace {
     pub(super) fn open_document(&mut self, input: &Value, staged: &mut Option<Arc<Document>>) -> Result<Value> {
-        let path = string(input, "path")?;
+        let path = Path::new(string(input, "path")?);
         validate_path(path)?;
         let found: Vec<_> = self
             .documents()?
@@ -230,7 +230,7 @@ impl Workspace {
     pub(super) fn rename_document(&mut self, input: &Value) -> Result<Value> {
         let id = string(input, "document_id")?;
         self.document_view(&self.doc, id)?;
-        let path = string(input, "path")?;
+        let path = Path::new(string(input, "path")?);
         validate_path(path)?;
         if self
             .documents()?
@@ -251,7 +251,7 @@ impl Workspace {
         target: &LoroDoc,
         observed: &LoroDoc,
         id: &str,
-        path: &str,
+        path: &Path,
         operation: &str,
         author: &str,
     ) -> Result<()> {
