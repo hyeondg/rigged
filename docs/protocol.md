@@ -969,6 +969,9 @@ answer for later requests in the same session.
 
 Select an upstream agent with `--agent-id` or override it per prompt with
 `_meta.rigged.agent_id`. Without either, the owner resolves its default.
+The edit permission tool call and final prompt result include the selected
+actor under `_meta.rigged.actor` when the owner supplies it. The owner
+determines the actor from its registry and ignores client display names.
 `rigged acp --db <file> --root <root> [--agent-id <id>]`
 uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
 methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and

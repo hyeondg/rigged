@@ -59,6 +59,7 @@ struct Turn {
     prompt: String,
     selection: Option<protocol::RunSelection>,
     run_id: Option<String>,
+    actor: Option<protocol::Actor>,
     stage: Stage,
     cancelled: bool,
     completed: bool,
@@ -508,6 +509,7 @@ impl Adapter {
             request_id: id,
             prompt,
             run_id: None,
+            actor: None,
             stage: Stage::Reading,
             cancelled: false,
             completed: false,
@@ -660,6 +662,7 @@ impl Adapter {
                     return Ok(());
                 };
                 let run = result["id"].as_str().context("run id missing")?.to_owned();
+                turn.actor = serde_json::from_value(result["actor"].clone())?;
                 turn.run_id = Some(run.clone());
                 turn.stage = Stage::Running;
                 if turn.cancelled {
@@ -773,7 +776,11 @@ impl Adapter {
             "Review draft; application requires a Rigged document"
         };
         let mut meta = schema::Meta::new();
-        meta.insert("rigged".into(),json!({"proposal_id":proposal["id"],"canonical_document":canonical,"application":"_rigged/proposal.commit"}));
+        meta.insert(
+            "rigged".into(),
+            json!({"proposal_id":proposal["id"],"canonical_document":canonical,
+            "actor":turn.actor,"application":"_rigged/proposal.commit"}),
+        );
         let tool = ToolCall::new(tool, title)
             .kind(ToolKind::Edit)
             .status(ToolCallStatus::Pending)
@@ -920,7 +927,13 @@ impl Adapter {
                 Some("Turn ended before the tool completed."),
             )?;
         }
-        self.reply(turn.request_id, serde_json::to_value(schema::PromptResponse::new(reason))?)
+        let mut response = schema::PromptResponse::new(reason);
+        if let Some(actor) = turn.actor {
+            let mut meta = schema::Meta::new();
+            meta.insert("rigged".into(), json!({"actor":actor}));
+            response = response.meta(meta);
+        }
+        self.reply(turn.request_id, serde_json::to_value(response)?)
     }
 
     async fn turn_error(&mut self, session: &str, code: i32, message: &str) -> Result<()> {

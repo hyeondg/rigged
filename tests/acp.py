@@ -389,7 +389,14 @@ class AcpTests(unittest.TestCase):
         )
         self.assertEqual(unchanged["text"], "before\n")
         self.client.decide(permission, "allow-once")
-        self.assertEqual(self.client.response(turn)["result"]["stopReason"], "end_turn")
+        result = self.client.response(turn)["result"]
+        self.assertEqual(result["stopReason"], "end_turn")
+        actor = result["_meta"]["rigged"]["actor"]
+        self.assertEqual(actor["name"], "rigged")
+        self.assertTrue(uuid.UUID(actor["uuid"]).int)
+        self.assertEqual(
+            permission["params"]["toolCall"]["_meta"]["rigged"]["actor"], actor
+        )
         updated = self.client.request(
             "_rigged/document.read", {"document_id": document["document_id"]}
         )
