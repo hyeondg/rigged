@@ -426,7 +426,7 @@ impl Store {
             "content_hash": snapshot.content_hash, "endofline": snapshot.endofline,
             "fileformat": snapshot.fileformat, "lease": snapshot.lease,
             "prompt": input.prompt, "history_hash": history_hash,
-            "agent_id": input.agent_id, "actor":context["actor"],
+            "agent_id": input.agent_id, "actor":context["actor"], "access":context["access"],
             "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
             "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
         });
@@ -438,6 +438,7 @@ impl Store {
             prompt: input.prompt.clone(),
             agent_id: input.agent_id.clone(),
             actor: serde_json::from_value(context["actor"].clone())?,
+            access: serde_json::from_value(context["access"].clone())?,
             status: "running".to_owned(),
             generation: "0".to_owned(),
             answer: None,
@@ -481,7 +482,7 @@ impl Store {
             &json!({
                 "generation": run.generation, "request_manifest_hash": manifest_hash, "context_hash":context_hash,
                 "snapshot_id": snapshot.id, "prompt": input.prompt,
-                "agent_id": input.agent_id, "actor":run.actor, "history_hash": history_hash
+                "agent_id": input.agent_id, "actor":run.actor, "access":run.access, "history_hash": history_hash
             }),
             &parents,
         )?;
@@ -1046,7 +1047,8 @@ fn load_session(db: &Connection, id: &str) -> Result<Session> {
 fn load_run(db: &Connection, id: &str) -> Result<Run> {
     let mut statement = db.prepare_cached(
         "SELECT r.id,r.session_id,r.snapshot_id,r.prompt,r.agent_id,r.status,r.generation,r.answer,
-                json_extract(CAST(m.bytes AS TEXT),'$.actor')
+                json_extract(CAST(m.bytes AS TEXT),'$.actor'),
+                json_extract(CAST(m.bytes AS TEXT),'$.access')
          FROM runs r JOIN blobs m ON m.hash=r.request_manifest_hash WHERE r.id=?",
     )?;
     let mut rows = statement.query([id])?;
@@ -1062,6 +1064,11 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
         status: row.get(5)?,
         generation: row.get::<_, i64>(6)?.to_string(),
         answer: row.get(7)?,
+        access: row
+            .get_ref(9)?
+            .as_str_or_null()?
+            .map(serde_json::from_str)
+            .transpose()?,
         actor: row
             .get_ref(8)?
             .as_str_or_null()?

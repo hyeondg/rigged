@@ -274,6 +274,17 @@ class AcpTests(unittest.TestCase):
         capabilities = self.client.initialize()
         self.assertEqual(capabilities["protocolVersion"], 1)
         self.assertTrue(capabilities["agentCapabilities"]["loadSession"])
+        self.assertEqual(
+            capabilities["agentCapabilities"]["_meta"]["teammates/editorAccess"],
+            {
+                "role": "human",
+                "grants": {
+                    "allow_read_file": True,
+                    "allow_read_context": True,
+                    "allow_drafts": True,
+                },
+            },
+        )
         self.assertFalse(
             capabilities["agentCapabilities"]["_meta"]["teammates/externalMcp"]
         )
@@ -391,6 +402,12 @@ class AcpTests(unittest.TestCase):
         self.client.decide(permission, "allow-once")
         result = self.client.response(turn)["result"]
         self.assertEqual(result["stopReason"], "end_turn")
+        access = result["_meta"]["teammates"]["access"]
+        self.assertEqual(
+            access, permission["params"]["toolCall"]["_meta"]["teammates"]["access"]
+        )
+        self.assertEqual(access["role"], "agent")
+        self.assertTrue(access["grants"]["allow_drafts"])
         actor = result["_meta"]["teammates"]["actor"]
         self.assertEqual(actor["name"], "teammates")
         self.assertTrue(uuid.UUID(actor["id"]).int)
@@ -402,6 +419,25 @@ class AcpTests(unittest.TestCase):
         )
         self.assertEqual(updated["text"], "after\n")
         self.assertEqual((self.root / "source.rs").read_text(), "disk version\n")
+
+    def test_prompt_metadata_cannot_elevate_the_selected_agent(self) -> None:
+        capabilities = self.client.initialize()
+        editor = capabilities["agentCapabilities"]["_meta"]["teammates/editorAccess"]
+        session = self.client.new_session(self.root)
+        turn = self.prompt(session, self.document(), agent_id="review", access=editor)
+        result = self.client.response(turn)["result"]["_meta"]["teammates"]
+        self.assertEqual(result["actor"]["name"], "Code Reviewer")
+        self.assertEqual(
+            result["access"],
+            {
+                "role": "agent",
+                "grants": {
+                    "allow_read_file": True,
+                    "allow_read_context": True,
+                    "allow_drafts": False,
+                },
+            },
+        )
 
     def test_stale_permission_cannot_overwrite_concurrent_edit(self) -> None:
         self.client.initialize()

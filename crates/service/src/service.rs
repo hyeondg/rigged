@@ -591,22 +591,23 @@ impl Service {
             snapshot.session_id == p.session_id,
             "invalid_params: snapshot belongs to another session"
         );
-        let (history, mut workspace_context) =
-            if Role::Agent.allows(Permission::ReadContext, command.grants) {
-                (
-                    self.store.history(&p.session_id)?,
-                    self.pinned_context(&snapshot, page)?,
-                )
-            } else {
-                (
-                    json!([]),
-                    json!({"available":false, "reason":"permission_denied"}),
-                )
-            };
+        let access = command.access();
+        let (history, mut workspace_context) = if access.allows(Permission::ReadContext) {
+            (
+                self.store.history(&p.session_id)?,
+                self.pinned_context(&snapshot, page)?,
+            )
+        } else {
+            (
+                json!([]),
+                json!({"available":false, "reason":"permission_denied"}),
+            )
+        };
         workspace_context["actor"] = json!(
             self.workspace
                 .agent_actor(&p.agent_id, command.name.as_deref())
         );
+        workspace_context["access"] = json!(access);
         let run = self.store.start_with_context(&p, &workspace_context)?;
         let run_id = run.id.clone();
         let generation = run.generation.clone();
@@ -834,12 +835,13 @@ impl Service {
             matches!(mode, "review" | "direct"),
             "invalid_params: mode must be review or direct"
         );
+        let access = command.access();
         ensure!(
-            Role::Agent.allows(Permission::ReadContext, command.grants),
+            access.allows(Permission::ReadContext),
             "permission_denied: annotation assignment requires context access"
         );
         ensure!(
-            mode != "direct" || Role::Agent.allows(Permission::ProposeEdit, command.grants),
+            mode != "direct" || access.allows(Permission::ProposeEdit),
             "permission_denied: direct assignment requires file and draft access"
         );
         let mut annotation = self

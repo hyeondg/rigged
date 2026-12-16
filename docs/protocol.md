@@ -725,7 +725,8 @@ rejected. These legacy snapshots are captured on demand; attached shared documen
 use the continuous UTF-8 text protocol below.
 
 `Session = {id,title,root,created_at}`.
-`Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,status,generation,answer}`;
+`Access = {role,grants:{allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}}`.
+`Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,access?,status,generation,answer}`.
 `generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
 base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
 `Event = {sequence,id,session_id,run_id,kind,payload,created_at}`; sequence is a decimal
@@ -737,7 +738,7 @@ separately. An agent request identifies its actual snapshot, prompt and prior me
 | Method | Params | Result |
 | --- | --- | --- |
 | `hello` | `{}` | `{name:"teammates",protocol_version:1,version,root,username,acp}` |
-| `agent.list` | `{}` | `{agents:[string],default:string|null,actors:{[agent_id]:Actor}}` |
+| `agent.list` | `{}` | `{agents:[string],default:string|null,actors:{[agent_id]:Actor},access:{[agent_id]:Access}}` |
 | `session.open` | `{title?:string}` | Session |
 | `session.list` | `{}` | `{sessions:[Session]}` |
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
@@ -779,15 +780,30 @@ page of direct thread summaries. Additional tool results are available in
 
 Private clients receive the same registry through `hello.acp` and `agent.list`.
 The `actors` map associates each configured agent key with its display name,
-role and UUID. Runs capture the actor on admission so a later rename
-leaves prior responses and approved edits attributed to the original name.
+role and UUID. The `access` map reports the effective grants for each key.
+The owner pins both values in the ACP run manifest at admission. Later changes
+to names or grants leave the run's attribution and recorded permissions intact.
+Older runs may omit `access`. Historical values confer no authority.
 Only the owner loads [executable names and arguments](../README.md#agent-review).
 Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
 
 Each run opens one ACP v1 stdio process, initializes it, creates a session and
-sends the user's prompt. The `allow_read_context` grant enables pinned context,
+sends the user's prompt. The owner supplies the same `Access` value in
+`initialize.params.clientCapabilities._meta["teammates/access"]` and
+`session/prompt.params._meta.teammates.access`. Teammates uses ACP v1 metadata
+for these extensions. Agents can ignore them.
+
+| Permission | Advertised client capability | Callback |
+| --- | --- | --- |
+| `ReadFile` | `fs.readTextFile` | `fs/read_text_file` |
+| `ReadContext` | `_meta["teammates/context"]` when granted | `_teammates/context` |
+| `ProposeEdit` | `fs.writeTextFile` | `fs/write_text_file` stages a draft |
+| `Control` | Reserved for humans | An agent cannot elevate its own permissions |
+
+The owner checks every callback against the registered command's policy.
+The `allow_read_context` grant enables pinned context,
 earlier completed turns, context queries and annotation assignments. This
 can expose source excerpts. The `allow_read_file` grant enables snapshot reads.
 The `allow_drafts` grant also requires file access and a successful read.
@@ -1006,8 +1022,13 @@ answer for later requests in the same session.
 Select an upstream agent with `--agent-id` or override it per prompt with
 `_meta.teammates.agent_id`. Without either, the owner resolves its default.
 The edit permission tool call and final prompt result include the selected
-actor under `_meta.teammates.actor` when the owner supplies it. The owner
-determines the actor from its registry and ignores client display names.
+actor under `_meta.teammates.actor` and its effective permissions under
+`_meta.teammates.access` when the owner supplies them. The private adapter
+reports the human editor's access separately in
+`agentCapabilities._meta["teammates/editorAccess"]`. The owner resolves the
+selected agent from its registry on every turn. Client capabilities, supplied
+roles, grants and display names cannot change that decision. A user's
+one-time approval applies only to the proposal under review.
 `teammates acp --db <file> --root <root> [--agent-id <id>]`
 uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
 methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and

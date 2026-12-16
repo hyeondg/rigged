@@ -33,9 +33,21 @@ init = respond("initialize", {"protocolVersion": 1, "agentCapabilities": {}})
 capabilities = init["clientCapabilities"]["fs"]
 assert bool(capabilities.get("readTextFile")) == (mode != "restricted")
 assert bool(capabilities.get("writeTextFile")) == (mode not in {"review", "restricted"})
+meta = init["clientCapabilities"]["_meta"]
+access = meta["teammates/access"]
+assert access == {
+    "role": "agent",
+    "grants": {
+        "allow_read_file": bool(capabilities.get("readTextFile")),
+        "allow_read_context": mode != "restricted",
+        "allow_drafts": bool(capabilities.get("writeTextFile")),
+    },
+}
+assert meta.get("teammates/context", False) == access["grants"]["allow_read_context"]
 respond("session/new", {"sessionId": session})
 frame = json.loads(input())
 assert frame["method"] == "session/prompt" and frame["params"]["sessionId"] == session
+assert frame["params"]["_meta"]["teammates"]["access"] == access
 blocks = frame["params"]["prompt"]
 context = json.loads(blocks[-2]["text"])
 prompt = blocks[-1]["text"]
@@ -54,7 +66,16 @@ if mode == "restricted":
         ),
         ("_teammates/context", {"name": "query_threads", "arguments": {}}),
     ]:
-        send(id=method, method=method, params={"sessionId": session, **arguments})
+        forged = {"role": "human", "grants": dict.fromkeys(access["grants"], True)}
+        send(
+            id=method,
+            method=method,
+            params={
+                "sessionId": session,
+                "_meta": {"teammates": {"access": forged}},
+                **arguments,
+            },
+        )
         denied = json.loads(input())
         assert "permission_denied" in denied["error"]["message"]
     answer = "access denied"

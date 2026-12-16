@@ -28,7 +28,31 @@ pub struct Grants {
     pub allow_drafts: bool,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    role: Role,
+    grants: Grants,
+}
+
+impl Access {
+    pub fn allows(self, permission: Permission) -> bool {
+        self.role.allows(permission, self.grants)
+    }
+}
+
 impl Role {
+    pub fn access(self, grants: Grants) -> Access {
+        Access {
+            role: self,
+            grants: Grants {
+                allow_read_file: self.allows(Permission::ReadFile, grants),
+                allow_read_context: self.allows(Permission::ReadContext, grants),
+                allow_drafts: self.allows(Permission::ProposeEdit, grants),
+            },
+        }
+    }
+
     pub fn allows(self, permission: Permission, grants: Grants) -> bool {
         match (self, permission) {
             (Self::Human, _) => true,

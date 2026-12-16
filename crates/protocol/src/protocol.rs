@@ -1,7 +1,7 @@
 mod actor;
 mod method;
 
-pub use actor::{Actor, Grants, Permission, Role};
+pub use actor::{Access, Actor, Grants, Permission, Role};
 pub use method::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,6 +71,8 @@ pub struct Run {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
     pub status: String,
     pub generation: String,
     pub answer: Option<String>,

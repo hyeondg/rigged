@@ -294,6 +294,11 @@ Context can contain source excerpts. Drafting also requires file access
 and a successful read. A draft does not authorize a direct edit. Scheduling,
 delegation and direct edits retain their separate grants and limits.
 
+Use `agent.list` to inspect each ACP agent's effective role and grants.
+The [ACP adapter](docs/protocol.md#acp-transport) reports the selected agent's
+access on review requests and prompt results. The owner checks each callback
+against the permissions in effect when the run began.
+
 ## Native teammates
 
 The [native owner API](docs/protocol.md#native-teammates) runs a Rig-backed

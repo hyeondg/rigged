@@ -1991,6 +1991,17 @@ class ProtocolTests(unittest.TestCase):
             ),
         )
         self.assertEqual(run["actor"]["kind"], "agent")
+        self.assertEqual(
+            run["access"],
+            {
+                "role": "agent",
+                "grants": {
+                    "allow_read_file": False,
+                    "allow_read_context": False,
+                    "allow_drafts": False,
+                },
+            },
+        )
         result = self.client.event("run.completed", run["id"])
         self.assertEqual(result["answer"], "restricted: access denied")
         context = self.client.request("run.context", {"run_id": run["id"]})
@@ -2020,8 +2031,18 @@ class ProtocolTests(unittest.TestCase):
         )
         result = self.client.event("run.completed", run["id"])
         self.assertEqual(result["agent_id"], "review")
+        self.assertEqual(run["access"], listing["access"]["review"])
+        self.assertEqual(
+            run["access"]["grants"],
+            {
+                "allow_read_file": True,
+                "allow_read_context": True,
+                "allow_drafts": False,
+            },
+        )
         self.assertEqual(run["actor"], reviewer)
         self.assertEqual(result["actor"], reviewer)
+        self.assertEqual(result["access"], run["access"])
         context = self.client.request("run.context", {"run_id": run["id"]})
         self.assertEqual(context["actor"], reviewer)
         self.assertEqual(result["answer"], "review: reviewed with 2 prior messages")
