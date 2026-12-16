@@ -45,6 +45,15 @@
           "scope": "machine",
           "description": "Private Unix socket. Leave empty to disable."
         },
+        "rigged.threadIds": {
+          "type": "object",
+          "scope": "machine",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Map absolute Git worktree roots to child Thread IDs. Reload the window after changing a binding. Unlisted roots use the default Thread."
+        },
         "rigged.roots": {
           "type": "object",
           "scope": "machine",
@@ -131,6 +140,11 @@
       {
         "command": "rigged.redo",
         "title": "Redo",
+        "category": "Rigged"
+      },
+      {
+        "command": "rigged.forkThread",
+        "title": "Fork Synchronized Thread",
         "category": "Rigged"
       },
       {

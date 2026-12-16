@@ -152,10 +152,7 @@ impl Workspace {
 
     pub(crate) fn check_thread_scope(&self, input: &Value) -> Result<()> {
         if let Some(thread) = input.get("thread_id") {
-            ensure!(
-                thread.as_str() == Some(self.default_thread_id().as_str()),
-                "thread_mismatch: expected the default Thread"
-            );
+            ensure!(thread.as_str() == Some(self.thread_id().as_str()), "thread_mismatch: expected the default Thread");
         }
         Ok(())
     }
@@ -192,7 +189,7 @@ impl Workspace {
         let file = result["document_id"].as_str().or_else(|| result["original"]["document_id"].as_str());
         let file = if method == "annotation.rebind" { input["document_id"].as_str() } else { file };
         let mut delta = Delta {
-            delta_id: delta_id(&self.workspace_id, string(input, "op_id")?),
+            delta_id: delta_id(self.scope(), string(input, "op_id")?),
             method: method.to_owned(),
             actor,
             run_id: run.map(str::to_owned),
@@ -219,20 +216,20 @@ impl Workspace {
     }
 
     pub(super) fn thread_read(&self) -> Result<Value> {
-        let thread = self.default_thread_id();
+        let thread = self.thread_id();
         let last: i64 = self.connection.query_row(
-            "SELECT coalesce(max(sequence),0) FROM thread_deltas WHERE thread_id=?",
+            "SELECT coalesce(max(sequence),0) FROM thread_history_entries WHERE thread_id=?",
             [&thread],
             |r| r.get(0),
         )?;
-        Ok(json!({"workspace_id":self.workspace_id,"thread_id":thread,"parent":null,"version":self.version(),
-            "root_id":format!("root:{}",hash(self.workspace_id.as_bytes())),"stream_id":self.replica_id,"through":last}))
+        Ok(json!({"workspace_id":self.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
+            "version":self.version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}))
     }
 
     pub(super) fn thread_history(&self, input: &Value) -> Result<Value> {
         let thread = string(input, "thread_id")?;
         let head = self.thread_read()?;
-        ensure!(string(input, "stream_id")? == self.replica_id, "resnapshot: wrong history stream");
+        ensure!(string(input, "stream_id")? == self.stream_id(), "resnapshot: wrong history stream");
         let bound = head["through"].as_i64().context("missing history head")?;
         let number = |field: &str, default: i64| -> Result<i64> {
             match input.get(field) {
@@ -247,9 +244,10 @@ impl Workspace {
         ensure!(after <= through && through <= bound, "resnapshot: invalid history cursor");
         let limit = number("limit", 64)?.clamp(1, 64);
         let mut statement = self.connection.prepare(
-            "SELECT d.sequence,d.source,d.metadata,c.before_version,c.after_version
-            FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
-            WHERE d.thread_id=? AND d.sequence>? AND d.sequence<=? ORDER BY d.sequence LIMIT ?",
+            "SELECT e.sequence,d.source,d.metadata,c.before_version,c.after_version,d.thread_id
+            FROM thread_history_entries e JOIN thread_deltas d USING(delta_id)
+            JOIN workspace_changes c ON c.sequence=d.change_sequence
+            WHERE e.thread_id=? AND e.sequence>? AND e.sequence<=? ORDER BY e.sequence LIMIT ?",
         )?;
         let mut rows = statement.query(params![thread, after, through, limit])?;
         let mut items = Vec::new();
@@ -261,9 +259,12 @@ impl Workspace {
             item["source"] = row.get::<_, String>(1)?.into();
             item["before_version"] = row.get::<_, String>(3)?.into();
             item["after_version"] = row.get::<_, String>(4)?.into();
+            let origin: String = row.get(5)?;
+            item["inherited"] = (origin != thread).into();
+            item["origin_thread_id"] = origin.into();
             items.push(item);
         }
-        checked(json!({"thread_id":thread,"stream_id":self.replica_id,"through":through,
+        checked(json!({"thread_id":thread,"stream_id":self.stream_id(),"through":through,
             "next":next,"done":next>=through,"items":items}))
     }
 }

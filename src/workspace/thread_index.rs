@@ -183,7 +183,7 @@ impl Workspace {
         document_id: &str,
         document: &DocumentSnapshot,
     ) -> Result<ThreadIndex> {
-        let current = super::version_of(&self.workspace_id, doc) == self.snapshot.version;
+        let current = super::version_of(self.scope(), doc) == self.snapshot.version;
         if current && let Some(index) = self.thread_indexes.get(document_id) {
             return Ok(index.clone());
         }

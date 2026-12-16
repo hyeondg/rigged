@@ -30,6 +30,7 @@ use uuid::Uuid;
 use self::projection::{DocumentSnapshot, WorkspaceSnapshot};
 use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
+mod branch;
 mod context;
 mod projection;
 mod thread;
@@ -127,6 +128,8 @@ struct Ledger {
 }
 
 pub struct Workspace {
+    branch: Option<branch::Branch>,
+    branches: BTreeMap<String, Workspace>,
     ledgers: BTreeMap<(String, String), Ledger>,
     connection: Connection,
     root: PathBuf,
@@ -152,11 +155,15 @@ impl Workspace {
         }
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("../migrations/002_workspace.sql"))?;
-        tx.execute_batch(include_str!("../migrations/003_shared.sql"))?;
         let schema: String =
             tx.query_row("SELECT value FROM workspace_meta WHERE key='schema_version'", [], |r| r.get(0))?;
-        if !matches!(schema.as_str(), "1" | "2") {
+        if !matches!(schema.as_str(), "1" | "2" | "3") {
             bail!("storage: unsupported workspace schema {schema}");
+        }
+        // Migration 003 backfills all changes into the legacy feed. Once branches
+        // exist only the scoped triggers in 008 may publish new changes.
+        if schema != "3" {
+            tx.execute_batch(include_str!("../migrations/003_shared.sql"))?;
         }
         let replica_id = match tx
             .query_row("SELECT value FROM workspace_meta WHERE key='replica_id'", [], |r| r.get::<_, String>(0))
@@ -195,8 +202,13 @@ impl Workspace {
         if schema == "1" {
             thread::upgrade(&tx, &workspace_id)?;
         }
+        if schema != "3" {
+            tx.execute_batch(include_str!("../migrations/008_thread_tree.sql"))?;
+        }
         tx.commit()?;
         let mut this = Self {
+            branch: None,
+            branches: BTreeMap::new(),
             connection,
             root,
             workspace_id,
@@ -303,6 +315,9 @@ impl Workspace {
     }
 
     pub fn cursor(&self) -> Result<Value> {
+        if let Some(branch) = &self.branch {
+            return self.branch_cursor(branch);
+        }
         let sequence: i64 =
             self.connection.query_row("SELECT coalesce(max(sequence),0) FROM publications", [], |r| r.get(0))?;
         Ok(
@@ -315,6 +330,9 @@ impl Workspace {
         let after = integer(input, "after")? as i64;
         if input["stream_id"] != head["stream_id"] || after < 0 || after > head["sequence"].as_i64().unwrap() {
             bail!("resnapshot: invalid stream or cursor")
+        }
+        if let Some(branch) = &self.branch {
+            return self.branch_changes(branch, after, head);
         }
         let mut sql = self.connection.prepare(
             "SELECT sequence,method,after_version,client,coalesce(external_id,c.op_id),
@@ -367,6 +385,9 @@ impl Workspace {
     }
 
     pub fn request(&mut self, method: &str, input: Value) -> Result<Value> {
+        if self.is_child_request(&input)? {
+            return self.with_branch(method, input);
+        }
         let actor = (method != "workspace.record" || input["namespace"] == "assignments").then(|| self.local_actor());
         self.request_with_receipt(method, input, None, actor, None, |_| Ok(()))
     }
@@ -386,6 +407,9 @@ impl Workspace {
         }
         self.check_thread_scope(&input)?;
         match method {
+            "thread.fork" => return self.fork_thread(&input),
+            "thread.children" => return self.thread_children(&input),
+            "worktree.list" => return self.worktree_list(&input),
             "thread.read" => return self.thread_read(),
             "thread.history" => return self.thread_history(&input),
             "context.selection" | "context.page" | "context.read" => return self.context(method, &input, None),
@@ -431,7 +455,7 @@ impl Workspace {
                         annotations.push(annotation);
                     }
                 }
-                return checked(json!({"annotations": annotations, "version":version_of(&self.workspace_id,&doc)}));
+                return checked(json!({"annotations": annotations, "version":version_of(self.scope(),&doc)}));
             }
             _ => {}
         }
@@ -454,8 +478,18 @@ impl Workspace {
         ) {
             bail!("method_not_found: unsupported workspace method {method}");
         }
+        let mut input = input;
+        self.qualify_mutation(&mut input)?;
         let op_id = string(&input, "op_id")?.to_owned();
         check_identifier(&op_id, "op_id")?;
+        let used_for_fork = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_forks WHERE parent_id=? AND op_id=?)",
+            params![self.thread_id(), op_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if used_for_fork {
+            bail!("idempotency_conflict: operation already used for a fork");
+        }
         let mut public = input.clone();
         if method == "annotation.create" {
             public.as_object_mut().unwrap().remove("semantic");
@@ -481,7 +515,6 @@ impl Workspace {
         }
         // A retry after a login change must match the original receipt. Only
         // new records get the current display name, after hashing the stable input.
-        let mut input = input;
         if let Some(name) = display_author {
             input["author"] = name.into();
         }
@@ -546,13 +579,22 @@ impl Workspace {
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let after_version = self.version();
-            let thread = self.default_thread_id();
+            let thread = self.thread_id();
             let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute("UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1", params![
-                self.workspace_id,
-                snapshot,
-                after_version
-            ])?;
+            if let Some(branch) = &self.branch {
+                let changed = tx.execute(
+                    "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=? AND version=?",
+                    params![snapshot, after_version, branch.id, before_version],
+                )?;
+                if changed != 1 {
+                    bail!("stale_version: child head advanced");
+                }
+            } else {
+                tx.execute(
+                    "UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1",
+                    params![self.workspace_id, snapshot, after_version],
+                )?;
+            }
             tx.execute("INSERT INTO workspace_receipts VALUES (?,?,?,?)", params![
                 op_id,
                 request_hash,
@@ -560,8 +602,8 @@ impl Workspace {
                 now()
             ])?;
             tx.execute("INSERT OR IGNORE INTO workspace_views VALUES (?,?)", params![after_version, now()])?;
-            tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at) VALUES (?,?,?,?,?,?)",
-                params![op_id,method,before_version,after_version,update,now()])?;
+            tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at,branch_id) VALUES (?,?,?,?,?,?,?)",
+                params![op_id,method,before_version,after_version,update,now(),self.branch.as_ref().map(|b| &b.id)])?;
             let change = tx.last_insert_rowid();
             let source = if method == "workspace.import" { "imported" } else { "local" };
             for delta in deltas {
@@ -660,7 +702,7 @@ impl Workspace {
     }
 
     fn version(&self) -> String {
-        version_of(&self.workspace_id, &self.doc)
+        version_of(self.scope(), &self.doc)
     }
 
     fn at_version(&self, version: &str) -> Result<LoroDoc> {
@@ -669,8 +711,11 @@ impl Workspace {
         if version == self.version() {
             return Ok(self.doc.clone());
         }
-        let frontiers = version_frontiers(&self.workspace_id, version)?;
-        self.doc.fork_at(&frontiers).context("unavailable_history: version is not retained in this workspace")
+        let frontiers = version_frontiers(self.scope(), version)?;
+        let view =
+            self.doc.fork_at(&frontiers).context("unavailable_history: version is not retained in this workspace")?;
+        self.check_lineage(&view)?;
+        Ok(view)
     }
 
     fn documents_at(&self, doc: &LoroDoc) -> Result<Vec<DocumentView>> {
@@ -691,7 +736,7 @@ impl Workspace {
     }
 
     fn status(&self) -> Result<Value> {
-        Ok(json!({"workspace_id":self.workspace_id,"replica_id":self.replica_id,
+        Ok(json!({"workspace_id":self.workspace_id,"thread_id":self.thread_id(),"replica_id":self.replica_id,
             "version":self.version(),"engine":"loro-1.20.0","index":"ropey",
             "documents":read_map(&self.doc,"documents")?.len(),
             "annotations":read_map(&self.doc,"annotations")?.len(),
@@ -756,6 +801,7 @@ impl Workspace {
         } else {
             string(input, "base_version")?.to_owned()
         };
+        version_frontiers(self.scope(), &base)?;
         let retained: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
             [&base],
@@ -768,9 +814,10 @@ impl Workspace {
             bail!("dependency: supply exactly one source")
         }
         let owned: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=?)
-              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=?)",
-            params![base, base, client, id],
+            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
+              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=?)
+              OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND initial_version=?)",
+            params![base, self.branch.as_ref().map(|b| &b.id), base, client, id, self.thread_id(), base],
             |r| r.get(0),
         )?;
         if !owned {
@@ -781,8 +828,7 @@ impl Workspace {
         // Checkout changes the native peer when detached editing is enabled.
         // Only the text delta is authored there. Metadata is committed at head.
         if base != self.version() {
-            let encoded =
-                base.strip_prefix(&format!("{}:", self.workspace_id)).context("workspace_mismatch: wrong base")?;
+            let encoded = base.strip_prefix(&format!("{}:", self.scope())).context("workspace_mismatch: wrong base")?;
             self.doc.set_detached_editing(true);
             self.doc.checkout(&Frontiers::decode(&BASE64.decode(encoded)?)?)?;
         }
@@ -1019,13 +1065,13 @@ impl Workspace {
     }
 
     fn export(&self, input: &Value) -> Result<Value> {
-        if input.get("version").is_some() {
-            let document = self.at_version(string(input, "version")?)?;
-            return checked(json!({"format":FORMAT,"workspace_id":self.workspace_id,
-                "version":version_of(&self.workspace_id,&document),"data":BASE64.encode(document.export(ExportMode::Snapshot)?)}));
+        let document = self.observed_version(optional_string(input, "version")?)?;
+        let mut envelope = json!({"format":FORMAT,"workspace_id":self.workspace_id,
+            "version":version_of(self.scope(),&document),"data":BASE64.encode(document.export(ExportMode::Snapshot)?)});
+        if let Some(branch) = &self.branch {
+            envelope["thread_id"] = branch.id.clone().into();
         }
-        checked(json!({"format":FORMAT,"workspace_id":self.workspace_id,
-            "version":self.version(),"data":BASE64.encode(self.doc.export(ExportMode::Snapshot)?)}))
+        checked(envelope)
     }
 
     fn import(&mut self, input: &Value, deltas: &mut Vec<thread::Delta>) -> Result<Value> {
@@ -1034,6 +1080,7 @@ impl Workspace {
             bail!("invalid_params: unsupported sync envelope");
         }
         let remote_id = string(envelope, "workspace_id")?;
+        self.check_packet_scope(envelope, remote_id)?;
         check_identifier(remote_id, "workspace_id")?;
         let bytes = BASE64.decode(string(envelope, "data")?).context("invalid_params: invalid sync base64")?;
         if bytes.len() > MAX_FRAME_BYTES {
@@ -1044,9 +1091,16 @@ impl Workspace {
         if remote.export_pending_updates()?.is_some() {
             bail!("invalid_params: sync envelope is not causally complete");
         }
+        self.check_lineage(&remote)?;
         self.validate_project_at(&remote, remote_id, |_| true)?;
         let adopting = remote_id != self.workspace_id;
         if adopting {
+            if self
+                .connection
+                .query_row("SELECT EXISTS(SELECT 1 FROM thread_forks)", [], |row| row.get::<_, bool>(0))?
+            {
+                bail!("workspace_mismatch: existing forks prevent adoption");
+            }
             for namespace in MAPS.iter().filter(|name| **name != "identity") {
                 if !read_map(&self.doc, namespace)?.is_empty() {
                     bail!("workspace_mismatch: bootstrap only an empty workspace or import its own workspace id");
@@ -1066,7 +1120,13 @@ impl Workspace {
                     bail!("idempotency_conflict: imported immutable {namespace} record differs for {id}");
                 }
                 if *namespace == "operations" && !local.contains_key(&id) {
-                    deltas.push(thread::Delta::from_record(&remote, remote_id, &id, &value)?);
+                    if let Some(branch) = &self.branch
+                        && !id.starts_with(&format!("branch/{}/", branch.id))
+                    {
+                        bail!("thread_mismatch: operation outside the selected Thread");
+                    }
+                    let scope = self.branch.as_ref().map_or(remote_id, |branch| &branch.id);
+                    deltas.push(thread::Delta::from_record(&remote, scope, &id, &value)?);
                 }
                 expected.insert(id, value);
             }
@@ -1295,7 +1355,8 @@ impl Workspace {
                 attachments.bind(records)?;
             }
         }
-        Ok(WorkspaceSnapshot { version: version_of(workspace_id, doc), documents, attachments })
+        let scope = self.branch.as_ref().map_or(workspace_id, |branch| &branch.id);
+        Ok(WorkspaceSnapshot { version: version_of(scope, doc), documents, attachments })
     }
 }
 
@@ -1492,14 +1553,14 @@ fn unsuperseded(claims: Vec<(String, Value)>) -> Result<Vec<(String, Value)>> {
 impl Workspace {
     fn projected(&self, doc: &LoroDoc, id: &str) -> Result<Arc<DocumentSnapshot>> {
         let previous = self.snapshot.documents.get(id);
-        if self.snapshot.version == version_of(&self.workspace_id, doc) {
+        if self.snapshot.version == version_of(self.scope(), doc) {
             return previous.cloned().with_context(|| format!("not_found: documents record {id} does not exist"));
         }
         DocumentSnapshot::project(doc, id, previous)
     }
 
     fn document_view(&self, doc: &LoroDoc, id: &str) -> Result<DocumentView> {
-        Ok(self.projected(doc, id)?.view(id, version_of(&self.workspace_id, doc)))
+        Ok(self.projected(doc, id)?.view(id, version_of(self.scope(), doc)))
     }
 
     fn original_range(&self, doc: &LoroDoc, id: &str, start: usize, end: usize) -> Result<OriginalRange> {
@@ -1532,7 +1593,7 @@ impl Workspace {
         Ok(OriginalRange {
             document_id: id.into(),
             path: view.path.clone(),
-            version: version_of(&self.workspace_id, doc),
+            version: version_of(self.scope(), doc),
             start,
             end,
             quote: quote.to_string(),
@@ -1554,7 +1615,7 @@ fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange
         bail!("invalid_params: invalid original annotation range");
     }
     let (id, encoded) = range.version.split_once(':').context("invalid_params: invalid annotation version")?;
-    if id != workspace {
+    if id != workspace && !read_record(doc, "identity", id)?.is_some_and(|v| v["thread_id"] == id) {
         bail!("workspace_mismatch: annotation version belongs to another workspace");
     }
     Frontiers::decode(&BASE64.decode(encoded)?)?;
@@ -1643,7 +1704,7 @@ impl Workspace {
             "present_modified"
         };
         Ok(json!({"status":status,"document_id":range.document_id,"path":view.path,
-        "version":version_of(&self.workspace_id,doc),"start":start,"end":end,"quote":quote,
+        "version":version_of(self.scope(),doc),"start":start,"end":end,"quote":quote,
         "original_characters":total,"surviving_original_characters":surviving}))
     }
 
@@ -1693,7 +1754,7 @@ impl Workspace {
         value["status"] = workflow.into();
         value["reopened_by_reply_ids"] = serde_json::to_value(reopened_by_reply_ids)?;
         value["status_claims"] = serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
-        value["version"] = version_of(&self.workspace_id, doc).into();
+        value["version"] = version_of(self.scope(), doc).into();
         value["resolution"] = json!({"status":status,"targets":targets,
         "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
         Ok(value)

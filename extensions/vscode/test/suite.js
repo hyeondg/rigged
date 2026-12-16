@@ -89,6 +89,25 @@ exports.run = async () => {
     );
     assert.equal(fs.readFileSync(doc.uri.fsPath, "utf8"), "A한😀éZ\n");
     console.log("Cross-editor convergence verified", doc.getText());
+    const parent = await r.wire.request("workspace.subscribe");
+    const child = await r.wire.request("thread.fork", {
+      op_id: "editor-fork",
+      version: parent.version,
+    });
+    fs.writeFileSync(path.join(home, "child.tmp"), child.thread_id);
+    fs.renameSync(path.join(home, "child.tmp"), path.join(home, "child"));
+    await until(
+      () => fs.existsSync(path.join(home, "child-done")),
+      "Neovim child edit",
+    );
+    const scoped = await r.wire.request("document.read", {
+      thread_id: child.thread_id,
+      document_id: r.j.state.docs["demo.txt"].id,
+    });
+    assert.equal(scoped.text, "child:" + doc.getText());
+    assert.deepEqual(await r.wire.request("workspace.subscribe"), parent);
+    assert.equal(fs.readFileSync(doc.uri.fsPath, "utf8"), "A한😀éZ\n");
+    console.log("Verified isolated Neovim edit on the VS Code fork");
     const target = await v.workspace.openTextDocument(
       path.join(root, "target.txt"),
     );

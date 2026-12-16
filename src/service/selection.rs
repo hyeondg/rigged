@@ -8,6 +8,10 @@ pub(super) enum Preparation {
 impl Service {
     pub(super) fn prepare(&mut self, request: &Request, languages: &lsp::Manager) -> Result<Preparation> {
         ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
+        if self.workspace.is_child_request(&request.params)? {
+            // The default LSP process and execution grants belong to the user's checkout.
+            return Ok(Preparation::Ready(None));
+        }
         let mut page = match request.method.as_str() {
             "context.selection" => self.workspace.selection_context(request.params.clone(), &self.semantics)?,
             "run.start" => {

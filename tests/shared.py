@@ -21,13 +21,13 @@ def sha(s):
 
 
 class Client:
-    def __init__(self, endpoint, client):
+    def __init__(self, endpoint, client, **scope):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.settimeout(5)
         self.sock.connect(str(endpoint))
         self.io = self.sock.makefile("rwb")
         self.seq = 0
-        self.hello = self.call("hello", client_instance_id=client)
+        self.hello = self.call("hello", client_instance_id=client, **scope)
 
     def call(self, method, **params):
         self.seq += 1
@@ -194,6 +194,51 @@ class Shared(unittest.TestCase):
         self.doc = view["document_id"]
         self.assertEqual(view["text"], "abc\n")
         return view
+
+    def test_child_enrollment_offline_chains_and_publication_isolation(self):
+        view = self.open()
+        original = self.a.call("workspace.subscribe")
+        child = self.a.call("thread.fork", op_id="fork", version=view["version"])
+        scope = {"thread_id": child["thread_id"]}
+        editor = Client(self.path, "editor", **scope)
+        self.addCleanup(editor.close)
+        self.assertIn("thread_tree", editor.hello["capabilities"])
+        self.assertEqual(editor.hello["thread_id"], child["thread_id"])
+        cursor = editor.call("workspace.subscribe", **scope)
+        self.assertEqual(cursor["stream_id"], editor.hello["stream_id"])
+        self.assertNotEqual(original["stream_id"], cursor["stream_id"])
+        with self.assertRaisesRegex(ValueError, "thread_mismatch"):
+            editor.call("document.read", document_id=self.doc)
+        command = {
+            **scope,
+            "op_id": "offline",
+            "document_id": self.doc,
+            "sequence": 1,
+            "before_hash": sha("abc\n"),
+            "after_hash": sha("a!bc\n"),
+            "base_version": child["version"],
+            "edits": [{"start": 1, "end": 1, "text": "!"}],
+        }
+        result = self.b.call("document.edit_local", **command)
+        self.assertEqual(result["text"], "a!bc\n")
+        event = json.loads(editor.io.readline())
+        self.assertEqual(event["event"], "thread.available")
+        self.assertEqual(event["data"]["thread_id"], child["thread_id"])
+        self.assertEqual(self.a.call("workspace.subscribe"), original)
+        self.assertEqual(self.b.call("document.edit_local", **command), result)
+        self.assertEqual(
+            self.b.call("document.read", document_id=self.doc)["text"], "abc\n"
+        )
+        self.stop()
+        self.start()
+        self.assertEqual(self.a.call("workspace.subscribe"), original)
+        self.assertEqual(self.b.call("document.edit_local", **command), result)
+        updates = self.a.call(
+            "workspace.changes", **scope, stream_id=cursor["stream_id"], after=0
+        )
+        self.assertEqual(len(updates["events"]), 1)
+        self.assertEqual(updates["events"][0]["client_instance_id"], "b")
+        self.assertEqual(updates["events"][0]["op_id"], "offline")
 
     def test_local_username_and_replay(self):
         self.stop()

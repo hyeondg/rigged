@@ -15,6 +15,7 @@ end
 function Transport.new(opts)
   return setmetatable({
     socket = opts.socket,
+    thread_id = opts.thread_id,
     cmd = assert(opts.cmd or opts.socket, 'sidecar command is required'),
     on_event = opts.on_event,
     on_error = opts.on_error,
@@ -182,6 +183,13 @@ function Transport:request(method, params, callback)
   local id = 'request-' .. self.next_id
   if not params or next(params) == nil then
     params = vim.empty_dict()
+  end
+  if self.thread_id then
+    if params.thread_id and params.thread_id ~= self.thread_id then
+      call(callback, { code = 'thread_mismatch', message = 'The request belongs to a different Thread' }, nil)
+      return nil
+    end
+    params = vim.tbl_extend('force', params, { thread_id = self.thread_id })
   end
   local ok, encoded = pcall(vim.json.encode, {
     v = 1,

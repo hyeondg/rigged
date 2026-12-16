@@ -102,6 +102,7 @@ export class Wire {
     available: () => void,
     closed: () => void,
     event?: (name: string, data: any) => void,
+    private readonly threadId?: string,
   ) {
     const s = (this.socket =
       typeof endpoint === "string"
@@ -124,7 +125,13 @@ export class Wire {
           if (msg.event === "auth.error" && typeof endpoint !== "string")
             disconnected =
               "GitHub sign-in failed. Check the server URL, OAuth setup and device code, then retry.";
-          if (msg.event === "workspace.available") available();
+          if (
+            (!threadId && msg.event === "workspace.available") ||
+            (threadId &&
+              msg.event === "thread.available" &&
+              msg.data?.thread_id === threadId)
+          )
+            available();
           if (msg.event) event?.(msg.event, msg.data);
           const listener = this.pending.get(msg.id);
           this.pending.delete(msg.id);
@@ -151,6 +158,11 @@ export class Wire {
     return new Promise((resolve, reject) => {
       if (this.socket.destroyed) throw Error("Disconnected");
       const id = String(++this.seq);
+      if (this.threadId) {
+        if ("thread_id" in params && params.thread_id !== this.threadId)
+          throw Error("The request belongs to a different Thread");
+        params = { ...params, thread_id: this.threadId };
+      }
       const line = JSON.stringify({ v: 1, id, method, params });
       if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
       this.pending.set(id, { resolve, reject });
@@ -191,6 +203,7 @@ type Mirror = {
 };
 type State = {
   format: 2;
+  threadId?: string;
   client: string;
   workspace?: string;
   stream?: string;
@@ -206,7 +219,10 @@ export class Journal {
   state: State;
   failed = false;
   private lock: number;
-  constructor(readonly file: string) {
+  constructor(
+    readonly file: string,
+    threadId?: string,
+  ) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.lock = fs.openSync(file + ".lock", "a", 0o600);
     try {
@@ -235,12 +251,15 @@ export class Journal {
         ? JSON.parse(fs.readFileSync(file, "utf8"))
         : {
             format: 2,
+            threadId,
             client: randomUUID(),
             docs: {},
             queue: [],
             receipts: {},
           };
       if (this.state.format !== 2) throw Error("Unknown journal version");
+      if (this.state.threadId !== threadId)
+        throw Error("Journal belongs to a different Thread");
       this.save();
     } catch (e) {
       this.close();

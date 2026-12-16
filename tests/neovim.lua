@@ -49,6 +49,24 @@ end
 
 local function run()
   do
+    local sent
+    local client = Transport.new({ socket = 'fixture', thread_id = 'left' })
+    client.process = {
+      write = function(_, data)
+        sent = vim.json.decode(data)
+      end,
+    }
+    local intent = { op_id = 'queued', document_id = 'file' }
+    client:request('document.edit_local', intent)
+    same(sent.params.thread_id, 'left', 'edit carries the selected Thread')
+    same(intent.thread_id, nil, 'transport leaves the queued intent untouched')
+    local rejected
+    client:request('document.edit_local', { thread_id = 'right' }, function(err)
+      rejected = err.code
+    end)
+    same(rejected, 'thread_mismatch', 'child connection cannot relabel queued edits')
+  end
+  do
     local ui = require('rigged.ui')
     same(ui.author('github:alice'), 'Ⓐ github:alice', 'round GitHub author initial')
     same(ui.author('member:bob'), 'Ⓑ member:bob', 'round member initial')

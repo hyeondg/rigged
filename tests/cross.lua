@@ -43,3 +43,26 @@ local text = require('rigged.text').from_buffer(buf)
 assert(text:find('VS') and text:find('peer'))
 vim.fn.writefile(vim.split(text, '\n', { plain = true }), dir .. '/done', 'b')
 rig.stop()
+
+wait(function()
+  return uv.fs_stat(dir .. '/child')
+end)
+local child = vim.fn.readfile(dir .. '/child')[1]
+rig.setup({ root = root, socket = dir .. '/owner', outbox_dir = dir .. '/nv', thread_id = child })
+rig.attach()
+wait(function()
+  return rig.status().ready and doc() and doc().document_id and rig.status().workspace.queued == 0
+end)
+assert(rig.status().thread_id == child)
+insert(0, 'child:')
+local flushed, failure
+rig.flush(function(err)
+  failure, flushed = err, true
+end, buf)
+wait(function()
+  return flushed and rig.status().workspace.queued == 0
+end)
+assert(not failure, vim.inspect(failure))
+assert(require('rigged.text').from_buffer(buf) == 'child:' .. text)
+vim.fn.writefile({}, dir .. '/child-done')
+rig.stop()

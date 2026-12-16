@@ -386,22 +386,63 @@ Git and reload notifications can arrive late. Renames and ambiguous external
 reloads can pause a binding. File deletion does not automatically retire
 a document. See `document.retire` in the [protocol](docs/protocol.md).
 
+### Fork a Thread
+
+A Thread contains the Workspace's registered files and discussions. Each
+editor comment thread remains a discussion with its original ID and source
+anchors. A child starts with a read-only prefix of the parent's history.
+Edits in either Thread then advance independently.
+
+1. Connect to the private owner and let pending edits synchronize.
+2. Run **Rigged: Fork Synchronized Thread** in VS Code or
+   `:RiggedForkThread` in Neovim. Copy the child ID. The current editor stays
+   on the parent. To fork an earlier version, use the
+   [Thread protocol](docs/protocol.md#thread-trees-and-worktrees).
+3. Open an editor on the child. In VS Code, set `rigged.threadIds` for the
+   absolute Git root and reload the window. In Neovim, supply `thread_id`
+   alongside `socket` in `setup`. For example, replace the sample ID below
+   with the one returned by the owner.
+
+```json
+{
+  "rigged.socket": "/private/rigged/owner.sock",
+  "rigged.threadIds": {
+    "/projects/demo": "thread-54bbf747-f522-4d6a-b7c0-b91cc2055d4b"
+  }
+}
+```
+
+```lua
+require('rigged').setup({
+  root = '/projects/demo',
+  socket = '/private/rigged/owner.sock',
+  thread_id = 'thread-54bbf747-f522-4d6a-b7c0-b91cc2055d4b',
+})
+```
+
+Remove the binding and reconnect to return to the default Thread. Each
+Thread has its own journal. Reopen the original binding to deliver queued
+edits. Forking creates a logical Worktree in the owner. It leaves files on
+disk unchanged. Saving a buffer still writes to the editor's open path.
+Use separate directories if both branches need writable checkouts.
+
+Child Threads support text edits, positional discussions, undo and history.
+Agent execution, LSP context and guest access remain on the default Thread.
+There is no automatic integration of child edits into the parent.
+
 ### Data and upgrades
 
 - The owner stores full Loro history, annotations, captured source, prompts,
   task records, proposal receipts and search data in SQLite. Protect the
   database and editor journals as you would the source repository.
-- VS Code keeps a root- and endpoint-specific journal in extension global
-  storage. Neovim uses `shared-v2.journal` in its outbox. Preserve old
-  pending JSON files for standalone recovery.
-- **Before upgrading**, stop the owner and back up the database and any SQLite
-  WAL files together. On first open, [migration 007](migrations/007_thread_deltas.sql)
-  upgrades the workspace schema from 1 to 2 and indexes existing receipts.
-  Older servers reject schema 2. Restoring the backup discards subsequent writes.
-  Keep the upgraded database if you need to recover work accepted since migration.
-- The owner exposes [default Thread history](docs/protocol.md#default-thread-history).
-  A Thread covers the workspace's files and discussions. Each existing editor
-  comment thread remains a discussion with its original ID and source anchors.
+- VS Code stores journals by root, endpoint and Thread. Neovim preserves
+  `shared-v2.journal` for the default Thread and adds a separate file per
+  child. Preserve older pending JSON files for standalone recovery.
+- **Before upgrading**, stop the owner and back up the database and any
+  SQLite WAL files together. On first open, [migration 007](migrations/007_thread_deltas.sql)
+  indexes schema 1 receipts. [Migration 008](migrations/008_thread_tree.sql)
+  upgrades schema 2 to 3 and preserves default Thread cursors. Older servers
+  reject schema 3. Restoring only the backup loses subsequent writes.
 
 ## Remote access
 
@@ -747,6 +788,7 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | --- | --- |
 | [Server](src/service/shared.rs) and [service](src/service.rs) | Connections, actor, request routing and supervised tasks |
 | [Workspace](src/workspace.rs) | Documents, retained history, edits, annotation anchors and undo |
+| [Thread tree](src/workspace/branch.rs) | Fork receipts, child checkpoints, scoped synchronization and Worktrees |
 | [Thread history](src/workspace/thread.rs) | Actor identities, Delta provenance, migration and paginated reads |
 | [Store](src/store.rs) and [migrations](migrations/) | SQLite transactions, session history, receipts and publications |
 | [Semantic index](src/semantic.rs) and [registry](src/semantic/registry.rs) | Dynamic grammars, queries and attachment evidence |
@@ -757,7 +799,7 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
 The [Teammates implementation plan](docs/design/teammates.md#delivery-plan)
-describes the next stages, including child Threads, Worktrees and Memory.
+describes the next stages, starting with file and entity lookup in Memory.
 The [native Rig test](tests/rig_native.rs) uses a local model fixture and
 a typed read tool. Run it with `cargo test --locked --test rig_native`.
 Production assignments still use the configured ACP agents.

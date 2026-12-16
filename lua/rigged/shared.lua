@@ -34,7 +34,9 @@ end
 function Shared:enroll(hello)
   local s = self.shared
   if
-    not vim.tbl_contains(hello.capabilities or {}, 'automatic_sync')
+    s.thread_id ~= hello.thread_id
+    or (s.thread_id and not vim.tbl_contains(hello.capabilities or {}, 'thread_tree'))
+    or not vim.tbl_contains(hello.capabilities or {}, 'automatic_sync')
     or not vim.tbl_contains(hello.capabilities or {}, 'edit_local')
     or (s.workspace and s.workspace ~= hello.workspace_id)
     or (s.stream and s.stream ~= hello.stream_id)
@@ -516,7 +518,7 @@ local function install(ws, opts)
   for k, v in pairs(Shared) do
     ws[k] = v
   end
-  ws.file = ws.opts.outbox_dir .. '/shared-v2.journal'
+  ws.file = ws.opts.outbox_dir .. (opts.thread_id and '/shared-v2-' .. opts.thread_id .. '.journal' or '/shared-v2.journal')
   ws.callbacks = {}
   local ffi = require('ffi')
   ffi.cdef('int flock(int fd, int operation);')
@@ -528,10 +530,22 @@ local function install(ws, opts)
   local ok, reason = pcall(function()
     if uv.fs_stat(ws.file) then
       ws.shared = vim.json.decode(table.concat(vim.fn.readfile(ws.file, 'b'), '\n'))
-      assert(ws.shared.format == 2 and ws.shared.root == ws.opts.root and ws.shared.endpoint == opts.socket, 'Wrong Rigged journal')
+      assert(
+        ws.shared.format == 2 and ws.shared.root == ws.opts.root and ws.shared.endpoint == opts.socket and ws.shared.thread_id == opts.thread_id,
+        'Wrong Rigged journal'
+      )
     else
-      ws.shared =
-        { format = 2, root = ws.opts.root, endpoint = opts.socket, workspace = opts.workspace_id, client = uuid(), docs = {}, receipts = {}, queue = {} }
+      ws.shared = {
+        format = 2,
+        root = ws.opts.root,
+        endpoint = opts.socket,
+        thread_id = opts.thread_id,
+        workspace = opts.workspace_id,
+        client = uuid(),
+        docs = {},
+        receipts = {},
+        queue = {},
+      }
     end
     local function checkout()
       local r = vim.system({ 'git', '-C', ws.opts.root, 'rev-parse', '--verify', 'HEAD' }, { text = true }):wait()

@@ -212,11 +212,23 @@ impl Actor {
                     hello["username"] = member.name.clone().into();
                 }
                 Ok(hello)
+            } else if req.params.get("thread_id").is_some() {
+                let selected = string(&req.params, "thread_id")
+                    .and_then(|id| self.service.workspace.branch_mut(id))
+                    .and_then(|child| child.cursor());
+                selected.map(|cursor| {
+                    json!({
+                        "protocol_version":1, "workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],
+                        "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.username,
+                        "connection_id":*call.connection,"undo":"session_only",
+                        "capabilities":["thread_tree","thread_history","automatic_sync","edit_local","normalized_lf_v1"]
+                    })
+                })
             } else {
                 Ok(json!({
                     "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
-                    "capabilities":["thread_history","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
+                    "capabilities":["thread_tree","thread_history","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {
@@ -224,7 +236,7 @@ impl Actor {
         } else if let Some(member) = &call.member {
             member.request(&mut self.service, &call.client, self.uid, req).await
         } else if req.method.starts_with("access.") {
-            self.access(req)
+            self.service.workspace.check_thread_scope(&req.params).and_then(|()| self.access(req))
         } else {
             match normalize(&self.service, &call.client, self.uid, &principal, req)
                 .and_then(|()| self.service.prepare(req, &self.languages))
@@ -347,7 +359,13 @@ async fn connection(
     let mut session = Session { member, ..Session::default() };
     loop {
         let value = tokio::select! {
-            event=events.recv(),if session.member.is_none() && !session.client.is_empty()=>event?,
+            event=events.recv(),if session.member.is_none() && !session.client.is_empty()=>{
+                let event = event?;
+                if !session.accepts(&event) {
+                    continue;
+                }
+                event
+            },
             frame=frames.next()=>{
                 let Some(line)=frame else{return Ok(())};
                 session.answer(&line?,&connection,&tx).await?
@@ -362,6 +380,8 @@ async fn connection(
 
 #[derive(Default)]
 struct Session {
+    bound_child: Option<String>,
+    subscribed_child: Option<String>,
     member: Option<std::sync::Arc<websocket::Member>>,
     client: String,
     seen: HashMap<String, String>,
@@ -369,6 +389,15 @@ struct Session {
     bytes: usize,
 }
 impl Session {
+    fn accepts(&self, event: &Value) -> bool {
+        if event["event"] == "thread.available" {
+            return self.subscribed_child.as_deref().is_some_and(|id| event["data"]["thread_id"] == id);
+        }
+        self.bound_child.is_none()
+            && (self.subscribed_child.is_none()
+                || !matches!(event["event"].as_str(), Some("workspace.changed" | "workspace.available")))
+    }
+
     async fn answer(
         &mut self,
         line: &str,
@@ -407,6 +436,13 @@ impl Session {
             } else {
                 ensure!(request.method != "hello", "already enrolled");
             }
+            if let Some(bound) = &self.bound_child
+                && request.params["thread_id"] != *bound
+            {
+                return Ok(protocol::error(&id, "thread_mismatch", "reconnect to switch Threads"));
+            }
+            let enroll = request.method == "hello" && self.member.is_none();
+            let subscribe = request.method == "workspace.subscribe";
             let (reply, rx) = oneshot::channel();
             tx.send(Call {
                 member: self.member.clone(),
@@ -418,6 +454,15 @@ impl Session {
             .await
             .map_err(|_| anyhow::anyhow!("server stopped"))?;
             let mut answer = rx.await?;
+            if enroll {
+                if answer["result"].is_null() {
+                    self.client.clear();
+                }
+                self.bound_child = answer["result"]["thread_id"].as_str().map(str::to_owned);
+            }
+            if (subscribe || enroll) && answer["result"].is_object() {
+                self.subscribed_child = answer["result"]["thread_id"].as_str().map(str::to_owned);
+            }
             let size = serde_json::to_vec(&answer)?.len();
             if size > MAX_FRAME_BYTES {
                 answer = protocol::error(&id, "result_too_large", "use pinned pages");

@@ -108,8 +108,8 @@ returns `thread_mismatch`. Restricted guests retain their existing
 discussion grants and cannot enumerate the owner's history.
 
 1. Call `thread.read {}` for a pinned snapshot. It returns `workspace_id`,
-   `root_id`, `thread_id`, `parent` (currently null), `version`, `stream_id`
-   and `through`. Replicas share the Thread ID. Each owner has its own stream.
+   `root_id`, `thread_id`, `parent`, `version`, `stream_id` and `through`.
+   The default Thread has a null parent. Each owner and Thread has its own stream.
 2. Pass that snapshot as the parameters to `thread.history`. The required
    keys are `thread_id` and `stream_id`. The inclusive upper bound `through`
    defaults to the current head. The exclusive lower bound `after` defaults
@@ -125,6 +125,7 @@ discussion grants and cannot enumerate the owner's history.
 | Item field | Meaning |
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
+| `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
 | `actor` | An authenticated Human, an AI Agent bound to a Run, or null for unknown authorship and server status events. The Actor shape reserves `subagent` with a parent ID for future delegation. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
@@ -143,6 +144,58 @@ null. A historical bulk import remains a single receipt. On new imports,
 previously unseen operations are indexed once. Imported identities describe
 the sender's claims and confer no local authority. Reading or importing
 history never dispatches work.
+
+### Thread trees and Worktrees
+
+The owner advertises `thread_tree`. The default Thread adopts the original
+version format and keeps its existing change feed. A child has an immutable
+`parent` link containing the parent Thread ID and fork version. The owner
+issues a new version token for the child, even when both views contain
+identical text. Versions from another Thread are invalid.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `thread.read` | Optional `thread_id` | Current Thread metadata and an inclusive history bound. |
+| `thread.fork` | Parent `thread_id` (defaults to the root), published `version`, stable `op_id` | Child ID, parent link, initial child version, Workspace ID, Root ID and initiating Actor. Repeating the request returns the original receipt after the child advances. |
+| `thread.children` | Optional parent `thread_id`, `after`, `through`, `limit` | Direct children in creation order, with their original fork receipts. Use the returned `next` as `after` and keep `through` fixed. |
+| `worktree.list` | Optional `thread_id`, `root_id`, `version`, `offset`, `limit` | A logical directory manifest. Each file carries its ID, path candidates, content hash, byte length and retirement state. Reuse the returned version and pass `next` as the offset until `done`. |
+
+For example, to compare a proposed edit with its source, read the parent
+with `thread.read`, then call `thread.fork` with that version. Historical
+forks can also use the originating Thread's `after_version` from a history
+entry. Detached `authored_version` values alone may lack the corresponding
+operation record. Only published checkpoints can serve as fork points.
+
+Use the returned child ID on every child document, annotation and
+synchronization call. Pass the **child** version to `document.edit_local`.
+The first edit in a client, Thread and file chain uses sequence 1.
+Subsequent edits can use `previous_op` from that same chain. Keep queued
+commands with the original binding, including during disconnection.
+The owner scopes receipts, undo state and streams separately. A fork never
+advances the parent's version or publication cursor.
+
+The inherited prefix shares the original Delta IDs. Its version tokens
+remain scoped to the origin. To read historical evidence, send the item's
+`origin_thread_id` and original version on an unbound owner connection.
+To read current child text use the child's ID and version instead. A reply
+on the child creates a new local Delta. It leaves inherited records intact.
+
+**Private socket.** To bind an editor, include the child `thread_id` in
+`hello`. Require the echoed ID and `thread_tree` capability before sending
+any queued mutation. Repeat that ID on every request. Missing or different
+IDs fail with `thread_mismatch`. Reconnect to switch bindings. An unbound
+owner may instead address each request explicitly. `workspace.subscribe`
+selects one notification stream per connection. Child changes emit
+`thread.available`. Resume with `workspace.changes` using the same Thread
+and stream. Default subscriptions continue to receive `workspace.available`.
+
+**Scope.** The initial Worktree covers one root and registered text only.
+Provide an explicit seed for child `document.open`. The owner never checks
+out files during a fork. Child execution, shared guest grants, default
+language services and merge approval remain unavailable. Offline
+administration can exchange snapshots between replicas of the same child
+with a common fork checkpoint. The envelope and native ancestry must agree.
+A child packet cannot bootstrap a sibling or publish into its parent.
 
 ### Shared mutations and source references
 

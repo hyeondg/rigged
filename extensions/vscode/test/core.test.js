@@ -164,3 +164,17 @@ test("conflicting seed is retained without publishing dependent edits", async ()
   assert.equal(j.state.queue.length, 2);
   j.close();
 });
+
+test("a pending journal cannot be replayed under a different Thread", () => {
+  const file = join(temp(), "child.json");
+  const first = new Journal(file, "child-A");
+  first.observe("file", "queued");
+  const operation = first.state.queue[0].params.op_id;
+  first.close();
+  assert.throws(() => new Journal(file, "child-B"), /different Thread/);
+  assert.throws(() => new Journal(file), /different Thread/);
+  const resumed = new Journal(file, "child-A");
+  assert.equal(resumed.state.queue[0].params.op_id, operation);
+  assert.equal(resumed.state.docs.file.text, "queued");
+  resumed.close();
+});

@@ -101,7 +101,7 @@ fn params<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T> {
 fn response(request: &Request, result: Result<Value>, languages: &lsp::Manager) -> Value {
     match result {
         Ok(mut value) => {
-            if request.method == "hello" {
+            if request.method == "hello" && value.get("thread_id").is_none() {
                 languages.advertise(&mut value);
             }
             protocol::response(&request.id, value)
@@ -153,15 +153,29 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
+        if self.workspace.is_child_request(&request.params)? {
+            ensure!(remote_principal.is_none(), "permission_denied: child access requires the owner");
+            let id = string(&request.params, "thread_id")?;
+            let child = self.workspace.branch_mut(id)?;
+            let before = child.cursor()?;
+            let result = child.branch_request(&request.method, request.params.clone(), Some(&self.username))?;
+            let after = child.cursor()?;
+            if before != after {
+                self.emit("thread.available", after).await?;
+            }
+            return Ok(result);
+        }
         self.workspace.check_thread_scope(&request.params)?;
         match request.method.as_str() {
-            "thread.read" | "thread.history" => self.workspace.request(&request.method, request.params.clone()),
+            "thread.read" | "thread.history" | "thread.fork" | "thread.children" | "worktree.list" => {
+                self.workspace.request(&request.method, request.params.clone())
+            }
             "agent.list" => Ok(self.agents.info()),
             "hello" => Ok(json!({
                 "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["thread_history","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["thread_tree","thread_history","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;

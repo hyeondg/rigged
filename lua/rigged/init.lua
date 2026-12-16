@@ -53,7 +53,7 @@ local cancel_run
 local request
 
 local function notification(event, data)
-  if event == 'workspace.available' and state.opts.socket then
+  if (event == 'workspace.available' or event == 'thread.available') and state.opts.socket then
     state.workspace:available(data)
     return
   end
@@ -107,6 +107,12 @@ end
 
 function M.setup(opts)
   opts = opts or {}
+  if opts.thread_id ~= nil then
+    assert(
+      opts.socket and type(opts.thread_id) == 'string' and #opts.thread_id == 43 and opts.thread_id:match('^thread%-%x[%x%-]+$'),
+      'Expected a private socket and a child Thread ID'
+    )
+  end
   if vim.fn.has('nvim-0.10') ~= 1 then
     error('Rigged requires Neovim 0.10 or newer')
   end
@@ -159,6 +165,7 @@ function M.setup(opts)
   end
   state.opts = {
     socket = opts.socket,
+    thread_id = opts.thread_id,
     server = opts.server,
     root = root,
     db = db,
@@ -260,6 +267,7 @@ local function service(callback)
   client = Transport.new({
     cmd = state.opts.cmd,
     socket = state.opts.socket,
+    thread_id = state.opts.thread_id,
     on_event = function(event, data)
       if state.client ~= client then
         return
@@ -907,6 +915,28 @@ function M.comment(body, range)
   end
 end
 
+function M.fork_thread()
+  ensure_setup()
+  if not state.opts.socket or not state.ready or #state.workspace.shared.queue > 0 then
+    ui.error('Connect to a private owner and synchronize pending edits before forking')
+    return
+  end
+  local client = state.client
+  client:request('thread.read', {}, function(err, head)
+    if err then
+      ui.error(error_text(err))
+      return
+    end
+    client:request('thread.fork', { op_id = Workspace.operation_id(), version = head.version }, function(failure, child)
+      if failure then
+        ui.error(error_text(failure))
+        return
+      end
+      ui.message('Forked the last synchronized version', 'Child Thread ' .. child.thread_id)
+    end)
+  end)
+end
+
 function M.threads()
   ensure_setup()
   if state.opts.server then
@@ -1251,6 +1281,7 @@ end
 function M.status()
   return {
     ready = state.ready,
+    thread_id = state.opts and state.opts.thread_id,
     username = state.ready and state.username or nil,
     sidecar_pid = state.client and state.client.process and state.client.process.pid,
     session_id = state.session and state.session.id,

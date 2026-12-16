@@ -52,6 +52,11 @@ SHARED DOCUMENTS                                            *rigged-workspace*
 :RiggedAttach               Attach the current source buffer to replicated text.
 :[range]RiggedComment [text] Add a positional comment; @id assigns work.
 :RiggedCommentSelection     Comment on a characterwise visual selection.
+:RiggedForkThread           Fork the synchronized files and discussions.
+                            Keep the current editor on its existing Thread.
+                            To open the child, pass its thread_id alongside
+                            socket in setup. A separate journal is used.
+                            Saving still writes to the current buffer path.
 :RiggedThreads              View original evidence and current thread targets.
 :RiggedSemanticStatus       Inspect configured parsers and index diagnostics.
 :RiggedReply [id] [text]     Reply. In socket mode @id assigns work.

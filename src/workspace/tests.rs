@@ -703,6 +703,7 @@ fn local_symbol_context_is_bounded_and_keeps_direct_threads_without_a_parser() -
 }
 
 mod benchmark;
+mod branches;
 mod hardening;
 
 #[test]
@@ -827,10 +828,19 @@ fn thread_upgrade_keeps_v1_receipts_and_discussion_sources() -> Result<()> {
     let input = json!({"op_id":"comment","version":file["version"],"document_id":doc,"start":0,"end":2,"body":"why?"});
     let note = instance.workspace.request("annotation.create", input.clone())?;
     let cursor = instance.workspace.cursor()?;
-    instance
-        .workspace
-        .connection
-        .execute_batch("DROP TABLE thread_deltas; UPDATE workspace_meta SET value='1' WHERE key='schema_version';")?;
+    instance.workspace.connection.execute_batch(
+        "DROP TRIGGER publish_workspace;
+         DROP TRIGGER publish_branch;
+         DROP TRIGGER append_thread_history;
+         DROP TABLE thread_history_entries;
+         DROP TABLE thread_updates;
+         DROP INDEX thread_change_versions;
+         ALTER TABLE workspace_changes DROP COLUMN branch_id;
+         DROP TABLE thread_heads;
+         DROP TABLE thread_forks;
+         DROP TABLE thread_deltas;
+         UPDATE workspace_meta SET value='1' WHERE key='schema_version';",
+    )?;
     for _ in 0..2 {
         instance.restart();
         assert_eq!(cursor, instance.workspace.cursor()?);

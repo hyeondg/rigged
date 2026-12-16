@@ -113,10 +113,19 @@ function connectRepository(repo: Repo) {
         v.workspace.workspaceFolders[0].uri.fsPath === dir &&
         config().get<string>("socket"));
   if (!socket) throw Error("Configure rigged.roots for " + dir);
+  const threadId = development
+    ? undefined
+    : config().get<Record<string, string>>("threadIds")?.[dir];
+  if (threadId !== undefined && !/^thread-[a-f0-9-]{36}$/.test(threadId))
+    throw Error("Expected a child Thread ID for " + dir);
   let root = roots.get(dir);
   if (!root) {
-    root = new Root(repo, dir, socket);
+    root = new Root(repo, dir, socket, threadId);
     roots.set(dir, root);
+  }
+  if (root.threadId !== threadId) {
+    root.fence();
+    throw Error("Thread changed. Reload the window to open its journal.");
   }
   if (root.socket !== socket || root.fenced)
     throw Error("Checkout changed. Review the journal before reconnecting.");
@@ -230,10 +239,10 @@ class Root {
     readonly repo: Repo,
     readonly dir: string,
     readonly socket: string,
+    readonly threadId?: string,
   ) {
-    this.j = new Journal(
-      path.join(storage, hash(dir + "\0" + socket) + ".json"),
-    );
+    const scope = dir + "\0" + socket + (threadId ? "\0" + threadId : "");
+    this.j = new Journal(path.join(storage, hash(scope) + ".json"), threadId);
     const check = () => {
       const head = repo.state.HEAD;
       if (!head) return;
@@ -256,7 +265,10 @@ class Root {
   }
   show(note: string) {
     debugSidebar?.showOwnerStatus(note);
-    status.text = "$(comment-discussion) Rigged · " + note;
+    status.text =
+      "$(comment-discussion) Rigged · " +
+      (this.threadId ? this.threadId.slice(7, 15) + " · " : "") +
+      note;
     status.tooltip =
       this.dir +
       " · " +
@@ -320,12 +332,15 @@ class Root {
             );
         }
       },
+      this.threadId,
     ));
     const s = this.j.state;
     w.request("hello", { client_instance_id: s.client })
       .then((h) => {
         if (this.stopped || this.fenced || w !== this.wire) return;
         if (
+          h.thread_id !== this.threadId ||
+          (this.threadId && !h.capabilities?.includes("thread_tree")) ||
           !h.capabilities?.includes("edit_local") ||
           !h.capabilities.includes("automatic_sync") ||
           (s.workspace && s.workspace !== h.workspace_id) ||
@@ -685,6 +700,25 @@ export async function activate(context: v.ExtensionContext) {
     v.commands.executeCommand("rigged.connection.focus"),
   );
   command("disconnect", () => sidebar.remote.disconnect());
+  command("forkThread", async () => {
+    const doc = v.window.activeTextEditor?.document;
+    if (!doc) throw Error("Open a tracked file first");
+    const root = route(doc);
+    const wire = root.wire;
+    if (!wire || !root.ready || root.j.state.queue.length)
+      throw Error("Wait for the shared journal to synchronize before forking");
+    const head = await wire.request("thread.read");
+    const child = await wire.request("thread.fork", {
+      op_id: randomUUID(),
+      version: head.version,
+    });
+    const action = await v.window.showInformationMessage(
+      "Forked the last synchronized version. Child Thread " + child.thread_id,
+      "Copy Thread ID",
+    );
+    if (action) await v.env.clipboard.writeText(child.thread_id);
+    return child.thread_id;
+  });
   command("shared", async () => {
     const session = await sidebar.forDiscussions();
     if (!session) return;
