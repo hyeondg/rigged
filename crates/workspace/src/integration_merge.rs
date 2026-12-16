@@ -88,7 +88,7 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
             ensure!(conflicts.len() < 128, "budget_exceeded: too many conflicts");
             conflicts.push(json!({"start_line":start+1,"end_line_exclusive":end+1,
                 "base":lines.get(start..end).unwrap_or_default().concat(),"target":target,"source":source}));
-            output.push_str("<<<<<<< Rigged parent\n");
+            output.push_str("<<<<<<< Teammates parent\n");
             output.push_str(&target);
             if !output.ends_with('\n') {
                 output.push('\n');
@@ -98,7 +98,7 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
             if !output.ends_with('\n') {
                 output.push('\n');
             }
-            output.push_str(">>>>>>> Rigged child\n");
+            output.push_str(">>>>>>> Teammates child\n");
         }
         cursor = end;
     }
@@ -124,7 +124,7 @@ mod tests {
     fn overlaps_retain_both_alternatives_and_independent_changes() -> Result<()> {
         let (text, conflicts) = merge("a\nb\nc\nd\n", "a\nB\nc\nD\n", "A\nother\nc\nd\n")?;
         assert_eq!(conflicts.len(), 1);
-        assert!(text.contains("<<<<<<< Rigged parent\n") && text.contains("A\nother\n") && text.ends_with("D\n"));
+        assert!(text.contains("<<<<<<< Teammates parent\n") && text.contains("A\nother\n") && text.ends_with("D\n"));
         assert_eq!(merge("a\n", "p\na\n", "s\na\n")?.1.len(), 1);
         assert_eq!(merge("a\n", "", "s\n")?.1.len(), 1);
         Ok(())

@@ -1,9 +1,9 @@
 local M = {}
-local Transport = require('rigged.transport')
-local buffers = require('rigged.buffers')
-local ui = require('rigged.ui')
-local Workspace = require('rigged.workspace')
-local Treesitter = require('rigged.treesitter')
+local Transport = require('teammates.transport')
+local buffers = require('teammates.buffers')
+local ui = require('teammates.ui')
+local Workspace = require('teammates.workspace')
+local Treesitter = require('teammates.treesitter')
 local uv = vim.uv or vim.loop
 local state = {
   opts = nil,
@@ -63,7 +63,7 @@ local function notification(event, data)
         end
       end
       local status = type(data.denial) == 'string' and data.denial or data.status
-      vim.notify('Rigged · ' .. data.actor_id .. ' · ' .. file .. ' · ' .. status .. '. Open :RiggedResponsibilities to inspect.')
+      vim.notify('Teammates · ' .. data.actor_id .. ' · ' .. file .. ' · ' .. status .. '. Open :TeammatesResponsibilities to inspect.')
     end
     return
   end
@@ -128,7 +128,7 @@ function M.setup(opts)
     )
   end
   if vim.fn.has('nvim-0.10') ~= 1 then
-    error('Rigged requires Neovim 0.10 or newer')
+    error('Teammates requires Neovim 0.10 or newer')
   end
   if state.treesitter then
     state.treesitter:close()
@@ -148,16 +148,16 @@ function M.setup(opts)
   root = root or uv.cwd()
   root = uv.fs_realpath(root)
   if not root then
-    error('Rigged project root must be an existing directory')
+    error('Teammates project root must be an existing directory')
   end
   root = vim.fs.normalize(root)
-  local db = opts.db or (vim.fn.stdpath('state') .. '/rigged/' .. vim.fn.sha256(root):sub(1, 24) .. '.sqlite3')
+  local db = opts.db or (vim.fn.stdpath('state') .. '/teammates/' .. vim.fn.sha256(root):sub(1, 24) .. '.sqlite3')
   db = vim.fn.fnamemodify(db, ':p')
   vim.fn.mkdir(vim.fn.fnamemodify(db, ':h'), 'p')
   if opts.server then
     assert(not opts.socket and not opts.cmd, 'Choose one of server, socket or cmd')
     assert(opts.server:match('^https?://'), 'Expected an HTTP(S) server origin')
-    opts = vim.tbl_extend('force', opts, { cmd = { opts.binary or 'rigged', 'connect', '--server', opts.server } })
+    opts = vim.tbl_extend('force', opts, { cmd = { opts.binary or 'teammates', 'connect', '--server', opts.server } })
   end
   local semantic_config = opts.treesitter
   if opts.socket or opts.server then
@@ -173,7 +173,7 @@ function M.setup(opts)
       request(method, params, callback)
     end,
   })
-  local cmd = opts.cmd or { opts.binary or 'rigged', 'serve', '--db', db, '--root', root }
+  local cmd = opts.cmd or { opts.binary or 'teammates', 'serve', '--db', db, '--root', root }
   if not opts.cmd and state.treesitter.config_path then
     vim.list_extend(cmd, { '--treesitter-config', state.treesitter.config_path })
   end
@@ -210,7 +210,7 @@ function M.setup(opts)
     semantic = state.treesitter,
   })
   if opts.socket then
-    require('rigged.shared').install(state.workspace, opts, db)
+    require('teammates.shared').install(state.workspace, opts, db)
     local ws = state.workspace
     vim.schedule(function()
       if not ws.closed then
@@ -218,7 +218,7 @@ function M.setup(opts)
       end
     end)
   end
-  local group = vim.api.nvim_create_augroup('RiggedLifecycle', { clear = true })
+  local group = vim.api.nvim_create_augroup('TeammatesLifecycle', { clear = true })
   vim.api.nvim_create_autocmd('FileType', {
     group = group,
     callback = function(args)
@@ -277,7 +277,7 @@ local function service(callback)
   end
   state.connecting = true
   local client
-  local signing_in = state.opts.server and (vim.env.RIGGED_TOKEN or '') == ''
+  local signing_in = state.opts.server and (vim.env.TEAMMATES_TOKEN or '') == ''
   client = Transport.new({
     cmd = state.opts.cmd,
     socket = state.opts.socket,
@@ -336,7 +336,7 @@ local function service(callback)
           end
         end, opts.delay)
       elseif not state.shutting_down then
-        ui.message('Sidecar connection closed', message .. '\nSaved sessions can be reopened with :RiggedSessions.')
+        ui.message('Sidecar connection closed', message .. '\nSaved sessions can be reopened with :TeammatesSessions.')
       end
       if state.connecting then
         finish_connect({ code = 'transport_closed', message = message })
@@ -405,7 +405,7 @@ end
 
 local function start_prompt(prompt, capture, selection)
   if type(prompt) ~= 'string' or prompt:match('^%s*$') then
-    vim.ui.input({ prompt = 'Rigged prompt: ' }, function(value)
+    vim.ui.input({ prompt = 'Teammates prompt: ' }, function(value)
       if value and not value:match('^%s*$') then
         start_prompt(value, capture, selection)
       end
@@ -495,7 +495,7 @@ end
 
 local function with_selection(buf, range, callback)
   local workspace = state.workspace
-  local text = require('rigged.text').from_buffer(buf)
+  local text = require('teammates.text').from_buffer(buf)
   local first, last = Workspace.selected_range(buf, range)
   local entry = workspace.entries[buf]
   local frozen = state.opts.socket and entry and workspace:freeze(buf, range)
@@ -529,7 +529,7 @@ function M.ask(prompt, range)
   ensure_setup()
   local buf = source_buffer()
   if not buf then
-    ui.error('Select a named file buffer before asking Rigged')
+    ui.error('Select a named file buffer before asking Teammates')
     return
   end
   local capture, err = buffers.capture(buf, state.opts.root)
@@ -576,7 +576,7 @@ end
 function M.shared()
   ensure_setup()
   if not state.opts.server then
-    ui.error('Configure server in Rigged setup')
+    ui.error('Configure server in Teammates setup')
     return
   end
   request('shared.list', {}, function(err, list)
@@ -585,7 +585,7 @@ function M.shared()
       return
     end
     if #list.items == 0 then
-      vim.notify('Signed in as ' .. (state.username or 'member') .. '. Ask the owner to grant access, then run :RiggedShared again.')
+      vim.notify('Signed in as ' .. (state.username or 'member') .. '. Ask the owner to grant access, then run :TeammatesShared again.')
       return
     end
     vim.ui.select(list.items, {
@@ -643,7 +643,7 @@ function M.sessions()
       table.insert(choices, session)
     end
     vim.ui.select(choices, {
-      prompt = 'Rigged sessions',
+      prompt = 'Teammates sessions',
       format_item = function(item)
         return item.title .. (item.id ~= '' and ('  [' .. item.id .. ']') or '')
       end,
@@ -833,7 +833,7 @@ end
 
 function M.search(query)
   if type(query) ~= 'string' or query:match('^%s*$') then
-    vim.ui.input({ prompt = 'Search Rigged project memory: ' }, function(value)
+    vim.ui.input({ prompt = 'Search Teammates project memory: ' }, function(value)
       if value and not value:match('^%s*$') then
         M.search(value)
       end
@@ -893,9 +893,9 @@ function M.comment(body, range)
   end
   local workspace = state.workspace
   local start, finish = Workspace.selected_range(buf, range)
-  local frozen = require('rigged.text').from_buffer(buf)
+  local frozen = require('teammates.text').from_buffer(buf)
   local function submit(body)
-    if workspace.closed or not vim.api.nvim_buf_is_loaded(buf) or require('rigged.text').from_buffer(buf) ~= frozen then
+    if workspace.closed or not vim.api.nvim_buf_is_loaded(buf) or require('teammates.text').from_buffer(buf) ~= frozen then
       ui.error('Source changed while composing. Select again or use shared endpoint mode.')
       return
     end
@@ -931,17 +931,17 @@ end
 
 function M.responsibilities()
   ensure_setup()
-  require('rigged.review').open(state, source_buffer(), nil, true)
+  require('teammates.review').open(state, source_buffer(), nil, true)
 end
 
 function M.native_review(prompt)
   ensure_setup()
-  require('rigged.review').open(state, source_buffer(), prompt)
+  require('teammates.review').open(state, source_buffer(), prompt)
 end
 
 function M.review_integration()
   ensure_setup()
-  require('rigged.review').open(state, source_buffer())
+  require('teammates.review').open(state, source_buffer())
 end
 
 function M.fork_thread()
@@ -999,7 +999,7 @@ function M.reply(args)
   local id, body = (args or ''):match('^(%S+)%s*(.*)$')
   id = id or state.workspace.last_annotation
   if not id then
-    ui.error('Use :RiggedReply <annotation_id> <message>')
+    ui.error('Use :TeammatesReply <annotation_id> <message>')
     return
   end
   if not body or body == '' then
@@ -1022,7 +1022,7 @@ function M.resolve(id)
   ensure_setup()
   id = id and id ~= '' and id or state.workspace.last_annotation
   if not id then
-    ui.error('Use :RiggedResolve <annotation_id>')
+    ui.error('Use :TeammatesResolve <annotation_id>')
     return
   end
   state.workspace:resolve(id)
@@ -1044,7 +1044,7 @@ function M.agent(id)
         return
       end
       state.opts.agent_id = agent
-      vim.notify('Rigged ACP agent: ' .. agent)
+      vim.notify('Teammates ACP agent: ' .. agent)
     end
     if id and id ~= '' then
       select_agent(id)
@@ -1073,7 +1073,7 @@ function M.assign(id, opts, bound)
   end
   local agent = opts.agent_id or state.opts.agent_id or state.default_agent
   if not agent then
-    ui.error('Use :RiggedAgent to select an ACP agent')
+    ui.error('Use :TeammatesAgent to select an ACP agent')
     return
   end
   if not id or id == '' then
@@ -1124,7 +1124,7 @@ function M.assign(id, opts, bound)
           ui.error('The service returned an invalid permission grant')
           return
         end
-        ui.message('Direct edit permission granted', state.last_grant .. '\nRevoke with :RiggedRevoke ' .. state.last_grant)
+        ui.message('Direct edit permission granted', state.last_grant .. '\nRevoke with :TeammatesRevoke ' .. state.last_grant)
         assign(state.last_grant)
       end)
     end)
@@ -1138,7 +1138,7 @@ function M.revoke(id)
   local recent = state.last_assignment and state.last_assignment.grant_id
   id = id and id ~= '' and id or (type(recent) == 'string' and recent) or state.last_grant
   if not id then
-    ui.error('Use :RiggedRevoke <grant_id>')
+    ui.error('Use :TeammatesRevoke <grant_id>')
     return
   end
   request('permission.revoke', { grant_id = id }, function(err)
@@ -1164,7 +1164,7 @@ function M.rebind(id, range)
     id = state.workspace.last_annotation
   end
   if not id then
-    ui.error('Use :RiggedRebind <annotation_id> on the intended range')
+    ui.error('Use :TeammatesRebind <annotation_id> on the intended range')
     return
   end
   state.workspace:rebind(buf, id, range)

@@ -1,8 +1,8 @@
-# Rigged protocol v1
+# Teammates protocol v1
 
 ## Workspace UUIDs
 
-Workspace format `rigged-workspace-v2` requires canonical lowercase,
+Workspace format `teammates-workspace-v2` requires canonical lowercase,
 hyphenated, non-nil UUIDs. This includes `client_instance_id`, `op_id`,
 `previous_op`, file and discussion IDs, claim IDs, thread and stream IDs,
 context handles and integration IDs. Keep the same operation UUID for
@@ -18,8 +18,8 @@ and journal. The owner rejects v1 workspace databases and sync packets.
 
 ## Shared owner
 
-Start `rigged serve --socket PATH --db FILE --root DIR`. VS Code, Neovim
-and `rigged acp --socket PATH --root DIR` connect to this one owner. See
+Start `teammates serve --socket PATH --db FILE --root DIR`. VS Code, Neovim
+and `teammates acp --socket PATH --root DIR` connect to this one owner. See
 [deployment and recovery](shared-server.md). All use UTF-8 JSONL, with the
 same v1 envelope and 8 MiB limit as the compatibility transport below.
 
@@ -30,7 +30,7 @@ import, export, service records and executable configuration are unavailable
 on the endpoint. SSH stream-local forwarding preserves the wire protocol.
 
 For [WebSocket access](shared-server.md#websocket-access), upgrade
-`GET /rpc` with `Authorization: Rigged-GitHub` for device sign-in or
+`GET /rpc` with `Authorization: Teammates-GitHub` for device sign-in or
 `Authorization: Bearer <token>` for legacy members. Browser Origin headers,
 unknown tokens and disabled methods are rejected. Use one v1 JSON object
 per UTF-8 text message without newlines, up to 8 MiB. Answer ping frames.
@@ -39,7 +39,7 @@ GitHub connections receive an `auth.github` event with `user_code`,
 `verification_uri` and `expires_in` in seconds. Display only the code and
 direct the user to the fixed GitHub device page. Wait for `auth.ready`
 before sending hello. The server closes the connection on denial or timeout.
-The `rigged connect` bridge handles this exchange before forwarding JSONL
+The `teammates connect` bridge handles this exchange before forwarding JSONL
 and emits the prompt to the editor. Bearer connections start with hello.
 
 WebSocket hello returns `principal_id` as `github:<numeric-id>` with
@@ -319,7 +319,7 @@ a retrieval limit was reached. Pagination covers the resulting set.
 
 The private socket and standalone JSONL service advertise `native_teammates`.
 [Configure profiles](../README.md#native-teammates) on the owner. An unset
-`RIGGED_NATIVE_CONFIG` produces an empty registry. Profile names contain
+`TEAMMATES_NATIVE_CONFIG` produces an empty registry. Profile names contain
 1–64 ASCII letters, digits, underscores or hyphens. The provider must use
 HTTPS or a loopback IP over HTTP. Redirects are disabled. The owner reads
 the credential by environment variable name. Requests cannot select a
@@ -690,9 +690,9 @@ an edit followed by undo.
 The standalone server applies the same local username when a request omits
 `author`. Explicit authors in this transport are preserved.
 
-The sidecar command is `rigged serve --db <absolute SQLite file> --root <project root>`.
+The sidecar command is `teammates serve --db <absolute SQLite file> --root <project root>`.
 Pass `--treesitter-config <local manifest>` to load native Tree-sitter grammars
-and declaration queries. This option is also accepted by `rigged acp`; the ACP
+and declaration queries. This option is also accepted by `teammates acp`; the ACP
 adapter forwards it to the database-owning service. With no manifest, semantic
 indexing is unconfigured and positional annotation operations remain available.
 stdin/stdout are UTF-8 JSON lines; stderr is diagnostics. Each frame is limited to
@@ -733,7 +733,7 @@ separately. An agent request identifies its actual snapshot, prompt and prior me
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{}` | `{name:"rigged",protocol_version:1,version,root,username,acp}` |
+| `hello` | `{}` | `{name:"teammates",protocol_version:1,version,root,username,acp}` |
 | `agent.list` | `{}` | `{agents:[string],default:string|null,actors:{[agent_id]:Actor}}` |
 | `session.open` | `{title?:string}` | Session |
 | `session.list` | `{}` | `{sessions:[Session]}` |
@@ -795,7 +795,7 @@ Text chunks from `session/update` form the answer. Only `end_turn` completes
 the run. `session/request_permission` returns a cancelled outcome.
 `fs/read_text_file` accepts the full captured path. After reading it,
 `fs/write_text_file` stages one full replacement for review. The optional
-`_rigged/context` request accepts `{sessionId,name,arguments}` for
+`_teammates/context` request accepts `{sessionId,name,arguments}` for
 `query_threads`, `read_thread`, `find_symbols`, `read_context_region` and
 `expand_symbol` at the captured version.
 
@@ -895,7 +895,7 @@ If the preview is absent, send its region's `seed` to `context.selection`.
 A lookup admits up to 24 positions, 96 links, eight target documents, 48
 regions and 128 KiB of previews. `lsp.symbols` and `lsp.hover` describe the
 source. `lsp.code_lenses` contains up to 16 ranges with optional titles.
-Treat all provider text as untrusted data. Rigged never executes lens commands.
+Treat all provider text as untrusted data. Teammates never executes lens commands.
 
 ### Annotation methods
 
@@ -1001,25 +1001,25 @@ answer for later requests in the same session.
 ## ACP transport
 
 Select an upstream agent with `--agent-id` or override it per prompt with
-`_meta.rigged.agent_id`. Without either, the owner resolves its default.
+`_meta.teammates.agent_id`. Without either, the owner resolves its default.
 The edit permission tool call and final prompt result include the selected
-actor under `_meta.rigged.actor` when the owner supplies it. The owner
+actor under `_meta.teammates.actor` when the owner supplies it. The owner
 determines the actor from its registry and ignores client display names.
-`rigged acp --db <file> --root <root> [--agent-id <id>]`
+`teammates acp --db <file> --root <root> [--agent-id <id>]`
 uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
 methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and
 `session/cancel`, with standard `session/update` and
 `session/request_permission` messages and optional client `fs/read_text_file`.
 The adapter advertises its supported subset and rejects nonempty `mcpServers`.
 
-`_rigged/<local.method>` forwards workspace requests using their local params.
-`session/prompt` accepts `_meta.rigged.document_id` as a registered-document
-target. For a versioned range, set `_meta.rigged.selection` alongside it.
+`_teammates/<local.method>` forwards workspace requests using their local params.
+`session/prompt` accepts `_meta.teammates.document_id` as a registered-document
+target. For a versioned range, set `_meta.teammates.selection` alongside it.
 
 ```json
 {
   "_meta": {
-    "rigged": {
+    "teammates": {
       "document_id": "dbb8c2f9-468a-5aef-b4db-30e30fb0bb1d",
       "selection": { "version": "<workspace-version>", "start": 12, "end": 24 }
     }
@@ -1027,20 +1027,20 @@ target. For a versioned range, set `_meta.rigged.selection` alongside it.
 }
 ```
 
-The adapter advertises `rigged/selectionContext` and reads that document at
-the requested version before capture. Use `_rigged/context.selection`,
-`_rigged/context.page`, `_rigged/context.read` and `_rigged/run.context` with
+The adapter advertises `teammates/selectionContext` and reads that document at
+the requested version before capture. Use `_teammates/context.selection`,
+`_teammates/context.page`, `_teammates/context.read` and `_teammates/run.context` with
 their native parameters. Allowing a document-bound edit invokes the canonical broker. An external
 file attachment without a document binding yields a retained reviewed proposal;
 it does not cause a non-atomic `fs/write_text_file` call. Session replay never
 requests permissions or replays edits.
 
 The [Rust SDK](https://crates.io/crates/agent-client-protocol) handles ACP v1
-dispatch, request IDs for client calls, responses and notifications. Rigged
-uses the SDK's line transport with an 8 MiB limit. Rigged retains its own
+dispatch, request IDs for client calls, responses and notifications. Teammates
+uses the SDK's line transport with an 8 MiB limit. Teammates retains its own
 owner protocol, request deduplication and review policy. The previous
 standalone implementation is archived in [legacy/acp.rs](../legacy/acp.rs)
 and is excluded from the build.
 
 This adapter does not implement MCP servers, terminals, ACP v2, or every optional
-ACP method. Replication remains a Rigged extension rather than an ACP guarantee.
+ACP method. Replication remains a Teammates extension rather than an ACP guarantee.

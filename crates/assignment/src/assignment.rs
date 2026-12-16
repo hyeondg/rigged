@@ -232,15 +232,15 @@ mod tests {
     fn grants_are_local_scoped_revocable_and_idempotent() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Assignments::open(&temp.path().join("tasks.db")).unwrap();
-        let input = json!({"op_id":"grant-1","agent_id":"rigged","document_id":"doc-1"});
+        let input = json!({"op_id":"grant-1","agent_id":"teammates","document_id":"doc-1"});
         let grant = store.grant(&input).unwrap();
         assert_eq!(grant, store.grant(&input).unwrap());
         let id = grant["id"].as_str().unwrap();
-        assert!(store.authorize(id, "doc-1", "rigged").is_ok());
+        assert!(store.authorize(id, "doc-1", "teammates").is_ok());
         assert!(store.authorize(id, "doc-1", "review").is_err());
-        assert!(store.authorize(id, "doc-2", "rigged").is_err());
-        assert!(store.grant(&json!({"op_id":"grant-1","agent_id":"rigged","document_id":"doc-2"})).is_err());
+        assert!(store.authorize(id, "doc-2", "teammates").is_err());
+        assert!(store.grant(&json!({"op_id":"grant-1","agent_id":"teammates","document_id":"doc-2"})).is_err());
         store.revoke(id).unwrap();
-        assert!(store.authorize(id, "doc-1", "rigged").is_err());
+        assert!(store.authorize(id, "doc-1", "teammates").is_err());
     }
 }

@@ -52,7 +52,7 @@ local function validate_inheritance(language, query, included, visiting, depth)
 end
 
 local function runtime_query(language)
-  for _, query in ipairs({ 'rigged', 'tags' }) do
+  for _, query in ipairs({ 'teammates', 'tags' }) do
     if #vim.api.nvim_get_runtime_file('queries/' .. language .. '/' .. query .. '.scm', true) > 0 then
       validate_inheritance(language, query, false, {}, 0)
       local files = vim.treesitter.query.get_files(language, query)
@@ -156,7 +156,7 @@ function Treesitter.new(opts)
     local encoded = vim.json.encode(manifest)
     local directory = vim.fn.fnamemodify(opts.db, ':h')
     vim.fn.mkdir(directory, 'p')
-    self.config_path = directory .. '/rigged-treesitter-' .. vim.fn.sha256(encoded):sub(1, 24) .. '.json'
+    self.config_path = directory .. '/teammates-treesitter-' .. vim.fn.sha256(encoded):sub(1, 24) .. '.json'
     local temporary = self.config_path .. '.' .. tostring(uv.hrtime()) .. '.tmp'
     local file = assert(uv.fs_open(temporary, 'w', 384))
     assert(uv.fs_write(file, encoded, 0) == #encoded, 'Incomplete Tree-sitter manifest write')

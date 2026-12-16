@@ -1224,7 +1224,7 @@ mod tests {
     }
     impl Project {
         fn new() -> Self {
-            let directory = std::env::temp_dir().join(format!("rigged-store-test-{}", new_id()));
+            let directory = std::env::temp_dir().join(format!("teammates-store-test-{}", new_id()));
             let root = directory.join("project");
             fs::create_dir_all(root.join("src")).unwrap();
             fs::write(root.join("src/main.rs"), "original disk contents\n").unwrap();

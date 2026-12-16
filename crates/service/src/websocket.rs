@@ -182,7 +182,7 @@ impl Endpoint {
             member.name = name;
             ensure!(members.insert(digest.to_ascii_lowercase(), Arc::new(member)).is_none(), "duplicate token digest");
         }
-        let github = std::env::var("RIGGED_GITHUB_CLIENT_ID")
+        let github = std::env::var("TEAMMATES_GITHUB_CLIENT_ID")
             .ok()
             .filter(|s| !s.is_empty())
             .map(github::GitHub::new)
@@ -238,7 +238,7 @@ async fn authenticate(
                 && !request.headers().contains_key("origin")
                 && let Some(auth) = request.headers().get("authorization").and_then(|h| h.to_str().ok())
             {
-                if github_enabled && auth == "Rigged-GitHub" {
+                if github_enabled && auth == "Teammates-GitHub" {
                     return Ok(response);
                 }
                 if let Some(token) = auth.strip_prefix("Bearer ")
@@ -318,11 +318,11 @@ async fn open_server(
         Some("http") if matches!(base.host(), Some("127.0.0.1" | "[::1]")) => "ws",
         _ => anyhow::bail!("use https or loopback http"),
     };
-    ensure!(token.as_ref().is_none_or(|s| s.len() >= 32), "invalid RIGGED_TOKEN");
+    ensure!(token.as_ref().is_none_or(|s| s.len() >= 32), "invalid TEAMMATES_TOKEN");
     let mut request = format!("{scheme}://{authority}/rpc").into_client_request()?;
     let mut auth = token
         .as_ref()
-        .map_or_else(|| "Rigged-GitHub".to_owned(), |token| format!("Bearer {token}"))
+        .map_or_else(|| "Teammates-GitHub".to_owned(), |token| format!("Bearer {token}"))
         .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
     auth.set_sensitive(true);
     request.headers_mut().insert("authorization", auth);
@@ -339,7 +339,7 @@ async fn open_server(
 }
 
 pub async fn connect(server: &str) -> Result<()> {
-    let token = std::env::var("RIGGED_TOKEN").ok().filter(|s| !s.is_empty());
+    let token = std::env::var("TEAMMATES_TOKEN").ok().filter(|s| !s.is_empty());
     let socket = match open_server(server, token.as_deref()).await {
         Err(error) if token.is_none() => {
             let event = protocol::notification("auth.error", json!({}));

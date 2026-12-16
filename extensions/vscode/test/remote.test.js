@@ -33,7 +33,7 @@ test("the owner command accepts a public ID and a single valid port", () => {
   const id = "Ov23li0123456789abcd";
   assert.equal(
     hostCommand(id, "8787"),
-    "RIGGED_GITHUB_CLIENT_ID=" + id + " just serve 8787",
+    "TEAMMATES_GITHUB_CLIENT_ID=" + id + " just serve 8787",
   );
   for (const value of [
     "",

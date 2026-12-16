@@ -1,11 +1,11 @@
-vim.env.RIGGED_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
+vim.env.TEAMMATES_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
 -- nvim --headless -u NONE -l tests/neovim_workspace.lua
--- Set RIGGED_BIN to additionally exercise the real Rust workspace service.
+-- Set TEAMMATES_BIN to additionally exercise the real Rust workspace service.
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
-vim.cmd('runtime plugin/rigged.lua')
-local Workspace = require('rigged.workspace')
-local Transport = require('rigged.transport')
-local text = require('rigged.text')
+vim.cmd('runtime plugin/teammates.lua')
+local Workspace = require('teammates.workspace')
+local Transport = require('teammates.transport')
+local text = require('teammates.text')
 local uv = vim.uv or vim.loop
 local fixture = vim.fn.tempname()
 vim.fn.mkdir(fixture, 'p')
@@ -195,7 +195,7 @@ local function unit()
     local edits = text.edits(before, 'FIRST\nmiddle\nLAST')
     same(#edits, 2, 'separate changed lines produce separate splices')
     local buf = source(before)
-    local ns = vim.api.nvim_create_namespace('rigged-test-preserved-mark')
+    local ns = vim.api.nvim_create_namespace('teammates-test-preserved-mark')
     local mark = vim.api.nvim_buf_set_extmark(buf, ns, 1, 2, {})
     vim.api.nvim_buf_call(buf, function()
       text.set_buffer(buf, 'FIRST\nmiddle\nLAST')
@@ -413,24 +413,24 @@ local function native_review_choices()
     }
     done(nil, assert(responses[method]))
   end
-  local select, message, notify = vim.ui.select, require('rigged.ui').message, vim.notify
+  local select, message, notify = vim.ui.select, require('teammates.ui').message, vim.notify
   vim.ui.select = function(items, _, done)
     check(items[1].label:find('Code Reviewer', 1, true), 'review choice shows the profile name')
     check(#items == 2 and items[2].label:find('native:b', 1, true), 'review choice identifies additional recipients')
     done(items[selection], selection)
   end
-  require('rigged.ui').message, vim.notify = function() end, function() end
-  require('rigged.review').open(state, buf, 'Review')
+  require('teammates.ui').message, vim.notify = function() end, function() end
+  require('teammates.review').open(state, buf, 'Review')
   same(requests['agent.start'].actor_id, 'native:a', 'route by profile ID')
   same(requests['agent.start'].thread_id, 'child', 'single reviewer operates on a fresh child')
   check(not requests['agent.start'].limits, 'single reviewer does not enable delegation')
   requests, selection = {}, 2
-  require('rigged.review').open(state, buf, 'Review')
+  require('teammates.review').open(state, buf, 'Review')
   local choices = { 1, 1, 1, 2 }
   vim.ui.select = function(items, _, done)
     done(items[table.remove(choices, 1)])
   end
-  require('rigged.review').open(state, buf, nil, true)
+  require('teammates.review').open(state, buf, nil, true)
   local plan = requests['responsibility.set']
   same(
     { plan.thread_id, plan.file_id, plan.allow_drafts, plan.expected_revision, plan.trigger.kind },
@@ -445,14 +445,14 @@ local function native_review_choices()
       same(default, 1, 'decline by default')
       return decision
     end
-    require('rigged.review').open(state, buf, nil, true)
+    require('teammates.review').open(state, buf, nil, true)
     if decision == 1 then
       check(not requests['responsibility.activate'], 'declined activation is inert')
     end
   end
   vim.fn.confirm = confirm
   same(requests['responsibility.activate'].expected_revision, 2, 'activation requires the inspected revision')
-  vim.ui.select, require('rigged.ui').message, vim.notify = select, message, notify
+  vim.ui.select, require('teammates.ui').message, vim.notify = select, message, notify
   check(not requests['thread.fork'], 'the owner forks only for scoped subagents')
   local start = requests['agent.start']
   same(
@@ -463,11 +463,11 @@ local function native_review_choices()
 end
 
 local function service()
-  local binary = vim.env.RIGGED_BIN
+  local binary = vim.env.TEAMMATES_BIN
   if not binary or binary == '' then
     return
   end
-  local rigged = require('rigged')
+  local teammates = require('teammates')
   local project = root .. '/service-project'
   vim.fn.mkdir(project, 'p')
   local path, database = project .. '/main.rs', root .. '/service.sqlite3'
@@ -477,41 +477,41 @@ local function service()
   vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'fn main() { println!("사람"); }' })
   local initial = text.from_buffer(buf)
   local agent_lines = { '// agent revision', 'fn main() { println!("reviewed"); }', '' }
-  vim.env.RIGGED_FIXTURE_PLAN = root .. '/edit.json'
-  vim.fn.writefile({ vim.json.encode({ lines = agent_lines }) }, vim.env.RIGGED_FIXTURE_PLAN)
-  rigged.setup({ root = project, db = database, binary = binary })
+  vim.env.TEAMMATES_FIXTURE_PLAN = root .. '/edit.json'
+  vim.fn.writefile({ vim.json.encode({ lines = agent_lines }) }, vim.env.TEAMMATES_FIXTURE_PLAN)
+  teammates.setup({ root = project, db = database, binary = binary })
   for _, command in ipairs({
-    'RiggedAttach',
-    'RiggedNativeReview',
-    'RiggedReviewIntegration',
-    'RiggedApproveIntegration',
-    'RiggedResolveIntegration',
-    'RiggedRejectIntegration',
-    'RiggedContext',
-    'RiggedAskSelection',
-    'RiggedContextSelection',
-    'RiggedComment',
-    'RiggedThreads',
-    'RiggedReply',
-    'RiggedResolve',
-    'RiggedUndo',
-    'RiggedRedo',
-    'RiggedSyncExport',
-    'RiggedSyncImport',
-    'RiggedRecover',
-    'RiggedReconcile',
+    'TeammatesAttach',
+    'TeammatesNativeReview',
+    'TeammatesReviewIntegration',
+    'TeammatesApproveIntegration',
+    'TeammatesResolveIntegration',
+    'TeammatesRejectIntegration',
+    'TeammatesContext',
+    'TeammatesAskSelection',
+    'TeammatesContextSelection',
+    'TeammatesComment',
+    'TeammatesThreads',
+    'TeammatesReply',
+    'TeammatesResolve',
+    'TeammatesUndo',
+    'TeammatesRedo',
+    'TeammatesSyncExport',
+    'TeammatesSyncImport',
+    'TeammatesRecover',
+    'TeammatesReconcile',
   }) do
     check(vim.fn.exists(':' .. command) == 2, command .. ' command is installed')
   end
-  rigged.attach()
+  teammates.attach()
   await(function()
-    local document = rigged.status().workspace.documents[buf]
+    local document = teammates.status().workspace.documents[buf]
     return document and document.document_id and not document.pending and not document.blocked
   end, 'real service attaches an unsaved document')
-  local document_id = rigged.status().workspace.documents[buf].document_id
+  local document_id = teammates.status().workspace.documents[buf].document_id
   local function rpc(method, params)
     local done, failure, value
-    rigged.request(method, params, function(err, result)
+    teammates.request(method, params, function(err, result)
       failure, value, done = err, result, true
     end)
     await(function()
@@ -524,7 +524,7 @@ local function service()
   vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { '// 🌍', '' })
   local edited = text.from_buffer(buf)
   local flushed
-  rigged.flush(function(err)
+  teammates.flush(function(err)
     assert(not err, vim.inspect(err))
     flushed = true
   end, buf)
@@ -532,24 +532,24 @@ local function service()
     return flushed
   end, 'continuous edit is durably acknowledged')
   same(rpc('document.read', { document_id = document_id }).text, edited, 'real service receives granular Unicode edits')
-  rigged.undo()
+  teammates.undo()
   await(function()
     return text.from_buffer(buf) == initial
   end, 'selective CRDT undo projects into the editor')
-  rigged.redo()
+  teammates.redo()
   await(function()
     return text.from_buffer(buf) == edited
   end, 'selective CRDT redo restores the local change')
-  rigged.comment('A persistent comment', { line1 = 2, line2 = 2 })
+  teammates.comment('A persistent comment', { line1 = 2, line2 = 2 })
   await(function()
-    return rigged.status().workspace.last_annotation ~= nil
+    return teammates.status().workspace.last_annotation ~= nil
   end, 'real service stores an annotation')
-  local annotation = rigged.status().workspace.last_annotation
-  local username = rigged.status().username
+  local annotation = teammates.status().workspace.last_annotation
+  local username = teammates.status().username
   check(type(username) == 'string' and #username > 0, 'local owner reports a username')
-  rigged.reply(annotation .. ' Reviewed offline')
+  teammates.reply(annotation .. ' Reviewed offline')
   await(function()
-    local doc = rigged.status().workspace.documents[buf]
+    local doc = teammates.status().workspace.documents[buf]
     for _, thread in ipairs(doc.annotations) do
       if thread.annotation_id == annotation and #thread.replies > 0 then
         same(thread.author, username, 'owner attributes the initial comment')
@@ -560,7 +560,7 @@ local function service()
     return false
   end, 'real thread reply is rendered from durable state')
   local selection
-  rigged.context({ line1 = 2, line2 = 2 }, function(page)
+  teammates.context({ line1 = 2, line2 = 2 }, function(page)
     selection = page
   end)
   await(function()
@@ -570,13 +570,13 @@ local function service()
   same(selection.threads[1].annotation_id, annotation, 'selection finds paired discussion')
   same(selection, rpc('context.selection', selection.context.seed), 'editor and native API use the same selection')
   local packet = root .. '/replica-packet.json'
-  rigged.sync_export(packet)
+  teammates.sync_export(packet)
   await(function()
     return uv.fs_stat(packet) ~= nil
   end, 'offline workspace packet is exported')
-  rigged.sync_import(packet)
+  teammates.sync_import(packet)
   await(function()
-    return rigged.status().workspace.last_import ~= nil
+    return teammates.status().workspace.last_import ~= nil
   end, 'packet can be imported idempotently')
   same(text.from_buffer(buf), edited, 'self-import never duplicates local edits')
   local peer_root = root .. '/peer-project'
@@ -605,7 +605,7 @@ local function service()
   vim.api.nvim_set_current_buf(buf)
   vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { '// local', '' })
   flushed = false
-  rigged.flush(function(err)
+  teammates.flush(function(err)
     assert(not err, vim.inspect(err))
     flushed = true
   end, buf)
@@ -621,16 +621,16 @@ local function service()
   })
   local remote_packet = root .. '/remote-packet.json'
   vim.fn.writefile({ vim.json.encode(peer_rpc('workspace.export', {})) }, remote_packet)
-  rigged.sync_import(remote_packet)
+  teammates.sync_import(remote_packet)
   local merged = '// local\n' .. edited .. '// remote\n'
   await(function()
     return text.from_buffer(buf) == merged
   end, 'offline concurrent edits converge through explicit import')
-  rigged.undo()
+  teammates.undo()
   await(function()
     return text.from_buffer(buf) == edited .. '// remote\n'
   end, 'selective undo preserves the imported remote edit')
-  rigged.redo()
+  teammates.redo()
   await(function()
     return text.from_buffer(buf) == merged
   end, 'redo preserves the concurrent remote edit')
@@ -643,45 +643,45 @@ local function service()
     return not uv.kill(peer_pid, 0)
   end, 'the second replica shuts down cleanly')
   vim.api.nvim_set_current_buf(buf)
-  rigged.comment('@rigged Please revise this function.', { line1 = 3, line2 = 3 })
+  teammates.comment('@teammates Please revise this function.', { line1 = 3, line2 = 3 })
   await(function()
-    local state = rigged.status()
+    local state = teammates.status()
     return state.last_assignment
       and state.latest_proposal
       and state.proposals[state.latest_proposal]
       and state.proposals[state.latest_proposal].document_id == document_id
   end, 'an explicit mention dispatches a reviewed canonical-document task')
-  local proposal = rigged.status().latest_proposal
-  same(rigged.status().last_assignment.mode, 'review', 'annotation assignments default to reviewed proposals')
+  local proposal = teammates.status().latest_proposal
+  same(teammates.status().last_assignment.mode, 'review', 'annotation assignments default to reviewed proposals')
   same(text.from_buffer(buf), edited, 'a completed assigned task does not apply before review approval')
-  rigged.apply(proposal)
+  teammates.apply(proposal)
   local agent_text = table.concat(agent_lines, '\n')
   await(function()
-    return rigged.status().proposals[proposal].status == 'applied' and text.from_buffer(buf) == agent_text
+    return teammates.status().proposals[proposal].status == 'applied' and text.from_buffer(buf) == agent_text
   end, 'reviewed annotation proposal commits through the canonical CRDT endpoint')
   edited = agent_text
   vim.api.nvim_set_current_buf(buf)
-  rigged.rebind(annotation, { line1 = 2, line2 = 2 })
+  teammates.rebind(annotation, { line1 = 2, line2 = 2 })
   await(function()
-    for _, thread in ipairs(rigged.status().workspace.documents[buf].annotations) do
+    for _, thread in ipairs(teammates.status().workspace.documents[buf].annotations) do
       if thread.annotation_id == annotation and #(thread.resolution.claim_ids or {}) > 0 then
         return true
       end
     end
     return false
   end, 'an explicit source selection creates a durable rebinding claim')
-  rigged.assign(annotation, { mode = 'direct' })
+  teammates.assign(annotation, { mode = 'direct' })
   await(function()
-    local state = rigged.status()
+    local state = teammates.status()
     return state.last_assignment
       and state.last_assignment.mode == 'direct'
       and type(state.last_grant) == 'string'
       and state.latest_proposal ~= proposal
       and state.proposals[state.latest_proposal].status == 'applied'
   end, 'explicit direct assignment obtains a scoped grant and applies its canonical proposal')
-  rigged.revoke()
+  teammates.revoke()
   await(function()
-    return rigged.status().last_grant == nil
+    return teammates.status().last_grant == nil
   end, 'the most recent direct-edit permission can be revoked from Lua')
   same(vim.fn.readfile(path), { 'fn main() { println!("disk"); }' }, 'shared editing leaves disk materialization untouched')
   vim.api.nvim_set_current_buf(buf)
@@ -695,7 +695,7 @@ local function service()
     base_version = child.version,
     text = reviewed,
   })
-  vim.cmd('RiggedReviewIntegration')
+  vim.cmd('TeammatesReviewIntegration')
   await(function()
     return vim.api.nvim_buf_get_name(0):match('/verified$')
   end, 'review opens the verified child diff')
@@ -705,12 +705,12 @@ local function service()
   vim.ui.select = function(items, _, done)
     done(items[1], 1)
   end
-  vim.cmd('RiggedApproveIntegration')
+  vim.cmd('TeammatesApproveIntegration')
   same(rpc('document.read', { document_id = document_id }).text, edited, 'cancelling approval is a no-op')
   vim.ui.select = function(items, _, done)
     done(items[2], 2)
   end
-  vim.cmd('RiggedApproveIntegration')
+  vim.cmd('TeammatesApproveIntegration')
   vim.ui.select = select
   await(function()
     return text.from_buffer(buf) == reviewed
@@ -729,24 +729,24 @@ local function service()
   })
   vim.api.nvim_buf_set_lines(buf, 0, 0, true, { '// local' })
   local ready = false
-  rigged.flush(function(err)
+  teammates.flush(function(err)
     assert(not err, vim.inspect(err))
     ready = true
   end, buf)
   await(function()
     return ready
   end, 'competing parent edit acknowledged')
-  vim.cmd('RiggedReviewIntegration')
+  vim.cmd('TeammatesReviewIntegration')
   await(function()
     return vim.api.nvim_buf_get_name(0):match('/resolve$')
   end, 'conflict opens an editable buffer')
   local resolution = vim.api.nvim_get_current_buf()
-  check(vim.bo[resolution].modifiable and text.from_buffer(resolution):find('<<<<<<< Rigged parent', 1, true), 'unresolved preview includes parent marker')
+  check(vim.bo[resolution].modifiable and text.from_buffer(resolution):find('<<<<<<< Teammates parent', 1, true), 'unresolved preview includes parent marker')
   local resolved = '// reconciled\n' .. edited
   local lines, eol = text.lines(resolved)
   vim.api.nvim_buf_set_lines(resolution, 0, -1, true, lines)
   vim.bo[resolution].endofline = eol
-  vim.cmd('RiggedResolveIntegration')
+  vim.cmd('TeammatesResolveIntegration')
   await(function()
     return vim.api.nvim_buf_get_name(0):match('/verified$')
   end, 'resolved candidate gets a new verified preview')
@@ -755,7 +755,7 @@ local function service()
   vim.ui.select = function(items, _, done)
     done(items[2], 2)
   end
-  vim.cmd('RiggedApproveIntegration')
+  vim.cmd('TeammatesApproveIntegration')
   vim.ui.select = select
   await(function()
     return text.from_buffer(buf) == resolved
@@ -763,15 +763,15 @@ local function service()
   edited = resolved
   vim.cmd('tabclose')
   vim.cmd('tabclose')
-  local pid = rigged.status().sidecar_pid
-  rigged.stop()
+  local pid = teammates.status().sidecar_pid
+  teammates.stop()
   await(function()
     return not uv.kill(pid, 0)
   end, 'workspace sidecar shuts down')
-  rigged.setup({ root = project, db = database, binary = binary })
+  teammates.setup({ root = project, db = database, binary = binary })
   same(rpc('document.read', { document_id = document_id }).text, edited, 'shared edits survive process restart')
   same(rpc('annotation.read', { annotation_id = annotation }).body, 'A persistent comment', 'annotations survive process restart')
-  rigged.stop()
+  teammates.stop()
 end
 
 local ok, failure = xpcall(function()
@@ -785,14 +785,14 @@ end
 for _, peer in ipairs(peers) do
   peer:stop()
 end
-if package.loaded.rigged then
-  require('rigged').stop()
+if package.loaded.teammates then
+  require('teammates').stop()
 end
 if not ok then
   io.stderr:write(failure .. '\nFixtures retained at ' .. root .. '\n')
   vim.cmd('cquit 1')
 else
   vim.fn.delete(root, 'rf')
-  print(('Rigged shared workspace checks passed: %d'):format(checks))
+  print(('Teammates shared workspace checks passed: %d'):format(checks))
   vim.cmd('qa!')
 end

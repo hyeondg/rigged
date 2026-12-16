@@ -1,4 +1,4 @@
-"""Read a snapshot of Rigged discussions over the shared owner's JSONL socket."""
+"""Read a snapshot of Teammates discussions over the shared owner's JSONL socket."""
 
 import argparse
 import json
@@ -120,7 +120,7 @@ def context(stream, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket", default=os.environ.get("RIGGED_SOCKET"))
+    parser.add_argument("--socket", default=os.environ.get("TEAMMATES_SOCKET"))
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--path", help="exact workspace-relative original or current path"
@@ -145,7 +145,7 @@ def main():
     )
     args = parser.parse_args()
     if not args.socket:
-        parser.error("set RIGGED_SOCKET or pass --socket")
+        parser.error("set TEAMMATES_SOCKET or pass --socket")
     if not 1 <= args.limit <= 100 or args.offset < 0:
         parser.error("limit must be 1–100 and offset must be nonnegative")
     if args.offset and not args.version:
@@ -163,7 +163,7 @@ def main():
             with client.makefile("rwb") as stream:
                 print(json.dumps(context(stream, args), ensure_ascii=False))
     except (OSError, ValueError, KeyError, TypeError) as error:
-        sys.exit(f"Rigged context unavailable: {error}")
+        sys.exit(f"Teammates context unavailable: {error}")
 
 
 if __name__ == "__main__":

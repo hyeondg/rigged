@@ -261,7 +261,7 @@ impl Workspace {
         let link = json!({"thread_id":parent,"version":base});
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id, &marker)?;
-        child.commit_with(CommitOptions::new().origin("rigged/fork"));
+        child.commit_with(CommitOptions::new().origin("teammates/fork"));
         let initial = version_of(&id, &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         let receipt = checked(json!({"thread_id":id,"parent":link,"workspace_id":self.workspace_id,

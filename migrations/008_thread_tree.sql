@@ -68,4 +68,4 @@ END;
 CREATE TRIGGER thread_history_no_delete BEFORE DELETE ON thread_history_entries BEGIN
     SELECT RAISE(ABORT, 'thread history is immutable');
 END;
-UPDATE workspace_meta SET value='4' WHERE key='schema_version';
+UPDATE workspace_meta SET value='5' WHERE key='schema_version';

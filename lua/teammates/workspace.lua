@@ -1,6 +1,6 @@
-local text = require('rigged.text')
-local buffers = require('rigged.buffers')
-local ui = require('rigged.ui')
+local text = require('teammates.text')
+local buffers = require('teammates.buffers')
+local ui = require('teammates.ui')
 local uv = vim.uv or vim.loop
 local Workspace = {}
 Workspace.__index = Workspace
@@ -54,12 +54,12 @@ function Workspace.new(opts)
     opts = opts,
     entries = {},
     closed = false,
-    namespace = vim.api.nvim_create_namespace('rigged.comments'),
+    namespace = vim.api.nvim_create_namespace('teammates.comments'),
     last_threads = {},
   }, Workspace)
   vim.fn.mkdir(opts.outbox_dir, 'p')
-  vim.api.nvim_set_hl(0, 'RiggedThread', { default = true, link = 'DiagnosticInfo' })
-  self.group = vim.api.nvim_create_augroup('RiggedWorkspace', { clear = true })
+  vim.api.nvim_set_hl(0, 'TeammatesThread', { default = true, link = 'DiagnosticInfo' })
+  self.group = vim.api.nvim_create_augroup('TeammatesWorkspace', { clear = true })
   vim.api.nvim_create_autocmd('OptionSet', {
     group = self.group,
     pattern = { 'endofline', 'fileencoding', 'binary' },
@@ -101,7 +101,7 @@ function Workspace:_persist(entry)
     return true
   end
   local payload = {
-    format = 'rigged-editor-pending-v1',
+    format = 'teammates-editor-pending-v1',
     root = self.opts.root,
     path = entry.path,
     document_id = entry.document_id,
@@ -167,8 +167,8 @@ function Workspace:_block(entry, reason, no_persist)
       entry.path
         .. '\n'
         .. reason
-        .. '\nLocal text is retained in this buffer and pending-edit journal. :RiggedRecover shows preserved versions.'
-        .. '\nAfter reviewing both versions, :RiggedReconcile submits this buffer as your explicit resolution.'
+        .. '\nLocal text is retained in this buffer and pending-edit journal. :TeammatesRecover shows preserved versions.'
+        .. '\nAfter reviewing both versions, :TeammatesReconcile submits this buffer as your explicit resolution.'
     )
   end
   self:_finish_waiters(entry, { code = 'workspace_paused', message = reason })
@@ -495,7 +495,7 @@ function Workspace:attach(buf, callback)
     end
     self:_message(
       'Shared document attached',
-      entry.path .. '\n' .. entry.document_id .. '\nUse :RiggedUndo / :RiggedRedo for selective shared undo. Native undo remains a new buffer edit.'
+      entry.path .. '\n' .. entry.document_id .. '\nUse :TeammatesUndo / :TeammatesRedo for selective shared undo. Native undo remains a new buffer edit.'
     )
     self:_accept(entry, snapshot, initial)
   end)
@@ -579,8 +579,8 @@ function Workspace:_annotations(entry, bound)
             end_right_gravity = false,
             invalidate = true,
             undo_restore = true,
-            hl_group = 'RiggedThread',
-            virt_text = { { '  ◇ ' .. label, 'RiggedThread' } },
+            hl_group = 'TeammatesThread',
+            virt_text = { { '  ◇ ' .. label, 'TeammatesThread' } },
             virt_text_pos = 'eol',
           })
         end
@@ -693,7 +693,7 @@ function Workspace:threads(buf)
               .. (target.start and (' · bytes ' .. target.start .. '–' .. target['end']) or '')
           end
           if resolved.confidence == 'inferred' then
-            rows[#rows + 1] = 'Confirm a selected source range with :RiggedRebind ' .. thread.annotation_id
+            rows[#rows + 1] = 'Confirm a selected source range with :TeammatesRebind ' .. thread.annotation_id
           end
           for _, reply in ipairs(thread.replies or {}) do
             rows[#rows + 1] = ui.author(reply.author or 'reply') .. ': ' .. (reply.body or '')
@@ -902,7 +902,7 @@ function Workspace:reconcile(buf)
   end
   self:_observe(entry)
   if not entry.reviewed_text then
-    self:_error('Use :RiggedRecover to review the shared version before explicit reconciliation')
+    self:_error('Use :TeammatesRecover to review the shared version before explicit reconciliation')
     return
   end
   local intent, seq = entry.latest, entry.seq
@@ -924,7 +924,7 @@ function Workspace:reconcile(buf)
     end
     if snapshot.text ~= entry.reviewed_text then
       entry.remote, entry.reviewed_text = snapshot, nil
-      self:_error('The shared document changed since review; use :RiggedRecover before reconciling')
+      self:_error('The shared document changed since review; use :TeammatesRecover before reconciling')
       return
     end
     entry.ack, entry.remote, entry.blocked = snapshot, snapshot, nil
@@ -962,7 +962,7 @@ function Workspace:recover(buf)
     local ok, saved = pcall(function()
       return vim.json.decode(table.concat(vim.fn.readfile(path, 'b'), '\n'))
     end)
-    if not ok or saved.format ~= 'rigged-editor-pending-v1' then
+    if not ok or saved.format ~= 'teammates-editor-pending-v1' then
       self:_error('Invalid pending-edit journal')
       return
     end
@@ -972,7 +972,7 @@ function Workspace:recover(buf)
       saved.path
         .. '\nJournal: '
         .. path
-        .. '\nCopy the intended text into its source buffer, review the shared version, then use :RiggedReconcile if it is paused.'
+        .. '\nCopy the intended text into its source buffer, review the shared version, then use :TeammatesReconcile if it is paused.'
     )
   end)
 end

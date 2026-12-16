@@ -14,17 +14,17 @@ serve port='8787':
         exit 1
     fi
     umask 077
-    state="${RIGGED_STATE:-$HOME/.local/state/rigged/demo}"
+    state="${TEAMMATES_STATE:-$HOME/.local/state/teammates/demo}"
     mkdir -p "$state"
     set -- --root "$PWD" --db "$state/state.sqlite3" --socket "$state/owner.sock" --listen "127.0.0.1:$port"
     printf 'Owner socket: %s\nWebSocket origin: http://127.0.0.1:%s\n' "$state/owner.sock" "$port"
     if [ -f "$state/members.json" ]; then
         set -- "$@" --members "$state/members.json"
     fi
-    if [ -n "${RIGGED_GITHUB_CLIENT_ID:-}" ]; then
+    if [ -n "${TEAMMATES_GITHUB_CLIENT_ID:-}" ]; then
         echo "GitHub sign-in enabled. Run 'just access list' to review accounts."
     elif [ ! -f "$state/members.json" ]; then
-        echo "WebSocket access disabled. Set RIGGED_GITHUB_CLIENT_ID and restart to enable GitHub sign-in."
+        echo "WebSocket access disabled. Set TEAMMATES_GITHUB_CLIENT_ID and restart to enable GitHub sign-in."
     fi
     exec cargo run --locked -- serve "$@"
 
@@ -33,7 +33,7 @@ serve port='8787':
 access +args:
     #!/bin/sh
     set -eu
-    state="${RIGGED_STATE:-$HOME/.local/state/rigged/demo}"
+    state="${TEAMMATES_STATE:-$HOME/.local/state/teammates/demo}"
     exec cargo run --quiet --locked -- access --socket "$state/owner.sock" "$@"
 
 release:
@@ -51,15 +51,15 @@ test: build
     python3 tests/treesitter.py
     nvim --headless -u NONE -l tests/neovim.lua
     nvim --headless -u NONE -l tests/neovim_integration.lua
-    RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_treesitter.lua
-    RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_workspace.lua
+    TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_treesitter.lua
+    TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_workspace.lua
 
 extension:
     cd extensions/vscode && npm ci && npm run typecheck && npm test && npm run package
 
 shared: build
     python3 tests/shared.py
-    RIGGED_BIN="$PWD/target/debug/rigged" nvim --headless -u NONE -l tests/neovim_offline.lua
+    TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_offline.lua
 
 host: build extension
     cd extensions/vscode && npm run host
@@ -72,7 +72,7 @@ debug-build:
 
 # Open the same private development workspace without attaching the debugger.
 debug: debug-build
-    "${CODE_BIN:-code}" --new-window --extensionDevelopmentPath="$PWD/extensions/vscode" "$PWD/.vscode/rigged.code-workspace"
+    "${CODE_BIN:-code}" --new-window --extensionDevelopmentPath="$PWD/extensions/vscode" "$PWD/.vscode/teammates.code-workspace"
 
 # Join this checkout's running F5 or just debug session with Neovim.
 debug-nvim file='README.md':

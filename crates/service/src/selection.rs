@@ -271,7 +271,7 @@ mod tests {
         let snapshot = service.capture_document(session.id.clone(), &document)?;
         let pinned = service.pinned_context(&snapshot, Some(page))?;
         let input: StartParams =
-            params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":"why","agent_id":"rigged"}))?;
+            params(&json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":"why","agent_id":"teammates"}))?;
         let run = service.store.start_with_context(&input, &pinned)?;
         service.workspace.request(
             Method::AnnotationReply,

@@ -4,11 +4,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rigged::assignment::Assignments;
-use rigged::semantic::SemanticIndex;
-use rigged::store::Store;
-use rigged::workspace::Workspace;
-use rigged::{acp, service};
+use teammates::assignment::Assignments;
+use teammates::semantic::SemanticIndex;
+use teammates::store::Store;
+use teammates::workspace::Workspace;
+use teammates::{acp, service};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -31,7 +31,7 @@ enum Command {
         #[command(subcommand)]
         action: access::Access,
     },
-    /// Bridge editor JSONL over WebSocket with GitHub sign-in or RIGGED_TOKEN.
+    /// Bridge editor JSONL over WebSocket with GitHub sign-in or TEAMMATES_TOKEN.
     Connect {
         #[arg(long)]
         server: String,
@@ -58,7 +58,7 @@ enum Command {
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
         #[arg(long, requires = "socket")]
         listen: Option<std::net::SocketAddr>,
-        /// Optional legacy token grants. Set RIGGED_GITHUB_CLIENT_ID to enable GitHub sign-in.
+        /// Optional legacy token grants. Set TEAMMATES_GITHUB_CLIENT_ID to enable GitHub sign-in.
         #[arg(long, requires = "listen")]
         members: Option<PathBuf>,
         #[arg(long)]
@@ -112,7 +112,8 @@ async fn main() -> Result<()> {
                 .write(true)
                 .open(lock_path)
                 .context("cannot open workspace ownership lock")?;
-            fs2::FileExt::try_lock_exclusive(&owner_lock).context("another Rigged sidecar owns this state database")?;
+            fs2::FileExt::try_lock_exclusive(&owner_lock)
+                .context("another Teammates sidecar owns this state database")?;
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;

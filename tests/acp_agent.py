@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent ACP v1 test agent. No access to Rigged internals."""
+"""Independent ACP v1 test agent. No access to Teammates internals."""
 
 import json
 import os
@@ -40,7 +40,7 @@ blocks = frame["params"]["prompt"]
 context = json.loads(blocks[-2]["text"])
 prompt = blocks[-1]["text"]
 plan = {}
-if path := os.getenv("RIGGED_FIXTURE_PLAN"):
+if path := os.getenv("TEAMMATES_FIXTURE_PLAN"):
     if Path(path).exists():
         plan = json.loads(Path(path).read_text())
 time.sleep(plan.get("delay", {"slow": 30, "echo": 0.25}.get(mode, 0.05)))
@@ -52,7 +52,7 @@ if mode == "restricted":
             "fs/write_text_file",
             {"path": str(Path.cwd() / "src/main.rs"), "content": "forged"},
         ),
-        ("_rigged/context", {"name": "query_threads", "arguments": {}}),
+        ("_teammates/context", {"name": "query_threads", "arguments": {}}),
     ]:
         send(id=method, method=method, params={"sessionId": session, **arguments})
         denied = json.loads(input())

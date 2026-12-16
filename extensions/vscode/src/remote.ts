@@ -30,7 +30,7 @@ export function hostCommand(clientId: string, port: string) {
     throw Error("Enter the app’s public Client ID only.");
   if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535)
     throw Error("Use a port from 1 to 65535.");
-  return "RIGGED_GITHUB_CLIENT_ID=" + clientId + " just serve " + port;
+  return "TEAMMATES_GITHUB_CLIENT_ID=" + clientId + " just serve " + port;
 }
 
 type Session = { server: string; github: boolean; wire: Wire; user: string };

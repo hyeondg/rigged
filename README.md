@@ -1,15 +1,15 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
-# Rigged
+# Teammates
 
-Rigged keeps the reasoning behind code in **threads**. Each thread pairs a
+Teammates keeps the reasoning behind code in **threads**. Each thread pairs a
 discussion with the code it refers to in a conflict-free replicated data type
 (CRDT). People and agents can read what was proposed, why it changed, and
 which questions remain open.
 
 VS Code and Neovim are equal clients. In either editor, you can select code,
-start a thread, reply, and keep working offline. Rigged merges edits and
+start a thread, reply, and keep working offline. Teammates merges edits and
 submitted comments when you reconnect. The original quote and source version
 stay with the thread as the code changes.
 
@@ -32,9 +32,9 @@ you can review.
 
 ## Quick start
 
-This example uses the Rigged checkout itself as a test project. To work on
+This example uses the Teammates checkout itself as a test project. To work on
 another repository, use its Git root for the server and both editors. Give
-each project its own state directory. Keep the Rigged checkout for the plugin
+each project its own state directory. Keep the Teammates checkout for the plugin
 and build artifacts.
 
 ### 1. Check prerequisites
@@ -53,27 +53,27 @@ You can use either editor individually. The walkthrough uses both.
 
 Both editors use the local server owner's GitHub login for new comments and
 replies. To sign in with GitHub OAuth, install [GitHub CLI](https://cli.github.com/)
-on the machine running Rigged and run `gh auth login --hostname github.com --web`
+on the machine running Teammates and run `gh auth login --hostname github.com --web`
 before starting the server or pressing F5. GitHub CLI handles the credentials.
 
-At startup Rigged asks `gh` for the active GitHub.com login. If the CLI is
-missing, signed out, or cannot reach GitHub in time, Rigged reads
+At startup Teammates asks `gh` for the active GitHub.com login. If the CLI is
+missing, signed out, or cannot reach GitHub in time, Teammates reads
 `git config user.name` in the project root. This honors repository settings
 before global settings. With neither name available, it uses `uid:<number>`.
 Anyone who can read a thread can see its authors, including a Git full name.
 
-Check **Rigged: Sync Status** in VS Code or run
-`:lua print(require('rigged').status().username)` in Neovim. Restart the
+Check **Teammates: Sync Status** in VS Code or run
+`:lua print(require('teammates').status().username)` in Neovim. Restart the
 owner after switching accounts. Existing comments retain their authors.
 Remote replies show the verified GitHub login or the configured token member name.
 
 ### 2. Build and start the owner
 
-From an existing Rigged checkout, run `just serve` to build and start the
+From an existing Teammates checkout, run `just serve` to build and start the
 persistent owner. It prints the private socket path and listens on
 `http://127.0.0.1:8787`. Use `just serve 9000` to choose another port.
-The database and socket live in `$RIGGED_STATE`, which defaults to
-`~/.local/state/rigged/demo`. You can use the socket immediately. To accept
+The database and socket live in `$TEAMMATES_STATE`, which defaults to
+`~/.local/state/teammates/demo`. You can use the socket immediately. To accept
 remote users, [enable GitHub sign-in](docs/guest-onboarding.md#register-the-app)
 on the owner.
 
@@ -81,24 +81,24 @@ For a fresh checkout and manual socket-only startup, run these commands
 from a directory where you want to keep the source checkout.
 
 ```sh
-git clone https://github.com/hyeondg/rigged.git
-cd rigged
+git clone https://github.com/hyeondg/rigged.git teammates
+cd teammates
 cargo build --locked
 (cd extensions/vscode && npm ci && npm run package)
-code --install-extension extensions/vscode/rigged-0.1.0.vsix
+code --install-extension extensions/vscode/teammates-0.1.0.vsix
 
-export RIGGED_STATE="$HOME/.local/state/rigged/demo"
-install -d -m 700 "$RIGGED_STATE"
-printf 'Project and plugin directory: %s\nSocket: %s\n' "$PWD" "$RIGGED_STATE/owner.sock"
-./target/debug/rigged serve --root "$PWD" \
-  --db "$RIGGED_STATE/state.sqlite3" \
-  --socket "$RIGGED_STATE/owner.sock"
+export TEAMMATES_STATE="$HOME/.local/state/teammates/demo"
+install -d -m 700 "$TEAMMATES_STATE"
+printf 'Project and plugin directory: %s\nSocket: %s\n' "$PWD" "$TEAMMATES_STATE/owner.sock"
+./target/debug/teammates serve --root "$PWD" \
+  --db "$TEAMMATES_STATE/state.sqlite3" \
+  --socket "$TEAMMATES_STATE/owner.sock"
 ```
 
 Keep this terminal running. Copy the two absolute paths it prints into the
 editor configurations below. For an installed executable, run
-`cargo install --path crates/rigged --locked` and use `rigged` in place of
-`./target/debug/rigged`.
+`cargo install --path crates/teammates --locked` and use `teammates` in place of
+`./target/debug/teammates`.
 
 The server holds an exclusive database lock. Closing an editor or ACP adapter
 leaves the server and admitted tasks running. Stop the owner with Ctrl-C or
@@ -108,16 +108,16 @@ SIGTERM. To resume, start it with the same root, database, and socket.
 
 Open **Preferences: Open User Settings (JSON)** on the workspace host.
 Replace the example path with the absolute socket path from step 2.
-To join another user's server, use [rigged.server](#remote-access) instead.
+To join another user's server, use [teammates.server](#remote-access) instead.
 
 ```json
 {
-  "rigged.socket": "/home/me/.local/state/rigged/demo/owner.sock"
+  "teammates.socket": "/home/me/.local/state/teammates/demo/owner.sock"
 }
 ```
 
 Open the cloned Git root as a trusted folder and run **Developer: Reload Window**.
-Open `README.md` and check **Rigged: Sync Status**. The setting applies to a
+Open `README.md` and check **Teammates: Sync Status**. The setting applies to a
 single workspace folder whose path is the repository root. For nested repositories,
 linked worktrees, or a multi-root window, see [Worktree mapping](#worktree-mapping).
 
@@ -127,16 +127,16 @@ Load the checkout with your plugin manager or add it to `runtimepath` in
 `init.lua`. For the demo, the plugin and project directories are the same.
 
 ```lua
-local rigged = '/absolute/path/to/rigged'
-vim.opt.runtimepath:prepend(rigged)
-require('rigged').setup({
-  root = rigged,
-  socket = vim.fn.expand('~/.local/state/rigged/demo/owner.sock'),
-  outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo-nvim',
+local teammates = '/absolute/path/to/teammates'
+vim.opt.runtimepath:prepend(teammates)
+require('teammates').setup({
+  root = teammates,
+  socket = vim.fn.expand('~/.local/state/teammates/demo/owner.sock'),
+  outbox_dir = vim.fn.stdpath('state') .. '/teammates/demo-nvim',
 })
 ```
 
-Restart Neovim, open the same `README.md` and run `:RiggedAttach`. Attach
+Restart Neovim, open the same `README.md` and run `:TeammatesAttach`. Attach
 each additional source buffer you want to share. Give concurrently running
 Neovim instances distinct outbox directories. Reuse the original outbox
 when recovering a previous instance.
@@ -144,19 +144,19 @@ when recovering a previous instance.
 ### 5. Verify the round trip
 
 1. In VS Code, select a word inside a line. Right-click and choose
-   **Rigged: Add Comment**. Enter a question in the inline composer and
+   **Teammates: Add Comment**. Enter a question in the inline composer and
    choose **Post**. Opening the composer alone creates no server thread.
-2. Look for the marker in Neovim. Run `:RiggedThreads`, copy the annotation
-   ID, then run `:RiggedReply <id> I can reproduce this.` The reply appears
+2. Look for the marker in Neovim. Run `:TeammatesThreads`, copy the annotation
+   ID, then run `:TeammatesReply <id> I can reproduce this.` The reply appears
    in the original VS Code thread.
-3. Resolve the thread in VS Code. Run `:RiggedReopen <id>` in Neovim.
+3. Resolve the thread in VS Code. Run `:TeammatesReopen <id>` in Neovim.
    Edit the surrounding text in either editor and check the other buffer.
 4. To test recovery without a running agent, stop the server. Edit a line
    and submit another comment. Restart the same owner and wait for the
    queued work to appear in both editors.
 
 **Saving remains an editor action.** Synchronization changes editor buffers.
-Rigged does not save, stage, or commit source files. Editor autosave can
+Teammates does not save, stage, or commit source files. Editor autosave can
 still write them. Use separate checkouts if both editors may save at once.
 
 ## Editor commands
@@ -172,9 +172,9 @@ still write them. Use separate checkouts if both editors may save at once.
 | Resolve / Reopen | Change the discussion state. A reply the resolver had not seen can reopen the thread. |
 | Rebind to Selection | Select the current target and confirm it from the thread. The original quote remains available. |
 | Assign to ACP Agent | Request a reviewed task for the thread. |
-| Rigged: Undo / Redo | Undo or redo this client's collaborative text edits in the active document. |
-| Rigged: Sync Status | Inspect connection state, queue length, and the journal location. |
-| Rigged: Accept Shared File | After reviewing a registration conflict, explicitly replace the buffer with the shared copy when no dependent requests would be lost. |
+| Teammates: Undo / Redo | Undo or redo this client's collaborative text edits in the active document. |
+| Teammates: Sync Status | Inspect connection state, queue length, and the journal location. |
+| Teammates: Accept Shared File | After reviewing a registration conflict, explicitly replace the buffer with the shared copy when no dependent requests would be lost. |
 
 Git eligibility comes from the owning worktree's index. Clean tracked files,
 dirty tracked files and staged additions qualify, including tracked files
@@ -183,7 +183,7 @@ links, symlinks and historical or virtual views cannot start a new thread.
 Open a submodule as its own repository to work on files inside it.
 
 The selection comes from the **active editor's text**, including unsaved
-changes. Rigged converts UTF-16 positions to half-open UTF-8 byte offsets
+changes. Teammates converts UTF-16 positions to half-open UTF-8 byte offsets
 against the captured text. Shared text uses LF line endings, preserves the
 final newline, and leaves Unicode normalization unchanged. Git metadata
 records provenance. Switching editors after opening a composer does not
@@ -193,27 +193,27 @@ retarget the comment.
 
 | Command | Purpose |
 | --- | --- |
-| `:RiggedAttach` | Connect the current named source buffer. |
-| `:RiggedContextSelection` / `:10,15RiggedContext` | Inspect the last characterwise visual selection or a line range. |
-| `:RiggedAskSelection [prompt]` / `:10,15RiggedAsk [prompt]` | Ask about the selected code and discussions. |
-| `:RiggedCommentSelection [text]` | Use the last characterwise visual selection. Omit the text to open the prompt. |
-| `:10,15RiggedComment [text]` | Comment on lines 10 through 15. Without a range, use the current line. |
-| `:RiggedThreads` | Read discussions, replies, IDs, and attachment status. |
-| `:RiggedReply <id> [text]` | Reply to a thread. |
-| `:RiggedResolve <id>` / `:RiggedReopen <id>` | Record a workflow decision. |
-| `:10,15RiggedRebind <id>` | Confirm the selected lines as the current target. |
-| `:RiggedUndo` / `:RiggedRedo` | Apply selective collaborative undo or redo. |
-| `:RiggedSemanticStatus` | Inspect parser configuration and diagnostics. |
-| `:RiggedRecover` / `:RiggedReconcile` | Inspect preserved versions, then submit an explicitly reviewed buffer when safe. |
-| `:Rigged` | Open the activity pane. |
+| `:TeammatesAttach` | Connect the current named source buffer. |
+| `:TeammatesContextSelection` / `:10,15TeammatesContext` | Inspect the last characterwise visual selection or a line range. |
+| `:TeammatesAskSelection [prompt]` / `:10,15TeammatesAsk [prompt]` | Ask about the selected code and discussions. |
+| `:TeammatesCommentSelection [text]` | Use the last characterwise visual selection. Omit the text to open the prompt. |
+| `:10,15TeammatesComment [text]` | Comment on lines 10 through 15. Without a range, use the current line. |
+| `:TeammatesThreads` | Read discussions, replies, IDs, and attachment status. |
+| `:TeammatesReply <id> [text]` | Reply to a thread. |
+| `:TeammatesResolve <id>` / `:TeammatesReopen <id>` | Record a workflow decision. |
+| `:10,15TeammatesRebind <id>` | Confirm the selected lines as the current target. |
+| `:TeammatesUndo` / `:TeammatesRedo` | Apply selective collaborative undo or redo. |
+| `:TeammatesSemanticStatus` | Inspect parser configuration and diagnostics. |
+| `:TeammatesRecover` / `:TeammatesReconcile` | Inspect preserved versions, then submit an explicitly reviewed buffer when safe. |
+| `:Teammates` | Open the activity pane. |
 
 For connection and queue diagnostics, run
 
 ```vim
-:lua print(vim.inspect(require('rigged').status().workspace))
+:lua print(vim.inspect(require('teammates').status().workspace))
 ```
 
-Use the dedicated Rigged undo commands to preserve other clients' and agents'
+Use the dedicated Teammates undo commands to preserve other clients' and agents'
 edits. Ordinary editor undo publishes a new local change and can include
 projected remote text. Selective history is bounded to 100 steps per
 client/document scope and 128 scopes. A server restart or rollback recovery
@@ -227,14 +227,14 @@ document identities and serializes first registration. If two initial
 copies differ, review the conflict before continuing. Branch names, commit
 hashes and remote URLs do not establish workspace identity.
 
-For VS Code, use `rigged.roots` in user settings to give each absolute Git
-root an explicit socket. Entries take precedence over `rigged.socket`.
+For VS Code, use `teammates.roots` in user settings to give each absolute Git
+root an explicit socket. Entries take precedence over `teammates.socket`.
 
 ```json
 {
-  "rigged.roots": {
-    "/work/app": "/home/me/.local/state/rigged/app/owner.sock",
-    "/work/lib": "/home/me/.local/state/rigged/lib/owner.sock"
+  "teammates.roots": {
+    "/work/app": "/home/me/.local/state/teammates/app/owner.sock",
+    "/work/lib": "/home/me/.local/state/teammates/lib/owner.sock"
   }
 }
 ```
@@ -245,23 +245,23 @@ identities. You can also set `workspace_id` in Neovim to pin initial enrollment.
 
 ## Thread context for agents
 
-The [rigged-context skill](.agents/skills/rigged-context/SKILL.md) lets an agent read
+The [teammates-context skill](.agents/skills/teammates-context/SKILL.md) lets an agent read
 discussions from a running shared owner. For example, ask “Why does the
-server keep the original selection? Check the Rigged threads for
+server keep the original selection? Check the Teammates threads for
 `crates/workspace/src/workspace.rs` and cite the discussion.”
 
 For agents that discover project skills in `.agents/skills`, the skill is
 already in this checkout. For another project, copy the entire
-`rigged-context` directory into that project's skills directory. Set
-`RIGGED_SOCKET` in the agent's environment to the private socket for that
+`teammates-context` directory into that project's skills directory. Set
+`TEAMMATES_SOCKET` in the agent's environment to the private socket for that
 project. With Python 3.9+ you can also inspect the same JSON directly.
 
 ```sh
-export RIGGED_SOCKET="$HOME/.local/state/rigged/demo/owner.sock"
-python3 .agents/skills/rigged-context/scripts/context.py --path crates/workspace/src/workspace.rs
-python3 .agents/skills/rigged-context/scripts/context.py --focus '<id-from-list>'
-python3 .agents/skills/rigged-context/scripts/context.py --selection '<document-id>' 12 24
-python3 .agents/skills/rigged-context/scripts/context.py --run '<run-id>'
+export TEAMMATES_SOCKET="$HOME/.local/state/teammates/demo/owner.sock"
+python3 .agents/skills/teammates-context/scripts/context.py --path crates/workspace/src/workspace.rs
+python3 .agents/skills/teammates-context/scripts/context.py --focus '<id-from-list>'
+python3 .agents/skills/teammates-context/scripts/context.py --selection '<document-id>' 12 24
+python3 .agents/skills/teammates-context/scripts/context.py --run '<run-id>'
 ```
 
 Selections use UTF-8 byte offsets with an exclusive end. Pass `--version` to
@@ -275,7 +275,7 @@ a model authorized to see that workspace. Offline changes appear after sync.
 
 ## Actor permissions
 
-Rigged recognizes two roles. Humans have full access on the private owner
+Teammates recognizes two roles. Humans have full access on the private owner
 connection. WebSocket guests remain limited to the resources shared with
 them. Configured and spawned agents share the Agent role. A spawned agent
 records its parent and receives a distinct UUID.
@@ -301,7 +301,7 @@ reviewer against one file at a retained Thread version. The owner can send
 the prompt, file contents, path and edit provenance to the configured
 Chat Completions endpoint. Choose an endpoint authorized for that material.
 
-Set `RIGGED_NATIVE_CONFIG` to a trusted JSON file on the owner host and set
+Set `TEAMMATES_NATIVE_CONFIG` to a trusted JSON file on the owner host and set
 the named credential in the owner's environment before starting the server.
 For example, replace the endpoint and model in this profile.
 
@@ -312,7 +312,7 @@ For example, replace the endpoint and model in this profile.
       "name": "Code Reviewer",
       "base_url": "https://provider.example/v1",
       "model": "your-model",
-      "api_key_env": "RIGGED_REVIEW_KEY",
+      "api_key_env": "TEAMMATES_REVIEW_KEY",
       "instructions": "Explain the last edit. Cite the relevant Delta and suggest a minimal correction if needed.",
       "allow_read_file": true,
       "allow_read_context": true,
@@ -349,7 +349,7 @@ example, the following fields refer to profiles named `reader` and `writer`.
 }
 ```
 
-In **Ask Native Teammate** or `:RiggedNativeReview`, select **Coordinate**
+In **Ask Native Teammate** or `:TeammatesNativeReview`, select **Coordinate**
 to permit up to three additional runs. Check the listed recipients first.
 Their providers may receive the file, its path, evidence and questions.
 The ordinary single-reviewer choice leaves delegation disabled.
@@ -358,7 +358,7 @@ A peer answers the same question with read-only access. A spawned agent receives
 a narrower task in a child Thread forked at the selected version. Both the
 coordinator and the recipient profile must permit drafts. In coordinated
 editor reviews only spawned agents can draft. Use **Review Child Changes** or
-`:RiggedReviewIntegration` to inspect the results after the coordinator
+`:TeammatesReviewIntegration` to inspect the results after the coordinator
 finishes. Each draft requires separate human approval.
 
 The [coordination protocol](docs/protocol.md#native-coordination) also
@@ -371,7 +371,7 @@ the synchronized file and its edit history. Set `"allow_schedules": true`
 on that native profile and restart the owner. The default is off.
 
 1. In a synchronized file on the default Thread, open **Manage Responsibilities**
-   in VS Code or `:RiggedResponsibilities` in Neovim.
+   in VS Code or `:TeammatesResponsibilities` in Neovim.
 2. Choose **New responsibility**, a provider, read-only access or child
    drafts, and a template. Save a manual check, a check after 30 seconds
    without a file change, a 24-hour interval or a Friday check at 09:00
@@ -399,11 +399,11 @@ editor connected to the same owner can perform the review.
 
 | Step | VS Code command | Neovim command |
 | --- | --- | --- |
-| Start a child review | Ask Native Teammate | `:RiggedNativeReview <prompt>` |
-| Select a child edit or draft | Review Child Changes | `:RiggedReviewIntegration` |
-| Submit edited conflict text | Resolve Integration | `:RiggedResolveIntegration` |
-| Approve the verified diff | Approve Integration | `:RiggedApproveIntegration` |
-| Decline a native draft | Reject Native Draft | `:RiggedRejectIntegration` |
+| Start a child review | Ask Native Teammate | `:TeammatesNativeReview <prompt>` |
+| Select a child edit or draft | Review Child Changes | `:TeammatesReviewIntegration` |
+| Submit edited conflict text | Resolve Integration | `:TeammatesResolveIntegration` |
+| Approve the verified diff | Approve Integration | `:TeammatesApproveIntegration` |
+| Decline a native draft | Reject Native Draft | `:TeammatesRejectIntegration` |
 
 The left pane shows the parent and the right pane shows the proposed result.
 Resolve overlaps in the right pane, then inspect the newly verified diff.
@@ -420,13 +420,13 @@ never writes the working tree during approval.
 
 ## Agent review
 
-Rigged can run multiple [ACP](https://agentclientprotocol.com/) agents over
+Teammates can run multiple [ACP](https://agentclientprotocol.com/) agents over
 stdio. Editing, discussion and context lookup work with no agents installed.
 
 1. Install and authenticate each agent on the machine running the owner.
    Check that its ACP executable is available to the server process.
-2. Create `~/.config/rigged/agents.json` on that machine, or set
-   `RIGGED_ACP_CONFIG` to another configuration file. For example, if
+2. Create `~/.config/teammates/agents.json` on that machine, or set
+   `TEAMMATES_ACP_CONFIG` to another configuration file. For example, if
    `codex-acp` and `claude-agent-acp` are installed, you could use
 
    ```json
@@ -450,7 +450,7 @@ stdio. Editing, discussion and context lookup work with no agents installed.
    ```
 
 3. Restart the owner (`just serve`, the F5 session or your private sidecar).
-   Rigged resolves bare command names on the owner's PATH and relative
+   Teammates resolves bare command names on the owner's PATH and relative
    paths such as `./bin/agent` from the configuration directory. Each
    argument is a separate string. IDs accept 1–64 ASCII letters, digits,
    underscores and hyphens. A single agent becomes the default. With several,
@@ -458,9 +458,9 @@ stdio. Editing, discussion and context lookup work with no agents installed.
    `name` defaults to the ID. Changing the name preserves the UUID and
    existing assignments. Keep using the ID for mentions and permissions.
 
-Use **Assign to ACP Agent** on a VS Code thread or **Rigged: Ask About
+Use **Assign to ACP Agent** on a VS Code thread or **Teammates: Ask About
 Selection**. Both offer a picker when multiple agents are available. In
-Neovim, use `:RiggedAgent` to pick an agent, `:RiggedAgent reviewer` to select
+Neovim, use `:TeammatesAgent` to pick an agent, `:TeammatesAgent reviewer` to select
 one by ID or `agent_id = 'reviewer'` in setup. Agent execution requires a
 private connection to the owner. WebSocket guests can discuss code.
 
@@ -470,31 +470,31 @@ review task. Rendering or replaying a thread never dispatches new work.
 Use Neovim or an ACP client to review proposals.
 
 ```vim
-:RiggedAssign <annotation-id>
-:RiggedReview
-:RiggedApply
+:TeammatesAssign <annotation-id>
+:TeammatesReview
+:TeammatesApply
 ```
 
-Wait for the proposal before reviewing. Use `:RiggedReject` to decline.
+Wait for the proposal before reviewing. Use `:TeammatesReject` to decline.
 Review, apply and reject also accept a proposal ID. Shared application
 checks the document identity, version and preimage. Intervening text edits
 can invalidate the proposal even if undo restored the same bytes.
 
 | Command | Scope |
 | --- | --- |
-| `:RiggedAssignDirect <id>` | Grant direct editing for the target document and agent, then assign work. |
-| `:RiggedRevoke <grant-id>` | Revoke a grant. The server checks authorization again at application. |
-| `:RiggedCancel` | Cancel the active run and fence delayed results. |
-| `:RiggedSessions` / `:RiggedResume <session-id>` | Browse sessions or restore a recorded session for another turn. |
-| `:RiggedSearch <query>` | Search stored project events. |
-| `:RiggedAsk [prompt]` | Capture the current buffer for a separate, lease-checked proposal workflow. |
+| `:TeammatesAssignDirect <id>` | Grant direct editing for the target document and agent, then assign work. |
+| `:TeammatesRevoke <grant-id>` | Revoke a grant. The server checks authorization again at application. |
+| `:TeammatesCancel` | Cancel the active run and fence delayed results. |
+| `:TeammatesSessions` / `:TeammatesResume <session-id>` | Browse sessions or restore a recorded session for another turn. |
+| `:TeammatesSearch <query>` | Search stored project events. |
+| `:TeammatesAsk [prompt]` | Capture the current buffer for a separate, lease-checked proposal workflow. |
 
 Direct grants expire after one hour by default. Confirm an inferred attachment
 with a rebind before granting direct edits. Proposals affect one document.
-Rigged starts a fresh process per run and supplies the prompt. With context
+Teammates starts a fresh process per run and supplies the prompt. With context
 access, the agent also receives session history and pinned context. Authorized
 ACP file reads return the captured document, including
-unsaved text. A full-file write after a read stages one proposal. Rigged
+unsaved text. A full-file write after a read stages one proposal. Teammates
 declines agent permission requests. **Only register trusted commands.** The
 process runs with the owner's OS permissions and environment in the project
 directory. ACP checks do not sandbox it. Check where each agent sends data
@@ -506,15 +506,15 @@ Configure an [Agent Client Protocol](https://agentclientprotocol.com/) client
 to launch the adapter with the shared endpoint and its local project root.
 
 ```sh
-./target/debug/rigged acp --root "$PWD" \
-  --socket "$HOME/.local/state/rigged/demo/owner.sock" --agent-id reviewer
+./target/debug/teammates acp --root "$PWD" \
+  --socket "$HOME/.local/state/teammates/demo/owner.sock" --agent-id reviewer
 ```
 
-Rigged uses the [agent-client-protocol Rust SDK](https://crates.io/crates/agent-client-protocol)
+Teammates uses the [agent-client-protocol Rust SDK](https://crates.io/crates/agent-client-protocol)
 for ACP v1 over stdio. It supports initialization, session creation and loading,
 paginated history replay, prompts, cancellation, tool updates, attachment
 reads and review permissions. A prompt can specify a registered target
-with `"_meta":{"rigged":{"document_id":"<document-id>"}}`. An approved
+with `"_meta":{"teammates":{"document_id":"<document-id>"}}`. An approved
 document-bound proposal goes through the shared version checks. External
 attachments retain a proposal for explicit application. The adapter does
 not issue an unversioned file write. Terminal execution, nonempty MCP server
@@ -533,7 +533,7 @@ without repeating the effect.
 | --- | --- |
 | Offline or connection refused | Check the owner, absolute socket path, private parent directory and any SSH tunnel. For WebSocket, check the URL, GitHub device flow, TLS proxy and executable on PATH. Reconnect with the same journal. |
 | Journal locked | Close the other writer. Use a separate outbox for another active Neovim instance. |
-| Registration conflict | Preserve the local copy. Compare versions with `:RiggedRecover` before `:RiggedReconcile`, or use **Rigged: Accept Shared File** to choose the server copy. |
+| Registration conflict | Preserve the local copy. Compare versions with `:TeammatesRecover` before `:TeammatesReconcile`, or use **Teammates: Accept Shared File** to choose the server copy. |
 | Wrong workspace, changed checkout or unavailable history | Stop editing, preserve dirty buffers and journals, and restore the original checkout or database. A blocked request can hold up later work. |
 | Ambiguous or deleted target | Inspect the original quote and explicitly rebind the intended span. Workflow status and attachment status are independent. |
 | Storage failure | Preserve visible edits, repair storage and reopen the client. Check the queue before resubmitting anything. |
@@ -552,28 +552,28 @@ anchors. A child starts with a read-only prefix of the parent's history.
 Edits in either Thread then advance independently.
 
 1. Connect to the private owner and let pending edits synchronize.
-2. Run **Rigged: Fork Synchronized Thread** in VS Code or
-   `:RiggedForkThread` in Neovim. Copy the child ID. The current editor stays
+2. Run **Teammates: Fork Synchronized Thread** in VS Code or
+   `:TeammatesForkThread` in Neovim. Copy the child ID. The current editor stays
    on the parent. To fork an earlier version, use the
    [Thread protocol](docs/protocol.md#thread-trees-and-worktrees).
-3. Open an editor on the child. In VS Code, set `rigged.threadIds` for the
+3. Open an editor on the child. In VS Code, set `teammates.threadIds` for the
    absolute Git root and reload the window. In Neovim, supply `thread_id`
    alongside `socket` in `setup`. For example, replace the sample ID below
    with the one returned by the owner.
 
 ```json
 {
-  "rigged.socket": "/private/rigged/owner.sock",
-  "rigged.threadIds": {
+  "teammates.socket": "/private/teammates/owner.sock",
+  "teammates.threadIds": {
     "/projects/demo": "54bbf747-f522-4d6a-b7c0-b91cc2055d4b"
   }
 }
 ```
 
 ```lua
-require('rigged').setup({
+require('teammates').setup({
   root = '/projects/demo',
-  socket = '/private/rigged/owner.sock',
+  socket = '/private/teammates/owner.sock',
   thread_id = '54bbf747-f522-4d6a-b7c0-b91cc2055d4b',
 })
 ```
@@ -614,11 +614,14 @@ existing session search continues to use `memory.search`.
 - VS Code stores journals by root, endpoint and Thread. Neovim preserves
   `shared-v2.journal` for the default Thread and adds a separate file per
   child. Preserve older pending JSON files for standalone recovery.
-- **Workspace format v2 requires a new database and new client journals.**
+- **Teammates requires a fresh database and new editor journals.**
+  The server stores documents under the `teammates` namespace. Databases
+  and replication packets created before the rename are incompatible,
+  including those that already use UUID keys. Reconfigure the editors with
+  the `teammates` settings and set the corresponding `TEAMMATES_*` variables.
   Stop the owner and back up the database, SQLite WAL files and journals
-  together. Keep the previous binary to read v1 history and export work.
-  The new binary rejects v1 databases and replication packets. There is no
-  in-place conversion. Update all clients and use the bare UUID returned
+  together. Keep the previous binary to read earlier history and export work.
+  There is no in-place conversion. Update all clients and use the bare UUID returned
   by `thread.fork` when configuring a child Thread.
 
 ## Remote access
@@ -627,7 +630,7 @@ Follow the [GitHub guest onboarding tutorial](docs/guest-onboarding.md) to
 register the app, connect either editor, share a first thread and
 [troubleshoot sign-in](docs/guest-onboarding.md#troubleshooting).
 
-In VS Code, click **Rigged** in the Activity Bar or run **Rigged: Configure
+In VS Code, click **Teammates** in the Activity Bar or run **Teammates: Configure
 Connection**. Enter the server URL and choose **Sign in with GitHub**.
 The sidebar shows the device code, connection status and signed-in account.
 Hosts can expand **Host a server** to prepare a `just serve` command.
@@ -637,12 +640,12 @@ Hosts can expand **Host a server** to prepare a `just serve` command.
 Register a [GitHub OAuth App](https://github.com/settings/applications/new)
 once for the server. For **Authorization callback URL**, enter
 `http://127.0.0.1:8787/` locally or your HTTPS origin, such as
-`https://rigged.example.org/`. Check **Enable Device Flow**. Rigged polls
+`https://teammates.example.org/`. Check **Enable Device Flow**. Teammates polls
 GitHub and needs no callback handler or client secret. Start the owner
 with the public **Client ID**.
 
 ```sh
-export RIGGED_GITHUB_CLIENT_ID="YOUR_CLIENT_ID"
+export TEAMMATES_GITHUB_CLIENT_ID="YOUR_CLIENT_ID"
 just serve
 ```
 
@@ -650,7 +653,7 @@ Share the HTTPS origin of your [TLS proxy](docs/shared-server.md#start-the-owner
 or use `http://127.0.0.1:8787` locally. New users start with an empty list.
 After a guest signs in, run these commands on the owner in another terminal.
 Substitute the numeric GitHub ID from the list and a thread ID from
-`:RiggedThreads`.
+`:TeammatesThreads`.
 
 ```sh
 just access list
@@ -661,37 +664,37 @@ Changes take effect immediately. [Manage grants and revoke access](docs/shared-s
 
 ### Join with a server address
 
-Install the current `rigged` executable on the editor host. Open **Rigged:
+Install the current `teammates` executable on the editor host. Open **Teammates:
 Shared Discussions** in VS Code and enter the server URL, or configure the
-URL below. Run `:RiggedShared` in Neovim. Choose **Open GitHub**, enter the
+URL below. Run `:TeammatesShared` in Neovim. Choose **Open GitHub**, enter the
 displayed code and check the app before authorizing. Open the discussions
 again after the owner grants access. No member file or shared token is
-needed. If `RIGGED_TOKEN` is set, choose **GitHub OAuth** in the VS Code
+needed. If `TEAMMATES_TOKEN` is set, choose **GitHub OAuth** in the VS Code
 sidebar or unset the variable before starting the editor.
 
-In VS Code user settings, replace `rigged.socket` with
+In VS Code user settings, replace `teammates.socket` with
 
 ```json
 {
-  "rigged.server": "https://rigged.example.org"
+  "teammates.server": "https://teammates.example.org"
 }
 ```
 
 In Neovim, use the corresponding setup with your local checkout.
 
 ```lua
-require('rigged').setup({
+require('teammates').setup({
   root = '/work/app',
-  server = 'https://rigged.example.org',
+  server = 'https://teammates.example.org',
 })
 ```
 
-Run **Rigged: Shared Discussions** in VS Code or `:RiggedShared` in Neovim.
+Run **Teammates: Shared Discussions** in VS Code or `:TeammatesShared` in Neovim.
 Pick a session to read its prompts and answers, or a thread to see the
 original code quote and discussion. If the owner permits replies, you can
 respond from either editor. Run the command again to refresh.
 
-Both editors use `rigged connect` to open `wss://rigged.example.org/rpc`.
+Both editors use `teammates connect` to open `wss://teammates.example.org/rpc`.
 For testing on the server machine, use `http://127.0.0.1:8787`. This view
 requires a live connection. It never syncs your local files. Document
 editing, offline queues and agent operations remain on the owner socket.
@@ -703,15 +706,15 @@ remote Linux host. Verify the host key and keep both socket directories
 private. Replace the host and server path with your own.
 
 ```sh
-install -d -m 700 "$HOME/.local/state/rigged/forward"
+install -d -m 700 "$HOME/.local/state/teammates/forward"
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
-  -L "$HOME/.local/state/rigged/forward/demo.sock:/home/me/.local/state/rigged/demo/owner.sock" \
+  -L "$HOME/.local/state/teammates/forward/demo.sock:/home/me/.local/state/teammates/demo/owner.sock" \
   me@server
 ```
 
 Configure the client with the absolute path of the local `forward/demo.sock`.
 Keep the tunnel running. SSH provides encryption and authenticates the
-server account. Rigged checks Unix peer credentials on its socket. All
+server account. Teammates checks Unix peer credentials on its socket. All
 connections under that account have the same workspace permissions,
 including grants and cancellation. Use separate accounts and databases
 for separate trust domains. See the [operations guide](docs/shared-server.md).
@@ -720,7 +723,7 @@ for separate trust domains. See the [operations guide](docs/shared-server.md).
 
 Positional comments work without any parser. To follow declarations and
 fragments, install trusted native grammars on the **server host**. Pass
-`--treesitter-config /absolute/path/treesitter.json` to `rigged serve`
+`--treesitter-config /absolute/path/treesitter.json` to `teammates serve`
 when starting the owner. The server chooses the effective interpretation.
 Client language hints cannot overwrite the shared binding.
 
@@ -758,12 +761,12 @@ Parser and query paths resolve relative to the manifest. An inline `query`
 can replace `query_path`. The default exported symbol is `tree_sitter_<name>`.
 Use `symbol` to override it. Restart after changing a parser or query.
 Fingerprints preserve the interpretation used for earlier evidence.
-Incompatible comparisons may remain pending. Use `:RiggedSemanticStatus`
-to inspect diagnostics and `:RiggedRebind` to confirm a target.
+Incompatible comparisons may remain pending. Use `:TeammatesSemanticStatus`
+to inspect diagnostics and `:TeammatesRebind` to confirm a target.
 
 ## Cross-file selection context
 
-When you select a call, Rigged can ask a language server for its definition
+When you select a call, Teammates can ask a language server for its definition
 and return the code and discussions at that location. Register both documents
 with the workspace first. Both editors, ACP, the skill and agent runs use
 the private owner's `context.selection` API. A selection pins discussion
@@ -771,7 +774,7 @@ and symbol context. An agent with both read grants can read the complete
 captured buffer and search registered documents at that version. The original
 proposal review and direct grant rules still apply.
 
-To opt in, save a local manifest such as `$RIGGED_STATE/lsp.json`. Replace
+To opt in, save a local manifest such as `$TEAMMATES_STATE/lsp.json`. Replace
 the example command with the absolute path to your language server.
 
 ```json
@@ -790,7 +793,7 @@ the example command with the absolute path to your language server.
 }
 ```
 
-Add `--lsp-config "$RIGGED_STATE/lsp.json"` to the owner's `rigged serve`
+Add `--lsp-config "$TEAMMATES_STATE/lsp.json"` to the owner's `teammates serve`
 command and restart it. An ACP adapter that starts its own owner with
 `acp --db` also accepts this flag. Use a trusted executable and project.
 The server runs with the owner's permissions in the project directory,
@@ -800,7 +803,7 @@ RPC clients cannot supply commands.
 The first depth-one lookup starts the server. Each extension belongs to
 one server. Arguments default to an empty list, the timeout defaults to
 1,500 ms and references are off by default. Tree-sitter captures can supply
-multiple lookup positions. Without captures, Rigged uses the selection start.
+multiple lookup positions. Without captures, Teammates uses the selection start.
 See [selection context](docs/protocol.md#selection-context) for result fields,
 limits and fallback behavior.
 
@@ -851,46 +854,46 @@ must fit a frame. VS Code can page through annotation IDs. See the
 For a private Neovim sidecar, install the executable and omit both `socket` and `server`.
 
 ```sh
-cargo install --path crates/rigged --locked
+cargo install --path crates/teammates --locked
 ```
 
 ```lua
-require('rigged').setup({
+require('teammates').setup({
   agent_id = 'reviewer',
 })
 ```
 
-With the plugin on `runtimepath`, try `:RiggedAsk Prepare an example` in
-a scratch project with an existing named file, then `:RiggedReview`.
+With the plugin on `runtimepath`, try `:TeammatesAsk Prepare an example` in
+a scratch project with an existing named file, then `:TeammatesReview`.
 If the agent proposes a change, inspect it before applying. Save through
 Neovim when ready.
 
 Standalone Neovim starts its child on demand. The default database is
-`stdpath('state')/rigged/<project-root-hash>.sqlite3`. Override `root`,
+`stdpath('state')/teammates/<project-root-hash>.sqlite3`. Override `root`,
 `db` or `binary` as needed. Local Tree-sitter discovery reads Neovim's
-runtime parsers and `rigged.scm` or `tags.scm` queries. Set
+runtime parsers and `teammates.scm` or `tags.scm` queries. Set
 `treesitter = false` to disable discovery or supply
 `treesitter = { config = '/absolute/treesitter.json' }`.
 
 Standalone replicas can exchange full-history packets with
-`:RiggedSyncExport` and `:RiggedSyncImport`. Bootstrap a new replica by
+`:TeammatesSyncExport` and `:TeammatesSyncImport`. Bootstrap a new replica by
 importing before attaching buffers and give each replica a separate database.
 These commands are disabled on the shared socket. For standalone ACP use
-`rigged acp --db /absolute/state.sqlite3 --root /absolute/project`.
+`teammates acp --db /absolute/state.sqlite3 --root /absolute/project`.
 Never start a second owner on a running server's database.
 
 ## Development
 
-The [Cargo workspace](Cargo.toml) builds `crates/rigged` by default.
+The [Cargo workspace](Cargo.toml) builds `crates/teammates` by default.
 `cargo build --locked` and `cargo run --locked -- --help` still work from
 the root. Use `--workspace` to include all nine crates in checks and tests.
 For a focused test, run `cargo test --locked -p workspace` or
-`cargo test --locked -p rigged --test rig_native`. See the
+`cargo test --locked -p teammates --test rig_native`. See the
 [crate guide](#repository-guide) for dependency boundaries.
 
 Run the following checks from the repository root with
 [nightly rustfmt](FORMAT.md) installed. Tests launch local ACP fixtures.
-Set `RIGGED_TEST_PARSER_ROOT` to a directory containing
+Set `TEAMMATES_TEST_PARSER_ROOT` to a directory containing
 `c.so` to require the additional C-parser regression.
 
 ```sh
@@ -898,7 +901,7 @@ cargo +nightly fmt --all -- --check
 ./script/clippy
 cargo test --workspace --locked
 cargo build --locked
-export RIGGED_BIN="$PWD/target/debug/rigged"
+export TEAMMATES_BIN="$PWD/target/debug/teammates"
 python3 tests/protocol.py
 python3 tests/workspace.py
 python3 tests/acp.py
@@ -912,19 +915,19 @@ nvim --headless -u NONE -l tests/neovim_offline.lua
 ```
 
 To check an upgrade, build the earlier revision separately and run
-`python3 tests/upgrade.py /path/to/old/rigged`. The test creates a temporary
+`python3 tests/upgrade.py /path/to/old/teammates`. The test creates a temporary
 database, checks that v2 rejects v1 state and verifies the original owner can reopen it.
 
 ### Debug the VS Code extension
 
-Open the Rigged repository root in VS Code. With Rust, Node.js 24, npm and
-`just` on your PATH, press **F5** and choose **Debug Rigged Extension**.
+Open the Teammates repository root in VS Code. With Rust, Node.js 24, npm and
+`just` on your PATH, press **F5** and choose **Debug Teammates Extension**.
 The first build installs missing extension dependencies. Trust the development
 workspace if prompted. In the new Extension Development Host window, the
-Rigged sidebar opens automatically. Wait for **Local debug server** to show
+Teammates sidebar opens automatically. Wait for **Local debug server** to show
 **Connected**. GitHub sign-in is only for separate shared discussions.
 Set breakpoints in `extensions/vscode/src` and open a tracked file in the
-new window. To reopen the sidebar, run **Rigged: Configure Connection**.
+new window. To reopen the sidebar, run **Teammates: Configure Connection**.
 
 The development host opens this checkout with a private Unix socket and
 the owner’s configured ACP agents. It uses a temporary database and offline journal. **Stopping
@@ -942,8 +945,8 @@ settings stay separate.
 To test both editors, open `justfile` in the connected development host and run
 `just debug-nvim justfile` in a terminal in the same checkout. Neovim loads
 the local plugin with a clean configuration and attaches the file. Post a
-comment in VS Code, then run `:RiggedThreads` and `:RiggedReply <id> hello` in
-Neovim. Use `:RiggedAttach` for additional files.
+comment in VS Code, then run `:TeammatesThreads` and `:TeammatesReply <id> hello` in
+Neovim. Use `:TeammatesAttach` for additional files.
 
 Quitting Neovim leaves the server running. After restarting F5, rerun
 `just debug-nvim` to join the new session. For persistent work, follow the
@@ -979,17 +982,17 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 
 ### Repository guide
 
-Rigged follows the layout of [Zed’s Cargo workspace](https://github.com/zed-industries/zed/blob/1cab1cb9ebe027150c744a112051e60916659a4b/Cargo.toml).
+Teammates follows the layout of [Zed’s Cargo workspace](https://github.com/zed-industries/zed/blob/1cab1cb9ebe027150c744a112051e60916659a4b/Cargo.toml).
 The [root manifest](Cargo.toml) lists members, dependency versions and the
 release profile. Each member inherits package metadata and declares its
 direct dependencies. Library roots use `crates/<name>/src/<name>.rs`.
-The [CLI](crates/rigged/src/main.rs) and [public library](crates/rigged/src/rigged.rs)
-share the `rigged` package. Existing imports such as `rigged::workspace::Workspace`
+The [CLI](crates/teammates/src/main.rs) and [public library](crates/teammates/src/teammates.rs)
+share the `teammates` package. Existing imports such as `teammates::workspace::Workspace`
 continue to work through re-exports.
 
 | Crate | Responsibility | Direct internal dependencies |
 | --- | --- | --- |
-| [`rigged`](crates/rigged/src/rigged.rs) | CLI, access commands and public Rust API | All eight libraries below |
+| [`teammates`](crates/teammates/src/teammates.rs) | CLI, access commands and public Rust API | All eight libraries below |
 | [`service`](crates/service/src/service.rs) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `protocol`, `semantic`, `store`, `workspace` |
 | [`workspace`](crates/workspace/src/workspace.rs) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees](crates/workspace/src/branch.rs), [Delta history](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
 | [`store`](crates/store/src/store.rs) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
@@ -1006,8 +1009,8 @@ after commit. This keeps the store independent of the CRDT and model clients.
 All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.
 
-The [VS Code extension](extensions/vscode/) and [Neovim plugin](lua/rigged/)
-use the same server. See the [Neovim help](doc/rigged.txt) for commands. Rust integration tests live in [the application crate](crates/rigged/tests/).
+The [VS Code extension](extensions/vscode/) and [Neovim plugin](lua/teammates/)
+use the same server. See the [Neovim help](doc/teammates.txt) for commands. Rust integration tests live in [the application crate](crates/teammates/tests/).
 The root [tests](tests/) exercise server processes, migrations and editor
 interoperability. The [Teammates plan](docs/design/teammates.md#delivery-plan)
 tracks the coordination and scheduling milestones.

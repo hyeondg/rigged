@@ -6,7 +6,7 @@ local function call(fn, ...)
     local ok, err = pcall(fn, ...)
     if not ok then
       vim.schedule(function()
-        vim.notify('Rigged callback: ' .. tostring(err), vim.log.levels.ERROR)
+        vim.notify('Teammates callback: ' .. tostring(err), vim.log.levels.ERROR)
       end)
     end
   end

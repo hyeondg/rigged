@@ -39,7 +39,7 @@ impl Workspace {
         let record = DocumentRecord { document_id: document.id, path: path.into(), created_at: now() };
         insert_record(&self.doc, "documents", &id, &serde_json::to_value(record)?)?;
         self.doc.get_text(text_root(&id)).insert_utf8(0, &text)?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         let mut value = serde_json::to_value(document.view(self.version()))?;
         *staged = Some(document);
         value["created"] = true.into();
@@ -194,10 +194,10 @@ impl Workspace {
         let target = agent_branch.as_ref().unwrap_or(&self.doc);
         let text = target.get_text(text_root(&id));
         apply(&text)?;
-        target.commit_with(CommitOptions::new().origin("rigged/text"));
+        target.commit_with(CommitOptions::new().origin("teammates/text"));
         anyhow::ensure!(text.to_string() == result["text"], "postimage: Loro and Zed disagree");
         if let Some(branch) = agent_branch {
-            self.doc.import_with(&branch.export(ExportMode::updates(&self.doc.oplog_vv()))?, "rigged/import")?;
+            self.doc.import_with(&branch.export(ExportMode::updates(&self.doc.oplog_vv()))?, "teammates/import")?;
         }
         self.pause_undo();
         result["version"] = self.version().into();
@@ -244,7 +244,7 @@ impl Workspace {
         let observed = self.observed(input)?;
         self.document_view(&observed, id)?;
         self.write_rename(&self.doc, &observed, id, path, string(input, "op_id")?, &author(input)?)?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?)
     }
 
@@ -276,7 +276,7 @@ impl Workspace {
             let mut manager = UndoManager::new(&self.doc);
             manager.set_merge_interval(0);
             manager.set_max_undo_steps(100);
-            manager.add_exclude_origin_prefix("rigged/meta");
+            manager.add_exclude_origin_prefix("teammates/meta");
             manager
         });
         manager.resume();
@@ -305,7 +305,7 @@ impl Workspace {
             let mut inverse = self.doc.inner().diff(b, a)?;
             inverse.transform(&self.doc.inner().diff(b, &head)?, true);
             self.doc.inner().apply_diff(inverse)?;
-            self.doc.commit_with(CommitOptions::new().origin("rigged/text"));
+            self.doc.commit_with(CommitOptions::new().origin("teammates/text"));
             from.pop();
             to.push((head, self.doc.state_frontiers()));
             return Ok(serde_json::to_value(self.document_view(&self.doc, &id)?)?);
@@ -318,7 +318,7 @@ impl Workspace {
         manager.resume();
         let changed = if redo { manager.redo()? } else { manager.undo()? };
         manager.pause();
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         let mut value = serde_json::to_value(self.document_view(&self.doc, &id)?)?;
         value["changed"] = changed.into();
         Ok(value)

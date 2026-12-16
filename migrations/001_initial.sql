@@ -1,4 +1,4 @@
--- Rigged MVP storage. This is independent of DeltaDB.
+-- Teammates MVP storage. This is independent of DeltaDB.
 -- The service must hold its external, canonical-path owner lock before opening
 -- this database: startup reconciliation must never interrupt another live owner.
 BEGIN IMMEDIATE;

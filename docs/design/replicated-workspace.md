@@ -37,7 +37,7 @@ producer waits until the owner has committed its event.
 The ACP adapter owns a separate JSON-RPC stdio connection. With `--socket`
 it connects to the persistent owner. The standalone `--db` option retains
 the child transport for compatibility. ACP is the editor/agent session boundary.
-Replicated text and annotations remain Rigged extension operations.
+Replicated text and annotations remain Teammates extension operations.
 
 ## Identities and versions
 
@@ -201,7 +201,7 @@ language grammar. Only local startup configuration can load a native library;
 replicated records and agent tools cannot introduce executable parsers.
 
 Definition queries use Tree-sitter's `@definition.<kind>` and `@name` tagging
-convention, with an optional `@body` capture. Neovim discovers `rigged.scm` or
+convention, with an optional `@body` capture. Neovim discovers `teammates.scm` or
 `tags.scm` queries for each parser, and users can override their contents or file
 paths. Without a query, the generic grammar-field adapter exposes limited
 coverage explicitly. Missing libraries, incompatible parser ABIs, invalid queries,
@@ -278,7 +278,7 @@ unmatched buffer has captured-buffer-only scope.
 | `find_symbols` | Versioned Tree-sitter occurrences in the pinned registered documents |
 | `propose_edit` | One proposed replacement after successful text inspection |
 
-Tool results wait for their durable event receipt. Rigged records the prepared
+Tool results wait for their durable event receipt. Teammates records the prepared
 ACP prompt before sending it and records the outcome separately. See the
 [protocol](../protocol.md) for ACP file and context requests.
 
@@ -287,7 +287,7 @@ Ordinary storage, imports, reads, and replay never dispatch mentions. Assignment
 record an immutable executor replica, target document/view, instruction, mode,
 and optional local grant. A local idempotency receipt prevents repeated execution
 of the same assignment request. Other replicas retain assignment data without
-executing it. This release runs the configured `rigged` agent identity.
+executing it. This release runs the configured `teammates` agent identity.
 
 Review mode is the default. A direct grant is explicitly created, scoped to a
 document and agent, expires, and can be revoked. It is checked at assignment and
@@ -339,7 +339,7 @@ remain in the buffer and outbox for explicit inspection and reconciliation.
 Paths changed remotely pause the old attachment. Files are not automatically
 renamed or saved.
 
-`RiggedUndo` uses per-document Loro undo managers for local user text during the
+`TeammatesUndo` uses per-document Loro undo managers for local user text during the
 current service session. Metadata, other documents, imported peer changes, and
 canonical agent changes are excluded. Undo effects persist; undo stacks do not
 survive restart. Native Neovim undo is an ordinary new text edit and is not

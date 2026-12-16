@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs";
 import * as v from "vscode";
 import { Remote, hostCommand, serverOrigin } from "./remote";
 
-const config = () => v.workspace.getConfiguration("rigged");
+const config = () => v.workspace.getConfiguration("teammates");
 const device = v.Uri.parse("https://github.com/login/device");
-const token = Boolean(process.env.RIGGED_TOKEN);
+const token = Boolean(process.env.TEAMMATES_TOKEN);
 type Host = { clientId: string; port: string };
 
 export class Sidebar implements v.WebviewViewProvider {
@@ -18,11 +18,11 @@ export class Sidebar implements v.WebviewViewProvider {
 
   constructor(private context: v.ExtensionContext) {
     context.subscriptions.push(
-      v.window.registerWebviewViewProvider("rigged.connection", this),
+      v.window.registerWebviewViewProvider("teammates.connection", this),
       v.workspace.onDidChangeConfiguration((event) => {
         if (
-          event.affectsConfiguration("rigged.server") ||
-          event.affectsConfiguration("rigged.authentication")
+          event.affectsConfiguration("teammates.server") ||
+          event.affectsConfiguration("teammates.authentication")
         ) {
           this.error = "";
           this.remote.disconnect();
@@ -129,11 +129,11 @@ export class Sidebar implements v.WebviewViewProvider {
       case "settings":
         return v.commands.executeCommand(
           "workbench.action.openSettings",
-          "@ext:rigged-local.rigged",
+          "@ext:teammates-local.teammates",
         );
       case "discussions":
         if (this.remote.state?.user)
-          await v.commands.executeCommand("rigged.shared");
+          await v.commands.executeCommand("teammates.shared");
         return;
       case "host": {
         if (typeof msg.clientId !== "string" || typeof msg.port !== "string")
@@ -171,7 +171,7 @@ export class Sidebar implements v.WebviewViewProvider {
               settings.get("authentication") === "github")
           ) {
             const ok = await v.window.showWarningMessage(
-              "Allow Rigged to send your legacy RIGGED_TOKEN to " +
+              "Allow Teammates to send your legacy TEAMMATES_TOKEN to " +
                 server +
                 "?",
               { modal: true },
@@ -203,7 +203,7 @@ export class Sidebar implements v.WebviewViewProvider {
             (token && (config().get("authentication") === "github") !== github)
           )
             throw Error(
-              "Check the Rigged settings on the workspace host before connecting.",
+              "Check the Teammates settings on the workspace host before connecting.",
             );
           this.refresh();
         } finally {
@@ -221,14 +221,16 @@ export class Sidebar implements v.WebviewViewProvider {
     const github = !token || settings.get("authentication") === "github";
     const configured = settings.get<string>("server");
     if (!github && !configured)
-      throw Error("Configure rigged.server before using a legacy RIGGED_TOKEN");
+      throw Error(
+        "Configure teammates.server before using a legacy TEAMMATES_TOKEN",
+      );
     const server =
       configured ||
       this.remote.state?.server ||
       (
         await v.window.showInputBox({
-          prompt: "Enter your trusted Rigged server URL",
-          placeHolder: "https://rigged.example.org",
+          prompt: "Enter your trusted Teammates server URL",
+          placeHolder: "https://teammates.example.org",
         })
       )?.trim();
     if (!server) return;

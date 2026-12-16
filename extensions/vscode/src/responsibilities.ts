@@ -222,7 +222,7 @@ export async function responsibilities(target: Target) {
     ...correction,
   });
   void v.window.showInformationMessage(
-    "Rigged · " +
+    "Teammates · " +
       (receipt.denial ||
         receipt.blocked ||
         receipt.status ||

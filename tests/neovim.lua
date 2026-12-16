@@ -1,8 +1,8 @@
 -- Run from the repository root:
 -- nvim --headless -u NONE -l tests/neovim.lua
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
-local buffers = require('rigged.buffers')
-local Transport = require('rigged.transport')
+local buffers = require('teammates.buffers')
+local Transport = require('teammates.transport')
 local root = vim.fn.tempname()
 vim.fn.mkdir(root, 'p')
 root = (vim.uv or vim.loop).fs_realpath(root)
@@ -67,14 +67,14 @@ local function run()
     same(rejected, 'thread_mismatch', 'child connection cannot relabel queued edits')
   end
   do
-    local ui = require('rigged.ui')
+    local ui = require('teammates.ui')
     same(ui.author('github:alice'), 'Ⓐ github:alice', 'round GitHub author initial')
     same(ui.author('member:bob'), 'Ⓑ member:bob', 'round member initial')
     same(ui.author('You', 'Carlos'), 'Ⓒ You', 'signed in user initial')
     same(ui.author('홍길동'), '◉ 홍길동', 'non-Latin author fallback')
     ui.reset('Discussion')
     ui.append('Quote\nmember:bob\nReply\ngithub:alice\n', { 1 })
-    local lines = vim.api.nvim_buf_get_lines(vim.fn.bufnr('rigged://activity'), 2, -1, true)
+    local lines = vim.api.nvim_buf_get_lines(vim.fn.bufnr('teammates://activity'), 2, -1, true)
     same(lines, { 'Quote', 'Ⓑ member:bob', 'Reply', 'github:alice', '' }, 'only author rows receive icons')
   end
   do
@@ -89,7 +89,7 @@ local function run()
   do
     local buf = source({ 'first', 'unchanged', 'last' })
     local base = assert(buffers.capture(buf, root))
-    local ns = vim.api.nvim_create_namespace('rigged-granular-proposal-test')
+    local ns = vim.api.nvim_create_namespace('teammates-granular-proposal-test')
     local mark = vim.api.nvim_buf_set_extmark(buf, ns, 1, 3, {})
     local result = buffers.apply(proposal(base, { 'FIRST', 'unchanged', 'LAST' }, 'granular'), root, admitted)
     same(result.status, 'applied', 'a proposal with separate edits applies successfully')
@@ -206,6 +206,6 @@ if not ok then
   io.stderr:write(err .. '\n')
   vim.cmd('cquit 1')
 else
-  print(('Rigged Neovim checks passed: %d'):format(checks))
+  print(('Teammates Neovim checks passed: %d'):format(checks))
   vim.cmd('qa!')
 end

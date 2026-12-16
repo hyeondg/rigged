@@ -1,4 +1,4 @@
-//! Public entry points shared by the Rigged CLI and Rust consumers.
+//! Public entry points shared by the Teammates CLI and Rust consumers.
 pub use acp;
 pub use agent;
 pub use assignment;

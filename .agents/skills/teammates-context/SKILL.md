@@ -1,10 +1,10 @@
 ---
-name: rigged-context
-description: Read Rigged threads and paired code when explaining design decisions, reviewing changes, or investigating unresolved feedback in a Rigged workspace.
+name: teammates-context
+description: Read Teammates threads and paired code when explaining design decisions, reviewing changes, or investigating unresolved feedback in a Teammates workspace.
 ---
 
 Use the running owner's private Unix socket. Use only the endpoint configured
-for this project through `RIGGED_SOCKET` or explicitly supplied with `--socket`.
+for this project through `TEAMMATES_SOCKET` or explicitly supplied with `--socket`.
 If unavailable, report the missing context. Never guess a socket, start an
 owner, or open the database.
 

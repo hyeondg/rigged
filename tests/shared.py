@@ -14,7 +14,7 @@ import unittest
 from protocol import fixture_uuid
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parents[1] / "target/debug/rigged"
+BIN = Path(__file__).resolve().parents[1] / "target/debug/teammates"
 
 
 def sha(s):
@@ -61,7 +61,7 @@ class Remote(Client):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
-            env=dict(os.environ, RIGGED_TOKEN=token),
+            env=dict(os.environ, TEAMMATES_TOKEN=token),
         )
         self.io = self
         self.seq = 0
@@ -173,7 +173,7 @@ class Shared(unittest.TestCase):
             ],
             env=dict(
                 env or os.environ,
-                RIGGED_ACP_CONFIG=str(
+                TEAMMATES_ACP_CONFIG=str(
                     Path(__file__).with_name("agents.json").resolve()
                 ),
             ),
@@ -209,12 +209,12 @@ class Shared(unittest.TestCase):
             model="fixture",
             instructions="Read.",
             base_url="http://127.0.0.1:1/v1",
-            api_key_env="RIGGED_UNSET_CREDENTIAL",
+            api_key_env="TEAMMATES_UNSET_CREDENTIAL",
             allow_schedules=True,
         )
         config.write_text(json.dumps(dict(profiles=dict(reviewer=profile))))
-        env = dict(os.environ, RIGGED_NATIVE_CONFIG=str(config))
-        env.pop("RIGGED_UNSET_CREDENTIAL", None)
+        env = dict(os.environ, TEAMMATES_NATIVE_CONFIG=str(config))
+        env.pop("TEAMMATES_UNSET_CREDENTIAL", None)
         self.start(env=env)
         view = self.open()
         thread = self.a.call("thread.read")["thread_id"]
@@ -476,7 +476,7 @@ echo octo-test
         self.start("--listen", address)
         denied = subprocess.run(
             [BIN, "connect", "--server", "http://" + address],
-            env=dict(os.environ, RIGGED_TOKEN="a" * 64),
+            env=dict(os.environ, TEAMMATES_TOKEN="a" * 64),
             capture_output=True,
             timeout=5,
         )
@@ -513,7 +513,7 @@ echo octo-test
             "run.start",
             session_id=session,
             snapshot_id=snapshot["id"],
-            agent_id="rigged",
+            agent_id="teammates",
             prompt="review prefix",
             selection=seed,
         )
@@ -545,7 +545,7 @@ echo octo-test
         for url, token in [(server, "x" * 64), ("http://example.org", "a" * 64)]:
             denied = subprocess.run(
                 [BIN, "connect", "--server", url],
-                env=dict(os.environ, RIGGED_TOKEN=token),
+                env=dict(os.environ, TEAMMATES_TOKEN=token),
                 capture_output=True,
                 timeout=5,
             )
@@ -738,17 +738,17 @@ echo octo-test
         acp = AcpClient(self.root, self.root / "state.sqlite3", socket_path=self.path)
         self.addCleanup(acp.close)
         self.assertTrue(
-            acp.initialize()["agentCapabilities"]["_meta"]["rigged/selectionContext"]
+            acp.initialize()["agentCapabilities"]["_meta"]["teammates/selectionContext"]
         )
         session = acp.new_session(self.root)
-        self.assertEqual(acp.request("_rigged/context.selection", seed), page)
+        self.assertEqual(acp.request("_teammates/context.selection", seed), page)
         turn = acp.start(
             "session/prompt",
             {
                 "sessionId": session,
                 "prompt": [{"type": "text", "text": "Explain"}],
                 "_meta": {
-                    "rigged": {
+                    "teammates": {
                         "document_id": self.doc,
                         "selection": {"version": view["version"], "start": 1, "end": 3},
                     }
@@ -762,13 +762,15 @@ echo octo-test
         event = next(event for event in events if event["kind"] == "run.context_pinned")
         self.assertEqual(event["payload"]["selection"], page)
         self.assertEqual(
-            acp.request("_rigged/run.context", {"run_id": event["run_id"]}),
+            acp.request("_teammates/run.context", {"run_id": event["run_id"]}),
             event["payload"],
         )
 
     def test_context_skill(self):
         def context(*args):
-            script = BIN.parents[2] / ".agents/skills/rigged-context/scripts/context.py"
+            script = (
+                BIN.parents[2] / ".agents/skills/teammates-context/scripts/context.py"
+            )
             return json.loads(
                 subprocess.check_output(
                     [sys.executable, script, "--socket", self.path, *args], timeout=10
@@ -1036,7 +1038,9 @@ echo octo-test
         self.addCleanup(adapter.close)
         adapter.initialize()
         self.assertEqual(
-            adapter.request("_rigged/document.read", {"document_id": self.doc})["text"],
+            adapter.request("_teammates/document.read", {"document_id": self.doc})[
+                "text"
+            ],
             v["text"],
         )
         anchor = self.a.call(
@@ -1051,7 +1055,7 @@ echo octo-test
         params = dict(
             annotation_id=anchor["annotation_id"],
             op_id=fixture_uuid("assign"),
-            agent_id="rigged",
+            agent_id="teammates",
         )
         task = self.a.call("annotation.assign", **params)
         self.a.close()

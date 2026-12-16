@@ -224,7 +224,7 @@ impl Service {
             Method::AgentList => Ok(self.agents.info_for(&self.workspace.replica_id())),
             Method::Hello => Ok(json!({
                 "acp":self.agents.info_for(&self.workspace.replica_id()),
-                "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.local_name(),
+                "name": "teammates", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
@@ -1253,7 +1253,7 @@ mod tests {
         let annotation=service.workspace.request(Method::AnnotationCreate,json!({"op_id":protocol::stable_uuid("test","comment"),"document_id":document["document_id"],"version":document["version"],"start":0,"end":12,"body":"do work","author":"human"})).unwrap();
         let task = service
             .assign(
-                &json!({"op_id":protocol::stable_uuid("test","assignment"),"annotation_id":annotation["annotation_id"],"agent_id":"rigged"}),
+                &json!({"op_id":protocol::stable_uuid("test","assignment"),"annotation_id":annotation["annotation_id"],"agent_id":"teammates"}),
                 None,
             )
             .unwrap();

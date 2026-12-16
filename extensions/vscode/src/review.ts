@@ -49,7 +49,7 @@ export class Reviews implements v.TextDocumentContentProvider {
 
   constructor(context: v.ExtensionContext) {
     context.subscriptions.push(
-      v.workspace.registerTextDocumentContentProvider("rigged-review", this),
+      v.workspace.registerTextDocumentContentProvider("teammates-review", this),
       v.workspace.onDidCloseTextDocument((doc) => {
         this.open.delete(doc.uri.toString());
         this.content.delete(doc.uri.toString());
@@ -63,7 +63,7 @@ export class Reviews implements v.TextDocumentContentProvider {
 
   private snapshot(label: string, text: string) {
     const uri = v.Uri.from({
-      scheme: "rigged-review",
+      scheme: "teammates-review",
       path: "/" + randomUUID() + "/" + label,
     });
     this.content.set(uri.toString(), text);
@@ -84,7 +84,7 @@ export class Reviews implements v.TextDocumentContentProvider {
       }[];
     } = await wire.request("actor.list");
     if (!actors.length)
-      throw Error("Configure RIGGED_NATIVE_CONFIG on the owner first.");
+      throw Error("Configure TEAMMATES_NATIVE_CONFIG on the owner first.");
     const actor = await v.window.showQuickPick(
       actors.flatMap((actor) => {
         const single = {
@@ -153,7 +153,7 @@ export class Reviews implements v.TextDocumentContentProvider {
     return v.window.withProgress(
       {
         location: v.ProgressLocation.Notification,
-        title: "Rigged · " + actor.label,
+        title: "Teammates · " + actor.label,
         cancellable: true,
       },
       async (_, token) => {
@@ -299,7 +299,7 @@ export class Reviews implements v.TextDocumentContentProvider {
       "vscode.diff",
       left,
       right,
-      "Rigged · " +
+      "Teammates · " +
         title +
         " · " +
         (conflict ? "Resolve overlap" : "Snapshot verified"),
@@ -312,8 +312,8 @@ export class Reviews implements v.TextDocumentContentProvider {
           : "") +
         (candidate.draft?.reason ? candidate.draft.reason + "\n" : "") +
         (conflict
-          ? "Edit the right pane, then run Rigged: Resolve Integration."
-          : "Inspect the right pane, then run Rigged: Approve Integration."),
+          ? "Edit the right pane, then run Teammates: Resolve Integration."
+          : "Inspect the right pane, then run Teammates: Approve Integration."),
     );
     return candidate.candidate_id;
   }
@@ -322,7 +322,7 @@ export class Reviews implements v.TextDocumentContentProvider {
     const document = v.window.activeTextEditor?.document;
     const review = document && this.open.get(document.uri.toString());
     if (!review || !document)
-      throw Error("Focus the right pane of a Rigged integration preview.");
+      throw Error("Focus the right pane of a Teammates integration preview.");
     review.target.check();
     return { review, document };
   }

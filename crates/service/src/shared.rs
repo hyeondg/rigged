@@ -25,7 +25,7 @@ pub async fn debug_server(root: PathBuf) -> Result<()> {
     ensure!(root.is_dir(), "project root must be a directory");
     // macOS TMPDIR can exceed the Unix socket path limit.
     let directory = tempfile::Builder::new()
-        .prefix("rigged-debug-")
+        .prefix("teammates-debug-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
     let db = directory.path().join("state.sqlite3");

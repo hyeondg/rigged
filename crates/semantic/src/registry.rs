@@ -19,7 +19,7 @@ use super::cache::{Lookup, SyntaxCache};
 use super::index::SymbolIndex;
 use super::{ByteRange, Occurrence, ParsedDocument, Reference, hash};
 
-const ADAPTER: &str = "rigged-semantic-v2;tree-sitter-0.27.2";
+const ADAPTER: &str = "teammates-semantic-v2;tree-sitter-0.27.2";
 const MAX_NODES: usize = 200_000;
 const MAX_MATCHES: usize = 50_000;
 const ANALYSIS_BUDGET: Duration = Duration::from_secs(2);

@@ -47,7 +47,7 @@ pub use thread_index::ThreadSpan;
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
 const MAX_SELECTION: usize = 64 * 1024;
-const FORMAT: &str = "rigged-workspace-v2";
+const FORMAT: &str = "teammates-workspace-v2";
 const MAPS: &[&str] = &[
     "identity",
     "documents",
@@ -189,7 +189,7 @@ impl Workspace {
             None => {
                 let id = Uuid::new_v4().to_string();
                 insert_record(&doc, "identity", "workspace", &json!({"workspace_id":id,"format":FORMAT}))?;
-                doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+                doc.commit_with(CommitOptions::new().origin("teammates/meta"));
                 tx.execute("INSERT INTO workspace_state VALUES (1,?,?,?)", params![
                     id,
                     doc.export(ExportMode::Snapshot)?,
@@ -581,7 +581,7 @@ impl Workspace {
                 )?;
                 deltas.push(delta);
             }
-            self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+            self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
                 result = self.annotation_view(&self.doc, id)?;
             }
@@ -732,7 +732,7 @@ impl Workspace {
                     bail!("stale_version: refresh before retiring")
                 }
                 insert_record(&self.doc, "retired", id, &json!({"op_id":string(input,"op_id")?}))?;
-                self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+                self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
                 Ok(json!({"document_id":id,"retired":true}))
             }
             Method::DocumentOpen => self.open_document(input, staged),
@@ -755,7 +755,7 @@ impl Workspace {
                 let value = input.get("value").context("invalid_params: missing record value")?;
                 checked(value.clone())?;
                 insert_record(&self.doc, namespace, id, value)?;
-                self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+                self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
                 Ok(json!({"record_id":id}))
             }
             _ => unreachable!(),
@@ -894,7 +894,7 @@ impl Workspace {
             self.workspace_id = remote_key;
             self.undo.clear();
         } else {
-            self.doc.import_with(&bytes, "rigged/import")?;
+            self.doc.import_with(&bytes, "teammates/import")?;
         }
         Ok(json!({"workspace_id":self.workspace_id,"changed":before!=self.doc.oplog_vv(),
             "documents":self.document_metadata()?}))
@@ -943,7 +943,7 @@ impl Workspace {
         };
         checked(serde_json::to_value(&annotation)?)?;
         insert_record(&self.doc, "annotations", &id.to_string(), &serde_json::to_value(annotation)?)?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, &id.to_string())
     }
 
@@ -964,7 +964,7 @@ impl Workspace {
                 "author":author(input)?,"created_at":now(),
             }),
         )?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, id)
     }
 
@@ -1004,7 +1004,7 @@ impl Workspace {
                 "author":author(input)?,"created_at":now(),
             }),
         )?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, id)
     }
 
@@ -1038,7 +1038,7 @@ impl Workspace {
                 "author":author(input)?,"created_at":now(),
             }),
         )?;
-        self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
+        self.doc.commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, id)
     }
 
@@ -1118,7 +1118,7 @@ fn default_range_policy() -> String {
     "surviving-origin-span-excluding-outer-insertions".into()
 }
 fn map_root(namespace: &str) -> String {
-    format!("rigged.{namespace}")
+    format!("teammates.{namespace}")
 }
 fn version_frontiers(expected: impl std::fmt::Display, version: &str) -> Result<Frontiers> {
     let (workspace, encoded) = version.split_once(':').context("invalid_params: invalid version token")?;

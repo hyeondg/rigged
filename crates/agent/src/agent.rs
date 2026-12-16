@@ -347,7 +347,7 @@ impl Connection {
                     Ok(json!({}))
                 }
             }
-            "_rigged/context" => {
+            "_teammates/context" => {
                 let args = params["arguments"].clone();
                 let name = params["name"].as_str().context("missing context query")?;
                 let query = match name {
@@ -379,7 +379,7 @@ pub async fn run(
     let mut child = tokio::process::Command::new(command.command)
         .args(command.args)
         .current_dir(&root)
-        .env_remove("RIGGED_TOKEN")
+        .env_remove("TEAMMATES_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

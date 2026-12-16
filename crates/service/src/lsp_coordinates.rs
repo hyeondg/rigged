@@ -1,4 +1,4 @@
-//! LSP columns count negotiated code units. Rigged uses UTF-8 byte offsets.
+//! LSP columns count negotiated code units. Teammates uses UTF-8 byte offsets.
 use anyhow::{Result, ensure};
 use semantic::ByteRange;
 use serde_json::{Value, json};

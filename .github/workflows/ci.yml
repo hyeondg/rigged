@@ -51,13 +51,13 @@ jobs:
             tar -xzf "$archive" -C "$directory"
             "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim.lua
             "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_integration.lua
-            RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_treesitter.lua
-            RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_workspace.lua
-            RIGGED_BIN="$PWD/target/debug/rigged" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_offline.lua
+            TEAMMATES_BIN="$PWD/target/debug/teammates" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_treesitter.lua
+            TEAMMATES_BIN="$PWD/target/debug/teammates" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_workspace.lua
+            TEAMMATES_BIN="$PWD/target/debug/teammates" "$directory/nvim-linux-x86_64/bin/nvim" --headless -u NONE -l tests/neovim_offline.lua
           done
       - name: Dynamic Tree-sitter configuration and provenance
         env:
-          RIGGED_TEST_PARSER_ROOT: ${{ runner.temp }}/nvim-v0.13.0/nvim-linux-x86_64/lib/nvim/parser
+          TEAMMATES_TEST_PARSER_ROOT: ${{ runner.temp }}/nvim-v0.13.0/nvim-linux-x86_64/lib/nvim/parser
         run: python3 tests/treesitter.py
       - name: Shared server and recovery
         run: python3 tests/shared.py

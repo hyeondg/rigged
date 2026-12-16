@@ -6,13 +6,13 @@ members = [
     "crates/agent",
     "crates/assignment",
     "crates/protocol",
-    "crates/rigged",
+    "crates/teammates",
     "crates/semantic",
     "crates/service",
     "crates/store",
     "crates/workspace",
 ]
-default-members = ["crates/rigged"]
+default-members = ["crates/teammates"]
 
 [workspace.package]
 version = "0.1.0"

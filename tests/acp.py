@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Process tests for Rigged's stable ACP v1 adapter; all successful turns use a local ACP agent.
+"""Process tests for the stable Teammates ACP v1 adapter; all successful turns use a local ACP agent.
 
 Exercise the agent-client-protocol v1 connection as an independent JSON-RPC client.
-Run after building: python3 tests/acp.py. RIGGED_BIN selects another binary.
+Run after building: python3 tests/acp.py. TEAMMATES_BIN selects another binary.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from parser_fixtures import rust_language, write_config
 
 BINARY = Path(
     os.environ.get(
-        "RIGGED_BIN", Path(__file__).resolve().parents[1] / "target/debug/rigged"
+        "TEAMMATES_BIN", Path(__file__).resolve().parents[1] / "target/debug/teammates"
     )
 ).resolve()
 TIMEOUT = 12.0
@@ -84,13 +84,13 @@ class Client:
         self,
         root: Path,
         db: Path,
-        agent: str = "rigged",
+        agent: str = "teammates",
         cwd: Path | None = None,
         treesitter_config: Path | None = None,
         socket_path: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
-        environment["RIGGED_ACP_CONFIG"] = str(
+        environment["TEAMMATES_ACP_CONFIG"] = str(
             Path(__file__).with_name("agents.json").resolve()
         )
         command = [
@@ -237,20 +237,20 @@ class Client:
 
 class AcpTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory(prefix="rigged-acp-")
+        self.temp = tempfile.TemporaryDirectory(prefix="teammates-acp-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.db = self.root / "state.sqlite3"
         self.client = self.connect()
 
-    def connect(self, agent: str = "rigged") -> Client:
+    def connect(self, agent: str = "teammates") -> Client:
         client = Client(self.root, self.db, agent)
         self.addCleanup(client.close)
         return client
 
     def document(self, text: str = "before\n") -> dict:
         return self.client.request(
-            "_rigged/document.open",
+            "_teammates/document.open",
             {"path": "source.rs", "text": text, "op_id": str(uuid.uuid4())},
         )
 
@@ -262,7 +262,7 @@ class AcpTests(unittest.TestCase):
             {
                 "sessionId": session,
                 "prompt": [{"type": "text", "text": "Replace the captured document."}],
-                "_meta": {"rigged": meta},
+                "_meta": {"teammates": meta},
             },
         )
 
@@ -275,7 +275,7 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(capabilities["protocolVersion"], 1)
         self.assertTrue(capabilities["agentCapabilities"]["loadSession"])
         self.assertFalse(
-            capabilities["agentCapabilities"]["_meta"]["rigged/externalMcp"]
+            capabilities["agentCapabilities"]["_meta"]["teammates/externalMcp"]
         )
         unknown = self.client.response(self.client.start("not/a/method", {}))
         self.assertEqual(unknown["error"]["code"], -32601)
@@ -310,7 +310,7 @@ class AcpTests(unittest.TestCase):
         first = self.client.response(request["id"])
         self.client.send(request)
         self.assertEqual(self.client.response(request["id"]), first)
-        self.client.send({**request, "method": "_rigged/session.list"})
+        self.client.send({**request, "method": "_teammates/session.list"})
         conflict = self.client.response(request["id"])
         self.assertEqual(conflict["error"]["code"], -32600)
         session = first["result"]["sessionId"]
@@ -331,7 +331,7 @@ class AcpTests(unittest.TestCase):
             },
         )
         self.assertEqual(self.client.response(turn)["error"]["code"], -32602)
-        sessions = self.client.request("_rigged/session.list", {})["sessions"]
+        sessions = self.client.request("_teammates/session.list", {})["sessions"]
         self.assertEqual([s["id"] for s in sessions], [session])
 
     def test_relative_and_symlink_roots_accept_the_canonical_cwd(self) -> None:
@@ -365,7 +365,7 @@ class AcpTests(unittest.TestCase):
         self.client.initialize()
         document = self.document("fn configured() {}\n")
         result = self.client.request(
-            "_rigged/semantic.symbols", {"document_id": document["document_id"]}
+            "_teammates/semantic.symbols", {"document_id": document["document_id"]}
         )
         parsed = result["documents"][0]
         self.assertEqual(parsed["index_status"], "ready")
@@ -385,20 +385,20 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(diff["oldText"], "before\n")
         self.assertEqual(diff["newText"], "after\n")
         unchanged = self.client.request(
-            "_rigged/document.read", {"document_id": document["document_id"]}
+            "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(unchanged["text"], "before\n")
         self.client.decide(permission, "allow-once")
         result = self.client.response(turn)["result"]
         self.assertEqual(result["stopReason"], "end_turn")
-        actor = result["_meta"]["rigged"]["actor"]
-        self.assertEqual(actor["name"], "rigged")
+        actor = result["_meta"]["teammates"]["actor"]
+        self.assertEqual(actor["name"], "teammates")
         self.assertTrue(uuid.UUID(actor["uuid"]).int)
         self.assertEqual(
-            permission["params"]["toolCall"]["_meta"]["rigged"]["actor"], actor
+            permission["params"]["toolCall"]["_meta"]["teammates"]["actor"], actor
         )
         updated = self.client.request(
-            "_rigged/document.read", {"document_id": document["document_id"]}
+            "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(updated["text"], "after\n")
         self.assertEqual((self.root / "source.rs").read_text(), "disk version\n")
@@ -410,7 +410,7 @@ class AcpTests(unittest.TestCase):
         turn = self.prompt(session, document)
         permission = self.client.permission()
         self.client.request(
-            "_rigged/document.edit",
+            "_teammates/document.edit",
             {
                 "document_id": document["document_id"],
                 "base_version": document["version"],
@@ -423,7 +423,7 @@ class AcpTests(unittest.TestCase):
         self.assertIn("error", response)
         self.assertRegex(response["error"]["message"], "stale|changed|match")
         current = self.client.request(
-            "_rigged/document.read", {"document_id": document["document_id"]}
+            "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(current["text"], "concurrent\n")
 
@@ -498,7 +498,7 @@ class AcpTests(unittest.TestCase):
             self.client.response(turn)["result"]["stopReason"], "cancelled"
         )
         current = self.client.request(
-            "_rigged/document.read", {"document_id": document["document_id"]}
+            "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(current["text"], "before\n")
 
@@ -558,7 +558,7 @@ class AcpTests(unittest.TestCase):
             )
         )
         current = self.client.request(
-            "_rigged/document.read", {"document_id": document["document_id"]}
+            "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(current["text"], "before\n")
 

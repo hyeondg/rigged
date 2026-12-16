@@ -11,10 +11,12 @@ async function until(f, note) {
   throw Error("Timed out: " + note);
 }
 exports.run = async () => {
-  const home = process.env.RIGGED_TEST_HOME,
+  const home = process.env.TEAMMATES_TEST_HOME,
     root = path.join(home, "repo");
-  const api = await v.extensions.getExtension("rigged-local.rigged").activate();
-  await v.commands.executeCommand("rigged.configure");
+  const api = await v.extensions
+    .getExtension("teammates-local.teammates")
+    .activate();
+  await v.commands.executeCommand("teammates.configure");
   const doc = await v.workspace.openTextDocument(path.join(root, "demo.txt"));
   const editor = await v.window.showTextDocument(doc);
   await until(() => {
@@ -23,7 +25,7 @@ exports.run = async () => {
   }, "registered");
   const r = api.roots.get(root);
   const nv = spawn(
-    process.env.RIGGED_NVIM,
+    process.env.TEAMMATES_NVIM,
     ["--headless", "-u", "NONE", "-l", "tests/cross.lua", home],
     { cwd: path.resolve(__dirname, "../../.."), stdio: "inherit" },
   );
@@ -33,12 +35,12 @@ exports.run = async () => {
       "Neovim attachment",
     );
     editor.selection = new v.Selection(0, 1, 0, 4);
-    const t = await v.commands.executeCommand("rigged.add");
+    const t = await v.commands.executeCommand("teammates.add");
     assert.ok(t);
     await editor.edit((e) => e.insert(new v.Position(0, 0), "!"));
     const other = await v.window.showTextDocument(doc, v.ViewColumn.Beside);
     other.selection = new v.Selection(0, 0, 0, 1);
-    await v.commands.executeCommand("rigged.post", {
+    await v.commands.executeCommand("teammates.post", {
       thread: t,
       text: "frozen",
     });
@@ -50,7 +52,7 @@ exports.run = async () => {
       assert.equal(entry.author.iconPath?.scheme, "data");
     }
     await until(() => doc.getText().includes("NV"), "nvim edit");
-    await v.commands.executeCommand("rigged.resolve", t);
+    await v.commands.executeCommand("teammates.resolve", t);
     await until(
       () =>
         api.threads.get(t).annotation.status === "open" &&
@@ -63,9 +65,9 @@ exports.run = async () => {
     await until(() => !r.ready, "offline");
     await editor.edit((e) => e.insert(new v.Position(0, 0), "VS"));
     editor.selection = new v.Selection(0, 0, 0, 2);
-    const offline = await v.commands.executeCommand("rigged.add");
+    const offline = await v.commands.executeCommand("teammates.add");
     await editor.edit((e) => e.insert(new v.Position(0, 0), "++"));
-    await v.commands.executeCommand("rigged.post", {
+    await v.commands.executeCommand("teammates.post", {
       thread: offline,
       text: "offline",
     });
@@ -110,7 +112,7 @@ exports.run = async () => {
     console.log("Verified isolated Neovim edit on the VS Code fork");
     await v.window.showTextDocument(doc, v.ViewColumn.One);
     const candidateId = await v.commands.executeCommand(
-      "rigged.reviewIntegration",
+      "teammates.reviewIntegration",
     );
     assert.match(candidateId, /^[a-f0-9]{64}$/);
     const head = await r.wire.request("thread.read");
@@ -128,7 +130,7 @@ exports.run = async () => {
       () =>
         v.window.visibleTextEditors.some(
           (view) =>
-            view.document.uri.scheme === "rigged-review" &&
+            view.document.uri.scheme === "teammates-review" &&
             view.document.getText() === scoped.text,
         ),
       "Neovim child diff in VS Code",
@@ -144,7 +146,7 @@ exports.run = async () => {
     await until(() => r.j.state.docs["target.txt"]?.id, "second document");
     next.selection = new v.Selection(0, 0, 0, 3);
     t.collapsibleState = v.CommentThreadCollapsibleState.Expanded;
-    await v.commands.executeCommand("rigged.rebind", t);
+    await v.commands.executeCommand("teammates.rebind", t);
     const moved = () =>
       [...api.threads].find(
         ([candidate, meta]) =>
@@ -153,7 +155,7 @@ exports.run = async () => {
       )?.[0];
     await until(moved, "cross-file relocation");
     assert.ok(api.threads.has(t));
-    await v.commands.executeCommand("rigged.post", {
+    await v.commands.executeCommand("teammates.post", {
       thread: t,
       text: "reply through original composer",
     });
@@ -164,14 +166,14 @@ exports.run = async () => {
         ),
       "preserved composer",
     );
-    await v.commands.executeCommand("rigged.assign", moved());
+    await v.commands.executeCommand("teammates.assign", moved());
     await until(() => !r.j.state.queue.length, "explicit assignment");
     const tasks = (await r.wire.request("task.list")).tasks;
     assert.equal(tasks.length, 1);
     assert.equal(tasks[0].agent_id, "edit");
     const active = await v.window.showTextDocument(target);
     active.selection = new v.Selection(0, 0, 0, 3);
-    const page = await v.commands.executeCommand("rigged.context");
+    const page = await v.commands.executeCommand("teammates.context");
     assert.equal(page.root.text, "new");
     assert.ok(
       page.threads.some((thread) => thread.annotation_id === a.annotation_id),

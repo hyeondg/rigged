@@ -1,48 +1,48 @@
-# Rigged for VS Code
+# Teammates for VS Code
 
 Use a trusted Linux or macOS workspace with Git and VS Code 1.96 or later.
 For journal locking, the workspace host needs util-linux `/usr/bin/flock`
 on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS.
 
-Configure `rigged.socket` in user settings for a single repository,
-or use `rigged.roots` to map absolute worktree paths to server sockets.
+Configure `teammates.socket` in user settings for a single repository,
+or use `teammates.roots` to map absolute worktree paths to server sockets.
 Only socket mode synchronizes files. Reload the window after changing
 socket settings. In socket mode the extension shares
 open tracked text files with that server, including dirty contents.
 
 ## Connect to shared discussions
 
-1. Install `rigged` on the workspace host. Click **Rigged** in the Activity
-   Bar or run **Rigged: Configure Connection**.
+1. Install `teammates` on the workspace host. Click **Teammates** in the Activity
+   Bar or run **Teammates: Configure Connection**.
 2. Enter the trusted server URL or choose **Use local**. Select **Save**
    to store the settings without connecting. **Sign in with GitHub** saves
    the settings and requests a device code.
 3. Select **Copy**, then **Open GitHub**. Enter the code at
    github.com/login/device and verify the app before authorizing.
 4. Select **Open shared discussions** to browse items the owner has shared.
-   The sidebar and **Rigged: Shared Discussions** use the same connection.
+   The sidebar and **Teammates: Shared Discussions** use the same connection.
    Choose **Disconnect** to change servers or accounts.
 
-If the extension inherits a legacy `RIGGED_TOKEN`, the sidebar offers
+If the extension inherits a legacy `TEAMMATES_TOKEN`, the sidebar offers
 **Environment token** and **GitHub OAuth**. Choosing GitHub sets
-`rigged.authentication` to `github` and omits the token from the connection.
+`teammates.authentication` to `github` and omits the token from the connection.
 
 Hosts can expand **Host a server**, enter a public GitHub Client ID and port,
-and copy a startup command to run in the Rigged checkout. See the
+and copy a startup command to run in the Teammates checkout. See the
 [onboarding tutorial](https://github.com/hyeondg/rigged/blob/main/docs/guest-onboarding.md)
 for callback URLs and access grants.
 
 ## Work on a private socket
 
-Select text and use **Rigged: Add Comment** in the editor context menu.
+Select text and use **Teammates: Add Comment** in the editor context menu.
 Use Post in the native thread. Submitted comments and subsequent changes
 are journaled locally. Unsubmitted drafts belong to VS Code. The status bar
-shows connection state. Rigged Undo and Redo are scoped to your journal and
+shows connection state. Teammates Undo and Redo are scoped to your journal and
 reset when the server restarts. Native undo publishes a new local change.
 
-With a private socket, select code and choose **Rigged: Show Selection
+With a private socket, select code and choose **Teammates: Show Selection
 Context** to inspect the source, paired discussions and related symbols.
-**Rigged: Ask About Selection** freezes the selection before opening the
+**Teammates: Ask About Selection** freezes the selection before opening the
 prompt. [Configure ACP agents](https://github.com/hyeondg/rigged#agent-review)
 on the owner and restart it. Choose an agent for the prompt or use **Assign
 to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
@@ -52,7 +52,7 @@ Review proposed edits in Neovim or an ACP client.
 ## Recurring reviews
 
 Enable `allow_schedules` on a trusted native profile. Open a synchronized
-default Thread file and choose **Rigged: Manage Responsibilities**. Save
+default Thread file and choose **Teammates: Manage Responsibilities**. Save
 a template, run it once and inspect the result before activating automatic
 checks. The owner can send file contents and history while editors are
 closed. Use the same command to pause or approve revised instructions.
@@ -62,17 +62,17 @@ explains missed checks, blocked profiles and notification history.
 ## Review child changes
 
 [Configure native teammates](https://github.com/hyeondg/rigged#native-teammates)
-on the owner. Use **Rigged: Ask Native Teammate** from a synchronized file
+on the owner. Use **Teammates: Ask Native Teammate** from a synchronized file
 to start a single review in a new child Thread. Profiles with eligible
 recipients also offer **Coordinate**. This lets the reviewer ask peers
 and delegate up to three additional runs in total. Check the listed
-providers before sending the request. Use **Rigged: Review Child Changes**
+providers before sending the request. Use **Teammates: Review Child Changes**
 to inspect pending Subagent drafts or existing child edits for that file.
 
 Inspect the parent on the left and the proposed result on the right.
-For conflicts, edit the right pane and run **Rigged: Resolve Integration**.
-Inspect the new diff. With the right pane focused, use **Rigged: Approve
-Integration** or **Rigged: Reject Native Draft**. Verification checks
+For conflicts, edit the right pane and run **Teammates: Resolve Integration**.
+Inspect the new diff. With the right pane focused, use **Teammates: Approve
+Integration** or **Teammates: Reject Native Draft**. Verification checks
 snapshot integrity. Approval updates the shared document without saving it
 to disk and closes that child to further integrations.
 

@@ -6,7 +6,7 @@ const { spawn, execFileSync } = require("node:child_process");
 async function main() {
   // Keep the Unix socket short and pass the same physical root to both editors.
   const temp = process.platform === "darwin" ? "/tmp" : os.tmpdir();
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(temp, "rig-")));
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(temp, "teammates-")));
   const root = path.join(home, "repo"),
     socket = path.join(home, "owner");
   fs.mkdirSync(root);
@@ -19,7 +19,7 @@ async function main() {
   fs.writeFileSync(
     path.join(user, "User/settings.json"),
     JSON.stringify({
-      "rigged.socket": socket,
+      "teammates.socket": socket,
       "git.openRepositoryInParentFolders": "always",
       "workbench.startupEditor": "none",
       "security.workspace.trust.enabled": false,
@@ -41,7 +41,7 @@ async function main() {
     }),
   );
   const server = spawn(
-    path.resolve("../../target/debug/rigged"),
+    path.resolve("../../target/debug/teammates"),
     [
       "serve",
       "--socket",
@@ -51,7 +51,10 @@ async function main() {
       "--db",
       path.join(home, "db"),
     ],
-    { stdio: "inherit", env: { ...process.env, RIGGED_ACP_CONFIG: registry } },
+    {
+      stdio: "inherit",
+      env: { ...process.env, TEAMMATES_ACP_CONFIG: registry },
+    },
   );
   try {
     await runTests({
@@ -60,8 +63,8 @@ async function main() {
       extensionDevelopmentPath: path.resolve("."),
       extensionTestsPath: path.resolve("test/suite.js"),
       extensionTestsEnv: {
-        RIGGED_TEST_HOME: home,
-        RIGGED_NVIM: execFileSync("which", ["nvim"], {
+        TEAMMATES_TEST_HOME: home,
+        TEAMMATES_NVIM: execFileSync("which", ["nvim"], {
           encoding: "utf8",
         }).trim(),
       },

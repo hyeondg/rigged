@@ -1,5 +1,5 @@
 local M = {}
-local text = require('rigged.text')
+local text = require('teammates.text')
 local uv = vim.uv or vim.loop
 local attachments = {}
 local next_generation = 0
@@ -84,7 +84,7 @@ function M.path(buf, root)
   end
   local name = vim.api.nvim_buf_get_name(buf)
   if name == '' or vim.bo[buf].buftype ~= '' then
-    return nil, 'Select a named file buffer before asking Rigged'
+    return nil, 'Select a named file buffer before asking Teammates'
   end
   local path = vim.fs.normalize(name)
   root = vim.fs.normalize(root):gsub('/+$', '')

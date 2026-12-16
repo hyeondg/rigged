@@ -1,7 +1,7 @@
 # GitHub guest onboarding
 
-A host runs Rigged and chooses which threads or sessions each guest can see.
-A guest needs the host's URL, a GitHub account and the Rigged client on the
+A host runs Teammates and chooses which threads or sessions each guest can see.
+A guest needs the host's URL, a GitHub account and the Teammates client on the
 machine running their editor. Guests can read shared discussions and reply
 to permitted threads. Source editing and agent commands use the private
 owner socket.
@@ -30,14 +30,14 @@ Neither party needs a `members.json` file for this setup.
 
 | GitHub field | Local test | Hosted example |
 | --- | --- | --- |
-| Application name | `Rigged Development` | `Rigged Discussions` |
-| Homepage URL | `http://127.0.0.1:8787/` | `https://rigged.example.org/` |
-| Authorization callback URL | `http://127.0.0.1:8787/` | `https://rigged.example.org/` |
+| Application name | `Teammates Development` | `Teammates Discussions` |
+| Homepage URL | `http://127.0.0.1:8787/` | `https://teammates.example.org/` |
+| Authorization callback URL | `http://127.0.0.1:8787/` | `https://teammates.example.org/` |
 | Enable Device Flow | Checked | Checked |
 
 **Why is there a callback URL?** GitHub's OAuth App registration form asks
 for one. During device flow the guest enters a code on GitHub and the
-Rigged server polls GitHub for approval. Rigged has no browser callback
+Teammates server polls GitHub for approval. Teammates has no browser callback
 route. Leave `/rpc` for the WebSocket client and `https://github.com/login/device`
 for the guest's browser. Opening the server origin in a browser is not a
 sign-in test.
@@ -46,10 +46,10 @@ sign-in test.
 
 GitHub Apps have a separate **Callback URL** field under **Identifying and
 authorizing users**. GitHub ignores it during device flow. You can leave it
-blank or use the corresponding callback URL above. For a dedicated Rigged
+blank or use the corresponding callback URL above. For a dedicated Teammates
 app, leave **Request user authorization (OAuth) during installation**
 unchecked, select **Enable Device Flow** and clear **Active** under
-**Webhook**. Rigged needs no webhook URL, private key or extra permissions.
+**Webhook**. Teammates needs no webhook URL, private key or extra permissions.
 Copy **Client ID** from the app settings. The numeric **App ID** is a
 different value.
 
@@ -58,14 +58,14 @@ and [GitHub App registration guide](https://docs.github.com/en/apps/creating-git
 
 ## Start the owner
 
-Run the commands below from the Rigged checkout on Linux or macOS with
+Run the commands below from the Teammates checkout on Linux or macOS with
 [the build prerequisites](../README.md#1-check-prerequisites) and
-[just](https://just.systems/) installed. This example hosts the Rigged
+[just](https://just.systems/) installed. This example hosts the Teammates
 checkout itself. For another project, see [Start the owner](shared-server.md#start-the-owner).
 
 ```sh
-export RIGGED_STATE="$HOME/.local/state/rigged/demo"
-export RIGGED_GITHUB_CLIENT_ID="YOUR_ACTUAL_CLIENT_ID"
+export TEAMMATES_STATE="$HOME/.local/state/teammates/demo"
+export TEAMMATES_GITHUB_CLIENT_ID="YOUR_ACTUAL_CLIENT_ID"
 just serve
 ```
 
@@ -77,10 +77,10 @@ WebSocket origin: http://127.0.0.1:8787
 GitHub sign-in enabled. Run 'just access list' to review accounts.
 ```
 
-Alternatively, in VS Code run **Rigged: Configure Connection** and expand
+Alternatively, in VS Code run **Teammates: Configure Connection** and expand
 **Host a server**. Enter the public **Client ID** and local port. The
 sidebar shows the matching local callback URL. Choose **Save & copy start
-command** and run the copied command in a terminal in the Rigged checkout.
+command** and run the copied command in a terminal in the Teammates checkout.
 This saves the public ID and port in VS Code's extension storage. It leaves
 any running server unchanged. Never enter a client secret or access token.
 
@@ -101,7 +101,7 @@ the WebSocket connection. Omit paths, query strings and credentials.
 | --- | --- |
 | Same machine as the server | `http://127.0.0.1:8787` |
 | Another machine using the SSH tunnel below | `http://127.0.0.1:8787` |
-| Another machine using an HTTPS proxy | `https://rigged.example.org` with your own domain |
+| Another machine using an HTTPS proxy | `https://teammates.example.org` with your own domain |
 
 ### HTTPS for guests with only a URL
 
@@ -110,15 +110,15 @@ the host and run a TLS reverse proxy with a trusted certificate on that
 machine. For example, use this Caddyfile with your domain.
 
 ```caddyfile
-rigged.example.org {
+teammates.example.org {
     reverse_proxy /rpc 127.0.0.1:8787
 }
 ```
 
 Preserve the WebSocket upgrade and `Authorization` header. Avoid logging
-credentials or injecting an `Origin` header. Rigged rejects browser-origin
+credentials or injecting an `Origin` header. Teammates rejects browser-origin
 handshakes. The guest enters the HTTPS origin and the client connects to
-`wss://rigged.example.org/rpc`.
+`wss://teammates.example.org/rpc`.
 
 ### SSH for guests who already have shell access
 
@@ -135,27 +135,27 @@ Guest sign-in and discussion grants still apply.
 
 ## Install the guest client
 
-Both editors launch `rigged connect` on the editor host. For VS Code
+Both editors launch `teammates connect` on the editor host. For VS Code
 Remote SSH, install the executable where the workspace extension runs.
-If you already have a current Rigged checkout, start there and skip the
+If you already have a current Teammates checkout, start there and skip the
 first two commands.
 
 ```sh
-git clone https://github.com/hyeondg/rigged.git
-cd rigged
-cargo install --path crates/rigged --locked
+git clone https://github.com/hyeondg/rigged.git teammates
+cd teammates
+cargo install --path crates/teammates --locked
 export PATH="$HOME/.cargo/bin:$PATH"
-unset RIGGED_TOKEN
-command -v rigged
-rigged connect --help
+unset TEAMMATES_TOKEN
+command -v teammates
+teammates connect --help
 ```
 
-Check for `rigged connect --server <SERVER>` in the usage text. If an
-older executable is still active, check `command -v rigged` and reinstall
-from the current checkout with `cargo install --path crates/rigged --locked --force`.
+Check for `teammates connect --server <SERVER>` in the usage text. If an
+older executable is still active, check `command -v teammates` and reinstall
+from the current checkout with `cargo install --path crates/teammates --locked --force`.
 On macOS, add the PATH export to `~/.zshrc` if needed.
 
-A nonempty legacy `RIGGED_TOKEN` takes precedence by default.
+A nonempty legacy `TEAMMATES_TOKEN` takes precedence by default.
 Start a fresh editor process from the shell where you unset it, or select
 **GitHub OAuth** in the VS Code sidebar to override that default.
 
@@ -166,12 +166,12 @@ Start a fresh editor process from the shell where you unset it, or select
 
    ```sh
    (cd extensions/vscode && npm ci && npm run package)
-   code --install-extension extensions/vscode/rigged-0.1.0.vsix --force
+   code --install-extension extensions/vscode/teammates-0.1.0.vsix --force
    ```
 
 2. Quit VS Code completely (Cmd+Q on macOS). Run `code .` in the prepared
    shell. Open a trusted folder with the built-in Git extension enabled.
-3. Click the **Rigged** Activity Bar icon or run **Rigged: Configure
+3. Click the **Teammates** Activity Bar icon or run **Teammates: Configure
    Connection** from the Command Palette (Cmd+Shift+P on macOS or
    Ctrl+Shift+P on Linux). Enter the trusted server URL or choose **Use
    local** for a server on this machine or an SSH tunnel.
@@ -183,16 +183,16 @@ Start a fresh editor process from the shell where you unset it, or select
    Check the username in the sidebar and click **Open shared discussions**.
    Choose **Cancel** while waiting or **Disconnect** after sign-in to start over.
 
-You can also run **Rigged: Shared Discussions** from the Command Palette.
+You can also run **Teammates: Shared Discussions** from the Command Palette.
 For manual configuration, use **Preferences: Open User Settings (JSON)**
-on the workspace host. In a guest-only setup, remove `rigged.socket` and
-`rigged.roots` to disable owner file synchronization. Guest sign-in leaves
+on the workspace host. In a guest-only setup, remove `teammates.socket` and
+`teammates.roots` to disable owner file synchronization. Guest sign-in leaves
 those settings untouched.
 
 ```json
 {
-  "rigged.server": "http://127.0.0.1:8787",
-  "rigged.authentication": "github"
+  "teammates.server": "http://127.0.0.1:8787",
+  "teammates.authentication": "github"
 }
 ```
 
@@ -200,21 +200,21 @@ those settings untouched.
 
 Configure the URL in `init.lua` before running the command. Replace the
 checkout path and server URL below. If your plugin manager already loads
-Rigged, skip the first line. Choose only one of `server`, `socket` and `cmd`
+Teammates, skip the first line. Choose only one of `server`, `socket` and `cmd`
 in a setup call.
 
 ```lua
-vim.opt.runtimepath:prepend(vim.fn.expand('~/Projects/rigged'))
-require('rigged').setup({
+vim.opt.runtimepath:prepend(vim.fn.expand('~/Projects/teammates'))
+require('teammates').setup({
   root = vim.fn.getcwd(),
   server = 'http://127.0.0.1:8787',
 })
 ```
 
 1. Restart Neovim from the prepared shell.
-2. Run `:echo exepath('rigged')`. If empty, fix your PATH or add
-   `binary = vim.fn.expand('~/.cargo/bin/rigged'),` inside the setup table.
-3. Run `:RiggedShared`. Note the code in the prompt and select **Open GitHub**.
+2. Run `:echo exepath('teammates')`. If empty, fix your PATH or add
+   `binary = vim.fn.expand('~/.cargo/bin/teammates'),` inside the setup table.
+3. Run `:TeammatesShared`. Note the code in the prompt and select **Open GitHub**.
 4. [Complete authorization](#complete-authorization). Run `:messages` to
    review notifications if needed.
 
@@ -225,7 +225,7 @@ require('rigged').setup({
 2. Sign in to the intended GitHub account. Enter only the code from the
    connection you just started. Never send the code to another person.
 3. Verify the app name and requested permissions before authorizing.
-   Rigged requests no additional scopes. Return to the editor and allow a
+   Teammates requests no additional scopes. Return to the editor and allow a
    few seconds for the server to check GitHub.
 
 **“Signed in as … Ask the owner to grant access” means sign-in succeeded.**
@@ -235,11 +235,11 @@ Reconnecting requires a new code. Grants survive server restarts.
 
 ## Share a thread or session
 
-On the host, open another terminal in the Rigged checkout. Use the same
+On the host, open another terminal in the Teammates checkout. Use the same
 state directory as the running server.
 
 ```sh
-export RIGGED_STATE="$HOME/.local/state/rigged/demo"
+export TEAMMATES_STATE="$HOME/.local/state/teammates/demo"
 just access list
 ```
 
@@ -258,10 +258,10 @@ entry means nothing has been shared yet.
 
 1. Connect the [owner's Neovim instance](../README.md#4-connect-neovim) to
    the `owner.sock` printed by `just serve`. Open a tracked file such as
-   `README.md` and run `:RiggedAttach`. For a new test thread, run
-   `:RiggedComment Hello from the host!` on a line you can share.
-2. Run `:RiggedThreads` on that file and copy the annotation UUID. For
-   a session, use `:RiggedSessions` and copy its ID.
+   `README.md` and run `:TeammatesAttach`. For a new test thread, run
+   `:TeammatesComment Hello from the host!` on a line you can share.
+2. Run `:TeammatesThreads` on that file and copy the annotation UUID. For
+   a session, use `:TeammatesSessions` and copy its ID.
 3. Review the content before granting access. A thread includes the file
    path, original quote, source version and replies. A session includes
    prompts and answers. Sharing includes future messages on those items.
@@ -272,9 +272,9 @@ just access grant 12345678 --thread THREAD_ID --reply
 just access list
 ```
 
-The guest can now reopen **Rigged: Shared Discussions** or run
-`:RiggedShared` again. Select the thread, read the quote and post a reply.
-The owner can run `:RiggedThreads` again to verify the reply.
+The guest can now reopen **Teammates: Shared Discussions** or run
+`:TeammatesShared` again. Select the thread, read the quote and post a reply.
+The owner can run `:TeammatesThreads` again to verify the reply.
 
 **Each grant replaces the entire selection for that account.** Repeat
 `--thread` or `--session` to keep multiple items. Omit `--reply` for
@@ -293,8 +293,8 @@ This optional check isolates the server and client from editor setup.
 On the guest machine, substitute the same URL you use in the editor.
 
 ```sh
-unset RIGGED_TOKEN
-rigged connect --server http://127.0.0.1:8787
+unset TEAMMATES_TOKEN
+teammates connect --server http://127.0.0.1:8787
 ```
 
 Look for an `auth.github` event with a `user_code`. Keep the process running
@@ -321,10 +321,10 @@ Ctrl+C to stop the check. The editor opens its own connection with a new code.
 | Symptom | What to check |
 | --- | --- |
 | GitHub asks for a callback URI | Use the [registration table](#register-the-app). For local development enter `http://127.0.0.1:8787/`. Check **Enable Device Flow**. |
-| No **Open GitHub** prompt | Run the [terminal check](#test-the-connection-in-a-terminal). Check the editor's PATH, unset `RIGGED_TOKEN` and restart the editor. An existing signed-in connection skips the prompt. |
-| `Configure server in Rigged setup` | Add `server` to the Neovim setup and restart. |
+| No **Open GitHub** prompt | Run the [terminal check](#test-the-connection-in-a-terminal). Check the editor's PATH, unset `TEAMMATES_TOKEN` and restart the editor. An existing signed-in connection skips the prompt. |
+| `Configure server in Teammates setup` | Add `server` to the Neovim setup and restart. |
 | `Connection refused` | Check the host, port and tunnel. On macOS, run `lsof -nP -iTCP:8787 -sTCP:LISTEN` on the host. Use `just serve` for guests. |
-| `401 Unauthorized` | Check that the owner started with `RIGGED_GITHUB_CLIENT_ID`. For HTTPS, check the proxy forwards `/rpc`, the WebSocket upgrade and the authorization header. |
+| `401 Unauthorized` | Check that the owner started with `TEAMMATES_GITHUB_CLIENT_ID`. For HTTPS, check the proxy forwards `/rpc`, the WebSocket upgrade and the authorization header. |
 | `use https or loopback http` | Use `http://127.0.0.1:8787` locally. The client rejects `http://localhost:8787`, plain HTTP to a LAN address and explicit `ws://` or `wss://` URLs. |
 | `use a server origin without credentials, path or query` | Remove `/rpc`, credentials, query parameters and fragments from the editor URL. |
 | Sign-in ends before a code appears | Check the Client ID and device flow setting on the same app. Check outbound HTTPS to GitHub from the owner. |

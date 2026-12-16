@@ -117,7 +117,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
     );
     let scenario = async {
         let mut upgrade = url.as_str().into_client_request()?;
-        upgrade.headers_mut().insert("authorization", "Rigged-GitHub".parse()?);
+        upgrade.headers_mut().insert("authorization", "Teammates-GitHub".parse()?);
         let (mut socket, _) = connect_async_with_config(upgrade, None, true).await?;
         let prompt = socket.next().await.context("no code")??.into_text()?;
         assert!(!prompt.contains("secret"));
@@ -176,7 +176,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         assert_eq!(request(&mut socket, Method::MemoryRelated, query).await?["error"]["code"], "permission_denied");
         assert_eq!(request(&mut socket, Method::SharedRead, read).await?["error"]["code"], "permission_denied");
         let mut upgrade = url.into_client_request()?;
-        upgrade.headers_mut().insert("authorization", "Rigged-GitHub".parse()?);
+        upgrade.headers_mut().insert("authorization", "Teammates-GitHub".parse()?);
         let (mut denied, _) = connect_async_with_config(upgrade, None, true).await?;
         assert!(wait_for_login(&mut denied).await.is_err());
         mock.await??;

@@ -16,7 +16,7 @@ function updateAuth() {
     : "Connect with token";
   el("hint").textContent = github
     ? "Use a trusted server. Sign in with a GitHub device code."
-    : "This sends RIGGED_TOKEN to the selected server.";
+    : "This sends TEAMMATES_TOKEN to the selected server.";
 }
 function showAgents(ids) {
   el("agents").textContent = ids.length

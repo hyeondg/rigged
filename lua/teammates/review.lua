@@ -1,7 +1,7 @@
 local M = {}
-local ui = require('rigged.ui')
-local text = require('rigged.text')
-local operation = require('rigged.workspace').operation_id
+local ui = require('teammates.ui')
+local text = require('teammates.text')
+local operation = require('teammates.workspace').operation_id
 local reviews = {}
 
 local function actor_label(actor, id)
@@ -46,7 +46,7 @@ end
 
 local function pane(content, label, editable)
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, 'rigged://integration/' .. operation() .. '/' .. label)
+  vim.api.nvim_buf_set_name(buf, 'teammates://integration/' .. operation() .. '/' .. label)
   vim.bo[buf].bufhidden = 'wipe'
   vim.bo[buf].swapfile = false
   vim.bo[buf].fixendofline = false
@@ -88,13 +88,14 @@ local function preview(target, candidate)
       end,
     })
     local path = candidate.path == candidate.target_path and candidate.path or candidate.target_path .. ' → ' .. candidate.path
-    local action = conflict and 'Edit the right pane and use :RiggedResolveIntegration' or 'Snapshot verified. Use :RiggedApproveIntegration in the right pane.'
+    local action = conflict and 'Edit the right pane and use :TeammatesResolveIntegration'
+      or 'Snapshot verified. Use :TeammatesApproveIntegration in the right pane.'
     if type(candidate.draft) == 'table' then
       local author = candidate.draft.profile_actor_id and 'Subagent · ' .. candidate.draft.profile_actor_id or 'Native draft'
       ui.message(actor_label(candidate.draft.actor, author) .. ' for ' .. path, candidate.draft.reason)
-      action = action .. ' Use :RiggedRejectIntegration to reject the draft.'
+      action = action .. ' Use :TeammatesRejectIntegration to reject the draft.'
     end
-    vim.notify('Rigged · ' .. path .. '\n' .. action)
+    vim.notify('Teammates · ' .. path .. '\n' .. action)
   end
   if conflict then
     display(nil)
@@ -162,14 +163,16 @@ local function watch(target, run)
     for _, child in ipairs(result.dependents or {}) do
       available = available or type(child.proposal_id) == 'string'
     end
-    vim.notify(available and 'Draft available. Use :RiggedReviewIntegration from the parent file.' or 'Native review complete. Use :Rigged for the answer.')
+    vim.notify(
+      available and 'Draft available. Use :TeammatesReviewIntegration from the parent file.' or 'Native review complete. Use :Teammates for the answer.'
+    )
   end)
 end
 
 local function start(target, prompt)
   request(target, 'actor.list', {}, function(result)
     if #result.actors == 0 then
-      return ui.error('Configure RIGGED_NATIVE_CONFIG on the owner first.')
+      return ui.error('Configure TEAMMATES_NATIVE_CONFIG on the owner first.')
     end
     local choices = {}
     for _, actor in ipairs(result.actors) do
@@ -275,7 +278,7 @@ local function create_plan(target)
                 trigger = option.trigger,
                 expected_revision = 0,
               }, function()
-                vim.notify('Saved inactive. Reopen :RiggedResponsibilities to run once or activate.')
+                vim.notify('Saved inactive. Reopen :TeammatesResponsibilities to run once or activate.')
               end)
             end
             if option.trigger.kind == 'weekly' then
@@ -302,7 +305,7 @@ local function inspect_result(target, plan)
     local label = plan.actor_id .. ' · ' .. last.status .. ' · revision ' .. last.revision
     local detail = 'Earlier triggers combined: ' .. last.coalesced .. '\n' .. answer
     if type(draft) == 'table' then
-      detail = detail .. '\nInspect the draft with :RiggedReviewIntegration.'
+      detail = detail .. '\nInspect the draft with :TeammatesReviewIntegration.'
     end
     ui.message(label, detail)
     ui.open()
@@ -345,7 +348,7 @@ local function manage_plan(target, plan)
       end
       request(target, 'responsibility.' .. action.method, params, function(result)
         local status = type(result.blocked) == 'string' and result.blocked or result.status or (result.active and 'active' or 'inactive')
-        vim.notify('Rigged · ' .. (type(result.denial) == 'string' and result.denial or status))
+        vim.notify('Teammates · ' .. (type(result.denial) == 'string' and result.denial or status))
       end)
     end
     if action.method == 'pause' then
@@ -478,13 +481,13 @@ function M.decide(action)
           reviews[buf] = nil
           target.state.workspace:on_event('workspace.changed')
           ui.message('Integrated into the shared Thread', result.delta_id)
-          vim.notify('Rigged · Integrated ' .. result.path .. '. Disk unchanged.')
+          vim.notify('Teammates · Integrated ' .. result.path .. '. Disk unchanged.')
         end
       )
     else
       request(target, 'integration.reject', review.handle, function()
         reviews[buf] = nil
-        vim.notify('Rigged · Draft rejected.')
+        vim.notify('Teammates · Draft rejected.')
       end)
     end
   end)

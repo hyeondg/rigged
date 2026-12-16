@@ -111,7 +111,7 @@ impl Server {
                 "initialize",
                 json!({
                     "processId":std::process::id(),"rootUri":root_uri.as_str(),
-                    "clientInfo":{"name":"rigged","version":env!("CARGO_PKG_VERSION")},
+                    "clientInfo":{"name":"teammates","version":env!("CARGO_PKG_VERSION")},
                     "capabilities":{
                         "general":{"positionEncodings":["utf-8","utf-16","utf-32"]},
                         "textDocument":{

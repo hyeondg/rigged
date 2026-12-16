@@ -22,7 +22,7 @@ test("round avatars are local, stable and safe for untrusted names", () => {
   assert.doesNotMatch(svg("A</text><script>bad()</script>"), /script/);
 });
 
-const temp = () => mkdtempSync(join(tmpdir(), "rigged-test-"));
+const temp = () => mkdtempSync(join(tmpdir(), "teammates-test-"));
 test("frozen UTF-16 selection, CRLF, combining mark, supplementary scalar and final LF", () => {
   const s = span("X\r\n한😀é\r\n", 3, 8);
   assert.deepEqual(

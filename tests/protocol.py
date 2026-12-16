@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Black-box tests for the real Rigged JSONL service; only loopback model fixtures are used.
+"""Black-box tests for the real Teammates JSONL service; only loopback model fixtures are used.
 
 Build the sidecar first, then run ``python3 tests/protocol.py``. Set
-RIGGED_BIN to exercise another built executable. Each child uses an isolated agent configuration.
+TEAMMATES_BIN to exercise another built executable. Each child uses an isolated agent configuration.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ def fixture_uuid(label):
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 BINARY = Path(
-    os.environ.get("RIGGED_BIN", REPOSITORY / "target/debug/rigged")
+    os.environ.get("TEAMMATES_BIN", REPOSITORY / "target/debug/teammates")
 ).resolve()
 TIMEOUT = 10.0
 
@@ -51,17 +51,17 @@ class Client:
         acp_config: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
-        environment["RIGGED_ACP_CONFIG"] = str(
+        environment["TEAMMATES_ACP_CONFIG"] = str(
             acp_config or Path(__file__).with_name("agents.json").resolve()
         )
-        environment.pop("RIGGED_NATIVE_CONFIG", None)
+        environment.pop("TEAMMATES_NATIVE_CONFIG", None)
         if native_config is not None:
-            environment.pop("RIGGED_ACP_CONFIG")
+            environment.pop("TEAMMATES_ACP_CONFIG")
             environment["HOME"] = str(root)
-            environment["RIGGED_NATIVE_CONFIG"] = str(native_config)
-            environment["RIGGED_TEST_KEY"] = "private-fixture-key"
+            environment["TEAMMATES_NATIVE_CONFIG"] = str(native_config)
+            environment["TEAMMATES_TEST_KEY"] = "private-fixture-key"
         self.plan = database.with_suffix(".fixture.json")
-        environment["RIGGED_FIXTURE_PLAN"] = str(self.plan)
+        environment["TEAMMATES_FIXTURE_PLAN"] = str(self.plan)
         command = [str(BINARY), "serve", "--db", str(database), "--root", str(root)]
         if treesitter_config is not None:
             command.extend(["--treesitter-config", str(treesitter_config)])
@@ -114,11 +114,11 @@ class Client:
             kind, value = self.incoming.get(timeout=max(timeout, 0.001))
         except queue.Empty as error:
             raise TimeoutError(
-                f"timed out waiting for Rigged\n{self._diagnostics()}"
+                f"timed out waiting for Teammates\n{self._diagnostics()}"
             ) from error
         if kind != "message":
             raise AssertionError(
-                f"Rigged output ended unexpectedly ({kind}: {value!r}); "
+                f"Teammates output ended unexpectedly ({kind}: {value!r}); "
                 f"exit={self.process.poll()}\n{self._diagnostics()}"
             )
         assert isinstance(value, dict)
@@ -135,7 +135,7 @@ class Client:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"expected Rigged response did not arrive\n{self._diagnostics()}"
+                    f"expected Teammates response did not arrive\n{self._diagnostics()}"
                 )
             message = self._next(remaining)
             if predicate(message):
@@ -158,7 +158,7 @@ class Client:
             self.process.stdin.flush()
         except (BrokenPipeError, OSError) as error:
             raise AssertionError(
-                f"cannot write to Rigged\n{self._diagnostics()}"
+                f"cannot write to Teammates\n{self._diagnostics()}"
             ) from error
         return self.wait_for(lambda message: message.get("id") == identifier)
 
@@ -238,7 +238,7 @@ class NativeTeammateTests(unittest.TestCase):
         profile = {
             "model": "fixture",
             "base_url": f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1",
-            "api_key_env": "RIGGED_TEST_KEY",
+            "api_key_env": "TEAMMATES_TEST_KEY",
             "instructions": "Review edits.",
             "allow_read_file": True,
             "allow_read_context": True,
@@ -1771,11 +1771,11 @@ class ProtocolTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         if not BINARY.is_file():
             raise RuntimeError(
-                f"Rigged executable not found at {BINARY}; run cargo build first or set RIGGED_BIN"
+                f"Teammates executable not found at {BINARY}; run cargo build first or set TEAMMATES_BIN"
             )
 
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="rigged-protocol-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="teammates-protocol-")
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
         self.root = self.directory / "project"
@@ -1783,14 +1783,14 @@ class ProtocolTests(unittest.TestCase):
         self.file = self.root / "src/main.rs"
         self.disk_text = "fn main() {}\n"
         self.file.write_text(self.disk_text, encoding="utf-8")
-        self.database = self.directory / "state" / "rigged.sqlite3"
+        self.database = self.directory / "state" / "teammates.sqlite3"
         self.client = self.start_client()
 
     def start_client(self) -> Client:
         client = Client(self.root, self.database)
         self.addCleanup(client.close)
         hello = client.request("hello")
-        self.assertEqual(hello["name"], "rigged")
+        self.assertEqual(hello["name"], "teammates")
         self.assertEqual(hello["protocol_version"], 1)
         self.assertEqual(Path(hello["root"]), self.root)
         return client
@@ -1829,7 +1829,7 @@ class ProtocolTests(unittest.TestCase):
                 "session_id": session["id"],
                 "snapshot_id": snapshot["id"],
                 "prompt": "Add an explanatory copper comment.",
-                "agent_id": "slow" if delay_ms else "rigged",
+                "agent_id": "slow" if delay_ms else "teammates",
             },
         )
 
@@ -1999,16 +1999,16 @@ class ProtocolTests(unittest.TestCase):
 
     def test_switch_agents_within_session(self) -> None:
         listing = self.client.request("agent.list")
-        self.assertEqual(listing["agents"], ["echo", "review", "rigged", "slow"])
-        self.assertEqual(listing["default"], "rigged")
+        self.assertEqual(listing["agents"], ["echo", "review", "slow", "teammates"])
+        self.assertEqual(listing["default"], "teammates")
         reviewer = listing["actors"]["review"]
         self.assertEqual(reviewer["name"], "Code Reviewer")
         self.assertTrue(uuid.UUID(reviewer["uuid"]).int)
-        self.assertNotEqual(reviewer["uuid"], listing["actors"]["rigged"]["uuid"])
+        self.assertNotEqual(reviewer["uuid"], listing["actors"]["teammates"]["uuid"])
         self.assertEqual(self.client.request("hello")["acp"], listing)
         session, snapshot = self.capture()
         first, _ = self.complete_agent(session, snapshot)
-        self.assertEqual(first["agent_id"], "rigged")
+        self.assertEqual(first["agent_id"], "teammates")
         run = self.client.request(
             "run.start",
             dict(
@@ -2063,13 +2063,13 @@ class ProtocolTests(unittest.TestCase):
                 "session_id": session["id"],
                 "snapshot_id": snapshot["id"],
                 "prompt": "Exercise encoded proposal admission.",
-                "agent_id": "rigged",
+                "agent_id": "teammates",
             },
         )
         failure = self.client.event("run.failed", run["id"], timeout=20.0)
         self.assertIn("serialized proposal", failure["message"])
         self.assertIn("frame limit", failure["message"])
-        self.assertEqual(self.client.request("hello")["name"], "rigged")
+        self.assertEqual(self.client.request("hello")["name"], "teammates")
         resumed = self.client.request("session.resume", {"session_id": session["id"]})
         self.assertFalse(
             resumed["proposals"], "an oversized proposal must not be persisted"

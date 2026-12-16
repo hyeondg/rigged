@@ -1,6 +1,6 @@
 -- Endpoint mode keeps the existing buffer leases, UI and guarded projector.
-local Workspace = require('rigged.workspace')
-local text = require('rigged.text')
+local Workspace = require('teammates.workspace')
+local text = require('teammates.text')
 local uv = vim.uv or vim.loop
 local uuid, active = Workspace.operation_id, Workspace.active
 local Shared = {}
@@ -101,7 +101,7 @@ end
 
 function Shared:connected(client)
   self.client = client
-  self:_message('Shared endpoint connected', 'Selective undo resets on server restart. Use :RiggedUndo or :RiggedRedo.')
+  self:_message('Shared endpoint connected', 'Selective undo resets on server restart. Use :TeammatesUndo or :TeammatesRedo.')
   client:request('workspace.subscribe', {}, function(err, head)
     if self.client ~= client or err then
       return
@@ -482,7 +482,7 @@ end
 function Shared:reconcile(buf)
   local entry = self.entries[buf]
   if not entry or not entry.blocked or not entry.reviewed_text then
-    self:_error('Review with :RiggedRecover first')
+    self:_error('Review with :TeammatesRecover first')
     return
   end
   local s, d = self.shared, self.shared.docs[entry.path]
@@ -525,14 +525,14 @@ local function install(ws, opts)
   ws.lock = assert(uv.fs_open(ws.file .. '.lock', 'a', 384))
   if ffi.C.flock(ws.lock, 6) ~= 0 then -- LOCK_EX | LOCK_NB
     uv.fs_close(ws.lock)
-    error('Rigged journal locked: ' .. ws.file)
+    error('Teammates journal locked: ' .. ws.file)
   end
   local ok, reason = pcall(function()
     if uv.fs_stat(ws.file) then
       ws.shared = vim.json.decode(table.concat(vim.fn.readfile(ws.file, 'b'), '\n'))
       assert(
         ws.shared.format == 2 and ws.shared.root == ws.opts.root and ws.shared.endpoint == opts.socket and ws.shared.thread_id == opts.thread_id,
-        'Wrong Rigged journal'
+        'Wrong Teammates journal'
       )
     else
       ws.shared = {

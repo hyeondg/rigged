@@ -59,7 +59,7 @@ pub(super) enum Input {
 struct ToolInvocation(Invocation);
 
 impl ContextValue for ToolInvocation {
-    const KEY: &'static str = "rigged.invocation";
+    const KEY: &'static str = "teammates.invocation";
 }
 
 fn file_schema() -> Value {

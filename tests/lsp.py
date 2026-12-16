@@ -175,7 +175,7 @@ class LanguageServerTests(unittest.TestCase):
             ],
             env=dict(
                 os.environ,
-                RIGGED_ACP_CONFIG=str(
+                TEAMMATES_ACP_CONFIG=str(
                     Path(__file__).with_name("agents.json").resolve()
                 ),
             ),
@@ -282,7 +282,7 @@ class LanguageServerTests(unittest.TestCase):
             "annotation.assign",
             annotation_id=focal["annotation_id"],
             op_id=fixture_uuid("assign"),
-            agent_id="rigged",
+            agent_id="teammates",
         )
         self.assertEqual(task["base_version"], focal["version"])
         (self.root / "crash").touch()
@@ -312,7 +312,7 @@ class LanguageServerTests(unittest.TestCase):
                 "annotation.assign",
                 annotation_id=focal["annotation_id"],
                 op_id=fixture_uuid("assign"),
-                agent_id="rigged",
+                agent_id="teammates",
             )
             for _ in range(200):
                 if (self.root / "waiting").exists():
@@ -389,7 +389,7 @@ class LanguageServerTests(unittest.TestCase):
             ],
             env=dict(
                 os.environ,
-                RIGGED_ACP_CONFIG=str(
+                TEAMMATES_ACP_CONFIG=str(
                     Path(__file__).with_name("agents.json").resolve()
                 ),
             ),

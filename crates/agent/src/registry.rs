@@ -26,11 +26,11 @@ pub struct Registry {
 
 impl Registry {
     pub fn load() -> Result<Self> {
-        if let Some(path) = std::env::var_os("RIGGED_ACP_CONFIG") {
+        if let Some(path) = std::env::var_os("TEAMMATES_ACP_CONFIG") {
             return Self::read(Path::new(&path));
         }
         let Some(home) = std::env::var_os("HOME") else { return Ok(Self::default()) };
-        let path = PathBuf::from(home).join(".config/rigged/agents.json");
+        let path = PathBuf::from(home).join(".config/teammates/agents.json");
         if path.try_exists()? { Self::read(&path) } else { Ok(Self::default()) }
     }
 
@@ -76,7 +76,7 @@ impl Registry {
     pub fn resolve(&self, id: &str) -> Result<(String, Command)> {
         ensure!(
             !self.agents.is_empty(),
-            "agent_configuration: configure an ACP agent in ~/.config/rigged/agents.json and restart the owner"
+            "agent_configuration: configure an ACP agent in ~/.config/teammates/agents.json and restart the owner"
         );
         let id = if id.is_empty() {
             self.default.as_deref().context("agent_configuration: select an ACP agent")?
@@ -90,8 +90,8 @@ impl Registry {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture() -> Self {
         Self {
-            default: Some("rigged".into()),
-            agents: BTreeMap::from([("rigged".into(), Command {
+            default: Some("teammates".into()),
+            agents: BTreeMap::from([("teammates".into(), Command {
                 grants: Grants { allow_read_file: true, allow_read_context: true, allow_drafts: true },
                 name: None,
                 command: "false".into(),

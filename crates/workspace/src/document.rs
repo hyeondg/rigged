@@ -141,7 +141,7 @@ impl Document {
         let local_id = self.buffer.remote_id();
         let buffer = if edits.iter().any(|(_, replacement)| replacement.contains('\r')) {
             // Zed normalizes lone CR characters, which would change
-            // the byte offsets of an existing Rigged document.
+            // the byte offsets of an existing Teammates document.
             for (range, replacement) in edits.iter().rev() {
                 rope.replace(range.clone(), replacement);
             }

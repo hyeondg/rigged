@@ -90,9 +90,10 @@ impl Workspace {
                 validate_text(text, MAX_FILE, "resolution")?;
                 ensure!(
                     !text.contains('\r')
-                        && !text
-                            .lines()
-                            .any(|line| matches!(line, "<<<<<<< Rigged parent" | "=======" | ">>>>>>> Rigged child")),
+                        && !text.lines().any(|line| matches!(
+                            line,
+                            "<<<<<<< Teammates parent" | "=======" | ">>>>>>> Teammates child"
+                        )),
                     "invalid_params: use LF text and remove conflict markers"
                 );
                 candidate["resolved_from"] = id.into();

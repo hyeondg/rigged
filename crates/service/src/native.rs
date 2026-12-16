@@ -67,7 +67,7 @@ impl Profile {
 
 impl Profiles {
     pub(super) fn load() -> Result<Self> {
-        let Some(path) = std::env::var_os("RIGGED_NATIVE_CONFIG") else { return Ok(Self::default()) };
+        let Some(path) = std::env::var_os("TEAMMATES_NATIVE_CONFIG") else { return Ok(Self::default()) };
         let registry: Self = serde_json::from_slice(&std::fs::read(path)?).context("invalid native configuration")?;
         ensure!(registry.profiles.len() <= 128, "too many native profiles");
         for (name, profile) in &registry.profiles {

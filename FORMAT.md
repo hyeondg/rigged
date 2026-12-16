@@ -1,4 +1,4 @@
-# Formatting Rigged changes
+# Formatting Teammates changes
 
 Before finishing a change, run the formatter for **each subproject you touched**.
 Start at the repository root. For Lua, Python and VS Code, replace the example
@@ -27,8 +27,8 @@ format_lua() {
   npx --yes @johnnymorganz/stylua-bin@2.7.0 --syntax LuaJIT \
     --indent-type Spaces --indent-width 2 --quote-style AutoPreferSingle "$@"
 }
-format_lua --verify lua/rigged/init.lua plugin/rigged.lua tests/neovim.lua
-format_lua --check lua/rigged/init.lua plugin/rigged.lua tests/neovim.lua
+format_lua --verify lua/teammates/init.lua plugin/teammates.lua tests/neovim.lua
+format_lua --check lua/teammates/init.lua plugin/teammates.lua tests/neovim.lua
 ```
 
 If the check shows another formatting change, repeat the write and check

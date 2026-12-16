@@ -15,7 +15,7 @@ Clients retain editor views, cached source snapshots, and durable offline journa
 
 ## 1. Release contract
 
-VS Code and Neovim are equal clients of one server-owned Rigged workspace. The
+VS Code and Neovim are equal clients of one server-owned Teammates workspace. The
 first VS Code release must include automatic synchronization of text, document
 identity, annotations, replies, rebinding decisions, and discussion status.
 Manual packet exchange is useful for diagnostics and fixtures, but does not
@@ -24,7 +24,7 @@ meet the release requirement.
 The primary interaction is:
 
 1. Select one nonempty, contiguous span in a Git-tracked working-tree file.
-2. Invoke **Rigged: Add Comment** from the editor context menu.
+2. Invoke **Teammates: Add Comment** from the editor context menu.
 3. Compose and submit a native inline comment.
 4. Preserve the selected source view, even if typing continues during composition.
 5. Show the comment automatically in other clients joined to the same workspace.
@@ -59,7 +59,7 @@ comment intent locally while awaiting coordinated registration.
 
 These findings follow from [workspace.rs](../../crates/workspace/src/workspace.rs),
 [service.rs](../../crates/service/src/service.rs), and
-[the Neovim adapter](../../lua/rigged/workspace.lua).
+[the Neovim adapter](../../lua/teammates/workspace.lua).
 
 Five backend details require particular attention:
 
@@ -77,7 +77,7 @@ Five backend details require particular attention:
 
 ## 3. Central server ownership and client sessions
 
-Run a shared `rigged` Rust server and connect both editor types to its endpoint.
+Run a shared `teammates` Rust server and connect both editor types to its endpoint.
 Inside the server, one serialized workspace actor owns each workspace's native
 text history, document catalog, SQLite transactions, annotation records, semantic
 index, operation receipts, and task admission. A single-workspace process is
@@ -184,10 +184,10 @@ Replies, resolve/reopen, explicit rebind, and assignment are separate actions.
 The [official comment sample](https://github.com/microsoft/vscode-extension-samples/tree/main/comment-sample)
 provides the relevant presentation and submitted-reply pattern.
 
-Contribute `rigged.addComment` to `editor/context`, with a condition such as:
+Contribute `teammates.addComment` to `editor/context`, with a condition such as:
 
 ```text
-editorTextFocus && editorHasSelection && rigged.selectionCommentable
+editorTextFocus && editorHasSelection && teammates.selectionCommentable
 ```
 
 The computed context includes supported resource, Git membership, one selection,
@@ -274,7 +274,7 @@ seen when selecting the source.
 
 ### Coordinates and text representation
 
-VS Code positions use UTF-16 code units; Rigged ranges use UTF-8 bytes. See the
+VS Code positions use UTF-16 code units; Teammates ranges use UTF-8 bytes. See the
 [Position and TextDocument API](https://code.visualstudio.com/api/references/vscode-api).
 Convert against the immutable captured string, using line-prefix measurements
 for the same normalized representation. Reject boundaries within a surrogate
@@ -562,7 +562,7 @@ This method requires a feasibility milestone. Reusing a native peer on a fork
 that omits its later operations can collide with native counters. Conversely,
 creating a fresh fork for every change and importing its effects does not
 automatically make those effects local entries in the canonical undo manager.
-Rigged already excludes canonical agent-fork imports from user undo.
+Teammates already excludes canonical agent-fork imports from user undo.
 
 One concrete candidate is a bounded authoring-segment design:
 
@@ -643,9 +643,9 @@ while an apply is unresolved and suppress only a positively matched successful
 projection. A blanket `ignoreChanges` flag can discard user typing. If application
 fails, process intervening changes and recompute from the new view.
 
-Native editor undo and Rigged selective undo have distinct behavior. Undo-stop
+Native editor undo and Teammates selective undo have distinct behavior. Undo-stop
 flags group native edits; they do not remove remote changes from native history.
-Expose dedicated Rigged Undo/Redo and test that they preserve other clients' effects.
+Expose dedicated Teammates Undo/Redo and test that they preserve other clients' effects.
 
 Separate three thread states:
 
@@ -730,7 +730,7 @@ conservatively. Do not label every document event as a human-authored edit, and
 do not claim that watching HEAD alone makes an external checkout atomic.
 
 Server-driven buffer synchronization is separate from writing physical files.
-Rigged comment creation and projection do not call save, stage, or commit.
+Teammates comment creation and projection do not call save, stage, or commit.
 User-enabled editor autosave can still write a projected buffer. Clients may use
 the same checkout or separate worktrees attached to the shared server workspace.
 If concurrent saves to one physical checkout must be coordinated, add a cooperative
@@ -768,7 +768,7 @@ Server configuration controls native grammar loading and agent execution.
 | `crates/service/src/shared.rs` and `crates/workspace/src/branch.rs` | Atomic snapshot/subscription, committed event fan-out, resume cursors and backpressure |
 | `crates/workspace/src/workspace.rs` and `crates/service/src/service.rs` | Representation, centralized registration, authored views, per-client undo and retry fix |
 | `migrations/` | Durable server events, issuer-scoped receipts and client authoring metadata |
-| `lua/rigged/` | Shared-server transport, journal recovery, projection and sync state |
+| `lua/teammates/` | Shared-server transport, journal recovery, projection and sync state |
 | `crates/acp/src/acp.rs` | Agent-session adapter connected to the same canonical owner |
 | `tests/` and extension tests | Multi-client server and real editor-host verification |
 
@@ -852,7 +852,7 @@ the first release.
 | Multi-root, submodule, linked worktree | Correct repository, client journal, and server workspace binding |
 | Client and server on different hosts | Use logical paths, client Git provenance, and server-local parser configuration |
 | Checkout during queued work | Preserve work; do not publish it into an invalidated scope |
-| Comment creation and normal projection | No Rigged-initiated save, stage, or commit |
+| Comment creation and normal projection | No Teammates-initiated save, stage, or commit |
 
 The first complete demonstration uses one Rust server and two differently typed
 clients connected to the same workspace. Select and post in VS Code, observe the

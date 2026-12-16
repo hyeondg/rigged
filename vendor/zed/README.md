@@ -20,8 +20,8 @@ manifests, pins the published GPUI SumTree and utility crates to 0.3.0
 and uses Zed’s own instrumentation macro with tracing disabled. The
 formatter preserves the upstream Rust sources.
 
-These crates serve as path dependencies of Rigged. Zed’s editor-specific
+These crates serve as path dependencies of Teammates. Zed’s editor-specific
 test harness, dev dependencies, test-support features and benchmarks are
-outside this build. Run `cargo test --workspace --locked` from the Rigged
-repository root to exercise these dependencies through Rigged’s inline
+outside this build. Run `cargo test --workspace --locked` from the Teammates
+repository root to exercise these dependencies through the inline Teammates
 document, replication, selection and language-service tests.

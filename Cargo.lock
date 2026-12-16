@@ -2774,31 +2774,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rigged"
-version = "0.1.0"
-dependencies = [
- "acp",
- "agent",
- "anyhow",
- "assignment",
- "clap",
- "fs2",
- "futures-util",
- "protocol",
- "rig-core",
- "semantic",
- "serde",
- "serde_json",
- "service",
- "store",
- "tempfile",
- "tokio",
- "tokio-util",
- "uuid",
- "workspace",
-]
-
-[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3522,6 +3497,31 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "teammates"
+version = "0.1.0"
+dependencies = [
+ "acp",
+ "agent",
+ "anyhow",
+ "assignment",
+ "clap",
+ "fs2",
+ "futures-util",
+ "protocol",
+ "rig-core",
+ "semantic",
+ "serde",
+ "serde_json",
+ "service",
+ "store",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "workspace",
 ]
 
 [[package]]

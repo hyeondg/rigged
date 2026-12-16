@@ -1,4 +1,4 @@
-# Teammates in Rigged
+# Teammates in Teammates
 
 **Implementation plan · Proposed · 16 December 2026**
 
@@ -6,7 +6,7 @@ Baseline [b3d0756](https://github.com/hyeondg/rigged/tree/b3d0756981e8b7df2f4fa3
 
 A person should be able to select a function, ask a teammate to investigate it every week, leave the editor, and return to a reviewable change. Another person should be able to ask why that function behaves as it does and reach the exact edit, discussion and evidence, even after a rename or a rejected alternative.
 
-**The durable unit of collaboration is the Thread.** Actors contribute to it. A Workspace supplies the directories. Memory finds the relevant Threads. Rigged owns the execution loop and commits every authorized effect. Rig supplies model calls, message formats and tool contracts inside the Rust service. Closing a chat, replacing a model or restarting a worker leaves the work intact.
+**The durable unit of collaboration is the Thread.** Actors contribute to it. A Workspace supplies the directories. Memory finds the relevant Threads. Teammates owns the execution loop and commits every authorized effect. Rig supplies model calls, message formats and tool contracts inside the Rust service. Closing a chat, replacing a model or restarting a worker leaves the work intact.
 
 This document proposes changes. [The current workspace](replicated-workspace.md) and [protocol v1](../protocol.md) describe shipped behavior. Names, wire examples, limits and migration stages below are proposals unless explicitly marked current.
 
@@ -301,7 +301,7 @@ A teammate may propose a reusable rule from feedback. Store it as a versioned de
 
 A Human creates a teammate from a role template or a blank profile. Configure its objective, operating instructions, success criteria, skill revisions, model profile, eligible Threads, paths, tools, schedule, resource budget, reporting destination and escalation owner. Preview the effective permissions, initial context and first proposed action. Start with a supervised run. Recurrence requires an explicit activation decision.
 
-| Product behavior | Rigged implementation | Evidence shown to a Human |
+| Product behavior | Teammates implementation | Evidence shown to a Human |
 | --- | --- | --- |
 | Own ongoing work | Durable responsibility with a trigger, success condition and owner | Next check, last result, blocker and upcoming deadline |
 | Monitor a project | A subscription evaluates relevant committed changes against declared conditions | Triggering version and reason for acting or skipping |
@@ -312,7 +312,7 @@ A Human creates a teammate from a role template or a blank profile. Configure it
 | Redirect or take over | Fence the current generation and append new Human instructions | Preserved partial results and a clear next owner |
 | Work outside the editor | Owner scheduler and optional connector workers | Auditable inputs, outputs, delivery receipts and failures |
 
-Templates contain no credentials. Adapt the first template to Rigged’s domain. A **Reliability Reviewer** watches changes to retry logic, finds related tests, checks prior decisions, drafts a patch in a child Thread and requests review. It may read approved paths and write its child. It cannot merge, contact outside services or deploy unless separately authorized.
+Templates contain no credentials. Adapt the first template to the Teammates domain. A **Reliability Reviewer** watches changes to retry logic, finds related tests, checks prior decisions, drafts a patch in a child Thread and requests review. It may read approved paths and write its child. It cannot merge, contact outside services or deploy unless separately authorized.
 
 ### Communication and delegation
 
@@ -385,11 +385,11 @@ remains a design target.
 
 ```mermaid
 flowchart TD
-    UI["Neovim and VS Code"] --> Owner["Rigged owner"]
+    UI["Neovim and VS Code"] --> Owner["Teammates owner"]
     Trigger["Schedules and authorized events"] --> Owner
     Owner --> Journal["Thread history and execution journal"]
     Owner --> Memory["Pinned Memory projections"]
-    Owner --> Runner["Rigged Run coordinator"]
+    Owner --> Runner["Teammates Run coordinator"]
     Runner --> Model["Rig model calls"]
     Runner --> Tools["Rig typed tools"]
     Tools --> Broker["Owner permission and effect broker"]
@@ -400,7 +400,7 @@ Add a native Rust execution path in the existing service. Retain ACP for existin
 
 **Rig boundary.** Evaluate `rig` 0.47.2 against the project toolchain and lockfile as the initial library baseline. Pin the tested revision. The following source links refer to that release’s source commit. The runtime owns its domain records and converts them at a small Rust boundary.
 
-| Requirement | Rig primitive | Rigged responsibility |
+| Requirement | Rig primitive | Teammates responsibility |
 | --- | --- | --- |
 | Build one turn | [`CompletionRequest`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/completion/request.rs#L1550-L1633) | Assemble authorized messages, model profile, tools, constraints and token allowance |
 | Invoke a model | [`Model::call` and `Model::stream`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/driver.rs#L369-L392) | Select provider, apply timeout and cancellation, record attempts, usage and normalized outcomes |
@@ -526,7 +526,7 @@ worker only after commit. The implementation stages below describe the original 
 | [Store](../../crates/store/src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
 | [Assignments](../../crates/assignment/src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |
 | [Shared owner](../../crates/service/src/shared.rs) and [WebSocket access](../../crates/service/src/websocket.rs) separate owner and guest rights | Derive Actor from connection identity and enforce capabilities on reads, streams, search and effects. | Guests retain only the items and operations explicitly shared. |
-| [VS Code](../../extensions/vscode/src/core.ts) and [Neovim](../../lua/rigged/workspace.lua) keep client state and offline journals | Namespace attachments, undo, pending operations and cursors by Workspace, Thread and file incarnation. | Switching branches cannot relabel queued edits. |
+| [VS Code](../../extensions/vscode/src/core.ts) and [Neovim](../../lua/teammates/workspace.lua) keep client state and offline journals | Namespace attachments, undo, pending operations and cursors by Workspace, Thread and file incarnation. | Switching branches cannot relabel queued edits. |
 
 ### Proposed persistence boundaries
 
@@ -611,12 +611,12 @@ For Memory, create a reviewed query set of known File–Thread–Delta triples. 
 
 ## References
 
-These sources describe product behavior and library contracts. Rigged’s schema, authorization model, naming, ranking algorithm, protocol and roadmap are design choices. No claim is made about Perplexity’s private service topology or database implementation.
+These sources describe product behavior and library contracts. The Teammates schema, authorization model, naming, ranking algorithm, protocol and roadmap are design choices. No claim is made about Perplexity’s private service topology or database implementation.
 
 - [Perplexity Teammates](https://www.perplexity.ai/teammates) and [product overview](https://www.perplexity.ai/en-GB/hub/products/teammates) — ongoing ownership and monitoring.
 - [Ongoing work](https://www.perplexity.ai/en-GB/hub/blog/teammates-are-agents-for-complex-ongoing-work), [multiplayer projects](https://www.perplexity.ai/en-GB/hub/blog/multiplayer-teammates) and [prebuilt roles](https://www.perplexity.ai/en-GB/hub/blog/pre-built-teammates-get-work-started-faster) — handoffs, shared deliverables, feedback, role setup, schedules and oversight.
-- [Perplexity Agent API](https://docs.perplexity.ai/docs/agent-api/quickstart) and [run configuration](https://docs.perplexity.ai/docs/agent-api/building-agents/define-the-run) — public execution controls. Rigged counts attempts explicitly and does not promise wire compatibility.
+- [Perplexity Agent API](https://docs.perplexity.ai/docs/agent-api/quickstart) and [run configuration](https://docs.perplexity.ai/docs/agent-api/building-agents/define-the-run) — public execution controls. Teammates counts attempts explicitly and does not promise wire compatibility.
 - [DeltaDB](https://delta.dev/deltadb), [Worktrees](https://delta.dev/docs/concepts/worktrees), [Threads](https://delta.dev/docs/agents/threads), [Subagents](https://delta.dev/docs/agents/subagents) and [Review and sync](https://delta.dev/docs/agents/review-and-sync) — attributed change history, separate logical Worktrees and physical checkouts, branching, isolation and explicit integration.
 - [Zed windows and projects](https://zed.dev/docs/windows-and-projects) — directory roots and the distinction between an editor view and project contents.
 - [Rig](https://github.com/0xPlaygrounds/rig) and [the inspected release source](https://github.com/0xPlaygrounds/rig/tree/681638ff4d5d9dc84b115568947da9396a055a5c) — library primitives for calling models and implementing tools.
-- [Loro 1.20.0 source](https://docs.rs/crate/loro/1.20.0/source/src/lib.rs), [Rigged’s current context design](selection-context.md), [shared server](../shared-server.md) and [historical architecture proposal](architecture.md) — implementation baseline and earlier alternatives. The historical proposal predates the current ACP registry.
+- [Loro 1.20.0 source](https://docs.rs/crate/loro/1.20.0/source/src/lib.rs), [Current Teammates context design](selection-context.md), [shared server](../shared-server.md) and [historical architecture proposal](architecture.md) — implementation baseline and earlier alternatives. The historical proposal predates the current ACP registry.

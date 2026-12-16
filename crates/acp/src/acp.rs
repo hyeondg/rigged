@@ -1,4 +1,4 @@
-//! ACP v1 connection to Rigged's durable owner. The SDK handles JSON-RPC,
+//! ACP v1 connection to the durable Teammates owner. The SDK handles JSON-RPC,
 //! while the owner serializes document mutations and reviewed commits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -179,7 +179,7 @@ pub async fn serve(
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .context("cannot start Rigged owner process")?;
+            .context("cannot start Teammates owner process")?;
         let child_stdin = child.stdin.take().context("missing sidecar stdin")?;
         let child_stdout = child.stdout.take().context("missing sidecar stdout")?;
         legacy = Some(child);
@@ -199,7 +199,7 @@ pub async fn serve(
         writer.flush().await?;
         Ok(writer)
     });
-    let agent = Agent.v1().name("rigged").on_receive_dispatch(
+    let agent = Agent.v1().name("teammates").on_receive_dispatch(
         async move |message: Dispatch, _| {
             // Never wait for a turn in the dispatch loop. The client can cancel it
             // or answer a permission request while the owner is still running.
@@ -248,7 +248,7 @@ pub async fn serve(
                     tokio::select! {
                         Some(input) = inbox.recv() => adapter.incoming(input).await?,
                         line = owner.next() => {
-                            let line = line.context("Rigged owner process closed its connection")??;
+                            let line = line.context("Teammates owner process closed its connection")??;
                             adapter.owner_message(serde_json::from_str(&line)?).await?;
                         }
                         _ = adapter.client.incoming_closed() => break,
@@ -339,7 +339,7 @@ impl Adapter {
 
     fn fresh_id(&mut self) -> String {
         self.next_id += 1;
-        format!("rigged:{}:{}", self.connection, self.next_id)
+        format!("teammates:{}:{}", self.connection, self.next_id)
     }
 
     async fn request_owner(&mut self, method: Method, params: Value, pending: Pending) -> Result<()> {
@@ -444,10 +444,10 @@ impl Adapter {
                 }
             }
             "session/prompt" => self.prompt(id, params).await,
-            _ if method.starts_with("_rigged/") => {
-                let native = Method::from_wire(&method["_rigged/".len()..]);
+            _ if method.starts_with("_teammates/") => {
+                let native = Method::from_wire(&method["_teammates/".len()..]);
                 if native == Method::Unknown {
-                    return self.error(id, -32601, "Unknown Rigged extension");
+                    return self.error(id, -32601, "Unknown Teammates extension");
                 }
                 self.request_owner(native, params, Pending::Forward(id)).await
             }
@@ -475,13 +475,13 @@ impl Adapter {
             return self.error(
                 id,
                 -32602,
-                "Reading a resource link requires client fs.readTextFile; embed its text or attach a Rigged document",
+                "Reading a resource link requires client fs.readTextFile; embed its text or attach a Teammates document",
             );
         }
         if self.turns.len() >= 64 {
             return self.error(id, -32602, "Too many active turns");
         }
-        let meta = params.meta.as_ref().and_then(|m| m.get("rigged")).unwrap_or(&Value::Null);
+        let meta = params.meta.as_ref().and_then(|m| m.get("teammates")).unwrap_or(&Value::Null);
         let agent_id = match meta.get("agent_id") {
             Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
             Some(_) => return self.error(id, -32602, "Expected an ACP agent id"),
@@ -577,7 +577,7 @@ impl Adapter {
                 return Ok(());
             };
             if let Some(error) = message.get("error") {
-                let text = error["message"].as_str().unwrap_or("Rigged request failed");
+                let text = error["message"].as_str().unwrap_or("Teammates request failed");
                 let code = native_error_code(error["code"].as_str().unwrap_or("internal_error"));
                 return match pending {
                     Pending::Forward(id) | Pending::New(id) => self.error(id, code, text),
@@ -714,7 +714,7 @@ impl Adapter {
         if !self.turns.contains_key(&session) {
             if event != "run.started" {
                 self.client
-                    .send_notification(UntypedMessage::new("_rigged/event", json!({"event":event,"data":data}))?)?;
+                    .send_notification(UntypedMessage::new("_teammates/event", json!({"event":event,"data":data}))?)?;
             }
             return Ok(());
         }
@@ -777,13 +777,13 @@ impl Adapter {
         let title = if canonical {
             "Apply reviewed proposal to shared document"
         } else {
-            "Review draft; application requires a Rigged document"
+            "Review draft; application requires a Teammates document"
         };
         let mut meta = schema::Meta::new();
         meta.insert(
-            "rigged".into(),
+            "teammates".into(),
             json!({"proposal_id":proposal["id"],"canonical_document":canonical,
-            "actor":turn.actor,"application":"_rigged/proposal.commit"}),
+            "actor":turn.actor,"application":"_teammates/proposal.commit"}),
         );
         let tool = ToolCall::new(tool, title)
             .kind(ToolKind::Edit)
@@ -852,7 +852,7 @@ impl Adapter {
                     review_tool_id(&proposal),
                     ToolCallStatus::Completed,
                     Some(output),
-                    Some("Draft retained. No file was written. Attach the matching canonical document and invoke _rigged/proposal.commit to apply it with version checks."),
+                    Some("Draft retained. No file was written. Attach the matching canonical document and invoke _teammates/proposal.commit to apply it with version checks."),
                 )?;
                 self.maybe_finish(&session).await
             }
@@ -935,7 +935,7 @@ impl Adapter {
         let mut response = schema::PromptResponse::new(reason);
         if let Some(actor) = turn.actor {
             let mut meta = schema::Meta::new();
-            meta.insert("rigged".into(), json!({"actor":actor}));
+            meta.insert("teammates".into(), json!({"actor":actor}));
             response = response.meta(meta);
         }
         self.reply(turn.request_id, serde_json::to_value(response)?)
@@ -1011,15 +1011,15 @@ impl Adapter {
 
 fn initialize_result() -> schema::InitializeResponse {
     let mut meta = schema::Meta::new();
-    meta.insert("rigged/workspace".into(), json!(true));
-    meta.insert("rigged/selectionContext".into(), json!(true));
+    meta.insert("teammates/workspace".into(), json!(true));
+    meta.insert("teammates/selectionContext".into(), json!(true));
     meta.insert(
-        "rigged/review".into(),
-        json!({"canonicalApply":"_rigged/proposal.commit","clientFilesystemWrites":false}),
+        "teammates/review".into(),
+        json!({"canonicalApply":"_teammates/proposal.commit","clientFilesystemWrites":false}),
     );
-    meta.insert("rigged/externalMcp".into(), json!(false));
+    meta.insert("teammates/externalMcp".into(), json!(false));
     schema::InitializeResponse::new(sdk::schema::ProtocolVersion::V1)
-        .agent_info(schema::Implementation::new("rigged", env!("CARGO_PKG_VERSION")).title("Rigged".to_string()))
+        .agent_info(schema::Implementation::new("teammates", env!("CARGO_PKG_VERSION")).title("Teammates".to_string()))
         .agent_capabilities(
             schema::AgentCapabilities::new()
                 .load_session(true)
@@ -1066,14 +1066,14 @@ fn parse_prompt(root: &Path, params: &schema::PromptRequest) -> Result<(String, 
             _ => bail!("Unsupported prompt content type"),
         }
     }
-    let meta = params.meta.as_ref().and_then(|m| m.get("rigged")).unwrap_or(&Value::Null);
+    let meta = params.meta.as_ref().and_then(|m| m.get("teammates")).unwrap_or(&Value::Null);
     if let Some(document) = meta["document_id"].as_str() {
         targets.push(Target::Workspace(document.to_owned()));
     }
     if let Some(path) = meta["path"].as_str() {
         targets.push(Target::ClientFile { path: relative_path(root, path)? });
     }
-    ensure!(targets.len() == 1, "Attach exactly one text document, or provide _meta.rigged.document_id/path");
+    ensure!(targets.len() == 1, "Attach exactly one text document, or provide _meta.teammates.document_id/path");
     let prompt = texts.join("\n");
     ensure!(!prompt.trim().is_empty() && prompt.len() <= 256 * 1024, "Prompt text must contain 1..262144 bytes");
     Ok((prompt, targets.remove(0)))
@@ -1168,7 +1168,7 @@ fn text_content(text: &str) -> ToolCallContent {
 fn bounded_value(value: &Value) -> Value {
     let encoded = serde_json::to_vec(value).unwrap_or_default();
     if encoded.len() > 256 * 1024 {
-        json!({"truncated":true,"encodedBytes":encoded.len(),"sha256":format!("{:x}",Sha256::digest(encoded)),"detail":"The complete tool event is retained by Rigged."})
+        json!({"truncated":true,"encodedBytes":encoded.len(),"sha256":format!("{:x}",Sha256::digest(encoded)),"detail":"The complete tool event is retained by Teammates."})
     } else {
         value.clone()
     }
@@ -1220,7 +1220,7 @@ mod tests {
         assert_eq!(response["protocolVersion"], 1);
         assert_eq!(response["agentCapabilities"]["loadSession"], true);
         assert_eq!(response["agentCapabilities"]["promptCapabilities"]["image"], false);
-        assert_eq!(response["agentCapabilities"]["_meta"]["rigged/review"]["clientFilesystemWrites"], false);
+        assert_eq!(response["agentCapabilities"]["_meta"]["teammates/review"]["clientFilesystemWrites"], false);
         assert!(response.get("v").is_none());
     }
 
@@ -1248,9 +1248,10 @@ mod tests {
         let mut valid =
             schema::PromptRequest::new("session", vec![ContentBlock::Text(schema::TextContent::new("Change this"))]);
         assert!(parse_prompt(root, &valid).is_err());
-        valid.meta = Some(schema::Meta::from_iter([("rigged".into(), json!({"document_id":"doc"}))]));
+        valid.meta = Some(schema::Meta::from_iter([("teammates".into(), json!({"document_id":"doc"}))]));
         assert!(matches!(parse_prompt(root, &valid).unwrap().1, Target::Workspace(_)));
-        valid.meta = Some(schema::Meta::from_iter([("rigged".into(), json!({"document_id":"doc","path":"src.rs"}))]));
+        valid.meta =
+            Some(schema::Meta::from_iter([("teammates".into(), json!({"document_id":"doc","path":"src.rs"}))]));
         assert!(parse_prompt(root, &valid).is_err());
     }
 

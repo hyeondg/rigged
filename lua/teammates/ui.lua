@@ -17,13 +17,13 @@ end
 
 local function ensure()
   if not activity_buf or not vim.api.nvim_buf_is_valid(activity_buf) then
-    activity_buf = scratch('rigged://activity', {
-      '# Rigged',
+    activity_buf = scratch('teammates://activity', {
+      '# Teammates',
       '',
-      'Use :RiggedAsk <prompt> from a source buffer.',
-      'Review proposals with :RiggedReview; apply with :RiggedApply or reject with :RiggedReject.',
-      'Use :RiggedAttach to join shared editing; :RiggedComment and :RiggedThreads manage annotations.',
-      'Exchange replica packets with :RiggedSyncExport / :RiggedSyncImport.',
+      'Use :TeammatesAsk <prompt> from a source buffer.',
+      'Review proposals with :TeammatesReview; apply with :TeammatesApply or reject with :TeammatesReject.',
+      'Use :TeammatesAttach to join shared editing; :TeammatesComment and :TeammatesThreads manage annotations.',
+      'Exchange replica packets with :TeammatesSyncExport / :TeammatesSyncImport.',
       '',
     })
   end
@@ -47,7 +47,7 @@ end
 function M.reset(title)
   local buf = ensure()
   vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, true, { '# Rigged — ' .. title:gsub('[\r\n]', ' '), '' })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, true, { '# Teammates — ' .. title:gsub('[\r\n]', ' '), '' })
   vim.bo[buf].modifiable = false
 end
 
@@ -84,7 +84,7 @@ end
 
 function M.error(message)
   M.message('Error', message)
-  vim.notify('Rigged: ' .. tostring(message), vim.log.levels.ERROR)
+  vim.notify('Teammates: ' .. tostring(message), vim.log.levels.ERROR)
 end
 
 function M.proposal(proposal)
@@ -94,7 +94,7 @@ function M.proposal(proposal)
   M.message('Proposal ' .. proposal.id, proposal.base.path .. '\n' .. proposal.reason)
   M.append({ 'Status: ' .. proposal.status, '', '```diff' })
   M.append(ok and diff ~= '' and diff or '(No textual difference)')
-  M.append({ '```', '', ':RiggedReview ' .. proposal.id, ':RiggedApply ' .. proposal.id, ':RiggedReject ' .. proposal.id, '' })
+  M.append({ '```', '', ':TeammatesReview ' .. proposal.id, ':TeammatesApply ' .. proposal.id, ':TeammatesReject ' .. proposal.id, '' })
 end
 
 function M.review(proposal)
@@ -104,8 +104,8 @@ function M.review(proposal)
     local extension = vim.fn.fnamemodify(proposal.base.path, ':e')
     local filetype = vim.filetype.match({ filename = proposal.base.path }) or extension
     pair = {
-      scratch('rigged://proposal/' .. key .. '/before', proposal.base.lines, filetype),
-      scratch('rigged://proposal/' .. key .. '/after', proposal.replacement_lines, filetype),
+      scratch('teammates://proposal/' .. key .. '/before', proposal.base.lines, filetype),
+      scratch('teammates://proposal/' .. key .. '/after', proposal.replacement_lines, filetype),
     }
     review_buffers[key] = pair
   end
@@ -115,13 +115,13 @@ function M.review(proposal)
   vim.cmd('rightbelow vsplit')
   vim.api.nvim_win_set_buf(0, pair[2])
   vim.cmd('diffthis')
-  vim.notify('Review ' .. proposal.base.path .. '. Use :RiggedApply ' .. key .. ' or :RiggedReject ' .. key)
+  vim.notify('Review ' .. proposal.base.path .. '. Use :TeammatesApply ' .. key .. ' or :TeammatesReject ' .. key)
 end
 
 function M.review_text(path, local_text, shared_text)
   local stamp = tostring((vim.uv or vim.loop).hrtime())
-  local left = scratch('rigged://reconcile/' .. stamp .. '/local', vim.split(local_text, '\n', { plain = true }))
-  local right = scratch('rigged://reconcile/' .. stamp .. '/shared', vim.split(shared_text, '\n', { plain = true }))
+  local left = scratch('teammates://reconcile/' .. stamp .. '/local', vim.split(local_text, '\n', { plain = true }))
+  local right = scratch('teammates://reconcile/' .. stamp .. '/shared', vim.split(shared_text, '\n', { plain = true }))
   vim.cmd('tabnew')
   vim.api.nvim_win_set_buf(0, left)
   vim.cmd('diffthis')
@@ -130,7 +130,7 @@ function M.review_text(path, local_text, shared_text)
   vim.cmd('diffthis')
   M.message(
     'Reconcile ' .. path,
-    'Left: preserved local text. Right: shared text. Edit the source buffer, then :RiggedReconcile submits your explicit resolution.'
+    'Left: preserved local text. Right: shared text. Edit the source buffer, then :TeammatesReconcile submits your explicit resolution.'
   )
 end
 

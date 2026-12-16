@@ -1,4 +1,4 @@
-"""Verify that the UUID format boundary preserves an earlier database."""
+"""Verify that incompatible workspace formats leave the original database readable."""
 
 import argparse
 from pathlib import Path
@@ -16,12 +16,12 @@ def upgrade_history(root: Path, baseline: Path):
     config.write_text(
         '{"default":"test","agents":{"test":{"command":"/bin/false","args":[]}}}'
     )
-    seed = dict(op_id="open", path="a.txt", text="original\n")
+    seed = dict(op_id=protocol.fixture_uuid("open"), path="a.txt", text="original\n")
     old = protocol.Client(root, db, acp_config=config)
     try:
         view = old.request("document.open", seed)
         comment = dict(
-            op_id="comment",
+            op_id=protocol.fixture_uuid("comment"),
             document_id=view["document_id"],
             version=view["version"],
             start=0,
@@ -31,7 +31,11 @@ def upgrade_history(root: Path, baseline: Path):
         thread = old.request("annotation.create", comment)
         reply = old.request(
             "annotation.reply",
-            dict(op_id="reply", annotation_id=thread["annotation_id"], body="legacy"),
+            dict(
+                op_id=protocol.fixture_uuid("reply"),
+                annotation_id=thread["annotation_id"],
+                body="legacy",
+            ),
         )
         packet = old.request("workspace.export")
     finally:
@@ -80,4 +84,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         upgrade_history(Path(folder), args.baseline)
-    print("UUID format boundary and original database readability verified")
+    print("Workspace format boundary and original database readability verified")

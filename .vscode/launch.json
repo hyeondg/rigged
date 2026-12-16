@@ -2,12 +2,12 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Debug Rigged Extension",
+      "name": "Debug Teammates Extension",
       "type": "extensionHost",
       "request": "launch",
       "args": [
         "--extensionDevelopmentPath=${workspaceFolder}/extensions/vscode",
-        "${workspaceFolder}/.vscode/rigged.code-workspace"
+        "${workspaceFolder}/.vscode/teammates.code-workspace"
       ],
       "outFiles": ["${workspaceFolder}/extensions/vscode/dist/**/*.js"],
       "preLaunchTask": "Extension: Prepare debug host"

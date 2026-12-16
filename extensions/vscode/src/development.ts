@@ -16,14 +16,14 @@ export async function startDevelopmentOwner(context: v.ExtensionContext) {
   const root = realpathSync(path.resolve(context.extensionPath, "../.."));
   if (
     realpathSync(workspace.fsPath) !==
-    path.join(root, ".vscode/rigged.code-workspace")
+    path.join(root, ".vscode/teammates.code-workspace")
   )
     return;
 
   // This pipe also ties the owner's lifetime to the host if the debugger
   // stops it without waiting for deactivate().
   const server = spawn(
-    path.join(root, "target/debug/rigged"),
+    path.join(root, "target/debug/teammates"),
     ["debug-server", "--root", root],
     { cwd: root },
   );
@@ -38,7 +38,7 @@ export async function startDevelopmentOwner(context: v.ExtensionContext) {
   const lines = createInterface({ input: server.stdout });
   const socket = await new Promise<string>((resolve, reject) => {
     const timeout = setTimeout(() => {
-      reject(Error("Rigged debug server startup timed out"));
+      reject(Error("Teammates debug server startup timed out"));
       server.kill();
     }, 15000);
     server.once("error", reject);
@@ -46,7 +46,8 @@ export async function startDevelopmentOwner(context: v.ExtensionContext) {
       clearTimeout(timeout);
       if (stopping) return;
       const error = Error(
-        "Rigged debug server exited: " + (diagnostic.trim() || signal || code),
+        "Teammates debug server exited: " +
+          (diagnostic.trim() || signal || code),
       );
       reject(error);
       void v.window.showErrorMessage(error.message);

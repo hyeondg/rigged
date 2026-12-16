@@ -79,9 +79,9 @@ export async function tracked(root: string, file: string) {
 function openServer(endpoint: string, github?: boolean): Duplex {
   if (!/^https?:\/\//.test(endpoint))
     throw Error("Expected an HTTP(S) server origin");
-  const child = spawn("rigged", ["connect", "--server", endpoint], {
+  const child = spawn("teammates", ["connect", "--server", endpoint], {
     stdio: ["pipe", "pipe", "inherit"],
-    env: github ? { ...process.env, RIGGED_TOKEN: undefined } : process.env,
+    env: github ? { ...process.env, TEAMMATES_TOKEN: undefined } : process.env,
   });
   const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
   child.on("error", (error) => stream.destroy(error));
@@ -145,7 +145,7 @@ export class Wire {
     s.on("error", (error: NodeJS.ErrnoException) => {
       if (typeof endpoint !== "string" && error.code === "ENOENT")
         disconnected =
-          "Install rigged on the workspace host and restart VS Code with rigged on PATH.";
+          "Install teammates on the workspace host and restart VS Code with teammates on PATH.";
       s.destroy();
     });
     s.on("close", () => {

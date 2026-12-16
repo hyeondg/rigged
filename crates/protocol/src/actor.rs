@@ -65,7 +65,7 @@ impl Actor {
         };
         let uuid =
             parent_id.as_ref().and_then(|_| id.strip_prefix("native:subagent:")?.parse().ok()).unwrap_or_else(|| {
-                let digest = Sha256::digest(format!("rigged:actor:{namespace}\0{id}"));
+                let digest = Sha256::digest(format!("teammates:actor:{namespace}\0{id}"));
                 let mut bytes = [0; 16];
                 bytes.copy_from_slice(&digest[..16]);
                 Builder::from_custom_bytes(bytes).into_uuid()

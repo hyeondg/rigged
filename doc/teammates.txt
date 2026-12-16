@@ -1,33 +1,33 @@
-*rigged.txt*  Collaborative text, positional discussions, and agent programming
+*teammates.txt*  Collaborative text, positional discussions, and agent programming
 
-SETUP                                                       *rigged-setup*
+SETUP                                                       *teammates-setup*
 
 For shared Linux workspaces, start the server once as described in
 docs/shared-server.md. Connect from each Neovim checkout with
 >lua
-    require('rigged').setup({
+    require('teammates').setup({
       root = '/absolute/client/checkout',
       socket = '/absolute/private/owner.sock',
-      outbox_dir = vim.fn.stdpath('state') .. '/rigged/demo',
+      outbox_dir = vim.fn.stdpath('state') .. '/teammates/demo',
     })
 <
-Run :RiggedAttach for each buffer. Clients under the same trusted account
+Run :TeammatesAttach for each buffer. Clients under the same trusted account
 receive automatic updates. Use a separate outbox for each active client and
 reuse it for recovery. Submitted comments and edits are journaled offline.
-Use :lua print(vim.inspect(require('rigged').status().workspace)) for queue
+Use :lua print(vim.inspect(require('teammates').status().workspace)) for queue
 and error details. Parser settings and ACP commands belong on the owner.
-The same endpoint accepts rigged acp --socket PATH --root DIR.
+The same endpoint accepts teammates acp --socket PATH --root DIR.
 
-STANDALONE MODE                                            *rigged-standalone*
+STANDALONE MODE                                            *teammates-standalone*
 
-From the plugin root, run `cargo install --path crates/rigged --locked`.
+From the plugin root, run `cargo install --path crates/teammates --locked`.
 Then configure the sidecar as follows.
 >lua
-    require('rigged').setup({ agent_id = 'reviewer' })
+    require('teammates').setup({ agent_id = 'reviewer' })
 <
 Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
 path. `root` and `db` override the project root and local SQLite state file.
-Agent tasks use the owner's ~/.config/rigged/agents.json or RIGGED_ACP_CONFIG.
+Agent tasks use the owner's ~/.config/teammates/agents.json or TEAMMATES_ACP_CONFIG.
 Agent permissions default to false. Register trusted ACP commands on the
 owner and restart it. This example allows reading files and discussions.
 >json
@@ -44,56 +44,56 @@ owner and restart it. This example allows reading files and discussions.
 Set allow_drafts to true to enable proposals after reading a file.
 Omit agent_id to use the server default. Editing needs no agents.
 
-COMMANDS                                                    *rigged-commands*
+COMMANDS                                                    *teammates-commands*
 
-:RiggedAgent [id]           Select a registered ACP agent by ID or picker.
-:Rigged                     Open the activity pane.
-:RiggedAsk [prompt]          Ask about the current named UTF-8 file buffer.
-:RiggedReview [id]           Review the captured base and proposal in a diff tab.
-:RiggedApply [id]            Apply only if the live buffer still matches its base.
-:RiggedReject [id]           Reject an unprepared proposal.
-:RiggedCancel                Cancel the active run and fence delayed results.
-:RiggedSessions              Select or create a project session.
-:RiggedResume {id}           Restore a recorded session for another turn.
-:RiggedSearch [query]        Search recorded project events.
+:TeammatesAgent [id]           Select a registered ACP agent by ID or picker.
+:Teammates                     Open the activity pane.
+:TeammatesAsk [prompt]          Ask about the current named UTF-8 file buffer.
+:TeammatesReview [id]           Review the captured base and proposal in a diff tab.
+:TeammatesApply [id]            Apply only if the live buffer still matches its base.
+:TeammatesReject [id]           Reject an unprepared proposal.
+:TeammatesCancel                Cancel the active run and fence delayed results.
+:TeammatesSessions              Select or create a project session.
+:TeammatesResume {id}           Restore a recorded session for another turn.
+:TeammatesSearch [query]        Search recorded project events.
 
-SHARED DOCUMENTS                                            *rigged-workspace*
+SHARED DOCUMENTS                                            *teammates-workspace*
 
-:RiggedAttach               Attach the current source buffer to replicated text.
-:[range]RiggedComment [text] Add a positional comment; @id assigns work.
-:RiggedCommentSelection     Comment on a characterwise visual selection.
-:RiggedForkThread           Fork the synchronized files and discussions.
-:RiggedNativeReview {text}  Start a single review in a child Thread or select
+:TeammatesAttach               Attach the current source buffer to replicated text.
+:[range]TeammatesComment [text] Add a positional comment; @id assigns work.
+:TeammatesCommentSelection     Comment on a characterwise visual selection.
+:TeammatesForkThread           Fork the synchronized files and discussions.
+:TeammatesNativeReview {text}  Start a single review in a child Thread or select
                             Coordinate for up to three additional runs.
                             Check the providers listed before submitting.
                             Review Subagent drafts from the parent file.
-:RiggedResponsibilities     Save a manual, scheduled or file-change review
+:TeammatesResponsibilities     Save a manual, scheduled or file-change review
                             on a synchronized default Thread file. Set
                             allow_schedules on the owner profile. Run once,
                             activate, inspect results, approve instructions
                             or pause. Child drafts require human approval.
-:RiggedReviewIntegration    Compare a child edit or draft with its parent.
-:RiggedResolveIntegration   Submit the right pane as a new resolution.
-:RiggedApproveIntegration   Confirm the verified diff from the right pane.
-:RiggedRejectIntegration    Decline the native draft in this preview.
+:TeammatesReviewIntegration    Compare a child edit or draft with its parent.
+:TeammatesResolveIntegration   Submit the right pane as a new resolution.
+:TeammatesApproveIntegration   Confirm the verified diff from the right pane.
+:TeammatesRejectIntegration    Decline the native draft in this preview.
                             Keep the current editor on its existing Thread.
                             To open the child, pass its thread_id alongside
                             socket in setup. A separate journal is used.
                             Saving still writes to the current buffer path.
-:RiggedThreads              View original evidence and current thread targets.
-:RiggedSemanticStatus       Inspect configured parsers and index diagnostics.
-:RiggedReply [id] [text]     Reply. In socket mode @id assigns work.
-:RiggedReopen [id]          Reopen a discussion.
-:RiggedResolve [id]         Record a discussion resolution.
-:[range]RiggedRebind [id]    Confirm a source target and supersede seen claims.
-:RiggedAssign [id]          Explicitly assign a reviewed task.
-:RiggedAssignDirect [id]    Grant document-scoped direct edits and assign work.
-:RiggedRevoke [grant-id]    Revoke a local direct-edit grant.
-:RiggedUndo / :RiggedRedo   Selective local shared-text undo and redo.
-:RiggedSyncExport [file]    Write a full-history replication packet.
-:RiggedSyncImport [file]    Merge a packet without executing imported tasks.
-:RiggedRecover             Review preserved local and shared text.
-:RiggedReconcile           Submit the explicitly reconciled source buffer.
+:TeammatesThreads              View original evidence and current thread targets.
+:TeammatesSemanticStatus       Inspect configured parsers and index diagnostics.
+:TeammatesReply [id] [text]     Reply. In socket mode @id assigns work.
+:TeammatesReopen [id]          Reopen a discussion.
+:TeammatesResolve [id]         Record a discussion resolution.
+:[range]TeammatesRebind [id]    Confirm a source target and supersede seen claims.
+:TeammatesAssign [id]          Explicitly assign a reviewed task.
+:TeammatesAssignDirect [id]    Grant document-scoped direct edits and assign work.
+:TeammatesRevoke [grant-id]    Revoke a local direct-edit grant.
+:TeammatesUndo / :TeammatesRedo   Selective local shared-text undo and redo.
+:TeammatesSyncExport [file]    Write a full-history replication packet.
+:TeammatesSyncImport [file]    Merge a packet without executing imported tasks.
+:TeammatesRecover             Review preserved local and shared text.
+:TeammatesReconcile           Submit the explicitly reconciled source buffer.
 
 In standalone mode each replica requires a distinct db path. Bootstrap another replica by importing
 a packet before attaching its buffers. Packet exchange is explicit; there is no
@@ -104,22 +104,22 @@ Neovim extmarks display current attachment. Durable comments retain their
 original quotation, causal version, and CRDT insertion identities. Tree-sitter
 uses installed parsers and configurable declaration queries. Inferred moves are
 labelled; ambiguous, pending, and deleted targets do not render as precise marks.
-Use RiggedRebind to confirm a candidate before authorizing direct edits.
+Use TeammatesRebind to confirm a candidate before authorizing direct edits.
 
-Use RiggedUndo for shared text: it excludes imported and canonical agent edits.
+Use TeammatesUndo for shared text: it excludes imported and canonical agent edits.
 Its stack lasts for the current sidecar session; resulting operations persist.
 Native undo remains an ordinary new edit and is not collaborative selective undo.
-Legacy RiggedAsk retains its editor-buffer undo workflow. Shared agent work uses
+Legacy TeammatesAsk retains its editor-buffer undo workflow. Shared agent work uses
 annotation assignments.
 
-TREE-SITTER                                                 *rigged-treesitter*
+TREE-SITTER                                                 *teammates-treesitter*
 
-Rigged discovers native parser libraries from Neovim's runtimepath and uses the
+Teammates discovers native parser libraries from Neovim's runtimepath and uses the
 filetype-to-language mapping from vim.treesitter.language.get_lang(). Register
 custom associations with vim.treesitter.language.register(). There is no fixed
 list of languages in the sidecar and no embedded production grammar.
 
-Queries are discovered as queries/<language>/rigged.scm, then tags.scm. Capture
+Queries are discovered as queries/<language>/teammates.scm, then tags.scm. Capture
 the declaration with @definition.<kind>, its name with @name, and optionally
 its body with @body. A parser without a query uses generic grammar fields and
 reports partial coverage. Missing parsers and query errors retain positional
@@ -128,7 +128,7 @@ comments and expose index diagnostics.
 setup({ treesitter = false }) disables automatic configuration. Override a
 parser or query with:
 >lua
-    require('rigged').setup({
+    require('teammates').setup({
       treesitter = {
         languages = {
           { name = 'c', parser = '/absolute/parser/c.so',
@@ -151,7 +151,7 @@ Without a manifest, a standalone service provides positional annotations.
 Use semantic.status for parser diagnostics, semantic.symbols for occurrences,
 and semantic.bind to select a configured parser for a document in this process.
 
-EDITS                                                       *rigged-edits*
+EDITS                                                       *teammates-edits*
 
 An accepted proposal changes the buffer without saving the file. It is one undo
 operation. A user edit, reload, changed file format, or obsolete editor lease
@@ -159,17 +159,17 @@ causes a stale proposal to be rejected. Start another run from current content.
 
 The first version captures one existing regular file, including unsaved text,
 up to 1 MiB. ACP file requests read that snapshot and stage one replacement
-for review. Registered commands run with the owner's OS permissions. Rigged
+for review. Registered commands run with the owner's OS permissions. Teammates
 does not save source files automatically.
 
 Shared assignment proposals use a canonical version-checked broker. Review is
-the default. RiggedAssignDirect explicitly grants one document and agent for one
+the default. TeammatesAssignDirect explicitly grants one document and agent for one
 hour; the grant is rechecked before applying and can be revoked. Importing or
 replaying an assignment never starts another agent.
 
-RECOVERY                                                    *rigged-recovery*
+RECOVERY                                                    *teammates-recovery*
 
-State defaults to stdpath('state')/rigged/<root-hash>.sqlite3. Sessions include
+State defaults to stdpath('state')/teammates/<root-hash>.sqlite3. Sessions include
 captured source, prompts, tool results, proposal receipts, and successful
 agent turns. Interrupted runs are retained and never automatically rerun.
 Prepared edits without a receipt become unknown and are never reapplied.
@@ -177,15 +177,15 @@ An explicit identical canonical commit request can resume its durable journal;
 startup alone does not replay it. Local queued/running assignments become
 interrupted and need a new explicit assignment.
 
-ACP                                                         *rigged-acp*
+ACP                                                         *teammates-acp*
 
 An ACP client may launch:
 >
-    rigged acp --db /absolute/state.sqlite3 --root /absolute/project
+    teammates acp --db /absolute/state.sqlite3 --root /absolute/project
 <
 The stable v1 session/review subset supports initialization, new/load, prompt,
 cancel, tool updates, client attachment reads, permissions, and paginated replay.
-Use _meta.rigged.document_id for a registered shared target. _rigged/<method>
+Use _meta.teammates.document_id for a registered shared target. _teammates/<method>
 forwards workspace extension requests. Approved document-bound proposals use
 the canonical broker. External file drafts remain pending explicit checked
 application; no unversioned client file-write request is issued.

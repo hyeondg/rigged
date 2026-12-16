@@ -5,10 +5,10 @@ use rig::completion::CompletionRequest;
 use rig::message::{Message, ToolResultContent};
 use rig::providers::openai::OpenAIConfig;
 use rig::tool::{Tool, ToolContext, tool_definition};
-use rigged::store::Store;
-use rigged::workspace::{DocumentView, Workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use teammates::store::Store;
+use teammates::workspace::{DocumentView, Workspace};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 

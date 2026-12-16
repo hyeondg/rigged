@@ -2,7 +2,7 @@
 """Configuration-only language support and parser provenance over the real service.
 
 Run after cargo test --workspace and cargo build. The Rust grammar is compiled from its cached pinned
-dev dependency. Set RIGGED_TEST_PARSER_ROOT to a Neovim parser directory to require
+dev dependency. Set TEAMMATES_TEST_PARSER_ROOT to a Neovim parser directory to require
 the independent C grammar test; CI does so using its verified Neovim archive.
 No network access is required.
 """
@@ -33,7 +33,7 @@ from protocol import BINARY, Client
 
 class TreeSitterTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory(prefix="rigged-treesitter-")
+        self.temp = tempfile.TemporaryDirectory(prefix="teammates-treesitter-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.db = self.root / "state.sqlite3"
@@ -115,7 +115,7 @@ class TreeSitterTests(unittest.TestCase):
         parser = installed_c_parser()
         if parser is None:
             self.skipTest(
-                "Set RIGGED_TEST_PARSER_ROOT to require the installed Neovim C-parser regression"
+                "Set TEAMMATES_TEST_PARSER_ROOT to require the installed Neovim C-parser regression"
             )
         (self.root / "public-api.scm").write_text(C_QUERY, encoding="utf-8")
         config = write_config(

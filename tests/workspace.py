@@ -18,7 +18,7 @@ from parser_fixtures import RUST_QUERY, rust_language, write_config
 
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="rigged-workspace-")
+        self.temp = tempfile.TemporaryDirectory(prefix="teammates-workspace-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.treesitter_config = write_config(
@@ -94,7 +94,7 @@ class WorkspaceTests(unittest.TestCase):
         request = dict(
             op_id=str(uuid.uuid4()),
             annotation_id=annotation["annotation_id"],
-            agent_id="rigged",
+            agent_id="teammates",
             **extra,
         )
         return self.a.request("annotation.assign", request), request
@@ -339,7 +339,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.a.request("task.list")["tasks"], [])
         tasks = [
             self.mutate(self.a, "annotation.assign", dict(target, agent_id=agent))
-            for agent in ("review", "rigged")
+            for agent in ("review", "teammates")
         ]
         self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
         self.assertNotEqual(tasks[0]["assignee"]["uuid"], tasks[1]["assignee"]["uuid"])
@@ -421,7 +421,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_plain_comments_do_not_dispatch_and_review_assignment_is_once(self):
         text = "fn main() {}\n"
         doc = self.open(text)
-        note = self.annotate(doc, "main", body="@rigged Add a comment.")
+        note = self.annotate(doc, "main", body="@teammates Add a comment.")
         self.assertEqual(self.a.request("task.list")["tasks"], [])
         task, request = self.assign(note, ["// reviewed", "fn main() {}", ""])
         self.assertEqual(task["mode"], "review")
@@ -476,21 +476,21 @@ class WorkspaceTests(unittest.TestCase):
     def test_direct_grant_is_explicit_scoped_and_rechecked_at_application(self):
         text = "fn main() {}\n"
         doc = self.open(text)
-        note = self.annotate(doc, "main", body="@rigged Add a comment.")
+        note = self.annotate(doc, "main", body="@teammates Add a comment.")
         missing = self.a.request_raw(
             "annotation.assign",
             {
                 "op_id": str(uuid.uuid4()),
                 "annotation_id": note["annotation_id"],
                 "mode": "direct",
-                "agent_id": "rigged",
+                "agent_id": "teammates",
             },
         )
         self.assertEqual(missing["error"]["code"], "permission_denied")
         grant = self.mutate(
             self.a,
             "permission.grant",
-            {"document_id": doc["document_id"], "agent_id": "rigged"},
+            {"document_id": doc["document_id"], "agent_id": "teammates"},
         )
         task, _ = self.assign(
             note, ["// direct", "fn main() {}", ""], mode="direct", grant_id=grant["id"]
@@ -569,7 +569,7 @@ class WorkspaceTests(unittest.TestCase):
                     "session_id": session["id"],
                     "snapshot_id": snapshot["id"],
                     "prompt": "Change old to new.",
-                    "agent_id": "rigged",
+                    "agent_id": "teammates",
                 },
             )
             proposal = self.a.event("run.proposal", run["id"])

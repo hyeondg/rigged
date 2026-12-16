@@ -4,9 +4,9 @@ local marker = '/vscode-' .. vim.fn.sha256(root)
 
 local function fail(message)
   if #vim.api.nvim_list_uis() > 0 then
-    vim.fn.confirm('Rigged: ' .. message, '&Close', 1, 'Error')
+    vim.fn.confirm('Teammates: ' .. message, '&Close', 1, 'Error')
   else
-    io.stderr:write('Rigged: ' .. message .. '\n')
+    io.stderr:write('Teammates: ' .. message .. '\n')
   end
   vim.cmd('cquit 1')
 end
@@ -30,7 +30,7 @@ local function live_owner(directory)
 end
 
 local socket
-for _, directory in ipairs(vim.fn.glob('/tmp/rigged-debug-*', true, true)) do
+for _, directory in ipairs(vim.fn.glob('/tmp/teammates-debug-*', true, true)) do
   local candidate = live_owner(directory)
   if candidate then
     if socket then
@@ -40,13 +40,13 @@ for _, directory in ipairs(vim.fn.glob('/tmp/rigged-debug-*', true, true)) do
   end
 end
 if not socket then
-  fail('Start F5 or just debug in this checkout and wait for Rigged to connect.')
+  fail('Start F5 or just debug in this checkout and wait for Teammates to connect.')
 end
 
 vim.opt.runtimepath:prepend(root)
-vim.cmd.runtime('plugin/rigged.lua')
-local rigged = require('rigged')
-local ok, reason = pcall(rigged.setup, {
+vim.cmd.runtime('plugin/teammates.lua')
+local teammates = require('teammates')
+local ok, reason = pcall(teammates.setup, {
   root = root,
   socket = socket,
   outbox_dir = vim.fs.dirname(socket) .. '/nvim',
@@ -54,4 +54,4 @@ local ok, reason = pcall(rigged.setup, {
 if not ok then
   fail(tostring(reason))
 end
-rigged.attach()
+teammates.attach()

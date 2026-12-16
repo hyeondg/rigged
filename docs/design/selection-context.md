@@ -1,13 +1,13 @@
-# Selection context for Rigged threads
+# Selection context for Teammates threads
 
-All seven stages are implemented. Rigged uses versioned Rope projections,
+All seven stages are implemented. Teammates uses versioned Rope projections,
 native discussion lookup, same-document Tree-sitter context and opt-in
 language server lookups.
 Both editors, ACP, the context skill and agent runs use the selection API.
 See [hardening and measurements](#hardening-and-measurements) for the test
 workload and results.
 
-A Rigged thread pairs a discussion with code in a replicated workspace. When
+A Teammates thread pairs a discussion with code in a replicated workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
 that expression, what the symbols mean, and the decisions attached to their
 definitions. VS Code, Neovim, agents using ACP, and the context skill should
@@ -34,11 +34,11 @@ remains the durability boundary. Indexes are disposable and local. Never sync
 tree nodes, parser handles, language server responses or derived offsets as
 CRDT identities.
 
-Rigged uses the [vendored Zed text and rope crates](../../vendor/zed/README.md).
+Teammates uses the [vendored Zed text and rope crates](../../vendor/zed/README.md).
 Each immutable buffer shares a Rope with the language-server mirror and
 Tree-sitter selection cache. The [GPUI SumTree](https://crates.io/crates/gpui_sum_tree)
 indexes the rope’s chunks and the separate discussion and symbol intervals.
-Rigged supplies the interval summaries and attachment rules.
+Teammates supplies the interval summaries and attachment rules.
 
 ```text
 WorkspaceSnapshot(workspace ID, Loro frontier)
@@ -123,7 +123,7 @@ before their native grammar library unloads. A matching document ID, path
 and text can reuse syntax at a new frontier. Public occurrences receive
 version-specific IDs. Attachments always come from the requested Loro view.
 
-For changed text, Rigged finds a common prefix and suffix at Unicode character
+For changed text, Teammates finds a common prefix and suffix at Unicode character
 boundaries. The single replacement between those boundaries supplies exact
 old and new byte and row/byte-column positions for Tree-sitter's `InputEdit`.
 This also works when several edits have merged or a request goes backwards
@@ -165,7 +165,7 @@ The owner polls provider work alongside incoming requests. Only one lookup
 can use a server at a time. A competing lookup returns local context with
 `busy` coverage. The timeout includes startup, synchronization and lookup.
 After a timeout or transport error, the next query starts a new generation.
-Each response belongs to a specific process and request ID. Rigged checks
+Each response belongs to a specific process and request ID. Teammates checks
 the workspace version and paths again before attaching any evidence.
 A workspace change discards the whole observation, even for a change to an
 unrelated document. Historical selections use local evidence.
@@ -181,7 +181,7 @@ authority. A server can consult its own disk index independently of the mirrors.
 
 Convert negotiated UTF-8, UTF-16 or UTF-32 positions to UTF-8 byte ranges
 using the exact mirrored text. Reject split code points, surrogate pairs and
-invalid lines. Match provider URIs against existing mirrors only. Rigged
+invalid lines. Match provider URIs against existing mirrors only. Teammates
 never opens a returned URI. Resolve relevant CodeLens titles when supported
 and discard command identifiers, arguments and opaque data. The owner denies
 server requests to apply edits.
@@ -276,7 +276,7 @@ Tool result events preserve retrieved evidence for replay. An unmatched buffer
 has no workspace lookup authority.
 
 Use `run.context` to inspect the initial evidence and `session.events` to
-review subsequent reads. The [context skill](../../.agents/skills/rigged-context/SKILL.md)
+review subsequent reads. The [context skill](../../.agents/skills/teammates-context/SKILL.md)
 and ACP use the same private owner methods. Public WebSocket members retain
 the discussion allowlist. Sharing one thread grants no access to adjacent
 threads, counts, private paths or related source.

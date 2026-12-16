@@ -1,8 +1,8 @@
 {
-  "name": "rigged",
-  "publisher": "rigged-local",
+  "name": "teammates",
+  "publisher": "teammates-local",
   "version": "0.1.0",
-  "displayName": "Rigged",
+  "displayName": "Teammates",
   "description": "Shared code discussions and collaborative document editing",
   "repository": "https://github.com/hyeondg/rigged",
   "engines": {
@@ -33,19 +33,19 @@
   },
   "contributes": {
     "configuration": {
-      "title": "Rigged",
+      "title": "Teammates",
       "properties": {
-        "rigged.server": {
+        "teammates.server": {
           "type": "string",
           "scope": "machine",
-          "description": "Trusted HTTPS origin or loopback HTTP URL for shared discussions. Configure in the Rigged sidebar. Requires rigged on PATH."
+          "description": "Trusted HTTPS origin or loopback HTTP URL for shared discussions. Configure in the Teammates sidebar. Requires teammates on PATH."
         },
-        "rigged.socket": {
+        "teammates.socket": {
           "type": "string",
           "scope": "machine",
           "description": "Private Unix socket. Leave empty to disable."
         },
-        "rigged.threadIds": {
+        "teammates.threadIds": {
           "type": "object",
           "scope": "machine",
           "default": {},
@@ -54,13 +54,13 @@
           },
           "description": "Map absolute Git worktree roots to child Thread IDs. Reload the window after changing a binding. Unlisted roots use the default Thread."
         },
-        "rigged.roots": {
+        "teammates.roots": {
           "type": "object",
           "scope": "machine",
           "default": {},
           "description": "Map absolute Git worktree roots to sockets. Overrides the single-root socket."
         },
-        "rigged.authentication": {
+        "teammates.authentication": {
           "type": "string",
           "scope": "machine",
           "enum": [
@@ -69,8 +69,8 @@
           ],
           "default": "auto",
           "enumDescriptions": [
-            "Use RIGGED_TOKEN if present, otherwise GitHub device sign-in.",
-            "Always use GitHub device sign-in, even when RIGGED_TOKEN is set."
+            "Use TEAMMATES_TOKEN if present, otherwise GitHub device sign-in.",
+            "Always use GitHub device sign-in, even when TEAMMATES_TOKEN is set."
           ],
           "description": "Authentication method for shared discussions."
         }
@@ -78,186 +78,186 @@
     },
     "commands": [
       {
-        "command": "rigged.configure",
+        "command": "teammates.configure",
         "title": "Configure Connection",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.context",
+        "command": "teammates.context",
         "title": "Show Selection Context",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.askSelection",
+        "command": "teammates.askSelection",
         "title": "Ask About Selection",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.disconnect",
+        "command": "teammates.disconnect",
         "title": "Disconnect Shared Discussions",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.shared",
+        "command": "teammates.shared",
         "title": "Shared Discussions",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.add",
+        "command": "teammates.add",
         "title": "Add Comment",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.post",
+        "command": "teammates.post",
         "title": "Post",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.resolve",
+        "command": "teammates.resolve",
         "title": "Resolve",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.reopen",
+        "command": "teammates.reopen",
         "title": "Reopen",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.rebind",
+        "command": "teammates.rebind",
         "title": "Rebind to Selection",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.assign",
+        "command": "teammates.assign",
         "title": "Assign to ACP Agent",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.undo",
+        "command": "teammates.undo",
         "title": "Undo",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.redo",
+        "command": "teammates.redo",
         "title": "Redo",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.responsibilities",
+        "command": "teammates.responsibilities",
         "title": "Manage Responsibilities",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.nativeReview",
+        "command": "teammates.nativeReview",
         "title": "Ask Native Teammate",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.reviewIntegration",
+        "command": "teammates.reviewIntegration",
         "title": "Review Child Changes",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.resolveIntegration",
+        "command": "teammates.resolveIntegration",
         "title": "Resolve Integration",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.approveIntegration",
+        "command": "teammates.approveIntegration",
         "title": "Approve Integration",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.rejectIntegration",
+        "command": "teammates.rejectIntegration",
         "title": "Reject Native Draft",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.forkThread",
+        "command": "teammates.forkThread",
         "title": "Fork Synchronized Thread",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.status",
+        "command": "teammates.status",
         "title": "Sync Status",
-        "category": "Rigged"
+        "category": "Teammates"
       },
       {
-        "command": "rigged.reconcile",
+        "command": "teammates.reconcile",
         "title": "Accept Shared File",
-        "category": "Rigged"
+        "category": "Teammates"
       }
     ],
     "menus": {
       "editor/context": [
         {
-          "command": "rigged.context",
+          "command": "teammates.context",
           "when": "editorHasSelection && resourceScheme == file",
           "group": "navigation@1"
         },
         {
-          "command": "rigged.askSelection",
+          "command": "teammates.askSelection",
           "when": "editorHasSelection && resourceScheme == file",
           "group": "navigation@2"
         },
         {
-          "command": "rigged.add",
+          "command": "teammates.add",
           "when": "editorHasSelection && resourceScheme == file",
           "group": "navigation@0"
         }
       ],
       "comments/commentThread/context": [
         {
-          "command": "rigged.post",
-          "when": "commentController == rigged",
+          "command": "teammates.post",
+          "when": "commentController == teammates",
           "group": "navigation@0"
         }
       ],
       "comments/commentThread/title": [
         {
-          "command": "rigged.resolve",
-          "when": "commentController == rigged && commentThread == admitted",
+          "command": "teammates.resolve",
+          "when": "commentController == teammates && commentThread == admitted",
           "group": "navigation@0"
         },
         {
-          "command": "rigged.reopen",
-          "when": "commentController == rigged && commentThread == admitted",
+          "command": "teammates.reopen",
+          "when": "commentController == teammates && commentThread == admitted",
           "group": "navigation@1"
         },
         {
-          "command": "rigged.rebind",
-          "when": "commentController == rigged && commentThread == admitted",
+          "command": "teammates.rebind",
+          "when": "commentController == teammates && commentThread == admitted",
           "group": "navigation@2"
         },
         {
-          "command": "rigged.assign",
-          "when": "commentController == rigged && commentThread == admitted",
+          "command": "teammates.assign",
+          "when": "commentController == teammates && commentThread == admitted",
           "group": "navigation@3"
         }
       ],
       "commandPalette": [
         {
-          "command": "rigged.post",
+          "command": "teammates.post",
           "when": "false",
           "group": "navigation@0"
         },
         {
-          "command": "rigged.resolve",
+          "command": "teammates.resolve",
           "when": "false",
           "group": "navigation@1"
         },
         {
-          "command": "rigged.reopen",
+          "command": "teammates.reopen",
           "when": "false",
           "group": "navigation@2"
         },
         {
-          "command": "rigged.rebind",
+          "command": "teammates.rebind",
           "when": "false",
           "group": "navigation@3"
         },
         {
-          "command": "rigged.assign",
+          "command": "teammates.assign",
           "when": "false",
           "group": "navigation@4"
         }
@@ -266,16 +266,16 @@
     "viewsContainers": {
       "activitybar": [
         {
-          "id": "rigged",
-          "title": "Rigged",
-          "icon": "media/rigged.svg"
+          "id": "teammates",
+          "title": "Teammates",
+          "icon": "media/teammates.svg"
         }
       ]
     },
     "views": {
-      "rigged": [
+      "teammates": [
         {
-          "id": "rigged.connection",
+          "id": "teammates.connection",
           "name": "Connection",
           "type": "webview"
         }

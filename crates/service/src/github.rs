@@ -50,10 +50,10 @@ impl GitHub {
             !client_id.is_empty()
                 && client_id.len() <= 128
                 && client_id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-            "invalid RIGGED_GITHUB_CLIENT_ID"
+            "invalid TEAMMATES_GITHUB_CLIENT_ID"
         );
         Ok(Self {
-            client: Client::builder().user_agent("Rigged").redirect(Policy::none()).timeout(TIMEOUT).build()?,
+            client: Client::builder().user_agent("Teammates").redirect(Policy::none()).timeout(TIMEOUT).build()?,
             client_id,
             device_url: "https://github.com/login/device/code".into(),
             token_url: "https://github.com/login/oauth/access_token".into(),

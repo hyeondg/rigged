@@ -54,7 +54,7 @@ type Thread = {
 };
 const threads = new Map<v.CommentThread, Thread>();
 const roots = new Map<string, Root>();
-const config = () => v.workspace.getConfiguration("rigged");
+const config = () => v.workspace.getConfiguration("teammates");
 let controller: v.CommentController;
 let git: Git;
 let development: Awaited<ReturnType<typeof startDevelopmentOwner>>;
@@ -63,7 +63,7 @@ async function chooseAgent(root: Root) {
   const ids = root.j.state.agents ?? [];
   if (!ids.length)
     throw Error(
-      "Configure ACP agents in ~/.config/rigged/agents.json and restart the owner.",
+      "Configure ACP agents in ~/.config/teammates/agents.json and restart the owner.",
     );
   if (ids.length === 1) return ids[0];
   const choice = await v.window.showQuickPick(
@@ -79,7 +79,7 @@ async function chooseAgent(root: Root) {
 let storage: string;
 let status: v.StatusBarItem;
 const message = (e: unknown) =>
-  v.window.showErrorMessage("Rigged · " + String(e));
+  v.window.showErrorMessage("Teammates · " + String(e));
 function projects(
   raw: string,
   changes: readonly v.TextDocumentContentChangeEvent[],
@@ -122,7 +122,7 @@ function connectRepository(repo: Repo) {
       (v.workspace.workspaceFolders?.length === 1 &&
         v.workspace.workspaceFolders[0].uri.fsPath === dir &&
         config().get<string>("socket"));
-  if (!socket) throw Error("Configure rigged.roots for " + dir);
+  if (!socket) throw Error("Configure teammates.roots for " + dir);
   const threadId = development
     ? undefined
     : config().get<Record<string, string>>("threadIds")?.[dir];
@@ -282,7 +282,7 @@ class Root {
   show(note: string) {
     debugSidebar?.showOwnerStatus(note);
     status.text =
-      "$(comment-discussion) Rigged · " +
+      "$(comment-discussion) Teammates · " +
       (this.threadId ? this.threadId.slice(7, 15) + " · " : "") +
       note;
     status.tooltip =
@@ -316,7 +316,7 @@ class Root {
         if (this.prompts.size) {
           message(
             Error(
-              "Connection lost. Resume Rigged sessions " +
+              "Connection lost. Resume Teammates sessions " +
                 [...this.prompts].join(", "),
             ),
           );
@@ -330,7 +330,7 @@ class Root {
               (key) => this.j.state.docs[key].id === data.file_id,
             );
             void v.window.showInformationMessage(
-              "Rigged · " +
+              "Teammates · " +
                 data.actor_id +
                 " · " +
                 (path ?? data.file_id) +
@@ -353,7 +353,7 @@ class Root {
             .openTextDocument({
               language: "plaintext",
               content:
-                "Rigged session " +
+                "Teammates session " +
                 data.session_id +
                 "\nRun " +
                 (data.id || data.run_id) +
@@ -703,9 +703,9 @@ class Root {
 }
 export async function activate(context: v.ExtensionContext) {
   storage = context.globalStorageUri.fsPath;
-  controller = v.comments.createCommentController("rigged", "Rigged");
+  controller = v.comments.createCommentController("teammates", "Teammates");
   status = v.window.createStatusBarItem(v.StatusBarAlignment.Left);
-  status.command = "rigged.status";
+  status.command = "teammates.status";
   context.subscriptions.push(controller, status);
   const extension = v.extensions.getExtension("vscode.git")!;
   git = (await extension.activate()).getAPI(1);
@@ -713,7 +713,7 @@ export async function activate(context: v.ExtensionContext) {
   if (development) storage = path.dirname(development.socket);
   function command(id: string, fn: (...args: any[]) => any) {
     context.subscriptions.push(
-      v.commands.registerCommand("rigged." + id, async (...args) => {
+      v.commands.registerCommand("teammates." + id, async (...args) => {
         try {
           return await fn(...args);
         } catch (e) {
@@ -731,7 +731,7 @@ export async function activate(context: v.ExtensionContext) {
     sidebar.showOwnerStatus("Waiting for Git");
   }
   command("configure", () =>
-    v.commands.executeCommand("rigged.connection.focus"),
+    v.commands.executeCommand("teammates.connection.focus"),
   );
   command("disconnect", () => sidebar.remote.disconnect());
   const reviews = new Reviews(context);
@@ -903,7 +903,7 @@ export async function activate(context: v.ExtensionContext) {
     const agent_id = await chooseAgent(root);
     if (!agent_id) return;
     const prompt = await v.window.showInputBox({
-      prompt: "Ask Rigged about the captured selection",
+      prompt: "Ask Teammates about the captured selection",
     });
     if (!prompt?.trim()) return;
     if (root.stopped || root.fenced || wire !== root.wire)
@@ -1093,7 +1093,7 @@ export async function activate(context: v.ExtensionContext) {
   // Resolving the webview may itself wait for extension activation.
   if (development)
     void v.commands
-      .executeCommand("rigged.connection.focus")
+      .executeCommand("teammates.connection.focus")
       .then(undefined, message);
   return { roots, threads, scan };
 }
