@@ -32,7 +32,9 @@ use crate::protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 
 mod context;
 mod projection;
+mod thread;
 mod thread_index;
+pub use thread::Actor;
 pub use thread_index::ThreadSpan;
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
@@ -153,7 +155,7 @@ impl Workspace {
         tx.execute_batch(include_str!("../migrations/003_shared.sql"))?;
         let schema: String =
             tx.query_row("SELECT value FROM workspace_meta WHERE key='schema_version'", [], |r| r.get(0))?;
-        if schema != "1" {
+        if !matches!(schema.as_str(), "1" | "2") {
             bail!("storage: unsupported workspace schema {schema}");
         }
         let replica_id = match tx
@@ -190,6 +192,9 @@ impl Workspace {
                 id
             }
         };
+        if schema == "1" {
+            thread::upgrade(&tx, &workspace_id)?;
+        }
         tx.commit()?;
         let mut this = Self {
             connection,
@@ -362,7 +367,8 @@ impl Workspace {
     }
 
     pub fn request(&mut self, method: &str, input: Value) -> Result<Value> {
-        self.request_with_receipt(method, input, None, |_| Ok(()))
+        let actor = (method != "workspace.record" || input["namespace"] == "assignments").then(|| self.local_actor());
+        self.request_with_receipt(method, input, None, actor, None, |_| Ok(()))
     }
 
     pub(crate) fn request_with_receipt(
@@ -370,13 +376,18 @@ impl Workspace {
         method: &str,
         input: Value,
         display_author: Option<&str>,
+        actor: Option<Actor>,
+        run_id: Option<&str>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input };
         if !input.is_object() {
             bail!("invalid_params: params must be an object");
         }
+        self.check_thread_scope(&input)?;
         match method {
+            "thread.read" => return self.thread_read(),
+            "thread.history" => return self.thread_history(&input),
             "context.selection" | "context.page" | "context.read" => return self.context(method, &input, None),
             "workspace.status" => return self.status(),
             "workspace.subscribe" => return self.cursor(),
@@ -482,18 +493,32 @@ impl Workspace {
         let before_vv = self.doc.oplog_vv();
         let before_workspace = self.workspace_id.clone();
         let outcome = (|| -> Result<Value> {
-            let mut result = self.mutate(method, &input)?;
+            let mut deltas = Vec::new();
+            let mut base = match method {
+                "document.edit" | "document.replace" | "document.retire" => input["base_version"].as_str(),
+                "annotation.create" => input["version"].as_str(),
+                "document.rename" | "annotation.rebind" | "annotation.set_status" => input["observed_version"].as_str(),
+                _ => None,
+            }
+            .unwrap_or(&before_version)
+            .to_owned();
+            let mut result = match method {
+                "workspace.import" => self.import(&input, &mut deltas)?,
+                _ => self.mutate(method, &input, &mut base)?,
+            };
             // Transport receipt IDs stay local. Replicating a new CRDT event on
             // every import would create an endless synchronization ping-pong.
             if method != "workspace.import" {
+                let delta = self.delta(method, &input, &result, base, actor, run_id)?;
                 insert_record(
                     &self.doc,
                     "operations",
                     &op_id,
-                    &json!({"method":method,"request_hash":request_hash,"replica_id":self.replica_id,
+                    &json!({"method":method,"request_hash":request_hash,"replica_id":self.replica_id,"delta":delta,
                         "document_id":input.get("document_id"),
                         "origin":optional_string(&input,"origin")?.unwrap_or("editor/unknown")}),
                 )?;
+                deltas.push(delta);
             }
             self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
@@ -502,6 +527,11 @@ impl Workspace {
             // Response versions always include their operation's metadata.
             if let Some(object) = result.as_object_mut() {
                 object.insert("version".into(), self.version().into());
+                if method != "workspace.import"
+                    && let Some(delta) = deltas.first()
+                {
+                    object.insert("delta_id".into(), delta.delta_id.clone().into());
+                }
             }
             enrich(&mut result)?;
             let result = checked(result)?;
@@ -516,6 +546,7 @@ impl Workspace {
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let after_version = self.version();
+            let thread = self.default_thread_id();
             let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1", params![
                 self.workspace_id,
@@ -531,6 +562,11 @@ impl Workspace {
             tx.execute("INSERT OR IGNORE INTO workspace_views VALUES (?,?)", params![after_version, now()])?;
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at) VALUES (?,?,?,?,?,?)",
                 params![op_id,method,before_version,after_version,update,now()])?;
+            let change = tx.last_insert_rowid();
+            let source = if method == "workspace.import" { "imported" } else { "local" };
+            for delta in deltas {
+                delta.append(&tx, &thread, change, source)?;
+            }
             if method == "annotation.create" {
                 tx.execute("INSERT INTO annotation_inputs VALUES (?,?)", params![
                     op_id,
@@ -579,7 +615,7 @@ impl Workspace {
         }
     }
 
-    fn mutate(&mut self, method: &str, input: &Value) -> Result<Value> {
+    fn mutate(&mut self, method: &str, input: &Value, authored_base: &mut String) -> Result<Value> {
         if method.starts_with("document.") && method != "document.open" {
             let id = string(input, "document_id")?;
             if read_record(&self.doc, "retired", id)?.is_some() {
@@ -594,15 +630,15 @@ impl Workspace {
                     bail!("stale_version: refresh before retiring")
                 }
                 insert_record(&self.doc, "retired", id, &json!({"op_id":string(input,"op_id")?}))?;
+                self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
                 Ok(json!({"document_id":id,"retired":true}))
             }
             "document.open" => self.open_document(input),
-            "document.edit_local" => self.local_edit(input),
+            "document.edit_local" => self.local_edit(input, authored_base),
             "document.edit" => self.edit_document(input),
             "document.replace" => self.replace_document(input),
             "document.rename" => self.rename_document(input),
             "document.undo" | "document.redo" => self.undo_document(input, method == "document.redo"),
-            "workspace.import" => self.import(input),
             "annotation.create" => self.create_annotation(input),
             "annotation.reply" => self.reply(input),
             "annotation.rebind" => self.rebind(input),
@@ -616,6 +652,7 @@ impl Workspace {
                 let value = input.get("value").context("invalid_params: missing record value")?;
                 checked(value.clone())?;
                 insert_record(&self.doc, namespace, id, value)?;
+                self.doc.commit_with(CommitOptions::new().origin("rigged/meta"));
                 Ok(json!({"record_id":id}))
             }
             _ => unreachable!(),
@@ -632,12 +669,7 @@ impl Workspace {
         if version == self.version() {
             return Ok(self.doc.clone());
         }
-        let (workspace, encoded) = version.split_once(':').context("invalid_params: invalid version token")?;
-        if workspace != self.workspace_id {
-            bail!("invalid_params: version belongs to another workspace");
-        }
-        let frontiers = Frontiers::decode(&BASE64.decode(encoded).context("invalid_params: invalid version encoding")?)
-            .context("invalid_params: invalid version frontiers")?;
+        let frontiers = version_frontiers(&self.workspace_id, version)?;
         self.doc.fork_at(&frontiers).context("unavailable_history: version is not retained in this workspace")
     }
 
@@ -711,7 +743,7 @@ impl Workspace {
         Ok(value)
     }
 
-    fn local_edit(&mut self, input: &Value) -> Result<Value> {
+    fn local_edit(&mut self, input: &Value, authored_base: &mut String) -> Result<Value> {
         let client = string(input, "_client")?;
         let id = string(input, "document_id")?;
         let seq = integer(input, "sequence")?;
@@ -744,6 +776,7 @@ impl Workspace {
         if !owned {
             bail!("dependency: private authored source belongs to another chain")
         }
+        authored_base.clone_from(&base);
         let before = self.doc.state_frontiers();
         // Checkout changes the native peer when detached editing is enabled.
         // Only the text delta is authored there. Metadata is committed at head.
@@ -995,7 +1028,7 @@ impl Workspace {
             "version":self.version(),"data":BASE64.encode(self.doc.export(ExportMode::Snapshot)?)}))
     }
 
-    fn import(&mut self, input: &Value) -> Result<Value> {
+    fn import(&mut self, input: &Value, deltas: &mut Vec<thread::Delta>) -> Result<Value> {
         let envelope = input.get("envelope").context("invalid_params: missing sync envelope")?;
         if string(envelope, "format")? != FORMAT {
             bail!("invalid_params: unsupported sync envelope");
@@ -1031,6 +1064,9 @@ impl Workspace {
                     && previous != &value
                 {
                     bail!("idempotency_conflict: imported immutable {namespace} record differs for {id}");
+                }
+                if *namespace == "operations" && !local.contains_key(&id) {
+                    deltas.push(thread::Delta::from_record(&remote, remote_id, &id, &value)?);
                 }
                 expected.insert(id, value);
             }
@@ -1272,6 +1308,15 @@ fn default_range_policy() -> String {
 fn map_root(namespace: &str) -> String {
     format!("rigged.{namespace}")
 }
+fn version_frontiers(expected: &str, version: &str) -> Result<Frontiers> {
+    let (workspace, encoded) = version.split_once(':').context("invalid_params: invalid version token")?;
+    if workspace != expected {
+        bail!("invalid_params: version belongs to another workspace");
+    }
+    Frontiers::decode(&BASE64.decode(encoded).context("invalid_params: invalid version encoding")?)
+        .context("invalid_params: invalid version frontiers")
+}
+
 fn version_of(workspace: &str, doc: &LoroDoc) -> String {
     format!("{workspace}:{}", BASE64.encode(doc.state_frontiers().encode()))
 }

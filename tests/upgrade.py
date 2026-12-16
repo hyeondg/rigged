@@ -10,7 +10,7 @@ import protocol
 import shared
 
 
-def exercise(root: Path, baseline: Path):
+def upgrade_history(root: Path, baseline: Path):
     db = root / "old.sqlite3"
     protocol.BINARY = baseline.resolve()
     seed = dict(op_id="open", path="a.txt", text="original\n")
@@ -30,17 +30,61 @@ def exercise(root: Path, baseline: Path):
             "annotation.reply",
             dict(op_id="reply", annotation_id=thread["annotation_id"], body="legacy"),
         )
+        packet = old.request("workspace.export")
     finally:
         old.close()
 
     protocol.BINARY = shared.BIN
-    upgraded = protocol.Client(root, db)
-    try:
-        assert upgraded.request("document.open", seed) == view
-        assert upgraded.request("annotation.create", comment) == thread
-    finally:
-        upgraded.close()
+    previous = None
+    for _ in range(2):
+        upgraded = protocol.Client(root, db)
+        try:
+            assert upgraded.request("document.open", seed) == view
+            assert upgraded.request("annotation.create", comment) == thread
+            head = upgraded.request("thread.read")
+            history = upgraded.request("thread.history", head)
+            assert len(history["items"]) == 3
+            assert all(
+                item["source"] == "legacy"
+                and item["actor"] is None
+                and item["base_version"] is None
+                for item in history["items"]
+            )
+            assert history["items"][1]["discussion_id"] == thread["annotation_id"]
+            assert history["items"][1]["file_id"] == view["document_id"]
+            original = upgraded.request(
+                "document.read",
+                {"document_id": view["document_id"], "version": view["version"]},
+            )
+            assert original["text"] == seed["text"]
+            assert previous is None or previous == history
+            previous = history
+        finally:
+            upgraded.close()
 
+    replica = protocol.Client(root, root / "replica.sqlite3")
+    try:
+        for operation in ("import", "repeat"):
+            replica.request(
+                "workspace.import", {"op_id": operation, "envelope": packet}
+            )
+        mirror = replica.request("thread.read")
+        assert mirror["thread_id"] == head["thread_id"]
+        imported = replica.request("thread.history", mirror)["items"]
+        assert len(imported) == 3
+        assert all(
+            item["source"] == "imported" and item["actor"] is None for item in imported
+        )
+        assert {item["delta_id"] for item in imported} == {
+            item["delta_id"] for item in history["items"]
+        }
+    finally:
+        replica.close()
+    return db, view, thread, reply
+
+
+def exercise(root: Path, baseline: Path):
+    db, view, thread, reply = upgrade_history(root, baseline)
     endpoint = root / "owner"
     owner = subprocess.Popen(
         [shared.BIN, "serve", "--db", db, "--root", root, "--socket", endpoint]

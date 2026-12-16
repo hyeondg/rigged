@@ -209,6 +209,22 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(result["proposal"]["status"], "applied")
         self.assertEqual(self.read(doc)["text"], "// reviewed\nfn main() {}\n")
         self.assertEqual(result, self.a.request("proposal.commit", commit))
+        head = self.a.request("thread.read")
+        deltas = self.a.request("thread.history", head)["items"]
+        edits = [entry for entry in deltas if entry["method"] == "document.replace"]
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0]["actor"]["kind"], "ai_agent")
+        self.assertEqual(edits[0]["run_id"], task["run_id"])
+        self.assertEqual(edits[0]["base_version"], commit["expected_version"])
+        self.assertEqual(edits[0]["delta_id"], result["document"]["delta_id"])
+        by_id = {entry["delta_id"]: entry for entry in deltas}
+        human = by_id[doc["delta_id"]]["actor"]
+        self.assertEqual(human["kind"], "human")
+        self.assertEqual(by_id[note["delta_id"]]["actor"], human)
+        activity = [entry for entry in deltas if entry["task_id"] == task["id"]]
+        self.assertEqual(activity[0]["actor"], human)
+        self.assertEqual(activity[0]["discussion_id"], note["annotation_id"])
+        self.assertTrue(any(entry["run_id"] == task["run_id"] for entry in activity))
         events = self.a.request(
             "session.events", {"session_id": proposal["session_id"]}
         )["events"]

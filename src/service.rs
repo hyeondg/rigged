@@ -138,13 +138,14 @@ impl Service {
     }
 
     async fn request(&mut self, request: &Request, page: Option<Value>) -> Result<Value> {
-        self.request_as(request, page, None).await
+        self.request_as(request, page, None, None).await
     }
 
     async fn request_as(
         &mut self,
         request: &Request,
         page: Option<Value>,
+        remote_principal: Option<&str>,
         remote_author: Option<&str>,
     ) -> Result<Value> {
         ensure!(request.v == PROTOCOL_VERSION, "unsupported_protocol: expected protocol version 1");
@@ -152,13 +153,15 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
+        self.workspace.check_thread_scope(&request.params)?;
         match request.method.as_str() {
+            "thread.read" | "thread.history" => self.workspace.request(&request.method, request.params.clone()),
             "agent.list" => Ok(self.agents.info()),
             "hello" => Ok(json!({
                 "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["thread_history","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -333,17 +336,21 @@ impl Service {
                     Output::Single(_) => input["author"].is_null(),
                     Output::Shared(_) => input["author"].as_str().is_some_and(|author| author.starts_with("uid:")),
                 };
+                let actor = match remote_principal {
+                    Some(principal) => self.workspace.human_actor(principal),
+                    None => self.workspace.local_actor(),
+                };
                 let author = remote_author.or_else(|| local.then_some(self.username.as_str()));
                 let mut result = if method == "annotation.create" {
                     let mut documents = if input["semantic"].is_null() { Vec::new() } else { self.parsed_documents()? };
-                    self.workspace.request_with_receipt(method, input, author, |value| {
+                    self.workspace.request_with_receipt(method, input, author, Some(actor), None, |value| {
                         for d in &mut documents {
                             d.version = string(value, "version")?.to_owned();
                         }
                         Self::enrich_with_documents(value, &documents)
                     })?
                 } else {
-                    self.workspace.request_with_receipt(method, input, author, |_| Ok(()))?
+                    self.workspace.request_with_receipt(method, input, author, Some(actor), None, |_| Ok(()))?
                 };
                 if matches!(
                     method,
@@ -713,7 +720,7 @@ impl Service {
             matches!(run.status.as_str(), "running" | "completed") && run.generation == proposal.run_generation,
             "stale_generation: run authority has been revoked"
         );
-        let document = self.workspace.request("document.replace", intent["edit"].clone())?;
+        let document = self.workspace.apply_agent_edit(intent["edit"].clone(), &run)?;
         let result_hash = format!("{:x}", Sha256::digest(proposal.replacement_lines.join("\n").as_bytes()));
         let recorded = self.store.record_proposal(
             proposal_id,

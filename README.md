@@ -394,11 +394,14 @@ a document. See `document.retire` in the [protocol](docs/protocol.md).
 - VS Code keeps a root- and endpoint-specific journal in extension global
   storage. Neovim uses `shared-v2.journal` in its outbox. Preserve old
   pending JSON files for standalone recovery.
-- Before upgrading, stop the owner and back up the database and any SQLite
-  WAL files. Startup applies additive migrations
-  [003](migrations/003_shared.sql) and [004](migrations/004_execution_publications.sql).
-  They retain historical receipts and add client operation metadata,
-  source associations and durable publications.
+- **Before upgrading**, stop the owner and back up the database and any SQLite
+  WAL files together. On first open, [migration 007](migrations/007_thread_deltas.sql)
+  upgrades the workspace schema from 1 to 2 and indexes existing receipts.
+  Older servers reject schema 2. Restoring the backup discards subsequent writes.
+  Keep the upgraded database if you need to recover work accepted since migration.
+- The owner exposes [default Thread history](docs/protocol.md#default-thread-history).
+  A Thread covers the workspace's files and discussions. Each existing editor
+  comment thread remains a discussion with its original ID and source anchors.
 
 ## Remote access
 
@@ -744,6 +747,7 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | --- | --- |
 | [Server](src/service/shared.rs) and [service](src/service.rs) | Connections, actor, request routing and supervised tasks |
 | [Workspace](src/workspace.rs) | Documents, retained history, edits, annotation anchors and undo |
+| [Thread history](src/workspace/thread.rs) | Actor identities, Delta provenance, migration and paginated reads |
 | [Store](src/store.rs) and [migrations](migrations/) | SQLite transactions, session history, receipts and publications |
 | [Semantic index](src/semantic.rs) and [registry](src/semantic/registry.rs) | Dynamic grammars, queries and attachment evidence |
 | [Agent](src/agent.rs) and [assignments](src/assignment.rs) | Model tools, task records, permissions and proposal recovery |
@@ -752,8 +756,11 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Neovim](lua/rigged/) and [help](doc/rigged.txt) | Buffer integration, commands, activity and recovery |
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
-For the proposed Actor, Thread, Memory and native Rig execution model, see the
-[Teammates implementation plan](docs/design/teammates.md).
+The [Teammates implementation plan](docs/design/teammates.md#delivery-plan)
+describes the next stages, including child Threads, Worktrees and Memory.
+The [native Rig test](tests/rig_native.rs) uses a local model fixture and
+a typed read tool. Run it with `cargo test --locked --test rig_native`.
+Production assignments still use the configured ACP agents.
 
 For further reading, see the [workspace design](docs/design/replicated-workspace.md),
 [selection context design and API](docs/design/selection-context.md),

@@ -216,7 +216,7 @@ impl Actor {
                 Ok(json!({
                     "acp": self.service.agents.info(), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.username,"connection_id":*call.connection,
-                    "capabilities":["automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
+                    "capabilities":["thread_history","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {

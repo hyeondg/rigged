@@ -133,6 +133,12 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         assert_eq!(request(&mut socket, "shared.list", json!({})).await?["result"]["items"][0]["id"], *thread);
         let reply = json!({"id":thread,"body":"new reply","op_id":"reply","author":"fake"});
         assert_eq!(request(&mut socket, "shared.reply", reply).await?["result"]["posted"], true);
+        let head = owner(&path, "thread.read", json!({})).await?;
+        let history = owner(&path, "thread.history", head.clone()).await?;
+        let last = history["items"].as_array().and_then(|items| items.last()).context("missing reply Delta")?;
+        assert_eq!(last["actor"], json!({"kind":"human","id":"github:42"}));
+        assert_eq!(last["discussion_id"], *thread);
+        assert_eq!(request(&mut socket, "thread.history", head).await?["error"]["code"], "permission_denied");
         let read = json!({"id":thread,"kind":"thread"});
         let text = request(&mut socket, "shared.read", read.clone()).await?;
         assert!(text["result"]["text"].as_str().is_some_and(|s| s.contains("github:octocat\nnew reply")));

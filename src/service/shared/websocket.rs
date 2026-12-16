@@ -133,9 +133,10 @@ impl Member {
                     method: "annotation.reply".into(),
                     params: json!({"annotation_id":id,"op_id":super::string(&req.params,"op_id")?,"body":req.params["body"].as_str().context("invalid_params: body is required")?}),
                 };
-                super::normalize(service, client, uid, &self.principal(), &mut reply)?;
+                let principal = self.principal();
+                super::normalize(service, client, uid, &principal, &mut reply)?;
                 let author = self.github_id.map(|_| format!("github:{}", self.name));
-                service.request_as(&reply, None, author.as_deref()).await?;
+                service.request_as(&reply, None, Some(&principal), author.as_deref()).await?;
                 Ok(json!({"posted":true}))
             }
             _ => anyhow::bail!("permission_denied: item or action not shared"),

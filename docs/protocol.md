@@ -98,6 +98,52 @@ receive progress independently and refresh affected views, including
 after restart. Projection can lag while an edit or capture is pending.
 The native version is opaque and never compared numerically.
 
+### Default Thread history
+
+The owner advertises `thread_history` over local JSONL and the private
+socket. Each Workspace has one default Thread containing its files and
+discussions. Existing `annotation_id` values identify discussions within
+that Thread. Existing clients can omit `thread_id`. An unknown Thread
+returns `thread_mismatch`. Restricted guests retain their existing
+discussion grants and cannot enumerate the owner's history.
+
+1. Call `thread.read {}` for a pinned snapshot. It returns `workspace_id`,
+   `root_id`, `thread_id`, `parent` (currently null), `version`, `stream_id`
+   and `through`. Replicas share the Thread ID. Each owner has its own stream.
+2. Pass that snapshot as the parameters to `thread.history`. The required
+   keys are `thread_id` and `stream_id`. The inclusive upper bound `through`
+   defaults to the current head. The exclusive lower bound `after` defaults
+   to zero. The page size `limit` defaults to 64 and is clamped to 1–64.
+3. Read `items`. Until `done` is true, set `after` to `next`, preserving the
+   original `through`. On `resnapshot`, request a new snapshot. Keep this
+   cursor separate from the publication cursor used by `workspace.changes`.
+4. To inspect an edit, pass the item's `file_id` as `document_id` to
+   `document.read` with the desired version. Use `discussion_id` as
+   `annotation_id` with `annotation.read`. A file may first exist at the
+   authored result of its creation.
+
+| Item field | Meaning |
+| --- | --- |
+| `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
+| `actor` | An authenticated Human, an AI Agent bound to a Run, or null for unknown authorship and server status events. The Actor shape reserves `subagent` with a parent ID for future delegation. |
+| `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
+| `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
+| `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
+| `before_version`, `after_version` | The owner's versions around local integration. Multiple imported Deltas can share this pair. |
+| `sequence`, `source` | Local admission order and provenance (`local`, `imported` or `legacy`). Use the native versions for causal relationships. |
+
+Two local editors running under the same UID share a Human Actor and retain
+separate edit journals. GitHub replies use the numeric account ID. Changing
+a display name or supplying an `actor` parameter cannot change attribution.
+For a committed proposal the Agent is the author of the edit. Follow its
+`run_id` to the task events and their `task_id` to the Human assignment.
+
+Migration keeps earlier receipts unchanged and leaves unverifiable fields
+null. A historical bulk import remains a single receipt. On new imports,
+previously unseen operations are indexed once. Imported identities describe
+the sender's claims and confer no local authority. Reading or importing
+history never dispatches work.
+
 ### Shared mutations and source references
 
 | Request | Shared behavior |
