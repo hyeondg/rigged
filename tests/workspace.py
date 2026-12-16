@@ -336,9 +336,12 @@ class WorkspaceTests(unittest.TestCase):
             for agent in ("review", "rigged")
         ]
         self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
+        self.assertNotEqual(tasks[0]["assignee"]["uuid"], tasks[1]["assignee"]["uuid"])
+        self.assertEqual(tasks[0]["assignee"]["name"], "Code Reviewer")
         for task, status in zip(tasks, ("completed", "awaiting_review")):
             run = self.a.event("run.completed", task["run_id"])
             self.assertEqual(run["agent_id"], task["agent_id"])
+            self.assertEqual(run["actor"], task["assignee"])
             info = self.a.request("task.get", {"task_id": task["id"]})
             self.assertEqual(info["status"], status)
         self.assertEqual(self.read(doc)["text"], doc["text"])
@@ -438,6 +441,7 @@ class WorkspaceTests(unittest.TestCase):
         edits = [entry for entry in deltas if entry["method"] == "document.replace"]
         self.assertEqual(len(edits), 1)
         self.assertEqual(edits[0]["actor"]["kind"], "ai_agent")
+        self.assertEqual(edits[0]["actor"], task["assignee"])
         self.assertEqual(edits[0]["run_id"], task["run_id"])
         self.assertEqual(edits[0]["base_version"], commit["expected_version"])
         self.assertEqual(edits[0]["delta_id"], result["document"]["delta_id"])

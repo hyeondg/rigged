@@ -300,7 +300,7 @@ impl Service {
             "permission.grant" => {
                 self.workspace.document(string(&request.params, "document_id")?, None)?;
                 let mut args = request.params.clone();
-                args["agent_id"] = json!(self.selected_agent(&args, &["document_id", "ttl_seconds"])?);
+                args["agent_id"] = json!(self.selected_agent(&args, &["document_id", "ttl_seconds"])?.0);
                 self.assignments.grant(&args)
             }
             "permission.revoke" => self.assignments.revoke(string(&request.params, "grant_id")?),
@@ -615,7 +615,7 @@ impl Service {
         Ok(value)
     }
 
-    fn selected_agent(&self, input: &Value, fields: &[&str]) -> Result<String> {
+    fn selected_agent(&self, input: &Value, fields: &[&str]) -> Result<(String, agent::Command)> {
         // Never redirect a queued request from an older client to the owner's default agent.
         for key in input.as_object().context("invalid_params: expected an object")?.keys() {
             ensure!(
@@ -630,7 +630,7 @@ impl Service {
             None => "",
             Some(value) => value.as_str().filter(|id| !id.is_empty()).context("invalid_params: expected agent_id")?,
         };
-        Ok(self.agents.resolve(id)?.0)
+        self.agents.resolve(id)
     }
 
     fn assign(&mut self, input: &Value, page: Option<Value>) -> Result<Assignment> {
@@ -638,7 +638,8 @@ impl Service {
         if let Some(task) = self.assignments.previous(op_id, input)? {
             return Ok(task);
         }
-        let agent_id = self.selected_agent(input, &["annotation_id", "observed_version", "mode", "grant_id"])?;
+        let (agent_id, command) =
+            self.selected_agent(input, &["annotation_id", "observed_version", "mode", "grant_id"])?;
         let mode = input["mode"].as_str().unwrap_or("review");
         ensure!(matches!(mode, "review" | "direct"), "invalid_params: mode must be review or direct");
         let mut annotation = self.workspace.annotation(string(input, "annotation_id")?, None)?;
@@ -692,6 +693,7 @@ impl Service {
             id: uuid::Uuid::new_v4().to_string(),
             op_id: op_id.into(),
             annotation_id: string(input, "annotation_id")?.into(),
+            assignee: Some(self.workspace.agent_actor(&agent_id, command.name.as_deref())),
             agent_id,
             executor_replica: self.workspace.replica_id(),
             document_id: document.document_id.clone(),

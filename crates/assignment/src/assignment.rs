@@ -17,6 +17,8 @@ pub struct Assignment {
     pub op_id: String,
     pub annotation_id: String,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<protocol::Actor>,
     pub executor_replica: String,
     pub document_id: String,
     pub base_version: String,

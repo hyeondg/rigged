@@ -913,7 +913,7 @@ not hide a newly observed reply; such a reply derives an open thread and its
 | Method | Params | Result/behavior |
 | --- | --- | --- |
 | `annotation.assign` | `{op_id,annotation_id,agent_id?:string,mode?:"review"|"direct",grant_id?}` | Durable local task and run identity; explicit dispatch only |
-| `task.get` | `{task_id}` | Local execution state |
+| `task.get` | `{task_id}` | Local execution state. New assignments retain the `assignee` Actor selected at dispatch alongside the routing `agent_id`. |
 | `task.list` | `{}` | Local tasks and replicated immutable assignment records |
 | `permission.grant` | `{op_id,document_id,agent_id?:string,ttl_seconds?:1..86400}` | Explicit local direct-edit grant, default TTL 3600 seconds |
 | `permission.revoke` | `{grant_id}` | Revoke that local grant |

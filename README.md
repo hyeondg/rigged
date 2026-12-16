@@ -958,7 +958,7 @@ continue to work through re-exports.
 | [`store`](crates/store/src/store.rs) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
 | [`agent`](crates/agent/src/agent.rs) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
 | [`acp`](crates/acp/src/acp.rs) | ACP server adapter for editor sessions and reviews | `protocol` |
-| [`assignment`](crates/assignment/src/assignment.rs) | Local execution grants, assignments and commit journal | None |
+| [`assignment`](crates/assignment/src/assignment.rs) | Local execution grants, assignments and commit journal | `protocol` |
 | [`semantic`](crates/semantic/src/semantic.rs) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | None |
 | [`protocol`](crates/protocol/src/protocol.rs) | Shared [actor identity](crates/protocol/src/actor.rs), wire types, limits, responses and notifications | None |
 
