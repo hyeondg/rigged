@@ -43,6 +43,11 @@ impl Workspace {
         Ok(self.branch.is_none() && id != self.default_thread_id())
     }
 
+    pub(crate) fn scoped_thread(&mut self, id: &str) -> Result<&mut Self> {
+        check_identifier(id, "thread_id")?;
+        if id == self.default_thread_id() { Ok(self) } else { self.branch_mut(id) }
+    }
+
     pub(crate) fn branch_mut(&mut self, id: &str) -> Result<&mut Self> {
         if !self.branches.contains_key(id) {
             let child = self.load_branch(id)?;

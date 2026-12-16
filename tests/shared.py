@@ -454,6 +454,11 @@ echo octo-test
         for hidden in ["Why private?", private, "abc", handle["context_id"]]:
             self.assertNotIn(hidden, json.dumps(conversation))
         for method, params in [
+            ("actor.list", {}),
+            ("agent.start", {}),
+            ("agent.get", {}),
+            ("agent.cancel", {}),
+            ("agent.events", {}),
             ("memory.for_file", dict(file_id=self.doc)),
             ("memory.for_thread", {}),
             ("memory.related", dict(query="private")),

@@ -281,6 +281,92 @@ or vice versa earns half the seed score. The owner uses up to 30 seeds
 and examines up to 100 links per view. `results_truncated` signals that
 a retrieval limit was reached. Pagination covers the resulting set.
 
+### Native teammates
+
+The private socket and standalone JSONL service advertise `native_teammates`.
+[Configure profiles](../README.md#native-teammates) on the owner. An unset
+`RIGGED_NATIVE_CONFIG` produces an empty registry. Profile names contain
+1–64 ASCII letters, digits, underscores or hyphens. The provider must use
+HTTPS or a loopback IP over HTTP. Redirects are disabled. The owner reads
+the credential by environment variable name. Requests cannot select a
+different endpoint, model, credential, instructions or tool policy.
+
+1. Call `actor.list` to get `actors` with `actor_id`, `model`, `profile_revision`
+   and `allow_drafts`. The revision hashes the profile without the secret.
+2. Use `thread.read` to get `thread_id` and `version`. Take the `file_id`
+   from `memory.for_thread` or the `document_id` of a known document.
+3. Send one task as a prompt. Replace the example IDs with the returned values.
+
+```json
+{
+  "v": 1,
+  "id": "request-17",
+  "method": "agent.start",
+  "params": {
+    "op_id": "review-17",
+    "actor_id": "native:review",
+    "thread_id": "thread-id",
+    "version": "retained-version",
+    "file_id": "file-id",
+    "prompt": "Check whether the latest change preserves retry behavior.",
+    "limits": { "max_model_calls": 4, "max_tool_calls": 6 }
+  }
+}
+```
+
+The start receipt includes `run_id`, `session_id`, `generation` (initially
+`"0"`), `status` (initially `running`), the pinned identifiers and the profile
+revision. Each run has a dedicated session. Native sessions are omitted from
+`session.list` and `memory.search`. Save the handle or retry the original start
+command. The session, pinned capture, manifest and command receipt commit
+before the first model request.
+
+| Request | Parameters | Result |
+| --- | --- | --- |
+| `agent.get` | `thread_id`, `run_id` | Current handle, limits, answer and optional `draft` with base snapshot, replacement lines and reason |
+| `agent.events` | `thread_id`, `run_id`, optional decimal string `after_sequence` and integer `limit` from 1 to 100 | Ordered `events`, `next_sequence` and `done` for the current tail |
+| `agent.cancel` | `thread_id`, `run_id`, `generation`, fresh `op_id` | Cancellation receipt with incremented generation |
+
+Retry `agent.start` or `agent.cancel` with identical parameters and a fresh
+transport ID. Reusing an operation ID in the same Thread and client journal
+with different input fails with `idempotency_conflict`. Replays return the
+original receipt even after a restart. Use `agent.get` for current status.
+
+A request accepts one live, unambiguous file of up to 256 KiB at a retained
+version and a prompt of up to 64 KiB. The optional limits default to 8 model
+calls and 16 tool calls. Clients may lower either limit, with a minimum of
+one model call and zero tools. The worker has a 180-second deadline and
+requests at most 8,192 output tokens per turn. Tool calls are processed in
+provider order. A batch over the remaining tool budget fails before dispatch.
+
+| Tool | Arguments | Owner response |
+| --- | --- | --- |
+| `read_file` | `file_id` | Pinned LF text, path, hash and version |
+| `memory_for_file` | `file_id` | Pinned edit evidence and discussion IDs for the assigned file |
+| `propose_patch` | `read_receipt`, `text`, `reason` | A single review proposal with full replacement text, at most 256 KiB |
+
+Each tool result carries a `receipt_id`, including denials with an `error`.
+Drafts require `allow_drafts: true` and a successful `read_file` receipt
+from an earlier turn of that run and generation. An identical repeated call
+ID returns the saved result. Changed arguments fail the run. The draft,
+result event and receipt commit together. No tool applies edits.
+
+`agent.progress` is a notification with `thread_id`, `default_thread`,
+`run_id` and `kind`. Use `agent.events` for the durable record, including
+`model.requested` before inference, `model.responded` with text, calls and
+usage before dispatch, `tool.called`, `tool.result` and terminal run events.
+`run.failed` carries a diagnostic code. Cancellation fences late results
+before aborting the worker. An outstanding provider call may still incur
+charges. Restart marks unfinished runs `interrupted` and never resends them.
+
+Inspect `agent.get.draft` and use `proposal.reject` to decline. For a
+completed default Thread run, send `proposal.commit` with `proposal_id`,
+`document_id`, `expected_version` equal to the draft's `base_version` and
+a fresh `op_id`. The owner rechecks the generation, Thread, file identity,
+path and text history. Approval updates the shared document. Disk remains
+unchanged. Editor-side `proposal.prepare` and cross-Thread application are
+disabled for native drafts.
+
 ### Shared mutations and source references
 
 | Request | Shared behavior |

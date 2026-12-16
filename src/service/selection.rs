@@ -238,6 +238,7 @@ mod tests {
         let (output, _receiver) = mpsc::channel(8);
         let (runtime_tx, _runtime) = mpsc::channel(8);
         let mut service = Service {
+            profiles: Default::default(),
             agents: agent::Registry::fixture(),
             username: "tester".into(),
             store: Store::open(&db, root.path())?,

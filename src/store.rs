@@ -3,6 +3,7 @@
 //! agent calls or applies file/editor changes.
 
 pub(crate) mod github;
+pub(crate) mod native;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -62,7 +63,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../migrations/001_initial.sql"))?;
             }
-            1 | 2 => {}
+            1..=3 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -83,6 +84,9 @@ impl Store {
         if version < 2 {
             connection.execute_batch(include_str!("../migrations/006_acp_agents.sql"))?;
         }
+        if version < 3 {
+            connection.execute_batch(include_str!("../migrations/009_native.sql"))?;
+        }
         connection.execute_batch(include_str!("../migrations/005_github.sql"))?;
         let mut store = Self { connection, root };
         store.reconcile_startup()?;
@@ -90,25 +94,32 @@ impl Store {
     }
 
     pub fn create_session(&mut self, title: &str) -> Result<Session> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::create_session_in(&tx, &self.root, title)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn create_session_in(tx: &Transaction<'_>, root: &Path, title: &str) -> Result<Session> {
         let title = if title.trim().is_empty() { "New session" } else { title.trim() };
         validate_text(title, 512, "session title")?;
-        let session =
-            Session { id: new_id(), title: title.to_owned(), root: path_text(&self.root)?, created_at: now() };
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = Session { id: new_id(), title: title.to_owned(), root: path_text(root)?, created_at: now() };
         tx.execute("INSERT INTO sessions VALUES (?,?,?,?)", params![
             session.id,
             session.title,
             session.root,
             session.created_at
         ])?;
-        append_event(&tx, &new_id(), &session.id, None, "session.created", &json!({"title": session.title}), &[])?;
-        tx.commit()?;
+        append_event(tx, &new_id(), &session.id, None, "session.created", &json!({"title": session.title}), &[])?;
         Ok(session)
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
-        let mut statement =
-            self.connection.prepare("SELECT id,title,root,created_at FROM sessions ORDER BY rowid DESC")?;
+        let mut statement = self.connection.prepare(
+            "SELECT id,title,root,created_at FROM sessions
+             WHERE NOT EXISTS(SELECT 1 FROM runs WHERE session_id=sessions.id AND agent_id GLOB 'native:*')
+             ORDER BY rowid DESC",
+        )?;
         let values = statement.query_map([], session_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(values)
     }
@@ -130,6 +141,17 @@ impl Store {
     /// Complete, oldest-first replay with count and encoded-size bounds. Unlike
     /// the UI resume window, an event payload is never silently truncated.
     pub fn event_page(&self, session: &str, after: &str, limit: usize, conversation_only: bool) -> Result<Value> {
+        self.scoped_event_page(session, None, after, limit, conversation_only)
+    }
+
+    pub(crate) fn scoped_event_page(
+        &self,
+        session: &str,
+        run: Option<&str>,
+        after: &str,
+        limit: usize,
+        conversation_only: bool,
+    ) -> Result<Value> {
         load_session(&self.connection, session)?;
         let after: i64 = after.parse().context("invalid_params: after_sequence must be an integer string")?;
         if after < 0 {
@@ -138,12 +160,12 @@ impl Store {
         let limit = limit.clamp(1, 100);
         let mut statement = self.connection.prepare(
             "SELECT e.sequence,e.id,e.session_id,e.run_id,e.kind,b.bytes,e.created_at \
-             FROM events e JOIN blobs b ON b.hash=e.payload_hash WHERE e.session_id=? AND e.sequence>? \
+             FROM events e JOIN blobs b ON b.hash=e.payload_hash WHERE e.session_id=? AND e.sequence>? AND (? IS NULL OR e.run_id=?) \
              AND (?=0 OR e.kind IN ('run.started','run.completed','tool.called','tool.result','proposal.created','run.failed','run.cancelled','run.interrupted')) \
              ORDER BY e.sequence LIMIT ?",
         )?;
         let rows = statement
-            .query_map(params![session, after, conversation_only, (limit + 1) as i64], event_row)?
+            .query_map(params![session, after, run, run, conversation_only, (limit + 1) as i64], event_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut events = Vec::new();
         let mut bytes = 0;
@@ -179,15 +201,26 @@ impl Store {
     }
 
     pub fn capture_bound(&mut self, input: CaptureParams, source: Option<(&str, &str)>) -> Result<Snapshot> {
-        validate_path(&self.root, &input.path)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::capture_bound_in(&tx, &self.root, input, source)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn capture_bound_in(
+        tx: &Transaction<'_>,
+        root: &Path,
+        input: CaptureParams,
+        source: Option<(&str, &str)>,
+    ) -> Result<Snapshot> {
+        validate_path(root, &input.path)?;
         validate_lines(&input.lines)?;
         validate_lease(&input.lease)?;
         if !matches!(input.fileformat.as_str(), "unix" | "dos") {
             bail!("invalid_params: only unix and dos fileformat are supported");
         }
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        load_session(&tx, &input.session_id)?;
-        let content_hash = put_blob(&tx, input.lines.join("\n").as_bytes())?;
+        load_session(tx, &input.session_id)?;
+        let content_hash = put_blob(tx, input.lines.join("\n").as_bytes())?;
         let snapshot = Snapshot {
             id: new_id(),
             session_id: input.session_id,
@@ -199,9 +232,9 @@ impl Store {
             lease: input.lease,
         };
         let event_id = new_id();
-        let parents = latest_session_event(&tx, &snapshot.session_id)?.into_iter().collect::<Vec<_>>();
+        let parents = latest_session_event(tx, &snapshot.session_id)?.into_iter().collect::<Vec<_>>();
         append_event(
-            &tx,
+            tx,
             &event_id,
             &snapshot.session_id,
             None,
@@ -228,7 +261,6 @@ impl Store {
         if let Some((id, version)) = source {
             tx.execute("INSERT INTO snapshot_sources VALUES (?,?,?)", params![snapshot.id, id, version])?;
         }
-        tx.commit()?;
         Ok(snapshot)
     }
 
@@ -241,17 +273,29 @@ impl Store {
     }
 
     pub(crate) fn start_with_context(&mut self, input: &StartParams, context: &Value) -> Result<Run> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::start_with_context_in(&tx, input, context)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn start_with_context_in(tx: &Transaction<'_>, input: &StartParams, context: &Value) -> Result<Run> {
         validate_text(&input.prompt, MAX_BUFFER_BYTES, "prompt")?;
         if input.prompt.trim().is_empty() {
             bail!("invalid_params: prompt must not be empty");
         }
         ensure!(!input.agent_id.is_empty(), "invalid_params: missing agent id");
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        load_session(&tx, &input.session_id)?;
-        let snapshot = load_snapshot(&tx, &input.snapshot_id)?;
+        load_session(tx, &input.session_id)?;
+        let snapshot = load_snapshot(tx, &input.snapshot_id)?;
         if snapshot.session_id != input.session_id {
             bail!("invalid_params: snapshot belongs to a different session");
         }
+        let dedicated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=? AND agent_id GLOB 'native:*')",
+            [&input.session_id],
+            |row| row.get(0),
+        )?;
+        ensure!(!dedicated, "permission_denied: native sessions cannot be reused for another run");
         let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='running')",
             [&input.session_id],
@@ -260,13 +304,13 @@ impl Store {
         if active {
             bail!("busy: this session already has a running agent request");
         }
-        let history = load_history(&tx, &input.session_id)?;
-        let history_hash = put_blob(&tx, &serde_json::to_vec(&history)?)?;
+        let history = load_history(tx, &input.session_id)?;
+        let history_hash = put_blob(tx, &serde_json::to_vec(&history)?)?;
         let context_bytes = serde_json::to_vec(context)?;
         if context_bytes.len() > 2 * 1024 * 1024 {
             bail!("context_too_large: pinned context exceeds 2 MiB, narrow the selection");
         }
-        let context_hash = put_blob(&tx, &context_bytes)?;
+        let context_hash = put_blob(tx, &context_bytes)?;
         let manifest = json!({
             "schema_version": 1, "representation": "neovim-lines-lf-joined",
             "snapshot_id": snapshot.id, "path": snapshot.path,
@@ -274,10 +318,10 @@ impl Store {
             "fileformat": snapshot.fileformat, "lease": snapshot.lease,
             "prompt": input.prompt, "history_hash": history_hash,
             "agent_id": input.agent_id,
-            "scope": "logical input before ACP dispatch",
+            "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
             "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
         });
-        let manifest_hash = put_blob(&tx, &serde_json::to_vec(&manifest)?)?;
+        let manifest_hash = put_blob(tx, &serde_json::to_vec(&manifest)?)?;
         let run = Run {
             id: new_id(),
             session_id: input.session_id.clone(),
@@ -313,7 +357,7 @@ impl Store {
         );
         drop(statement);
         append_event(
-            &tx,
+            tx,
             &event_id,
             &run.session_id,
             Some(&run.id),
@@ -327,12 +371,11 @@ impl Store {
         )?;
         if !context.is_null() {
             let pinned =
-                append_event(&tx, &new_id(), &run.session_id, Some(&run.id), "run.context_pinned", context, &[
+                append_event(tx, &new_id(), &run.session_id, Some(&run.id), "run.context_pinned", context, &[
                     event_id,
                 ])?;
             tx.execute("UPDATE runs SET last_event_id=? WHERE id=?", params![pinned.id, run.id])?;
         }
-        tx.commit()?;
         Ok(run)
     }
 
@@ -447,7 +490,13 @@ impl Store {
 
     pub fn cancel_run(&mut self, id: &str) -> Result<Run> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_run(&tx, id)?;
+        let result = Self::cancel_run_in(&tx, id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn cancel_run_in(tx: &Transaction<'_>, id: &str) -> Result<Run> {
+        let current = load_run(tx, id)?;
         if current.status == "cancelled" {
             return Ok(current);
         }
@@ -456,7 +505,7 @@ impl Store {
         let next = previous.checked_add(1).ok_or_else(|| anyhow!("invalid_state: generation exhausted"))?;
         let event_id = new_id();
         append_event(
-            &tx,
+            tx,
             &event_id,
             &current.session_id,
             Some(id),
@@ -464,36 +513,45 @@ impl Store {
             &json!({
                 "previous_generation": current.generation, "generation": next.to_string()
             }),
-            &[run_last_event(&tx, id)?],
+            &[run_last_event(tx, id)?],
         )?;
         require_cas(tx.execute(
             "UPDATE runs SET status='cancelled',generation=?,last_event_id=? \
              WHERE id=? AND generation=? AND status='running'",
             params![next, event_id, id, previous],
         )?)?;
-        let result = load_run(&tx, id)?;
-        tx.commit()?;
+        let result = load_run(tx, id)?;
         Ok(result)
     }
 
     pub fn record_tool_event(&mut self, id: &str, generation: &str, kind: &str, payload: &Value) -> Result<Event> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::record_tool_event_in(&tx, id, generation, kind, payload)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn record_tool_event_in(
+        tx: &Transaction<'_>,
+        id: &str,
+        generation: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<Event> {
         validate_text(kind, 128, "event kind")?;
         if kind.is_empty() {
             bail!("invalid_params: event kind must not be empty");
         }
         let expected = parse_generation(generation)?;
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = load_run(&tx, id)?;
+        let run = load_run(tx, id)?;
         ensure_generation(&run, expected)?;
         ensure_running(&run)?;
-        let event =
-            append_event(&tx, &new_id(), &run.session_id, Some(id), kind, payload, &[run_last_event(&tx, id)?])?;
+        let event = append_event(tx, &new_id(), &run.session_id, Some(id), kind, payload, &[run_last_event(tx, id)?])?;
         require_cas(
             tx.execute("UPDATE runs SET last_event_id=? WHERE id=? AND generation=? AND status='running'", params![
                 event.id, id, expected
             ])?,
         )?;
-        tx.commit()?;
         Ok(event)
     }
 
@@ -504,18 +562,30 @@ impl Store {
         lines: Vec<String>,
         reason: &str,
     ) -> Result<Proposal> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::create_proposal_in(&tx, id, generation, lines, reason)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn create_proposal_in(
+        tx: &Transaction<'_>,
+        id: &str,
+        generation: &str,
+        lines: Vec<String>,
+        reason: &str,
+    ) -> Result<Proposal> {
         validate_lines(&lines)?;
         validate_text(reason, 64 * 1024, "proposal reason")?;
         let expected = parse_generation(generation)?;
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = load_run(&tx, id)?;
+        let run = load_run(tx, id)?;
         ensure_generation(&run, expected)?;
         ensure_running(&run)?;
         let proposal_id = new_id();
         let event_id = new_id();
-        let replacement_hash = put_blob(&tx, lines.join("\n").as_bytes())?;
+        let replacement_hash = put_blob(tx, lines.join("\n").as_bytes())?;
         append_event(
-            &tx,
+            tx,
             &event_id,
             &run.session_id,
             Some(id),
@@ -524,7 +594,7 @@ impl Store {
                 "proposal_id": proposal_id, "base_snapshot_id": run.snapshot_id,
                 "replacement_hash": replacement_hash, "reason": reason, "generation": generation
             }),
-            &[run_last_event(&tx, id)?],
+            &[run_last_event(tx, id)?],
         )?;
         tx.execute(
             "INSERT INTO proposals(id,session_id,run_id,run_generation,base_snapshot_id,\
@@ -546,9 +616,8 @@ impl Store {
                 event_id, id, expected
             ])?,
         )?;
-        let proposal = load_proposal(&tx, &proposal_id)?;
+        let proposal = load_proposal(tx, &proposal_id)?;
         validate_result_frame(&proposal, "proposal")?;
-        tx.commit()?;
         Ok(proposal)
     }
 
@@ -691,7 +760,8 @@ impl Store {
             "SELECT e.sequence,e.id,e.session_id,e.run_id,e.kind,b.bytes,e.created_at \
              FROM memory_fts JOIN memory_documents m ON m.id=memory_fts.rowid \
              JOIN events e ON e.id=m.event_id JOIN blobs b ON b.hash=e.payload_hash \
-             WHERE memory_fts MATCH ? ORDER BY bm25(memory_fts),e.sequence DESC LIMIT ?",
+             WHERE memory_fts MATCH ? AND NOT EXISTS(SELECT 1 FROM runs WHERE session_id=e.session_id AND agent_id GLOB 'native:*')
+             ORDER BY bm25(memory_fts),e.sequence DESC LIMIT ?",
         )?;
         let rows =
             statement.query_map(params![query, limit as i64], event_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1180,6 +1250,49 @@ mod tests {
         store
             .create_proposal(&run.id, &run.generation, vec!["fn main() { improved(); }".to_owned()], "Improve code")
             .unwrap()
+    }
+
+    #[test]
+    fn native_draft_and_receipt_roll_back_together_and_cancellation_fences_retries() -> Result<()> {
+        use super::native::{Command, Invocation, Outcome};
+        let project = Project::new();
+        let mut store = project.open();
+        drop(crate::workspace::Workspace::open(&project.db, &project.root)?);
+        let command = Command { thread: "thread", operation: "start", fingerprint: "one".into() };
+        let context = json!({"file_id":"file","thread_id":"thread","version":"base"});
+        let (run, _) = store.start_native(&command, input(""), "native:review", "review".into(), &context)?;
+        let read =
+            Invocation { turn: 1, call_id: "r".into(), name: "read_file".into(), arguments: json!({"file_id":"file"}) };
+        let result = store.native_result(&run.id, "0", &read, Outcome::Read(json!({"text":"original"})))?;
+        let replay = store.native_result(&run.id, "0", &read, Outcome::Denied("changed"))?;
+        assert_eq!(result, replay);
+        let changed = Invocation { arguments: json!({"file_id":"different"}), ..read };
+        assert!(store.native_result(&run.id, "0", &changed, Outcome::Denied("changed")).is_err());
+        let receipt = result["receipt_id"].as_str().context("read receipt")?;
+        let call = Invocation {
+            turn: 2,
+            call_id: "draft".into(),
+            name: "propose_patch".into(),
+            arguments: json!({"read_receipt":receipt,"text":"new","reason":"clarify"}),
+        };
+        let draft = || Outcome::Draft { read_receipt: receipt.into(), text: "new".into(), reason: "clarify".into() };
+        let count = store.events(&run.session_id)?.len();
+        store.connection.execute_batch(
+            "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON native_invocations
+                BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+        )?;
+        let error = store.native_result(&run.id, "0", &call, draft()).err().context("expected rollback")?;
+        assert!(error.to_string().contains("injected failure"));
+        assert_eq!(store.events(&run.session_id)?.len(), count);
+        assert!(store.proposals(&run.session_id)?.is_empty());
+        store.connection.execute_batch("DROP TRIGGER reject_receipt;")?;
+        let cancel = Command { thread: "thread", operation: "cancel", fingerprint: "two".into() };
+        store.cancel_native(&cancel, &run.id, "0", &context)?;
+        let late = store.native_result(&run.id, "0", &call, draft()).err().context("expected fencing")?;
+        assert!(late.to_string().starts_with("stale_generation:"));
+        assert!(store.proposals(&run.session_id)?.is_empty());
+        assert_eq!(store.events(&run.session_id)?.len(), count + 1);
+        Ok(())
     }
 
     #[test]

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Black-box tests for the real Rigged JSONL service; no model API is called.
+"""Black-box tests for the real Rigged JSONL service; only loopback model fixtures are used.
 
 Build the sidecar first, then run ``python3 tests/protocol.py``. Set
-RIGGED_BIN to exercise another built executable. Every child has
-an isolated registry of ACP test processes.
+RIGGED_BIN to exercise another built executable. Each child uses an isolated agent configuration.
 """
 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import queue
+import socket
 import subprocess
 import tempfile
 import threading
@@ -35,12 +36,23 @@ class Client:
     """Pipe client with bounded reads and a queue shared with one reader thread."""
 
     def __init__(
-        self, root: Path, database: Path, treesitter_config: Path | None = None
+        self,
+        root: Path,
+        database: Path,
+        treesitter_config: Path | None = None,
+        *,
+        native_config: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
         environment["RIGGED_ACP_CONFIG"] = str(
             Path(__file__).with_name("agents.json").resolve()
         )
+        environment.pop("RIGGED_NATIVE_CONFIG", None)
+        if native_config is not None:
+            environment.pop("RIGGED_ACP_CONFIG")
+            environment["HOME"] = str(root)
+            environment["RIGGED_NATIVE_CONFIG"] = str(native_config)
+            environment["RIGGED_TEST_KEY"] = "private-fixture-key"
         self.plan = database.with_suffix(".fixture.json")
         environment["RIGGED_FIXTURE_PLAN"] = str(self.plan)
         command = [str(BINARY), "serve", "--db", str(database), "--root", str(root)]
@@ -206,6 +218,355 @@ class Client:
                     stream.close()
                 except OSError:
                     pass
+
+
+class NativeTeammateTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(self.listener.close)
+        self.listener.settimeout(TIMEOUT)
+        profile = {
+            "model": "fixture",
+            "base_url": f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1",
+            "api_key_env": "RIGGED_TEST_KEY",
+            "instructions": "Review edits.",
+        }
+        self.config = self.root / "profiles.json"
+        self.config.write_text(
+            json.dumps(
+                {
+                    "profiles": {
+                        "review": dict(profile, allow_drafts=True),
+                        "reader": profile,
+                    }
+                }
+            )
+        )
+        self.connect()
+        self.document = self.client.request(
+            "document.open", {"op_id": "open", "path": "demo.rs", "text": "pinned\n"}
+        )
+        self.file = self.document["document_id"]
+        self.start = dict(
+            op_id="start",
+            actor_id="native:review",
+            thread_id=self.client.request("thread.read")["thread_id"],
+            version=self.document["version"],
+            file_id=self.file,
+            prompt="Review the latest edit.",
+        )
+        self.read = self.call("r", "read_file", file_id=self.file)
+        self.memory = self.call("m", "memory_for_file", file_id=self.file)
+
+    def connect(self):
+        self.client = Client(self.root, self.root / "state", native_config=self.config)
+        self.addCleanup(self.client.close)
+        self.assertIn("native_teammates", self.client.request("hello")["capabilities"])
+        self.assertEqual(self.client.request("agent.list")["agents"], [])
+
+    def call(self, identifier, name, **arguments):
+        return {
+            "id": identifier,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+
+    def draft(self, receipt):
+        return self.call(
+            "d",
+            "propose_patch",
+            read_receipt=receipt,
+            text="fixed\n",
+            reason="Clarify intent",
+        )
+
+    def begin(self, **overrides):
+        self.handle = self.client.request("agent.start", dict(self.start, **overrides))
+        self.scope = {field: self.handle[field] for field in ("run_id", "thread_id")}
+
+    def receive(self):
+        stream, _ = self.listener.accept()
+        self.addCleanup(stream.close)
+        stream.settimeout(TIMEOUT)
+        with stream.makefile("rb") as reader:
+            self.assertTrue(reader.readline().startswith(b"POST /v1/chat/completions "))
+            headers = http.client.parse_headers(reader)
+            self.assertEqual(headers["Authorization"], "Bearer private-fixture-key")
+            request = json.loads(reader.read(int(headers["Content-Length"])))
+        self.stream = stream
+        return request
+
+    def respond(self, *calls):
+        message = {"role": "assistant", "content": "Review complete."}
+        if calls:
+            message.update(content=None, tool_calls=calls)
+        body = json.dumps(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "fixture",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": message,
+                        "finish_reason": "tool_calls" if calls else "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 7,
+                    "completion_tokens": 4,
+                    "total_tokens": 11,
+                },
+            }
+        ).encode()
+        self.stream.sendall(
+            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        self.stream.close()
+
+    def results(self):
+        request = self.receive()
+        return {
+            message["tool_call_id"]: json.loads(message["content"])
+            for message in request["messages"]
+            if message["role"] == "tool"
+        }
+
+    def finish(self, status="completed"):
+        while True:
+            event = self.client.event("agent.progress", self.scope["run_id"])
+            if event["kind"].startswith("run."):
+                self.assertEqual(event["kind"], "run." + status)
+                break
+        return self.client.request("agent.get", self.scope)
+
+    def events(self):
+        events = []
+        cursor = "0"
+        while True:
+            page = self.client.request(
+                "agent.events", dict(self.scope, after_sequence=cursor, limit=2)
+            )
+            events.extend(page["events"])
+            if page["done"]:
+                return events
+            self.assertNotEqual(page["next_sequence"], cursor)
+            cursor = page["next_sequence"]
+
+    def test_paired_reads_durable_draft_and_human_commit(self):
+        actors = self.client.request("actor.list")
+        self.assertNotIn("api_key", json.dumps(actors))
+        self.begin()
+        self.assertEqual(self.client.request("agent.start", self.start), self.handle)
+        self.assertEqual(
+            self.client.request_raw("agent.start", dict(self.start, prompt="changed"))[
+                "error"
+            ]["code"],
+            "idempotency_conflict",
+        )
+        first = self.receive()
+        self.assertEqual(
+            [tool["function"]["name"] for tool in first["tools"]],
+            ["read_file", "memory_for_file", "propose_patch"],
+        )
+        self.assertNotIn("pinned\\n", json.dumps(first))
+        self.respond(self.read, self.memory)
+        reads = self.results()
+        self.assertEqual(list(reads), ["r", "m"])
+        self.assertEqual(reads["r"]["text"], "pinned\n")
+        self.assertEqual(reads["m"]["evidence"][0]["file_id"], self.file)
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        results = self.results()
+        proposal = results["d"]["proposal_id"]
+        self.respond()
+        view = self.finish()
+        self.assertEqual(view["draft"]["id"], proposal)
+        self.assertEqual(view["draft"]["replacement_lines"], ["fixed", ""])
+        self.assertEqual(view["answer"], "Review complete.")
+        events = self.events()
+        self.assertEqual(
+            [
+                event["payload"]["result"]
+                for event in events
+                if event["kind"] == "tool.result"
+            ],
+            list(results.values()),
+        )
+        self.assertEqual(
+            [event["kind"] for event in events].count("model.requested"), 3
+        )
+        self.assertNotIn("private-fixture-key", json.dumps(events))
+        self.assertEqual(
+            self.client.request("document.read", dict(document_id=self.file))["text"],
+            "pinned\n",
+        )
+        self.client.close()
+        self.connect()
+        self.assertEqual(self.events(), events)
+        self.assertEqual(self.client.request("agent.start", self.start), self.handle)
+        self.assertEqual(
+            self.client.request_raw("proposal.prepare", dict(proposal_id=proposal))[
+                "error"
+            ]["code"],
+            "permission_denied",
+        )
+        args = dict(
+            op_id="approve",
+            proposal_id=proposal,
+            document_id=self.file,
+            expected_version=self.start["version"],
+        )
+        committed = self.client.request("proposal.commit", args)
+        self.assertEqual(committed["document"]["text"], "fixed\n")
+        self.assertEqual(self.client.request("proposal.commit", args), committed)
+
+    def test_forged_receipt_and_repeated_call_id(self):
+        self.begin()
+        self.receive()
+        self.respond(self.draft("fabricated"))
+        denied = self.results()["d"]
+        self.assertEqual(denied["error"], "read_receipt_required")
+        self.respond(self.draft("fabricated"))
+        self.assertEqual(self.results()["d"], denied)
+        self.respond(self.draft("changed"))
+        self.assertNotIn("draft", self.finish("failed"))
+        self.assertEqual(
+            sum(event["kind"] == "tool.result" for event in self.events()), 1
+        )
+
+    def test_child_draft_cannot_enter_default_thread(self):
+        child = self.client.request(
+            "thread.fork", dict(op_id="fork", version=self.start["version"])
+        )
+        self.begin(thread_id=child["thread_id"], version=child["version"])
+        self.receive()
+        self.respond(self.read)
+        self.respond(self.draft(self.results()["r"]["receipt_id"]))
+        proposal = self.results()["d"]["proposal_id"]
+        self.respond()
+        self.assertEqual(self.finish()["draft"]["thread_id"], child["thread_id"])
+        args = dict(
+            op_id="wrong-target",
+            proposal_id=proposal,
+            document_id=self.file,
+            expected_version=self.start["version"],
+        )
+        self.assertEqual(
+            self.client.request_raw("proposal.commit", args)["error"]["code"],
+            "permission_denied",
+        )
+        self.assertEqual(self.client.request("session.list")["sessions"], [])
+        self.assertEqual(
+            self.client.request("memory.search", dict(query="Clarify"))["events"], []
+        )
+
+    def test_provider_redirect_fails_without_forwarding_the_prompt(self):
+        self.begin()
+        self.receive()
+        redirect = f"http://127.0.0.1:{self.listener.getsockname()[1]}/another"
+        self.stream.sendall(
+            f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+        self.stream.close()
+        self.finish("failed")
+        self.assertEqual(self.events()[-1]["payload"]["message"], "provider_error")
+
+    def test_cancel_with_outstanding_model_request(self):
+        self.begin()
+        self.receive()
+        self.respond(self.read)
+        reads = self.results()
+        cancel = dict(self.scope, generation="0", op_id="stop")
+        self.assertEqual(
+            self.client.request_raw("agent.cancel", dict(cancel, generation="1"))[
+                "error"
+            ]["code"],
+            "stale_generation",
+        )
+        cancelled = self.client.request("agent.cancel", cancel)
+        self.assertEqual(cancelled["generation"], "1")
+        self.assertEqual(self.client.request("agent.cancel", cancel), cancelled)
+        try:
+            self.respond(self.draft(reads["r"]["receipt_id"]))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.assertNotIn("draft", self.finish("cancelled"))
+        self.assertEqual(self.events()[-1]["kind"], "run.cancelled")
+
+    def test_historical_reads_and_denied_writes(self):
+        self.client.request(
+            "document.replace",
+            dict(
+                op_id="edit",
+                document_id=self.file,
+                base_version=self.start["version"],
+                text="newer",
+            ),
+        )
+        self.begin()
+        self.receive()
+        self.respond(
+            self.read,
+            self.call("other", "read_file", file_id="outside"),
+            self.call("bad", "read_file", file_id=self.file, path="extra"),
+        )
+        reads = self.results()
+        self.assertEqual(reads["r"]["text"], "pinned\n")
+        self.assertEqual(reads["other"]["error"], "permission_denied")
+        self.assertEqual(reads["bad"]["error"], "invalid_arguments")
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        self.assertEqual(self.results()["d"]["error"], "stale_version")
+        self.respond()
+        self.assertNotIn("draft", self.finish())
+
+    def test_child_scope_and_read_only_profile(self):
+        child = self.client.request(
+            "thread.fork", dict(op_id="fork", version=self.start["version"])
+        )
+        self.begin(
+            thread_id=child["thread_id"],
+            version=child["version"],
+            actor_id="native:reader",
+        )
+        self.assertNotIn("propose_patch", json.dumps(self.receive()["tools"]))
+        self.respond(self.read, self.memory)
+        reads = self.results()
+        self.assertEqual(reads["r"]["version"], child["version"])
+        self.assertEqual(reads["m"]["thread_id"], child["thread_id"])
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        self.assertEqual(self.results()["d"]["error"], "permission_denied")
+        self.respond()
+        self.assertNotIn("draft", self.finish())
+        self.assertEqual(
+            self.client.request_raw(
+                "agent.get", dict(self.scope, thread_id=self.start["thread_id"])
+            )["error"]["code"],
+            "thread_mismatch",
+        )
+
+    def test_budget_rejects_whole_batch_and_restart_fences_pending_attempt(self):
+        self.begin(limits={"max_tool_calls": 1})
+        self.receive()
+        self.respond(self.read, self.memory)
+        self.finish("failed")
+        self.assertFalse(any(event["kind"] == "tool.called" for event in self.events()))
+        self.begin(op_id="interrupt")
+        self.receive()
+        self.client.close(kill=True)
+        self.connect()
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["status"], "interrupted"
+        )
+        self.assertEqual(
+            self.client.request("agent.start", dict(self.start, op_id="interrupt")),
+            self.handle,
+        )
+        self.assertEqual(self.events()[-1]["kind"], "run.interrupted")
 
 
 class ProtocolTests(unittest.TestCase):

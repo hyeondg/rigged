@@ -2644,6 +2644,7 @@ dependencies = [
  "loro",
  "reqwest",
  "rig-core",
+ "rig-reqwest",
  "ropey",
  "rusqlite",
  "rustix",

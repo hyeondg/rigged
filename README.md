@@ -273,6 +273,40 @@ The helper only reads shared state. It needs no agent configuration or assignmen
 Threads may include unsaved code and private comments. Only supply them to
 a model authorized to see that workspace. Offline changes appear after sync.
 
+## Native teammates
+
+The [native owner API](docs/protocol.md#native-teammates) runs a Rig-backed
+reviewer against one file at a retained Thread version. The owner can send
+the prompt, file contents, path and edit provenance to the configured
+Chat Completions endpoint. Choose an endpoint authorized for that material.
+
+Set `RIGGED_NATIVE_CONFIG` to a trusted JSON file on the owner host and set
+the named credential in the owner's environment before starting the server.
+For example, replace the endpoint and model in this profile.
+
+```json
+{
+  "profiles": {
+    "review": {
+      "base_url": "https://provider.example/v1",
+      "model": "your-model",
+      "api_key_env": "RIGGED_REVIEW_KEY",
+      "instructions": "Explain the last edit. Cite the relevant Delta and suggest a minimal correction if needed.",
+      "allow_drafts": true
+    }
+  }
+}
+```
+
+Use `actor.list` and `agent.start` over JSONL to run `native:review`.
+A draft remains in SQLite until a person reviews it. Only a completed
+default Thread run can be approved with `proposal.commit`. Child drafts
+are available for inspection. Existing editor assignment commands use ACP.
+
+To exercise the entire native workflow locally with a loopback provider,
+run `cargo build --locked` followed by `python3 tests/protocol.py NativeTeammateTests`.
+The fixture supplies its own test credential.
+
 ## Agent review
 
 Rigged can run multiple [ACP](https://agentclientprotocol.com/) agents over
@@ -460,7 +494,9 @@ existing session search continues to use `memory.search`.
   SQLite WAL files together. On first open, [migration 007](migrations/007_thread_deltas.sql)
   indexes schema 1 receipts. [Migration 008](migrations/008_thread_tree.sql)
   upgrades schema 2 to 3 and preserves default Thread cursors. Older servers
-  reject schema 3. Restoring only the backup loses subsequent writes.
+  reject schema 3. [Migration 009](migrations/009_native.sql) advances the
+  separate SQLite store version to 3 for native command and tool receipts.
+  Restoring only the backup loses subsequent writes.
 
 ## Remote access
 
@@ -817,10 +853,9 @@ minimum VS Code version with Neovim 0.10.4 and stable VS Code with Neovim
 | [Tests](tests/) | Process, migration and editor integration fixtures |
 
 The [Teammates implementation plan](docs/design/teammates.md#delivery-plan)
-describes the next stage, a native teammate that can read evidence and draft changes.
-The [native Rig test](tests/rig_native.rs) uses a local model fixture and
-a typed read tool. Run it with `cargo test --locked --test rig_native`.
-Production assignments still use the configured ACP agents.
+covers the next stage of review and cross-Thread integration. See the
+[native coordinator](src/service/native.rs), [Rig loop](src/service/native/model.rs)
+and [receipt storage](src/store/native.rs) for the current implementation.
 
 For further reading, see the [workspace design](docs/design/replicated-workspace.md),
 [selection context design and API](docs/design/selection-context.md),

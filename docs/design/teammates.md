@@ -352,6 +352,12 @@ For browser, terminal or desktop work, allocate a separately isolated execution 
 
 ## Agent API and Rig
 
+**Implemented in milestone 4.** The [native API](../protocol.md#native-teammates)
+runs one inline prompt against one pinned file using Rig 0.47.2. Each run
+creates a dedicated session. A human can approve a default Thread draft.
+Child drafts are inspectable. The Task-based request below, cross-Thread
+integration and editor review surfaces remain design targets.
+
 ### Component ownership
 
 ```mermaid

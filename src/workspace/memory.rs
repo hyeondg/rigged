@@ -86,11 +86,6 @@ struct Hit {
 type Hits = BTreeMap<String, Hit>;
 
 impl Workspace {
-    fn memory_thread(&mut self, id: &str) -> Result<&mut Self> {
-        check_identifier(id, "thread_id")?;
-        if id == self.default_thread_id() { Ok(self) } else { self.branch_mut(id) }
-    }
-
     pub(crate) fn memory(&mut self, method: &str, input: &Value, semantics: &SemanticIndex) -> Result<Value> {
         let input = if input.is_null() { json!({}) } else { input.clone() };
         let request: Request = serde_json::from_value(input).context("invalid_params: malformed Memory request")?;
@@ -125,7 +120,7 @@ impl Workspace {
         let active = request.thread_id.unwrap_or_else(|| self.default_thread_id());
         let version = match request.version {
             Some(version) => version,
-            None => self.memory_thread(&active)?.version(),
+            None => self.scoped_thread(&active)?.version(),
         };
         let revision = hash(&serde_json::to_vec(&semantics.status())?);
         ensure!(
@@ -200,7 +195,7 @@ impl Workspace {
         let through = view.through;
         let citations =
             [hit.delta, message.cloned(), file.last_delta.clone(), file.last_edit.clone(), file.created.clone()];
-        let branch = self.memory_thread(thread)?;
+        let branch = self.scoped_thread(thread)?;
         let doc = branch.at_version(&version)?;
         let document = branch.projected(&doc, id)?;
         item["content_hash"] = document.content_hash.clone().into();
@@ -228,7 +223,7 @@ impl Workspace {
         let mut view = match cached {
             Some(index) => self.memory.views.remove(index).context("missing Memory cache entry")?,
             None => {
-                let branch = self.memory_thread(&pin.thread_id)?;
+                let branch = self.scoped_thread(&pin.thread_id)?;
                 version_frontiers(branch.scope(), &pin.version)?;
                 let through = branch.history_bound(&pin.version)?;
                 View::replay(branch, pin, through)?
@@ -237,7 +232,7 @@ impl Workspace {
         if let Some((semantics, revision)) = search
             && view.search.as_ref().is_none_or(|index| index.revision != revision)
         {
-            let branch = self.memory_thread(&view.pin.thread_id)?;
+            let branch = self.scoped_thread(&view.pin.thread_id)?;
             view.search = Some(Search::build(branch, &view, semantics, revision)?);
         }
         if self.memory.views.len() >= MAX_VIEWS {

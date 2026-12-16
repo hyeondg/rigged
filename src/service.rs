@@ -1,5 +1,6 @@
 mod identity;
 mod lsp;
+mod native;
 mod selection;
 use selection::Preparation;
 pub mod shared;
@@ -47,11 +48,13 @@ enum Output {
 }
 
 enum RuntimeMessage {
+    Native(native::RequestMessage),
     Notice { run_id: String, generation: String, event: AgentEvent },
     Finished { run_id: String, generation: String, output: Result<AgentOutput> },
 }
 
 struct Service {
+    profiles: native::Profiles,
     agents: agent::Registry,
     username: String,
     store: Store,
@@ -153,6 +156,13 @@ impl Service {
             !request.id.is_empty() && request.id.len() <= 128,
             "invalid_params: request id must contain 1..128 bytes"
         );
+        if matches!(
+            request.method.as_str(),
+            "actor.list" | "agent.start" | "agent.get" | "agent.events" | "agent.cancel"
+        ) {
+            ensure!(remote_principal.is_none(), "permission_denied: native agents require the owner");
+            return self.native_request(request).await;
+        }
         if matches!(request.method.as_str(), "memory.for_file" | "memory.for_thread" | "memory.related") {
             ensure!(remote_principal.is_none(), "permission_denied: Memory requires the owner");
             return self.workspace.memory(&request.method, &request.params, &self.semantics);
@@ -179,7 +189,7 @@ impl Service {
                 "acp":self.agents.info(),
                 "name": "rigged", "protocol_version": PROTOCOL_VERSION, "username": self.username,
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             "session.open" => {
                 let p: OpenSession = params(&request.params)?;
@@ -214,6 +224,10 @@ impl Service {
             "run.context" => self.store.run_context(string(&request.params, "run_id")?),
             "run.cancel" => {
                 let p: RunRef = params(&request.params)?;
+                ensure!(
+                    !self.store.get_run(&p.run_id)?.agent_id.starts_with("native:"),
+                    "permission_denied: use agent.cancel with the Thread and generation"
+                );
                 let run = self.store.cancel_run(&p.run_id)?;
                 if let Some(task) = self.tasks.remove(&p.run_id) {
                     task.abort();
@@ -233,6 +247,11 @@ impl Service {
             }
             "proposal.prepare" => {
                 let p: ProposalRef = params(&request.params)?;
+                let proposal = self.store.get_proposal(&p.proposal_id)?;
+                ensure!(
+                    !self.store.get_run(&proposal.run_id)?.agent_id.starts_with("native:"),
+                    "permission_denied: native drafts require the canonical broker"
+                );
                 Ok(serde_json::to_value(self.store.prepare_proposal(&p.proposal_id)?)?)
             }
             "proposal.record" => {
@@ -529,21 +548,25 @@ impl Service {
         document: &crate::workspace::DocumentView,
     ) -> Result<protocol::Snapshot> {
         self.store.capture_bound(
-            CaptureParams {
-                path: document.path.clone(),
-                lines: document.text.split('\n').map(str::to_owned).collect(),
-                endofline: false,
-                fileformat: "unix".into(),
-                lease: protocol::BufferLease {
-                    editor_id: format!("workspace:{}", self.workspace.replica_id()),
-                    bufnr: 1,
-                    generation: "1".into(),
-                    changedtick: "1".into(),
-                },
-                session_id,
-            },
+            self.workspace_capture(session_id, document),
             Some((&document.document_id, &document.version)),
         )
+    }
+
+    fn workspace_capture(&self, session_id: String, document: &crate::workspace::DocumentView) -> CaptureParams {
+        CaptureParams {
+            path: document.path.clone(),
+            lines: document.text.split('\n').map(str::to_owned).collect(),
+            endofline: false,
+            fileformat: "unix".into(),
+            lease: protocol::BufferLease {
+                editor_id: format!("workspace:{}", self.workspace.replica_id()),
+                bufnr: 1,
+                generation: "1".into(),
+                changedtick: "1".into(),
+            },
+            session_id,
+        }
     }
 
     async fn workspace_changed(&mut self) -> Result<()> {
@@ -553,6 +576,13 @@ impl Service {
 
     fn proposal_view(&self, proposal: &protocol::Proposal) -> Result<Value> {
         let mut value = serde_json::to_value(proposal)?;
+        if self.store.get_run(&proposal.run_id)?.agent_id.starts_with("native:") {
+            let context = self.store.run_context(&proposal.run_id)?;
+            value["thread_id"] = context["thread_id"].clone();
+            value["document_id"] = context["file_id"].clone();
+            value["base_version"] = context["version"].clone();
+            value["mode"] = "review".into();
+        }
         if let Some(task) = self.assignments.for_run(&proposal.run_id)? {
             value["document_id"] = task.document_id.into();
             value["base_version"] = task.base_version.into();
@@ -721,6 +751,21 @@ impl Service {
                 "unsupported_representation: canonical broker requires a Unix/canonical snapshot; recapture the shared document"
             );
             let current = self.workspace.document(document_id, None)?;
+            let run = self.store.get_run(&proposal.run_id)?;
+            if run.agent_id.starts_with("native:") {
+                let context = self.store.run_context(&run.id)?;
+                ensure!(
+                    run.status == "completed" && run.generation == proposal.run_generation,
+                    "stale_generation: only a completed native run can be approved"
+                );
+                ensure!(
+                    context["thread_id"] == self.workspace.default_thread_id()
+                        && context["file_id"] == document_id
+                        && context["version"] == expected_version,
+                    "permission_denied: draft belongs to a different file, Thread or version"
+                );
+                ensure!(!current.retired && current.path_candidates.len() == 1, "stale_version: file unavailable");
+            }
             let base = self.workspace.document(document_id, Some(expected_version))?;
             self.workspace.validate_text_base(document_id, expected_version)?;
             let preimage = materialized_text(&proposal.base, &proposal.base.lines);
@@ -755,6 +800,7 @@ impl Service {
 
     async fn runtime_message(&mut self, message: RuntimeMessage) -> Result<()> {
         match message {
+            RuntimeMessage::Native(message) => return self.native_message(message).await,
             RuntimeMessage::Notice { run_id, generation, event } => {
                 let (kind, payload) = match event {
                     AgentEvent::Lookup { query, reply } => {
@@ -1015,6 +1061,7 @@ pub async fn serve(
     });
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
+        profiles: native::Profiles::load()?,
         agents: agent::Registry::load()?,
         username: identity::username(&root).await,
         store,
@@ -1139,6 +1186,7 @@ mod tests {
         let (output, _output_rx) = mpsc::channel(16);
         let (runtime_tx, _runtime_rx) = mpsc::channel(16);
         let mut service = Service {
+            profiles: Default::default(),
             agents: agent::Registry::fixture(),
             username: "tester".into(),
             store,
@@ -1178,6 +1226,7 @@ mod tests {
         let (output, mut output_rx) = mpsc::channel(1);
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
+            profiles: Default::default(),
             agents: agent::Registry::fixture(),
             username: "tester".into(),
             store,
