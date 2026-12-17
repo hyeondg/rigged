@@ -683,7 +683,7 @@ existing session search continues to use `memory.search`.
   the `teammates` settings and set the corresponding `TEAMMATES_*` variables.
   Stop the owner and back up the database, SQLite WAL files and journals
   together. Keep the previous binary to read earlier history and export work.
-  There is no in-place conversion. Update all clients and use the bare UUID returned
+  There is no in-place conversion. Update all clients and use the full ID returned
   by `thread.fork` when configuring a child Thread.
 
 ## Remote access

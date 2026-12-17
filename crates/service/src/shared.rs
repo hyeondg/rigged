@@ -409,7 +409,7 @@ fn normalize(
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .context("invalid_params: op_id")?
             .to_owned();
-        protocol::parse_uuid(&external, "op_id")?;
+        protocol::OperationId::parse(&external, "op_id")?;
         let issuer = json!([uid, client, external]);
         p["op_id"] = json!(protocol::stable_uuid(
             "shared-operation",
@@ -532,7 +532,7 @@ impl Session {
                     "hello required"
                 );
                 let client = string(&request.params, "client_instance_id")?;
-                protocol::parse_uuid(client, "client_instance_id")?;
+                protocol::ClientId::parse(client, "client_instance_id")?;
                 self.client = match &self.member {
                     Some(member) => protocol::stable_uuid(
                         "member-client",

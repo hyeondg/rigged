@@ -16,6 +16,7 @@ import {
   normalize,
   span,
   tracked,
+  validThreadId,
   patch,
 } from "./core";
 
@@ -127,12 +128,7 @@ function connectRepository(repo: Repo) {
   const threadId = development
     ? undefined
     : config().get<Record<string, string>>("threadIds")?.[dir];
-  if (
-    threadId !== undefined &&
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
-      threadId,
-    )
-  )
+  if (threadId !== undefined && !validThreadId(threadId))
     throw Error("Expected a child Thread ID for " + dir);
   let root = roots.get(dir);
   if (!root) {

@@ -344,7 +344,8 @@ impl Thread {
     }
 
     pub(super) fn root_id(&self) -> RootId {
-        stable_uuid("root", self.context.workspace_id.into_uuid()).into()
+        let workspace = self.context.workspace_id;
+        RootId::new(stable_uuid("root", workspace.uuid()), workspace.revision())
     }
 
     pub(super) fn stream_for(&self, branch: Option<ThreadId>) -> String {
@@ -361,7 +362,7 @@ impl Workspace {
     ///
     /// # Errors
     ///
-    /// Fails if a supplied ID is not a UUID string.
+    /// Fails if a supplied ID is malformed.
     pub fn is_child_request(&self, input: &Value) -> Result<bool> {
         Ok(self.requested_child(input)?.is_some())
     }
@@ -374,7 +375,7 @@ impl Workspace {
         Ok((id != self.primary.primary_thread_id()).then_some(id))
     }
 
-    /// Resolves a primary or child routing UUID. The first access to a child
+    /// Resolves a primary or child routing ID. The first access to a child
     /// restores its Loro state, validates its lineage and caches the projections.
     /// Use [`Self::request`] with [`Method::ThreadRead`] for metadata alone.
     ///
@@ -393,13 +394,13 @@ impl Workspace {
         }
     }
 
-    /// Resolves a child UUID and rejects the primary. Use this for child-only
+    /// Resolves a child ID and rejects the primary. Use this for child-only
     /// operations such as binding a connection or selecting an integration source.
     /// Use [`Self::thread`] when either kind is valid.
     ///
     /// # Errors
     ///
-    /// Fails if the UUID is malformed or does not identify a loadable child.
+    /// Fails if the ID is malformed or does not identify a loadable child.
     pub fn child(&mut self, id: &str) -> Result<&mut Thread> {
         self.load_child(ThreadId::parse(id, "thread_id")?)
     }
@@ -746,7 +747,7 @@ impl Thread {
 
     /// Prepares a child at a published checkpoint in this thread. For an ordinary
     /// fork, use [`Workspace::request`] with [`Method::ThreadFork`] and a stable
-    /// operation UUID. Staging alone provides neither persistence nor retry handling.
+    /// operation ID. Staging alone provides neither persistence nor retry handling.
     /// The caller can persist the returned [`store::StagedFork`] in a transaction.
     ///
     /// # Errors
@@ -851,7 +852,7 @@ impl Thread {
     ///
     /// # Errors
     ///
-    /// Fails for an invalid run UUID or a rejected or unpersistable replacement.
+    /// Fails for an invalid run ID or a rejected or unpersistable replacement.
     pub fn apply_agent_edit(
         &mut self,
         edit: Value,

@@ -50,7 +50,7 @@
 //!   direct parent checkout captured at creation.
 //! - [`Thread::head`] is the latest content node. Walk [`ThreadSnapshot::previous_version`]
 //!   with [`Thread::snapshot_at`]. [`Thread::current_version`] includes service records.
-//! - Fork through [`Method::ThreadFork`] with a stable operation UUID. Use
+//! - Fork through [`Method::ThreadFork`] with a stable operation ID. Use
 //!   [`Thread::stage_fork`] only to include the fork in a larger transaction.
 //! - Pair a [`DocumentView`] with its version when querying [`Thread::annotations_in`].
 //!   All selection offsets count UTF-8 bytes in that version.
@@ -71,7 +71,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use loro::{CommitOptions, ExportMode, Frontiers, LoroDoc};
-use protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, parse_uuid, stable_uuid};
+use protocol::{Identifier, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, stable_uuid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -304,7 +304,7 @@ impl Workspace {
 }
 
 impl Thread {
-    /// Returns the persistent UUID of this database replica, shared by its branches.
+    /// Returns the persistent ID of this database replica, shared by its branches.
     pub fn replica_id(&self) -> String {
         self.context.replica_id.to_string()
     }
@@ -336,7 +336,7 @@ impl Thread {
             .collect()
     }
 
-    /// Reads a document by UUID and pairs it with the observed version.
+    /// Reads a document by ID and pairs it with the observed version.
     /// Pass `None` for the current head. The returned [`DocumentView`] owns an
     /// [`Arc<Document>`] and its observed version. Clones share the same buffer.
     ///
@@ -366,7 +366,7 @@ impl Thread {
         Ok(())
     }
 
-    /// Resolves a discussion by annotation UUID at `version` or the current head.
+    /// Resolves a discussion by annotation ID at `version` or the current head.
     ///
     /// # Errors
     ///
@@ -388,7 +388,7 @@ impl Thread {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
         }
-        parse_uuid(id, "record id")?;
+        Identifier::parse(id, "record id")?;
         self.request(
             Method::WorkspaceRecord,
             json!({
@@ -1288,7 +1288,7 @@ fn validate_stored_ids(doc: &LoroDoc) -> Result<()> {
 fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> {
     // The sole singleton is a named Loro root, not an entity key.
     if namespace != "identity" || key != "workspace" {
-        parse_uuid(key, namespace)?;
+        Identifier::parse(key, namespace)?;
     }
     validate_ids(value)?;
     match namespace {
@@ -1296,7 +1296,7 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
         "annotations" => validate_ids(&value["original"])?,
         "bindings" => validate_ids(&value["target"])?,
         "operations" => {
-            parse_uuid(string(value, "scope")?, "scope")?;
+            Identifier::parse(string(value, "scope")?, "scope")?;
             validate_ids(&value["delta"])?;
         }
         "assignments" | "task_events" => {
@@ -1311,7 +1311,7 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
     Ok(())
 }
 
-/// Checks recognized UUID fields on a request object, including the elements of
+/// Checks recognized ID fields on a request object, including the elements of
 /// `supersedes` and `observed_reply_ids`. Other fields and non-objects pass through.
 ///
 /// # Errors
@@ -1368,7 +1368,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
             .get(field)
             .filter(|value| field == "op_id" || !value.is_null())
         {
-            parse_uuid(
+            Identifier::parse(
                 value
                     .as_str()
                     .with_context(|| format!("invalid_params: expected a UUID for {field}"))?,
@@ -1382,7 +1382,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
                 .as_array()
                 .context("invalid_params: expected UUID list")?
             {
-                parse_uuid(
+                Identifier::parse(
                     value.as_str().context("invalid_params: expected UUID")?,
                     field,
                 )?;
@@ -1410,16 +1410,19 @@ fn validate_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read_map<K: From<Uuid> + Ord>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
+fn read_map<K: From<Identifier> + Ord>(
+    doc: &LoroDoc,
+    namespace: &str,
+) -> Result<BTreeMap<K, Value>> {
     decode_map(doc, namespace, |key| {
-        parse_uuid(key, namespace).map(K::from)
+        Identifier::parse(key, namespace).map(K::from)
     })
 }
 
 // Mixed-namespace pages and search rows pass canonical keys straight to the wire.
 fn read_wire_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
     decode_map(doc, namespace, |key| {
-        parse_uuid(key, namespace)?;
+        Identifier::parse(key, namespace)?;
         Ok(key.to_owned())
     })
 }
@@ -1608,11 +1611,11 @@ mod tests {
             .request(Method::DocumentOpen, request.clone())?;
         let head = instance.workspace.request(Method::ThreadRead, json!({}))?;
         for key in ["workspace_id", "thread_id", "root_id", "stream_id"] {
-            parse_uuid(string(&head, key)?, key)?;
+            Identifier::parse(string(&head, key)?, key)?;
         }
         let child = instance.request(Method::ThreadFork, json!({"version":head["version"]}));
-        parse_uuid(string(&child, "thread_id")?, "thread_id")?;
-        parse_uuid(string(&file, "delta_id")?, "delta_id")?;
+        Identifier::parse(string(&child, "thread_id")?, "thread_id")?;
+        Identifier::parse(string(&file, "delta_id")?, "delta_id")?;
         instance.restart();
         assert_eq!(
             instance.workspace.request(Method::DocumentOpen, request)?,

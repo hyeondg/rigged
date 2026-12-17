@@ -41,16 +41,21 @@ Replicated text and annotations remain Teammates extension operations.
 
 ## Identities and versions
 
+[Protocol identifiers](../protocol.md#workspace-identifiers) pair a UUID
+with a revision. Both components participate in equality, ordering, hashing
+and version scope checks. A revision-zero ID uses the original UUID string.
+A file edit advances the Loro frontier and preserves the document ID.
+
 | Value | Meaning | Persisted representation |
 | --- | --- | --- |
-| Workspace ID | Identity shared by a replication group | UUID in the envelope and an immutable Loro identity record |
-| Document ID | Logical file identity, independent of path | UUID in the document catalog |
-| Replica ID | Durable identity of one local executor/database | UUID in `workspace_meta` |
+| Workspace ID | Identity shared by a replication group | Workspace ID in the envelope and an immutable Loro identity record |
+| Document ID | Logical file identity, independent of path | Document ID in the document catalog |
+| Replica ID | Durable identity of one local executor/database | Replica ID in `workspace_meta` |
 | Loro peer ID | Native operation-producing identity | Fresh native peer on startup and on canonical agent forks |
-| Version | One local causal view of the whole project | Workspace UUID plus encoded Loro frontiers |
-| Annotation ID | Immutable discussion root | UUID in the annotation map |
-| Claim ID | One immutable rebinding or status decision | Operation UUID |
-| Operation ID | Idempotency identity for one mutation | UUID bound to the request fingerprint and result receipt |
+| Version | One local causal view of the whole project | Workspace or child Thread ID plus encoded Loro frontiers |
+| Annotation ID | Immutable discussion root | Annotation ID in the annotation map |
+| Claim ID | One immutable rebinding or status decision | Operation ID |
+| Operation ID | Idempotency identity for one mutation | Operation ID bound to the request fingerprint and result receipt |
 | Occurrence ID | A declaration in one parse and view | Digest of document, version, syntax kind, and byte range |
 | Tracked symbol ID | Identity introduced for an annotation's tracked owner | Introduction-operation identity, independent of name/path/body hashes |
 | Assignment ID | Explicit execution request with one executor | UUID and immutable replicated assignment record |
@@ -88,8 +93,8 @@ and line counts from the buffer summary.
 
 The Loro operation graph establishes insertion identity and causal history.
 A [Document](../../crates/workspace/src/document.rs) binds the full document
-UUID to a Zed `BufferSnapshot`. Zed’s local buffer ID is a nonzero 64-bit
-handle scoped to that document. Only the UUID addresses the Loro container.
+ID to a Zed `BufferSnapshot`. Zed’s local buffer ID is a nonzero 64-bit
+handle scoped to that document. The full ID addresses the Loro container.
 The snapshot’s Rope shares unchanged SumTree nodes across local edits.
 On restart, import or checkout, the owner projects the visible Loro text
 at the requested frontier. Identical text can reuse the previous snapshot.
@@ -98,7 +103,7 @@ Neovim changedticks never serve as durable annotation identities.
 
 The workspace stores project-relative paths as `PathBuf` and borrows them
 as `&Path`. Protocol messages retain UTF-8 strings with slash separators.
-The thread directory indexes attachments by document UUID so that a new
+The annotation directory indexes attachments by document ID so that a new
 file at a previously used path cannot inherit the old file’s discussions.
 
 `document.rename` appends a catalog decision. The document ID and its text

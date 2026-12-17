@@ -377,7 +377,7 @@ mod tests {
         let seed = json!({"version":doc["version"],"document_id":id,"start":0,"end":1});
         let page = instance.workspace.request(Method::ContextSelection, seed)?;
         let mut handle = page["context"].clone();
-        parse_uuid(string(&handle, "context_id")?, "context_id")?;
+        ContextId::parse(string(&handle, "context_id")?, "context_id")?;
         handle["seed"]["document_id"] = id.simple().to_string().into();
         assert!(
             instance

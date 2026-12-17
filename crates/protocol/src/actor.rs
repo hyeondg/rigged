@@ -203,11 +203,11 @@ mod tests {
     #[test]
     fn ids_preserve_previously_issued_uuids() {
         assert_eq!(
-            Actor::human("owner", "github:42", "Sam").id.into_uuid(),
+            Actor::human("owner", "github:42", "Sam").id.uuid(),
             uuid::uuid!("63bb77a3-9a5c-8a7e-9e0b-ead434733c0c")
         );
         assert_eq!(
-            Actor::agent("owner", "native:lead", None).id.into_uuid(),
+            Actor::agent("owner", "native:lead", None).id.uuid(),
             uuid::uuid!("bf7a348d-415e-8052-bd80-238cb660f370")
         );
     }

@@ -9,8 +9,30 @@ const {
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { execFileSync } = require("node:child_process");
-const { span, patch, tracked, Journal } = require("../dist/core");
+const {
+  span,
+  patch,
+  tracked,
+  Journal,
+  validThreadId,
+} = require("../dist/core");
 const { avatarUri } = require("../dist/avatar");
+
+test("child thread bindings retain the exact unsigned revision", () => {
+  const id = "693d64aa-645c-5128-a17b-bc608b9546e2";
+  for (const suffix of ["", "@7", "@18446744073709551615"])
+    assert.equal(validThreadId(id + suffix), true);
+  for (const suffix of [
+    "@",
+    "@0",
+    "@07",
+    "@-2",
+    "@18446744073709551616",
+    "@2/../",
+  ])
+    assert.equal(validThreadId(id + suffix), false);
+  assert.equal(validThreadId("00000000-0000-0000-0000-000000000000@1"), false);
+});
 
 test("round avatars are local, stable and safe for untrusted names", () => {
   const svg = (name) =>

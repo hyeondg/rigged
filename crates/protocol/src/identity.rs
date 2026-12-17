@@ -8,32 +8,90 @@ use loro::{Frontiers, LoroDoc};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
+/// The full key used by heterogeneous record maps. A bare UUID denotes
+/// revision zero so existing database keys and operation receipts stay valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Identifier {
+    uuid: Uuid,
+    revision: u64,
+}
+
+impl Identifier {
+    pub fn parse(value: &str, field: &str) -> Result<Self> {
+        let (uuid, revision) = match value.split_once('@') {
+            Some((uuid, number)) => {
+                let invalid = || anyhow::anyhow!("invalid_params: invalid revision for {field}");
+                ensure!(
+                    !number.starts_with('0') && number.bytes().all(|byte| byte.is_ascii_digit()),
+                    invalid()
+                );
+                (uuid, number.parse::<u64>().map_err(|_| invalid())?)
+            }
+            None => (value, 0),
+        };
+        Ok(Self {
+            uuid: parse_uuid(uuid, field)?,
+            revision,
+        })
+    }
+}
+
+impl TryFrom<String> for Identifier {
+    type Error = anyhow::Error;
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(&value, "identifier")
+    }
+}
+
+impl fmt::Display for Identifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.uuid.fmt(formatter)?;
+        if self.revision != 0 {
+            write!(formatter, "@{}", self.revision)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Identifier {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 macro_rules! identifier {
     ($($name:ident),+ $(,)?) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "Uuid")]
-        pub struct $name(Uuid);
+        #[serde(transparent)]
+        pub struct $name(Identifier);
 
         impl $name {
-            pub fn parse(value: &str, field: &str) -> Result<Self> {
-                parse_uuid(value, field).map(Self)
+            /// Select an explicit identity revision. Fresh UUIDs start at zero.
+            pub fn new(uuid: Uuid, revision: u64) -> Self {
+                Self(Identifier { uuid, revision })
             }
 
-            pub fn into_uuid(self) -> Uuid {
-                self.0
+            pub fn parse(value: &str, field: &str) -> Result<Self> {
+                Identifier::parse(value, field).map(Self)
             }
+
+            /// The UUID component alone does not identify a particular revision.
+            pub fn uuid(self) -> Uuid { self.0.uuid }
+            pub fn revision(self) -> u64 { self.0.revision }
         }
 
         impl TryFrom<String> for $name {
             type Error = anyhow::Error;
-            fn try_from(value: String) -> Result<Self> { Self::parse(&value,stringify!($name)) }
+            fn try_from(value: String) -> Result<Self> { Self::parse(&value, stringify!($name)) }
         }
-        impl From<$name> for Uuid {
-            fn from(id: $name) -> Uuid { id.0 }
+
+        impl From<Identifier> for $name {
+            fn from(id: Identifier) -> Self { Self(id) }
         }
 
         impl From<Uuid> for $name {
-            fn from(id: Uuid) -> Self { Self(id) }
+            fn from(id: Uuid) -> Self { Self::new(id, 0) }
         }
 
         impl fmt::Display for $name {
@@ -64,13 +122,13 @@ identifier!(
     RootId,
 );
 
-/// UUID namespace for version tokens and deterministic Delta IDs.
+/// Revision-aware namespace for version tokens and deterministic Delta IDs.
 ///
-/// Select the expected scope from the owning thread. The serialized UUID
+/// Select the expected scope from the owning thread. The serialized ID
 /// contains no role tag and cannot establish ancestry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
-pub struct VersionScope(Uuid);
+pub struct VersionScope(Identifier);
 
 impl VersionScope {
     /// Keeps the workspace namespace used by pre-fork history.
@@ -92,12 +150,12 @@ impl fmt::Display for VersionScope {
 
 impl ActorId {
     pub fn random() -> Self {
-        Self(Uuid::new_v4())
+        Self::from(Uuid::new_v4())
     }
 }
 
 /// A Loro checkout identified by its namespace and causal frontiers.
-/// Display and Serde use the same opaque `<scope UUID>:<base64 frontiers>` token.
+/// Display and Serde use the same opaque `<scope ID>:<base64 frontiers>` token.
 /// Equality includes both fields. Use the owning history for causal ordering.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -117,7 +175,7 @@ impl Version {
         let (scope, encoded) = token
             .split_once(':')
             .context("invalid_params: invalid version token")?;
-        let scope = VersionScope(parse_uuid(scope, "version scope")?);
+        let scope = VersionScope(Identifier::parse(scope, "version scope")?);
         let frontiers = Frontiers::decode(
             &BASE64
                 .decode(encoded)
@@ -200,6 +258,58 @@ impl fmt::Display for Version {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_is_part_of_the_key_and_version_namespace() -> Result<()> {
+        let uuid = Uuid::new_v4();
+        let first = DocumentId::from(uuid);
+        let second = DocumentId::new(uuid, 2);
+        let last = DocumentId::new(uuid, u64::MAX);
+        assert_eq!(first.revision(), 0);
+        assert_eq!(second.uuid(), uuid);
+        assert_eq!(second.to_string(), format!("{uuid}@2"));
+        assert!(first < second && second < last);
+        let keys = std::collections::HashSet::from([first, second, last]);
+        assert_eq!(keys.len(), 3);
+        for key in keys {
+            assert_eq!(
+                serde_json::from_value::<DocumentId>(serde_json::to_value(key)?)?,
+                key
+            );
+        }
+        let scope = VersionScope::fork(ThreadId::new(uuid, 2));
+        let version = Version::current(scope, &LoroDoc::new());
+        let restored = Version::parse(&version.to_string())?;
+        assert_eq!(restored.scope(), scope);
+        assert!(
+            restored
+                .checked_frontiers(VersionScope::fork(ThreadId::from(uuid)))
+                .is_err()
+        );
+        assert_eq!(
+            VersionScope::primary(WorkspaceId::new(uuid, 2)).to_string(),
+            second.to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn revision_strings_have_one_canonical_spelling() {
+        let uuid = Uuid::new_v4();
+        for suffix in [
+            "",
+            "0",
+            "01",
+            "-1",
+            "+2",
+            "2 ",
+            "1@2",
+            "18446744073709551616",
+        ] {
+            assert!(ThreadId::parse(&format!("{uuid}@{suffix}"), "thread_id").is_err());
+        }
+        assert!(ThreadId::parse(&format!("{}@1", Uuid::nil()), "thread_id").is_err());
+    }
 
     #[test]
     fn existing_version_tokens_round_trip_verbatim() -> Result<()> {

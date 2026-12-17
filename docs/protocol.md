@@ -1,20 +1,33 @@
 # Teammates protocol v1
 
-## Workspace UUIDs
+## Workspace identifiers
 
-Workspace format `teammates-workspace-v2` requires canonical lowercase,
-hyphenated, non-nil UUIDs. This includes `client_instance_id`, `op_id`,
-`previous_op`, file and discussion IDs, claim IDs, thread and stream IDs,
-context handles and integration IDs. Keep the same operation UUID for
-retries. Each independent operation needs a fresh UUID. Prefixes such as
-`thread-`, unhyphenated hexadecimal strings and arbitrary labels are invalid.
+Each typed ID pairs a canonical lowercase, hyphenated, non-nil UUID with an
+unsigned 64-bit revision. Compare, persist and replay the complete ID. The
+revision distinguishes identities that share a UUID. It stays fixed across
+ordinary file edits and annotations. The Loro version token selects the
+content checkout.
+
+| Identity | Wire and storage key |
+| --- | --- |
+| Revision zero | `693d64aa-645c-5128-a17b-bc608b9546e2` |
+| Revision seven | `693d64aa-645c-5128-a17b-bc608b9546e2@7` |
+
+New UUIDs start at revision zero. Existing bare UUID keys keep their original
+spelling. Positive revisions use decimal digits without a sign or leading
+zeros. An explicit `@0` suffix is invalid. On retry, reuse the entire `op_id`.
+Changing its revision identifies an independent operation.
+
+In Rust, `DocumentId::new(uuid, revision)` sets both components and
+`DocumentId::from(uuid)` starts at zero. Use `uuid()` and `revision()` to
+inspect the components. The same API applies to each typed ID.
 
 The owner uses UUIDv4 for new entities and derives reproducible UUIDv8
 values from domain-separated SHA-256 inputs for deterministic identities.
 The JSONL envelope still uses `v: 1` and per-connection request IDs.
 Version tokens, content hashes, native Loro cursors, actor principal names
-and provider aliases retain their own formats. Start with a new database
-and journal. The owner rejects v1 workspace databases and sync packets.
+and provider aliases retain their own formats. Existing v2 workspaces need
+no migration. The owner rejects v1 workspace databases and sync packets.
 
 ## Shared owner
 
@@ -142,7 +155,7 @@ discussion grants and cannot enumerate the owner's history.
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
-| `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s UUID). Unknown authorship and server status events use null. |
+| `actor` | An identity with `kind` (role), `id` (revisioned ID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
@@ -196,8 +209,8 @@ identical text. Versions from another Thread are invalid.
 
 Keep the `thread_id` and `version` returned by `thread.read` together. The
 ID selects a history. The token identifies a checkout in that history.
-For compatibility, the primary Thread uses the Workspace UUID as its token
-prefix and a separate, derived UUID for routing. A child uses its Thread UUID
+For compatibility, the primary Thread uses the full Workspace ID as its token
+prefix and a separate, derived ID for routing. A child uses its Thread ID
 for both. Clients should pass tokens through unchanged. Replacing the prefix
 cannot supply the fork marker required to read a child checkout.
 
@@ -286,7 +299,7 @@ private session events. WebSocket guests cannot query either index.
 | --- | --- | --- |
 | `memory.for_file` | Exactly one of `file_id` or `path` | The File ID exists in this view, or the full relative path is a current, historical or retired spelling. |
 | `memory.for_thread` | None | Each registered File ID in the selected view, including inherited and retired files. |
-| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor UUID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
+| `memory.related` | Nonblank `query` up to 4096 UTF-8 bytes | A File ID, path, filename, Actor ID, Discussion ID, symbol, source text, comment or reply matched, or a syntax link led to this file. |
 
 For example, after `src/client.rs` moves to `src/transport.rs`, these
 requests can find the original File ID by either path or by a discussion
@@ -345,9 +358,16 @@ of identity.
 requires a version. A changed parser revision returns `resnapshot` when
 the caller supplies the old revision.
 
-The owner lazily rebuilds up to four cached views from committed Loro
-checkpoints and their SQLite history prefixes. Each has an independent
-in-memory FTS5 corpus so another Thread cannot change its BM25 statistics.
+The owner caches one view per selected Thread, up to four at a time.
+Changing the pinned version replaces that Thread's view. Revisiting an
+older pin reconstructs its files and evidence from the committed Loro
+checkout and SQLite history prefix. Each file records its current and
+historical paths. Filename searches inspect those same paths. Reply
+citations resolve the operation at the pinned checkout.
+
+Only `memory.related` builds the view's in-memory FTS5 corpus and symbol
+index. A parser configuration change invalidates that index. Each Thread
+has independent BM25 statistics.
 Exact lookup includes retired file identities. Full-text and syntax
 indexing cover live files, with a 16 MiB source and message budget per
 view. `index_truncated` signals a budget omission. Search treats up to
@@ -393,7 +413,7 @@ different endpoint, model, credential, instructions or tool policy.
 
 The owner can set a display `name` on a native profile. It defaults to the
 profile key. Send the profile route in `actor_id` (for example, `native:review`)
-for routing and permission checks. The `id` field is the actor UUID. The start
+for routing and permission checks. The `id` field is the actor ID. The start
 receipt and `agent.get` include the `actor` captured at launch. An approved
 draft retains that identity even if the profile changes before approval.
 

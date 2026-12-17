@@ -67,7 +67,7 @@ impl Serialize for DocumentView {
     }
 }
 
-/// An immutable text snapshot keyed by UUID across renames.
+/// An immutable text snapshot keyed by document ID across renames.
 ///
 /// Use [`Self::rope`] to avoid copying the entire buffer and [`Self::text_in`]
 /// for a validated selection. Use [`DocumentView`] to retain the thread version.
@@ -95,9 +95,10 @@ impl Document {
         text: &str,
     ) -> Result<Self> {
         validate_text(text, MAX_BUFFER_BYTES, "document text")?;
-        // Zed requires a nonzero u64 for local anchors. The full UUID remains
-        // the only key used for persistence, replication and external requests.
-        let local_id = BufferId::new(id.into_uuid().as_u64_pair().1.max(1))?;
+        // Local anchors have only a nonzero u64 key. Include both parts so
+        // different revisions of a UUID do not share the same anchor namespace.
+        let key = protocol::stable_uuid("buffer", id.to_string());
+        let local_id = BufferId::new(key.as_u64_pair().1.max(1))?;
         let buffer = Buffer::new_normalized(
             ReplicaId::LOCAL,
             local_id,
