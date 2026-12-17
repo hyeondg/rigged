@@ -370,6 +370,7 @@ impl Report {
                 if range.end - range.start <= remaining {
                     let mut preview = service
                         .workspace
+                        .primary_mut()
                         .selection_context(seed, &service.semantics)?;
                     preview["text"] = preview["root"]["text"].take();
                     preview

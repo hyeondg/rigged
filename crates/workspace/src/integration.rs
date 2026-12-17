@@ -53,7 +53,7 @@ impl Approval<'_> {
     }
 }
 
-impl Workspace {
+impl Thread {
     pub(super) fn integration_id(&self, delta: &str) -> Result<Option<String>> {
         Ok(self
             .connection
@@ -64,7 +64,9 @@ impl Workspace {
             )
             .optional()?)
     }
+}
 
+impl Workspace {
     pub fn integration(
         &mut self,
         method: Method,
@@ -126,7 +128,9 @@ impl Workspace {
             _ => bail!("method_not_found: unknown integration request"),
         }
     }
+}
 
+impl Thread {
     fn review_sources(&self, input: &Value) -> Result<Value> {
         let file = string(input, "file_id")?;
         let after = input
@@ -165,7 +169,9 @@ impl Workspace {
         items.truncate(50);
         Ok(json!({"items":items,"done":done,"next":after+items.len()}))
     }
+}
 
+impl Workspace {
     fn prepare_integration(&mut self, input: &Value, store: &Store) -> Result<Value> {
         let target = string(input, "thread_id")?;
         let source = string(input, "source_thread_id")?;
@@ -261,7 +267,9 @@ impl Workspace {
         parent.check_candidate(&candidate)?;
         parent.save_candidate(candidate)
     }
+}
 
+impl Thread {
     fn live_file(&self, file: &str) -> Result<DocumentView> {
         let document = self.document(file, None)?;
         ensure!(

@@ -195,7 +195,7 @@ impl Owner {
         calls: &mut mpsc::Receiver<Call>,
         runtime: &mut mpsc::Receiver<RuntimeMessage>,
     ) -> Result<()> {
-        let mut head = self.service.workspace.cursor()?;
+        let mut head = self.service.workspace.primary().cursor()?;
         let mut schedule = self.service.schedule_timer()?;
         loop {
             tokio::select! {
@@ -213,7 +213,7 @@ impl Owner {
                     self.reply(call,result).await?;
                 }
             }
-            let next = self.service.workspace.cursor()?;
+            let next = self.service.workspace.primary().cursor()?;
             if next != head {
                 head = next;
                 self.service.emit("workspace.available", &head).await?;
@@ -254,15 +254,15 @@ impl Owner {
                 selected.map(|cursor| {
                     json!({
                         "protocol_version":1, "workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],
-                        "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.workspace.local_name(),
+                        "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.workspace.primary().local_name(),
                         "connection_id":*call.connection,"undo":"session_only",
                         "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
                     })
                 })
             } else {
                 Ok(json!({
-                    "acp": self.service.agents.info_for(&self.service.workspace.replica_id()), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
-                    "principal_id":principal,"username":self.service.workspace.local_name(),"connection_id":*call.connection,
+                    "acp": self.service.agents.info_for(&self.service.workspace.primary().replica_id()), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
+                    "principal_id":principal,"username":self.service.workspace.primary().local_name(),"connection_id":*call.connection,
                     "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
@@ -275,6 +275,7 @@ impl Owner {
         } else if req.method.is_access() {
             self.service
                 .workspace
+                .primary()
                 .check_thread_scope(&req.params)
                 .and_then(|()| self.access(req))
         } else {
@@ -316,7 +317,7 @@ impl Owner {
                     store.get_session(session)?;
                 }
                 for thread in &grants.threads {
-                    self.service.workspace.annotation(thread, None)?;
+                    self.service.workspace.primary().annotation(thread, None)?;
                 }
                 store.set_github_access(id, Some(grants))
             }
@@ -397,7 +398,7 @@ fn normalize(
     }
     if let Some(workspace) = p.get("workspace_id") {
         ensure!(
-            *workspace == service.workspace.cursor()?["workspace_id"],
+            *workspace == service.workspace.primary().cursor()?["workspace_id"],
             "workspace_mismatch: wrong workspace"
         )
     }

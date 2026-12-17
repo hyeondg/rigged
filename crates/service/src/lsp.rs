@@ -154,7 +154,7 @@ impl Manager {
             return None;
         };
         let version = page["version"].as_str()?;
-        if version != service.workspace.head_version() {
+        if version != service.workspace.primary().head_version() {
             page["coverage"]["lsp"] = "historical".into();
             return None;
         }
@@ -165,7 +165,7 @@ impl Manager {
         let mut documents = BTreeMap::new();
         let mut source_uri = None;
         let mut bytes = 0;
-        for (id, path, hash, rope) in service.workspace.unambiguous_documents() {
+        for (id, path, hash, rope) in service.workspace.primary().unambiguous_documents() {
             let path = path.to_str()?;
             let id = id.to_string();
             if !self
@@ -284,7 +284,7 @@ impl Job {
 impl Completion {
     pub(super) fn finish(mut self, service: &mut Service) -> Value {
         let snapshot = &self.snapshot;
-        let status = if snapshot.version != service.workspace.head_version()
+        let status = if snapshot.version != service.workspace.primary().head_version()
             || snapshot
                 .documents
                 .values()

@@ -130,7 +130,7 @@ impl Profiles {
             .iter()
             .map(|(id, profile)| {
                 let actor_id = format!("native:{id}");
-                let actor = workspace.agent_actor(&actor_id, profile.name.as_deref());
+                let actor = workspace.primary().agent_actor(&actor_id, profile.name.as_deref());
                 Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
                 "profile_revision":profile.revision()?,"kind":actor.role,
                 "allow_read_file":profile.grants.allow_read_file,"allow_read_context":profile.grants.allow_read_context,
@@ -359,6 +359,7 @@ impl Service {
         );
         let actor = self
             .workspace
+            .primary()
             .agent_actor(&input.actor_id, profile.name.as_deref());
         let context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
@@ -396,7 +397,7 @@ impl Service {
     async fn progress(&self, id: &str, thread: &str, kind: &str) -> Result<()> {
         self.emit(
             "agent.progress",
-            json!({"thread_id":thread,"default_thread":thread==self.workspace.default_thread_id(),
+            json!({"thread_id":thread,"default_thread":thread==self.workspace.primary().default_thread_id(),
             "run_id":id,"kind":kind}),
         )
         .await
@@ -804,7 +805,11 @@ impl Service {
             .into();
         next["predecessor"] =
             json!({"run_id":run.id,"actor_id":run.agent_id,"offer_id":expected["offer_id"]});
-        next["actor"] = json!(self.workspace.agent_actor(actor, profile.name.as_deref()));
+        next["actor"] = json!(
+            self.workspace
+                .primary()
+                .agent_actor(actor, profile.name.as_deref())
+        );
         next["profile_revision"] = profile_revision.into();
         next["model"] = json!(profile.model);
         next["grants"] = json!(profile.grants);

@@ -233,13 +233,13 @@ mod tests {
         let mut replica = TestWorkspace::new();
         let file = replica.create("demo.txt", "a한🙂\n");
         let id = string(&file, "document_id")?;
-        let view = replica.workspace.document(id, None)?;
-        let original = replica.workspace.document_snapshot(id, None)?;
+        let view = replica.workspace.primary.document(id, None)?;
+        let original = replica.workspace.primary.document_snapshot(id, None)?;
         assert!(Arc::ptr_eq(&view.document, &original));
         assert!(Arc::ptr_eq(&view.clone().document, &original));
 
         replica.edit(id, 1..8, "");
-        let head = replica.workspace.document(id, None)?;
+        let head = replica.workspace.primary.document(id, None)?;
         assert!(!Arc::ptr_eq(&view.document, &head.document));
         assert_ne!(head.version, view.version);
         assert_eq!(head.text(), "a\n");
@@ -261,7 +261,7 @@ mod tests {
         let input = format!("{prefix}\nlast");
         let file = replica.create("demo.txt", &input);
         let id = string(&file, "document_id")?;
-        let initial = replica.workspace.document_snapshot(id, None)?;
+        let initial = replica.workspace.primary.document_snapshot(id, None)?;
         assert_eq!(initial.id, Uuid::parse_str(id)?);
         assert!(initial.rope().chunks().count() > 1);
         assert_eq!(
@@ -280,7 +280,7 @@ mod tests {
             }),
         )?;
         let expected = format!("a🙂\n{}\n마지막", "a한🙂".repeat(999));
-        let head = replica.workspace.document_snapshot(id, None)?;
+        let head = replica.workspace.primary.document_snapshot(id, None)?;
         assert_eq!(result["text"], expected);
         assert_eq!(result["line_count"], 3);
         assert_eq!(head.content_hash, hash(expected.as_bytes()));
@@ -289,7 +289,7 @@ mod tests {
         let mut peer = TestWorkspace::new();
         peer.import(replica.export());
         peer.restart();
-        let restored = peer.workspace.document_snapshot(id, None)?;
+        let restored = peer.workspace.primary.document_snapshot(id, None)?;
         assert_eq!(restored.id, head.id);
         assert_eq!(restored.snapshot().text(), expected);
         assert_eq!(restored.rope().max_point(), head.rope().max_point());

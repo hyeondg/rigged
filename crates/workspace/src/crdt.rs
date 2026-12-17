@@ -1,14 +1,15 @@
 use protocol::Method;
 
+use super::mutation::{EditBase, LocalEdit};
 use super::*;
 
-impl Workspace {
+impl Thread {
     pub(super) fn open_document(
         &mut self,
-        input: &Value,
+        path: &Path,
+        seed: Option<&str>,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let path = Path::new(string(input, "path")?);
         validate_path(path)?;
         let found: Vec<_> = self
             .documents()?
@@ -21,14 +22,13 @@ impl Workspace {
         if let Some(document) = found.into_iter().next() {
             let mut value = serde_json::to_value(document)?;
             value["created"] = false.into();
-            value["seed_conflict"] = input["text"]
-                .as_str()
+            value["seed_conflict"] = seed
                 .is_some_and(|t| t.replace("\r\n", "\n") != value["text"])
                 .into();
             value["path_incarnation"] = value["document_id"].clone();
             return Ok(value);
         }
-        let text = match optional_string(input, "text")? {
+        let text = match seed {
             Some(text) => text.to_owned(),
             None => {
                 let source = fs::canonicalize(self.root.join(path))
@@ -68,21 +68,30 @@ impl Workspace {
 
     pub(super) fn local_edit(
         &mut self,
-        input: &Value,
+        id: &str,
+        edit: LocalEdit<'_>,
         authored_base: &mut String,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let client = string(input, "_client")?;
-        let id = string(input, "document_id")?;
-        let seq = integer(input, "sequence")?;
-        let previous:i64=self.connection.query_row("SELECT coalesce(max(chain_sequence),0) FROM shared_operations WHERE thread_id=? AND client=? AND document_id=? AND authored_version IS NOT NULL",params![self.thread_id(),client,id],|r|r.get(0))?;
+        let client = edit.client.to_string();
+        let seq = edit.sequence;
+        let previous: i64 = self.connection.query_row(
+            "SELECT coalesce(max(chain_sequence),0) FROM shared_operations
+             WHERE thread_id=? AND client=? AND document_id=? AND authored_version IS NOT NULL",
+            params![self.thread_id(), client, id],
+            |row| row.get(0),
+        )?;
         if seq != previous as usize + 1 {
             bail!("dependency: expected sequence {}", previous + 1)
         }
-        let base = if let Some(dep) = optional_string(input, "previous_op")? {
-            self.connection.query_row("SELECT authored_version FROM shared_operations WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",params![self.thread_id(),client,id,dep,previous],|r|r.get::<_,String>(0)).context("dependency: missing preceding authored edit")?
-        } else {
-            string(input, "base_version")?.to_owned()
+        let base = match edit.base {
+            EditBase::Previous(dependency) => self.connection.query_row(
+                "SELECT authored_version FROM shared_operations
+                 WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",
+                params![self.thread_id(),client,id,dependency,previous],
+                |row| row.get::<_, String>(0),
+            ).context("dependency: missing preceding authored edit")?,
+            EditBase::Version(version) => version.to_owned(),
         };
         let base_frontiers = version_frontiers(self.scope(), &base)?;
         let retained: bool = self.connection.query_row(
@@ -92,9 +101,6 @@ impl Workspace {
         )?;
         if !retained {
             bail!("unavailable_history: unknown retained view")
-        }
-        if input.get("previous_op").is_some() && input.get("base_version").is_some() {
-            bail!("dependency: supply exactly one source")
         }
         let owned: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
@@ -115,17 +121,14 @@ impl Workspace {
             self.doc.checkout(&base_frontiers)?;
         }
         let current = self.projected(&self.doc, id)?;
-        if current.content_hash != string(input, "before_hash")? {
+        if current.content_hash != edit.before {
             bail!("preimage: wrong source hash")
         }
-        self.apply_edits(input, current, true, staged)?;
+        self.apply_edits(edit.edits, current, edit.agent, Some(edit.after), staged)?;
         let authored = self.version();
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
-        let key = (
-            ClientId::parse(client, "client")?,
-            DocumentId::parse(id, "document_id")?,
-        );
+        let key = (edit.client, DocumentId::parse(id, "document_id")?);
         if self.ledgers.len() >= 128 && !self.ledgers.contains_key(&key) {
             self.ledgers.pop_first();
         }
@@ -143,42 +146,19 @@ impl Workspace {
         Ok(view)
     }
 
-    pub(super) fn edit_document(
+    pub(super) fn apply_edits(
         &mut self,
-        input: &Value,
-        staged: &mut Option<Arc<Document>>,
-    ) -> Result<Value> {
-        let id = string(input, "document_id")?;
-        let current = self.projected(&self.doc, id)?;
-        self.validate_base(id, &current, string(input, "base_version")?)?;
-        self.apply_edits(input, current, false, staged)
-    }
-
-    fn apply_edits(
-        &mut self,
-        input: &Value,
+        mut edits: Vec<Edit<'_>>,
         current: Arc<Document>,
-        local: bool,
+        agent: bool,
+        after: Option<&str>,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let mut edits = input
-            .get("edits")
-            .context("invalid_params: missing edits")?
-            .as_array()
-            .context("invalid_params: invalid edit list")?
-            .iter()
-            .map(|edit| {
-                Ok(Edit {
-                    range: integer(edit, "start")?..integer(edit, "end")?,
-                    replacement: string(edit, "text")?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let document = current.edited(&mut edits)?;
-        if local && document.content_hash != string(input, "after_hash")? {
+        if after.is_some_and(|hash| document.content_hash != hash) {
             bail!("postimage: invalid normalized result");
         }
-        self.commit_document(input, document, local, staged, |text| {
+        self.commit_document(agent, document, after.is_some(), staged, |text| {
             // The request uses coordinates in a single immutable preimage.
             for Edit { range, replacement } in edits.iter().rev() {
                 text.delete_utf8(range.start, range.len())?;
@@ -190,19 +170,21 @@ impl Workspace {
 
     pub(super) fn replace_document(
         &mut self,
-        input: &Value,
+        id: &str,
+        base: &str,
+        text: &str,
+        agent: bool,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let id = string(input, "document_id")?;
         let current = self.projected(&self.doc, id)?;
-        self.validate_base(id, &current, string(input, "base_version")?)?;
-        let normalized = string(input, "text")?.replace("\r\n", "\n");
+        self.validate_base(id, &current, base)?;
+        let normalized = text.replace("\r\n", "\n");
         validate_text(&normalized, MAX_BUFFER_BYTES, "replacement text")?;
         let document = current.edited(&mut [Edit {
             range: 0..current.byte_length(),
             replacement: &normalized,
         }])?;
-        self.commit_document(input, document, false, staged, |text| {
+        self.commit_document(agent, document, false, staged, |text| {
             // A refined diff keeps unchanged insertion IDs and their annotations.
             text.update(
                 &normalized,
@@ -217,7 +199,7 @@ impl Workspace {
 
     fn commit_document(
         &mut self,
-        input: &Value,
+        is_agent: bool,
         document: Arc<Document>,
         local: bool,
         staged: &mut Option<Arc<Document>>,
@@ -225,8 +207,6 @@ impl Workspace {
     ) -> Result<Value> {
         let id = document.id.to_string();
         let mut result = checked(serde_json::to_value(document.view(self.version()))?)?;
-        let is_agent =
-            optional_string(input, "origin")?.is_some_and(|origin| origin.starts_with("agent"));
         if is_agent || local {
             self.pause_undo();
         } else {
@@ -283,25 +263,27 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn rename_document(&mut self, input: &Value) -> Result<Value> {
-        let id = string(input, "document_id")?;
+    pub(super) fn rename_document(&mut self, rename: Rename<'_>) -> Result<Value> {
+        let id = rename.document.to_string();
+        let id = id.as_str();
+        self.require_live(id)?;
         self.document_view(&self.doc, id)?;
-        let path = Path::new(string(input, "path")?);
+        let path = rename.path;
         validate_path(path)?;
         if self.documents()?.iter().any(|d| {
             !d.retired && d.id.to_string() != id && d.path_candidates.iter().any(|p| p == path)
         }) {
             bail!("path_conflict: another document uses the destination path");
         }
-        let observed = self.observed(input)?;
+        let observed = self.observed_version(rename.observed)?;
         self.document_view(&observed, id)?;
         self.write_rename(
             &self.doc,
             &observed,
             id,
             path,
-            string(input, "op_id")?,
-            &author(input)?,
+            rename.operation,
+            &rename.author,
         )?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
@@ -351,14 +333,18 @@ impl Workspace {
         }
     }
 
-    pub(super) fn undo_document(&mut self, input: &Value, redo: bool) -> Result<Value> {
-        let id = string(input, "document_id")?.to_owned();
-        let key = self.document_view(&self.doc, &id)?.id;
+    pub(super) fn undo_document(
+        &mut self,
+        id: &str,
+        client: Option<ClientId>,
+        redo: bool,
+    ) -> Result<Value> {
+        let key = self.document_view(&self.doc, id)?.id;
         self.pause_undo();
-        if let Some(client) = input["_client"].as_str() {
+        if let Some(client) = client {
             let ledger = self
                 .ledgers
-                .get_mut(&(ClientId::parse(client, "client")?, key.into()))
+                .get_mut(&(client, key.into()))
                 .context("undo_unavailable: history resets on server restart")?;
             let (from, to) = if redo {
                 (&mut ledger.redo, &mut ledger.undo)
@@ -375,7 +361,7 @@ impl Workspace {
                 .commit_with(CommitOptions::new().origin("teammates/text"));
             from.pop();
             to.push((head, self.doc.state_frontiers()));
-            return Ok(serde_json::to_value(self.document_view(&self.doc, &id)?)?);
+            return Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?);
         }
         let manager = self
             .undo
@@ -393,7 +379,7 @@ impl Workspace {
         manager.pause();
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        let mut value = serde_json::to_value(self.document_view(&self.doc, &id)?)?;
+        let mut value = serde_json::to_value(self.document_view(&self.doc, id)?)?;
         value["changed"] = changed.into();
         Ok(value)
     }
@@ -423,11 +409,14 @@ mod tests {
         let before = a.read(id).text();
         a.import(from_b);
         assert_eq!(a.read(id).text(), before);
-        let replica = a.workspace.replica_id();
+        let replica = a.workspace.primary.replica_id();
         a.restart();
         assert_eq!(a.read(id).text(), before);
-        assert_eq!(a.workspace.replica_id(), replica);
-        assert_ne!(a.workspace.replica_id(), b.workspace.replica_id());
+        assert_eq!(a.workspace.primary.replica_id(), replica);
+        assert_ne!(
+            a.workspace.primary.replica_id(),
+            b.workspace.primary.replica_id()
+        );
     }
 
     #[test]
@@ -457,6 +446,7 @@ mod tests {
         assert_eq!(a.read(id).text(), "a🙂b");
         assert!(
             a.workspace
+                .primary
                 .validate_text_base(id, doc["version"].as_str().unwrap())
                 .unwrap_err()
                 .to_string()
@@ -488,6 +478,7 @@ mod tests {
         assert_eq!(a.read(second_id).text(), "Bother");
         assert!(
             a.workspace
+                .primary
                 .annotation(annotation["annotation_id"].as_str().unwrap(), None)
                 .is_ok()
         );
@@ -525,6 +516,7 @@ mod tests {
         );
         let resolved = a
             .workspace
+            .primary
             .annotation(annotation["annotation_id"].as_str().unwrap(), None)
             .unwrap();
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");

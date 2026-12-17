@@ -13,8 +13,9 @@ use super::{
 };
 
 #[derive(Default)]
-pub(super) struct WorkspaceSnapshot {
+pub(super) struct ThreadSnapshot {
     pub version: String,
+    pub thread_indexes: BTreeMap<Uuid, super::thread_index::ThreadIndex>,
     pub attachments: super::thread_index::ThreadDirectory,
     pub documents: BTreeMap<Uuid, Arc<Document>>,
 }
@@ -91,11 +92,15 @@ mod tests {
         let second = instance.create("second.rs", "b");
         let id = string(&first, "document_id")?;
         let other = string(&second, "document_id")?;
-        let version = instance.workspace.snapshot.version.clone();
-        let original = instance.workspace.projected(&instance.workspace.doc, id)?;
+        let version = instance.workspace.primary.snapshot.version.clone();
+        let original = instance
+            .workspace
+            .primary
+            .projected(&instance.workspace.primary.doc, id)?;
         let unrelated = instance
             .workspace
-            .projected(&instance.workspace.doc, other)?;
+            .primary
+            .projected(&instance.workspace.primary.doc, other)?;
 
         assert_eq!(original.text_in(1..8)?, "한🙂");
         assert!(original.text_in(2..8).is_err());
@@ -113,24 +118,35 @@ mod tests {
         );
         assert!(Arc::ptr_eq(
             &original,
-            &instance.workspace.projected(&instance.workspace.doc, id)?
+            &instance
+                .workspace
+                .primary
+                .projected(&instance.workspace.primary.doc, id)?
         ));
         instance.edit(id, 1..8, "c");
         assert!(Arc::ptr_eq(
             &unrelated,
             &instance
                 .workspace
-                .projected(&instance.workspace.doc, other)?
+                .primary
+                .projected(&instance.workspace.primary.doc, other)?
         ));
         assert_eq!(instance.read(id).text(), "ac\n");
         assert_eq!(original.text_in(1..8)?, "한🙂");
         assert_eq!(
-            instance.workspace.capture_range(id, &version, 1..8)?["quote"],
+            instance
+                .workspace
+                .primary
+                .capture_range(id, &version, 1..8)?["quote"],
             "한🙂"
         );
         instance.restart();
         assert_eq!(
-            instance.workspace.document(id, Some(&version))?.text(),
+            instance
+                .workspace
+                .primary
+                .document(id, Some(&version))?
+                .text(),
             "a한🙂\n"
         );
         assert_eq!(instance.read(id).text(), "ac\n");
@@ -142,8 +158,11 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let document = instance.create("rollback.rs", "before");
         let id = string(&document, "document_id")?;
-        let before = instance.workspace.projected(&instance.workspace.doc, id)?;
-        instance.workspace.connection.execute_batch(
+        let before = instance
+            .workspace
+            .primary
+            .projected(&instance.workspace.primary.doc, id)?;
+        instance.workspace.primary.connection.execute_batch(
             "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON workspace_receipts
              BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
         )?;
@@ -158,14 +177,20 @@ mod tests {
             )
             .expect_err("receipt should fail");
         assert!(error.to_string().contains("injected receipt failure"));
-        assert_eq!(instance.workspace.snapshot.version, document["version"]);
         assert_eq!(
-            instance.workspace.version(),
-            instance.workspace.snapshot.version
+            instance.workspace.primary.snapshot.version,
+            document["version"]
+        );
+        assert_eq!(
+            instance.workspace.primary.version(),
+            instance.workspace.primary.snapshot.version
         );
         assert!(Arc::ptr_eq(
             &before,
-            &instance.workspace.projected(&instance.workspace.doc, id)?
+            &instance
+                .workspace
+                .primary
+                .projected(&instance.workspace.primary.doc, id)?
         ));
         assert_eq!(instance.read(id).text(), "before");
         instance.restart();

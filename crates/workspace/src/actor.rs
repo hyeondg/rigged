@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
-use super::{Actor, Workspace};
+use super::{Actor, Thread, Workspace};
 
 pub(super) fn upgrade(metadata: &mut Value) -> Result<()> {
     if metadata["actor"].is_object() {
@@ -14,10 +14,15 @@ pub(super) fn upgrade(metadata: &mut Value) -> Result<()> {
 impl Workspace {
     pub fn with_local_name(mut self, name: String) -> Result<Self> {
         ensure!(Actor::valid_name(&name), "invalid local Actor name");
-        self.local_name = name;
+        self.primary.local_name = name.clone();
+        for thread in self.branches.values_mut() {
+            thread.local_name.clone_from(&name);
+        }
         Ok(self)
     }
+}
 
+impl Thread {
     pub fn local_name(&self) -> &str {
         &self.local_name
     }
@@ -68,10 +73,12 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let reviewer = instance
             .workspace
+            .primary
             .agent_actor("native:review", Some("First name"));
         instance.restart();
         let renamed = instance
             .workspace
+            .primary
             .agent_actor("native:review", Some("Second name"));
         assert_eq!(reviewer.id, renamed.id);
         assert_ne!(reviewer.name, renamed.name);

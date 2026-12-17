@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId, Workspace,
+    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId, Thread,
     checked, parse_uuid, require_record, stable_uuid, string, version_frontiers,
 };
 
@@ -154,7 +154,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     Ok(())
 }
 
-impl Workspace {
+impl Thread {
     pub fn default_thread_id(&self) -> String {
         root_thread(&self.workspace_id.to_string())
     }
@@ -371,6 +371,7 @@ mod tests {
         assert_eq!(
             instance
                 .workspace
+                .primary
                 .document(doc, Some(string(&items[3], "authored_version")?))?
                 .text(),
             "aV!b"
@@ -470,7 +471,7 @@ mod tests {
                 .request(Method::DocumentOpen, wrong)
                 .is_err()
         );
-        instance.workspace.connection.execute_batch(
+        instance.workspace.primary.connection.execute_batch(
             "CREATE TEMP TRIGGER reject_delta BEFORE INSERT ON thread_deltas
             BEGIN SELECT RAISE(ABORT,'injected delta failure'); END;",
         )?;
@@ -482,19 +483,20 @@ mod tests {
                 .to_string()
                 .contains("injected delta failure")
         );
-        assert!(instance.workspace.documents()?.is_empty());
+        assert!(instance.workspace.primary.documents()?.is_empty());
         instance.restart();
         assert_eq!(
             before,
             instance.workspace.request(Method::ThreadRead, json!({}))?
         );
-        assert_eq!(instance.workspace.cursor()?["sequence"], 0);
+        assert_eq!(instance.workspace.primary.cursor()?["sequence"], 0);
         let created = instance.workspace.request(Method::DocumentOpen, input)?;
         assert!(created["delta_id"].is_string());
-        assert_eq!(instance.workspace.cursor()?["sequence"], 1);
+        assert_eq!(instance.workspace.primary.cursor()?["sequence"], 1);
         assert!(
             instance
                 .workspace
+                .primary
                 .connection
                 .execute("DELETE FROM thread_deltas", [])
                 .is_err()
@@ -502,6 +504,7 @@ mod tests {
         assert!(
             instance
                 .workspace
+                .primary
                 .connection
                 .execute("UPDATE thread_deltas SET source='legacy'", [])
                 .is_err()
@@ -518,8 +521,8 @@ mod tests {
         let note = instance
             .workspace
             .request(Method::AnnotationCreate, input.clone())?;
-        let cursor = instance.workspace.cursor()?;
-        instance.workspace.connection.execute_batch(
+        let cursor = instance.workspace.primary.cursor()?;
+        instance.workspace.primary.connection.execute_batch(
             "DROP TRIGGER publish_workspace;
              DROP TRIGGER publish_branch;
              DROP TRIGGER append_thread_history;
@@ -534,7 +537,7 @@ mod tests {
         )?;
         for _ in 0..2 {
             instance.restart();
-            assert_eq!(cursor, instance.workspace.cursor()?);
+            assert_eq!(cursor, instance.workspace.primary.cursor()?);
             assert_eq!(
                 instance
                     .workspace
@@ -553,6 +556,7 @@ mod tests {
             assert_eq!(
                 instance
                     .workspace
+                    .primary
                     .document(doc, Some(string(&file, "version")?))?
                     .text(),
                 "before"
@@ -593,12 +597,14 @@ mod tests {
         assert_ne!(item["file_id"], replacement["document_id"]);
         let before = instance
             .workspace
+            .primary
             .document(id, Some(string(item, "base_version")?))?;
         assert!(!before.retired);
         assert_eq!(before.text(), "a");
         assert!(
             instance
                 .workspace
+                .primary
                 .document(id, Some(string(item, "authored_version")?))?
                 .retired
         );
@@ -615,7 +621,7 @@ mod tests {
             json!({"op_id":"815b6a67-9450-55f4-b152-99850cdf8f00","path":"demo.rs","text":"a"}),
         );
         let record = require_record(
-            &first.workspace.doc,
+            &first.workspace.primary.doc,
             "operations",
             "815b6a67-9450-55f4-b152-99850cdf8f00",
         )?;
@@ -625,11 +631,16 @@ mod tests {
             if key == "method" {
                 altered["method"] = json!("wrong");
             }
-            first.workspace.doc.get_map(map_root("operations")).insert(
-                "815b6a67-9450-55f4-b152-99850cdf8f00",
-                serde_json::to_string(&altered)?,
-            )?;
-            first.workspace.doc.commit();
+            first
+                .workspace
+                .primary
+                .doc
+                .get_map(map_root("operations"))
+                .insert(
+                    "815b6a67-9450-55f4-b152-99850cdf8f00",
+                    serde_json::to_string(&altered)?,
+                )?;
+            first.workspace.primary.doc.commit();
             let packet = first.export();
             let result = second.workspace.request(
                 Method::WorkspaceImport,
@@ -645,7 +656,7 @@ mod tests {
                 original,
                 second.workspace.request(Method::ThreadRead, json!({}))?
             );
-            assert!(second.workspace.documents()?.is_empty());
+            assert!(second.workspace.primary.documents()?.is_empty());
         }
         Ok(())
     }

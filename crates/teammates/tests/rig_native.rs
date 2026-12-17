@@ -89,8 +89,11 @@ async fn model_and_typed_tool_round_trip_use_only_the_pinned_file() -> Result<()
         protocol::Method::DocumentReplace,
         json!({"op_id":protocol::stable_uuid("test","edit"),"document_id":id,"base_version":file["version"],"text":"newer"}),
     )?;
-    let tool =
-        ReadFile(workspace.document(id, Some(file["version"].as_str().context("version")?))?);
+    let tool = ReadFile(
+        workspace
+            .primary()
+            .document(id, Some(file["version"].as_str().context("version")?))?,
+    );
     let mut context = ToolContext::new();
     assert_eq!(
         tool.call(

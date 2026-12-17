@@ -171,14 +171,14 @@ impl Workspace {
             request
                 .workspace_id
                 .as_ref()
-                .is_none_or(|id| id.into_uuid() == self.workspace_id),
+                .is_none_or(|id| id.into_uuid() == self.primary.workspace_id),
             "workspace_mismatch: wrong Workspace"
         );
         ensure!(
             request
                 .root_id
                 .as_ref()
-                .is_none_or(|id| id.to_string() == self.root_id()),
+                .is_none_or(|id| id.to_string() == self.primary.root_id()),
             "root_mismatch: unknown root"
         );
         let scope = request.scope;
@@ -207,9 +207,10 @@ impl Workspace {
             request.offset == 0 || request.version.is_some(),
             "invalid_params: pin the version before paging"
         );
-        let active = request
-            .thread_id
-            .unwrap_or(ThreadId::parse(&self.default_thread_id(), "thread_id")?);
+        let active = request.thread_id.unwrap_or(ThreadId::parse(
+            &self.primary.default_thread_id(),
+            "thread_id",
+        )?);
         let version = match request.version {
             Some(version) => version,
             None => self.scoped_thread(&active.to_string())?.version(),
@@ -285,7 +286,7 @@ impl Workspace {
         }
         let next = request.offset + items.len();
         checked(
-            json!({"workspace_id":self.workspace_id,"root_id":self.root_id(),"thread_id":active,
+            json!({"workspace_id":self.primary.workspace_id,"root_id":self.primary.root_id(),"thread_id":active,
             "version":version,"scope":scope,"coverage":coverage,"index_revision":revision,"ambiguous":ambiguous,
             "items":items,"next":next,"done":next == count}),
         )
@@ -363,7 +364,9 @@ impl Workspace {
         }
         self.memory.insert(view)
     }
+}
 
+impl super::Thread {
     fn memory_citation(&self, delta: &str, doc: &LoroDoc, through: i64) -> Result<Value> {
         let (origin, version, source, metadata): (String, String, String, String) =
             self.connection.query_row(
@@ -399,7 +402,7 @@ impl Workspace {
 }
 
 impl View {
-    fn replay(workspace: &Workspace, pin: ThreadVersion, through: i64) -> Result<Self> {
+    fn replay(workspace: &super::Thread, pin: ThreadVersion, through: i64) -> Result<Self> {
         let doc = workspace.at_version(&pin.version.to_string())?;
         let mut view = Self {
             pin,
@@ -615,7 +618,7 @@ impl SymbolOccurrence {
 
 impl Search {
     fn build(
-        workspace: &Workspace,
+        workspace: &super::Thread,
         view: &View,
         semantics: &SemanticIndex,
         revision: &str,
@@ -948,10 +951,10 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.rs", "abc");
         let id = string(&file, "document_id")?;
-        let mut versions = vec![instance.workspace.version()];
+        let mut versions = vec![instance.workspace.primary.version()];
         for _ in 0..super::MAX_VIEWS {
             instance.edit(id, 0..0, "x");
-            versions.push(instance.workspace.version());
+            versions.push(instance.workspace.primary.version());
         }
         let mut visit = |version: &str| -> Result<()> {
             let page = lookup(

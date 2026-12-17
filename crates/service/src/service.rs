@@ -216,7 +216,7 @@ impl Service {
                 self.workspace
                     .integration(request.method, &request.params, &mut self.store)?;
             if request.method == Method::IntegrationCommit {
-                if thread == self.workspace.default_thread_id() {
+                if thread == self.workspace.primary().default_thread_id() {
                     self.workspace_changed().await?;
                 } else {
                     let cursor = self.workspace.branch_mut(thread)?.cursor()?;
@@ -270,7 +270,9 @@ impl Service {
             }
             return Ok(result);
         }
-        self.workspace.check_thread_scope(&request.params)?;
+        self.workspace
+            .primary()
+            .check_thread_scope(&request.params)?;
         match request.method {
             Method::ThreadRead
             | Method::ThreadHistory
@@ -279,10 +281,10 @@ impl Service {
             | Method::WorktreeList => self
                 .workspace
                 .request(request.method, request.params.clone()),
-            Method::AgentList => Ok(self.agents.info_for(&self.workspace.replica_id())),
+            Method::AgentList => Ok(self.agents.info_for(&self.workspace.primary().replica_id())),
             Method::Hello => Ok(json!({
-                "acp":self.agents.info_for(&self.workspace.replica_id()),
-                "name": "teammates", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.local_name(),
+                "acp":self.agents.info_for(&self.workspace.primary().replica_id()),
+                "name": "teammates", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.primary().local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
                 "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
@@ -306,7 +308,7 @@ impl Service {
                     .unwrap_or(false),
             ),
             Method::DocumentCapture => {
-                let doc = self.workspace.document(
+                let doc = self.workspace.primary().document(
                     string(&request.params, "document_id")?,
                     Some(string(&request.params, "version")?),
                 )?;
@@ -388,6 +390,7 @@ impl Service {
             }
             Method::PermissionGrant => {
                 self.workspace
+                    .primary()
                     .document(string(&request.params, "document_id")?, None)?;
                 let mut args = request.params.clone();
                 args["agent_id"] = json!(
@@ -417,7 +420,7 @@ impl Service {
                 self.assignments.get(string(&request.params, "task_id")?)?,
             )?),
             Method::TaskList => Ok(
-                json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.records("assignments")?}),
+                json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.primary().records("assignments")?}),
             ),
             Method::ContextSelection => page.context("missing prepared selection"),
             Method::ContextPage | Method::ContextRead => self
@@ -435,7 +438,7 @@ impl Service {
                     language.is_none_or(|name| !name.is_empty() && name.len() <= 128),
                     "invalid_params: parser name must contain 1..128 bytes"
                 );
-                let document = self.workspace.document(document_id, None)?;
+                let document = self.workspace.primary().document(document_id, None)?;
                 if matches!(self.output, Output::Single(_)) {
                     self.semantics.bind_document(document_id, language)?;
                 }
@@ -478,7 +481,7 @@ impl Service {
                         .as_object_mut()
                         .context("invalid_params: object expected")?
                         .remove("semantic");
-                    if let Some(saved) = self.workspace.retry_annotation(&input)? {
+                    if let Some(saved) = self.workspace.primary().retry_annotation(&input)? {
                         return Ok(saved);
                     }
                     self.attach_semantic_selector(&mut input)?;
@@ -500,7 +503,7 @@ impl Service {
                         .as_str()
                         .is_some_and(|author| author.starts_with("uid:")),
                 };
-                let actor = remote_actor.unwrap_or_else(|| self.workspace.local_actor());
+                let actor = remote_actor.unwrap_or_else(|| self.workspace.primary().local_actor());
                 let local_name = local.then(|| actor.name.clone());
                 let author = remote_author.or(local_name.as_deref());
                 let mut result = if method == Method::AnnotationCreate {
@@ -509,16 +512,26 @@ impl Service {
                     } else {
                         self.parsed_documents()?
                     };
-                    self.workspace
-                        .request_with_receipt(method, input, author, actor, |value| {
+                    self.workspace.primary_mut().request_with_receipt(
+                        method,
+                        input,
+                        author,
+                        actor,
+                        |value| {
                             for d in &mut documents {
                                 d.version = string(value, "version")?.to_owned();
                             }
                             Self::enrich_with_documents(value, &documents)
-                        })?
+                        },
+                    )?
                 } else {
-                    self.workspace
-                        .request_with_receipt(method, input, author, actor, |_| Ok(()))?
+                    self.workspace.primary_mut().request_with_receipt(
+                        method,
+                        input,
+                        author,
+                        actor,
+                        |_| Ok(()),
+                    )?
                 };
                 if matches!(
                     method,
@@ -593,6 +606,7 @@ impl Service {
         };
         workspace_context["actor"] = json!(
             self.workspace
+                .primary()
                 .agent_actor(&p.agent_id, command.name.as_deref())
         );
         workspace_context["access"] = json!(access);
@@ -643,6 +657,7 @@ impl Service {
 
     fn parsed_documents(&self) -> Result<Vec<ParsedDocument>> {
         self.workspace
+            .primary()
             .documents()?
             .into_iter()
             .map(|d| self.parse_document(&d))
@@ -651,6 +666,7 @@ impl Service {
 
     fn parsed_documents_at(&self, version: &str) -> Result<Vec<ParsedDocument>> {
         self.workspace
+            .primary()
             .documents_at_version(version)?
             .into_iter()
             .map(|d| self.parse_document(&d))
@@ -658,7 +674,7 @@ impl Service {
     }
 
     fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
-        let document = self.workspace.document(
+        let document = self.workspace.primary().document(
             string(input, "document_id")?,
             Some(string(input, "version")?),
         )?;
@@ -739,7 +755,7 @@ impl Service {
             endofline: false,
             fileformat: "unix".into(),
             lease: protocol::BufferLease {
-                editor_id: format!("workspace:{}", self.workspace.replica_id()),
+                editor_id: format!("workspace:{}", self.workspace.primary().replica_id()),
                 bufnr: 1,
                 generation: "1".into(),
                 changedtick: "1".into(),
@@ -833,6 +849,7 @@ impl Service {
         );
         let mut annotation = self
             .workspace
+            .primary()
             .annotation(string(input, "annotation_id")?, None)?;
         self.enrich_annotation(&mut annotation)?;
         let resolution = if annotation["semantic_resolution"].is_object() {
@@ -869,7 +886,7 @@ impl Service {
             "unresolved_target: assignment requires one unambiguous document target"
         );
         let document_id = string(&targets[0], "document_id")?;
-        let document = self.workspace.document(document_id, None)?;
+        let document = self.workspace.primary().document(document_id, None)?;
         ensure!(
             !document.retired && document.path_candidates.len() == 1,
             "unresolved_target: retired or ambiguous document"
@@ -904,10 +921,11 @@ impl Service {
             annotation_id: string(input, "annotation_id")?.into(),
             assignee: Some(
                 self.workspace
+                    .primary()
                     .agent_actor(&agent_id, command.name.as_deref()),
             ),
             agent_id,
-            executor_replica: self.workspace.replica_id(),
+            executor_replica: self.workspace.primary().replica_id(),
             document_id: document_id.to_owned(),
             base_version: document.version.clone(),
             instruction: instruction.clone(),
@@ -918,8 +936,11 @@ impl Service {
             detail: None,
         };
         self.assignments.insert(&task, input)?;
-        self.workspace
-            .put_record("assignments", &task.id, serde_json::to_value(&task)?)?;
+        self.workspace.primary_mut().put_record(
+            "assignments",
+            &task.id,
+            serde_json::to_value(&task)?,
+        )?;
         let outcome = (|| -> Result<Value> {
             let session = self
                 .store
@@ -973,7 +994,7 @@ impl Service {
             )?,
         )
         .to_string();
-        self.workspace.put_record("task_events",&event_id,json!({"id":event_id,"task_id":task.id,"run_id":run_id,"executor_replica":task.executor_replica,"status":status,"detail":task.detail}))?;
+        self.workspace.primary_mut().put_record("task_events",&event_id,json!({"id":event_id,"task_id":task.id,"run_id":run_id,"executor_replica":task.executor_replica,"status":status,"detail":task.detail}))?;
         self.assignments.save(&task)?;
         Ok(Some(task))
     }
@@ -1000,7 +1021,7 @@ impl Service {
                 proposal.base.fileformat == "unix",
                 "unsupported_representation: canonical broker requires a Unix/canonical snapshot; recapture the shared document"
             );
-            let current = self.workspace.document(document_id, None)?;
+            let current = self.workspace.primary().document(document_id, None)?;
             let run = self.store.get_run(&proposal.run_id)?;
             if run.agent_id.starts_with("native:") {
                 let context = self.store.run_context(&run.id)?;
@@ -1009,7 +1030,7 @@ impl Service {
                     "stale_generation: only a completed native run can be approved"
                 );
                 ensure!(
-                    context["thread_id"] == self.workspace.default_thread_id()
+                    context["thread_id"] == self.workspace.primary().default_thread_id()
                         && context["file_id"] == document_id
                         && context["version"] == expected_version,
                     "permission_denied: draft belongs to a different file, Thread or version"
@@ -1021,8 +1042,10 @@ impl Service {
             }
             let base = self
                 .workspace
+                .primary()
                 .document(document_id, Some(expected_version))?;
             self.workspace
+                .primary()
                 .validate_text_base(document_id, expected_version)?;
             let preimage = materialized_text(&proposal.base, &proposal.base.lines);
             ensure!(
@@ -1052,9 +1075,10 @@ impl Service {
             .as_ref()
             .map(|actor| actor.name.as_str())
             .or_else(|| context.as_ref()?.get("actor")?.get("name")?.as_str());
-        let document = self
-            .workspace
-            .apply_agent_edit(intent["edit"].clone(), &run, name)?;
+        let document =
+            self.workspace
+                .primary_mut()
+                .apply_agent_edit(intent["edit"].clone(), &run, name)?;
         let result_hash = format!(
             "{:x}",
             Sha256::digest(proposal.replacement_lines.join("\n").as_bytes())
@@ -1558,6 +1582,7 @@ mod tests {
         assert!(
             !service
                 .workspace
+                .primary()
                 .records("task_events")
                 .unwrap()
                 .iter()

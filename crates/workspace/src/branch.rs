@@ -10,8 +10,9 @@ use store::StagedFork;
 use uuid::Uuid;
 
 use super::{
-    Workspace, WorkspaceSnapshot, checked, hash, insert_record, integer, optional_string,
-    parse_uuid, read_map, require_record, stable_uuid, string, version_frontiers, version_of,
+    Thread, ThreadId, ThreadSnapshot, Workspace, checked, hash, insert_record, integer,
+    optional_string, parse_uuid, read_map, require_record, stable_uuid, string, version_frontiers,
+    version_of,
 };
 
 pub(super) struct Branch {
@@ -20,7 +21,7 @@ pub(super) struct Branch {
     initial: String,
 }
 
-impl Workspace {
+impl Thread {
     pub(super) fn scope(&self) -> Uuid {
         self.branch
             .as_ref()
@@ -45,35 +46,43 @@ impl Workspace {
             },
         )
     }
+}
 
+impl Workspace {
     pub fn is_child_request(&self, input: &Value) -> Result<bool> {
         if input.get("thread_id").is_none() {
             return Ok(false);
         }
         let id = string(input, "thread_id")?;
         parse_uuid(id, "thread_id")?;
-        Ok(self.branch.is_none() && id != self.default_thread_id())
+        Ok(id != self.primary.default_thread_id())
     }
 
-    pub fn scoped_thread(&mut self, id: &str) -> Result<&mut Self> {
-        if id == self.default_thread_id() {
-            Ok(self)
+    pub fn scoped_thread(&mut self, id: &str) -> Result<&mut Thread> {
+        if id == self.primary.default_thread_id() {
+            Ok(&mut self.primary)
         } else {
             self.branch_mut(id)
         }
     }
 
-    pub fn branch_mut(&mut self, id: &str) -> Result<&mut Self> {
-        let key = parse_uuid(id, "thread_id")?;
-        if !self.branches.contains_key(&key) {
-            let child = self.load_branch(key)?;
-            self.branches.insert(key, child);
-        }
-        self.branches
-            .get_mut(&key)
-            .context("thread_mismatch: unavailable child")
+    pub fn branch_mut(&mut self, id: &str) -> Result<&mut Thread> {
+        let key = ThreadId::parse(id, "thread_id")?;
+        Ok(match self.branches.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(self.primary.load_branch(key.into_uuid())?)
+            }
+        })
     }
 
+    pub(super) fn with_branch(&mut self, method: Method, input: Value) -> Result<Value> {
+        let child = self.branch_mut(string(&input, "thread_id")?)?;
+        child.branch_request(method, input, None)
+    }
+}
+
+impl Thread {
     fn load_branch(&self, key: Uuid) -> Result<Self> {
         let id = key.to_string();
         let (parent, base, initial, head, snapshot): (String, String, String, String, Vec<u8>) = self
@@ -107,21 +116,18 @@ impl Workspace {
         connection.busy_timeout(Duration::from_secs(3))?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let mut child = Self {
-            memory: super::memory::Memory::default(),
             branch: Some(Branch {
                 id: key,
                 parent,
                 initial,
             }),
-            branches: BTreeMap::new(),
             connection,
             root: self.root.clone(),
             workspace_id: self.workspace_id,
             local_name: self.local_name.clone(),
             replica_id: self.replica_id,
             doc,
-            snapshot: WorkspaceSnapshot::default(),
-            thread_indexes: BTreeMap::new(),
+            snapshot: ThreadSnapshot::default(),
             undo: BTreeMap::new(),
             ledgers: BTreeMap::new(),
         };
@@ -131,11 +137,6 @@ impl Workspace {
             child
                 .validate_project_at(&child.doc, &child.workspace_id.to_string(), None, |_| true)?;
         Ok(child)
-    }
-
-    pub(super) fn with_branch(&mut self, method: Method, input: Value) -> Result<Value> {
-        let child = self.branch_mut(string(&input, "thread_id")?)?;
-        child.branch_request(method, input, None)
     }
 
     pub fn branch_request(
@@ -462,6 +463,41 @@ mod tests {
     }
 
     #[test]
+    fn child_publication_keeps_primary_indexes_and_rejects_invalid_edits() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("file.txt", "한글");
+        let id = string(&file, "document_id")?;
+        let key = Uuid::parse_str(id)?;
+        let owner = &mut instance.workspace;
+        let parent = owner.request(Method::ThreadRead, json!({}))?;
+        let child = fork(owner, &parent, "independent")?;
+        let child_id = string(&child, "thread_id")?;
+        let version = string(&parent, "version")?;
+        owner.primary_mut().threads_in(id, version, 0..6)?;
+        let branch = owner.scoped_thread(child_id)?;
+        let original = branch.version();
+        branch.threads_in(id, &original, 0..6)?;
+        let invalid = json!({"thread_id":child_id,"op_id":Uuid::new_v4(),
+            "document_id":id,"base_version":original,"edits":[{"start":1,"end":3,"text":"x"}]});
+        assert!(owner.request(Method::DocumentEdit, invalid).is_err());
+        let branch = owner.scoped_thread(child_id)?;
+        assert_eq!(branch.head_version(), original);
+        assert!(branch.snapshot.thread_indexes.contains_key(&key));
+        replace(owner, &child, &file, "updated")?;
+        assert!(
+            !owner
+                .scoped_thread(child_id)?
+                .snapshot
+                .thread_indexes
+                .contains_key(&key)
+        );
+        assert_eq!(owner.primary().head_version(), version);
+        assert!(owner.primary().snapshot.thread_indexes.contains_key(&key));
+        assert_eq!(owner.primary().document(id, None)?.text(), "한글");
+        Ok(())
+    }
+
+    #[test]
     fn forked_views_inherit_only_the_pinned_prefix_and_survive_restart() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.rs", "base");
@@ -472,7 +508,7 @@ mod tests {
         let owner = &mut instance.workspace;
         let pinned = owner.request(Method::ThreadRead, json!({}))?;
         replace(owner, &pinned, &file, "parent")?;
-        let root_cursor = owner.cursor()?;
+        let root_cursor = owner.primary.cursor()?;
         let left = fork(owner, &pinned, "left")?;
         let right = fork(owner, &pinned, "right")?;
         assert_ne!(left["version"], right["version"]);
@@ -496,10 +532,10 @@ mod tests {
             "observed_version":reply["version"],"op_id":protocol::stable_uuid("test","rename"),"path":"b.rs"}),
         )?;
         assert_eq!(left_renamed["path"], "b.rs");
-        assert_eq!(owner.cursor()?, root_cursor);
+        assert_eq!(owner.primary.cursor()?, root_cursor);
         instance.restart();
         let owner = &mut instance.workspace;
-        assert_eq!(root_cursor, owner.cursor()?);
+        assert_eq!(root_cursor, owner.primary.cursor()?);
         assert_eq!(fork(owner, &pinned, "left")?, left);
         let latest = owner.request(Method::ThreadRead, json!({}))?;
         assert!(fork(owner, &latest, "left").is_err());
@@ -607,7 +643,7 @@ mod tests {
         let owner = &mut instance.workspace;
         assert_eq!(owner.request(Method::DocumentEditLocal, next)?, second);
         assert_eq!(read(owner, &base, &file)?["text"], "ab");
-        assert_eq!(owner.cursor()?["sequence"], 1);
+        assert_eq!(owner.primary.cursor()?["sequence"], 1);
         assert_eq!(owner.request(Method::WorkspaceSubscribe, a)?["sequence"], 3);
         Ok(())
     }
@@ -624,6 +660,7 @@ mod tests {
         let copy = |label: &str| -> Result<Workspace> {
             let path = instance.directory.path().join(label);
             owner
+                .primary
                 .connection
                 .execute("VACUUM INTO ?", [path.to_string_lossy()])?;
             Workspace::open(&path, &instance.root)
@@ -685,7 +722,7 @@ mod tests {
         instance.create("a", "abc");
         let owner = &mut instance.workspace;
         let root = owner.request(Method::ThreadRead, json!({}))?;
-        owner.connection.execute_batch(
+        owner.primary.connection.execute_batch(
             "CREATE TEMP TRIGGER abort_fork BEFORE INSERT ON thread_heads
             BEGIN SELECT RAISE(ABORT,'failed fork'); END;",
         )?;
@@ -699,7 +736,10 @@ mod tests {
             owner.request(Method::ThreadChildren, json!({}))?["items"],
             json!([])
         );
-        owner.connection.execute_batch("DROP TRIGGER abort_fork")?;
+        owner
+            .primary
+            .connection
+            .execute_batch("DROP TRIGGER abort_fork")?;
         let child = fork(owner, &root, "fork")?;
         assert_eq!(fork(owner, &root, "fork")?, child);
         assert_eq!(owner.request(Method::ThreadRead, json!({}))?, root);

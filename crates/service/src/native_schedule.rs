@@ -89,7 +89,7 @@ impl Service {
             for event in page["items"].as_array().context("missing notifications")? {
                 let mut event = event.clone();
                 event["default_thread"] =
-                    json!(event["thread_id"] == self.workspace.default_thread_id());
+                    json!(event["thread_id"] == self.workspace.primary().default_thread_id());
                 self.emit("responsibility.progress", event).await?;
             }
             *cursor = page["next"]
@@ -227,7 +227,7 @@ impl Service {
                 file_id: file.to_owned(),
                 actor_id: actor.to_owned(),
                 profile_revision: revision,
-                owner: json!(self.workspace.local_actor()),
+                owner: json!(self.workspace.primary().local_actor()),
                 prompt: text,
                 template_id: template.map(str::to_owned),
                 trigger: params(&input["trigger"])?,
@@ -276,7 +276,7 @@ impl Service {
             plan
         };
         plan.revision = expected.checked_add(1).context("revision exhausted")?;
-        plan.owner = json!(self.workspace.local_actor());
+        plan.owner = json!(self.workspace.primary().local_actor());
         let (receipt, cancelled) = self.store.save_plan(&command, &plan, method, now)?;
         if let Some(id) = cancelled {
             if let Some(worker) = self.tasks.remove(&id) {

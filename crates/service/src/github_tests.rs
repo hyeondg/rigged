@@ -111,7 +111,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
     )?;
     let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"version":doc["version"],"start":0,"end":1,"body":"why?"}))?;
     let thread = &note["annotation_id"];
-    let expected_actor = workspace.human_actor("github:42", "octocat");
+    let expected_actor = workspace.primary().human_actor("github:42", "octocat");
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     let mut github = GitHub::new("test".into())?;
@@ -261,17 +261,22 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
     };
     assert!(store.set_github_access(42, None).is_err());
     store.github_login(42, "before")?;
-    let original = Workspace::open(&db, root.path())?.human_actor("github:42", "before");
+    let original = Workspace::open(&db, root.path())?
+        .primary()
+        .human_actor("github:42", "before");
     store.set_github_access(42, Some(grant))?;
     drop(store);
     let store = Store::open(&db, root.path())?;
     store.github_login(42, "renamed")?;
     store.github_login(43, "before")?;
     let workspace = Workspace::open(&db, root.path())?;
-    let renamed = workspace.human_actor("github:42", "renamed");
+    let renamed = workspace.primary().human_actor("github:42", "renamed");
     assert_eq!(original.id, renamed.id);
     assert_eq!(renamed.name, "renamed");
-    assert_ne!(workspace.human_actor("github:43", "before").id, original.id);
+    assert_ne!(
+        workspace.primary().human_actor("github:43", "before").id,
+        original.id
+    );
     assert_eq!(store.github_access(42)?.sessions, ["one"]);
     assert!(store.github_access(43)?.sessions.is_empty());
     Ok(())

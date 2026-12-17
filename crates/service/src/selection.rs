@@ -24,6 +24,7 @@ impl Service {
         let mut page = match request.method {
             Method::ContextSelection => self
                 .workspace
+                .primary_mut()
                 .selection_context(request.params.clone(), &self.semantics)?,
             Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
@@ -34,7 +35,9 @@ impl Service {
                 let Some(seed) = self.run_seed(&input)? else {
                     return Ok(Preparation::Ready(None));
                 };
-                self.workspace.selection_context(seed, &self.semantics)?
+                self.workspace
+                    .primary_mut()
+                    .selection_context(seed, &self.semantics)?
             }
             Method::AnnotationAssign => {
                 if self
@@ -57,8 +60,10 @@ impl Service {
     }
 
     pub(super) fn thread_page(&mut self, input: &Value) -> Result<Value> {
-        let seed = json!({"annotation_id":string(input,"annotation_id")?,"version":self.workspace.head_version()});
-        self.workspace.selection_context(seed, &self.semantics)
+        let seed = json!({"annotation_id":string(input,"annotation_id")?,"version":self.workspace.primary().head_version()});
+        self.workspace
+            .primary_mut()
+            .selection_context(seed, &self.semantics)
     }
 
     fn run_seed(&self, input: &StartParams) -> Result<Option<Value>> {
@@ -81,6 +86,7 @@ impl Service {
             }
             let document = self
                 .workspace
+                .primary()
                 .document(&selection.document_id, Some(&selection.version))?;
             ensure!(
                 document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
@@ -89,7 +95,7 @@ impl Service {
             return Ok(Some(serde_json::to_value(selection)?));
         }
         let (id, version) = if let Some((id, version)) = binding {
-            let document = self.workspace.document(&id, Some(&version))?;
+            let document = self.workspace.primary().document(&id, Some(&version))?;
             ensure!(
                 document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
                 "source_mismatch: snapshot does not match retained document"
@@ -98,6 +104,7 @@ impl Service {
         } else {
             let Some((id, ..)) =
                 self.workspace
+                    .primary()
                     .unambiguous_documents()
                     .find(|(_, path, _, rope)| {
                         path.to_str() == Some(snapshot.path.as_str())
@@ -106,7 +113,10 @@ impl Service {
             else {
                 return Ok(None);
             };
-            (id.to_string(), self.workspace.head_version().to_owned())
+            (
+                id.to_string(),
+                self.workspace.primary().head_version().to_owned(),
+            )
         };
         Ok(Some(
             json!({"version":version,"document_id":id,"start":0,"end":text.len()}),
@@ -120,7 +130,7 @@ impl Service {
     ) -> Result<Value> {
         let Some(page) = page else {
             return Ok(
-                json!({"available":false,"version":self.workspace.head_version(),"scope":"captured_buffer_only",
+                json!({"available":false,"version":self.workspace.primary().head_version(),"scope":"captured_buffer_only",
                 "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}),
             );
         };
@@ -169,6 +179,7 @@ impl Service {
                             "not_found: unknown pinned symbol"
                         );
                         self.workspace
+                            .primary_mut()
                             .selection_context(seed.clone(), &self.semantics)?
                     }
                     _ => bail!("invalid_params: expected a provider and region index"),
@@ -182,42 +193,44 @@ impl Service {
                 region
             }
             ContextRead::Thread(id) => {
-                let mut thread = self.workspace.annotation(&id, Some(version))?;
+                let mut thread = self.workspace.primary().annotation(&id, Some(version))?;
                 self.enrich_annotation(&mut thread)?;
                 thread
             }
             ContextRead::Threads(args) => {
                 let mut search = Search::new(args);
                 let mut documents = None;
-                self.workspace.visit_annotations(version, |mut item| {
-                    if !item["semantic"].is_null() {
-                        if documents.is_none() {
-                            documents = Some(self.parsed_documents_at(version)?);
+                self.workspace
+                    .primary()
+                    .visit_annotations(version, |mut item| {
+                        if !item["semantic"].is_null() {
+                            if documents.is_none() {
+                                documents = Some(self.parsed_documents_at(version)?);
+                            }
+                            if let Some(parsed) = documents.as_deref() {
+                                Self::enrich_with_documents(&mut item, parsed)?;
+                            }
                         }
-                        if let Some(parsed) = documents.as_deref() {
-                            Self::enrich_with_documents(&mut item, parsed)?;
-                        }
-                    }
-                    if (search.query.is_empty()
-                        || item.to_string().to_lowercase().contains(&search.query))
-                        && search.document.as_deref().is_none_or(|id| {
-                            item["original"]["document_id"] == id
-                                || ["resolution", "semantic_resolution"].iter().any(|field| {
-                                    item[*field]["targets"].as_array().is_some_and(|list| {
-                                        list.iter().any(|target| target["document_id"] == id)
+                        if (search.query.is_empty()
+                            || item.to_string().to_lowercase().contains(&search.query))
+                            && search.document.as_deref().is_none_or(|id| {
+                                item["original"]["document_id"] == id
+                                    || ["resolution", "semantic_resolution"].iter().any(|field| {
+                                        item[*field]["targets"].as_array().is_some_and(|list| {
+                                            list.iter().any(|target| target["document_id"] == id)
+                                        })
                                     })
-                                })
-                        })
-                    {
-                        search.push(item)?;
-                    }
-                    Ok(())
-                })?;
+                            })
+                        {
+                            search.push(item)?;
+                        }
+                        Ok(())
+                    })?;
                 search.page(version, "annotations")
             }
             ContextRead::Symbols(args) => {
                 let mut search = Search::new(args);
-                for document in self.workspace.documents_at_version(version)? {
+                for document in self.workspace.primary().documents_at_version(version)? {
                     if search
                         .document
                         .as_ref()
@@ -321,11 +334,13 @@ mod tests {
         let seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":0,"end":4,"max_depth":0});
         let mut page = service
             .workspace
+            .primary_mut()
             .selection_context(seed.clone(), &service.semantics)?;
         page["lsp"] = json!({"regions":[{"seed":seed}]});
         let session = service.store.create_session("pinned")?;
         let document = service
             .workspace
+            .primary()
             .document(string(&doc, "document_id")?, None)?;
         let snapshot = service.capture_document(session.id.clone(), &document)?;
         let pinned = service.pinned_context(&snapshot, Some(page))?;

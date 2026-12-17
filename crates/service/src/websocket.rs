@@ -81,7 +81,7 @@ impl Member {
                     items.push(json!({"id":id, "kind":"session", "title":session.title}));
                 }
                 for id in &access.threads {
-                    let note = service.workspace.annotation(id, None)?;
+                    let note = service.workspace.primary().annotation(id, None)?;
                     items.push(
                         json!({"id":id, "kind":"thread", "title":note["original"]["path"], "reply":access.reply}),
                     );
@@ -118,7 +118,7 @@ impl Member {
             Method::SharedRead
                 if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) =>
             {
-                let note = service.workspace.annotation(id, None)?;
+                let note = service.workspace.primary().annotation(id, None)?;
                 let original = &note["original"];
                 let mut text = format!(
                     "{} @ {}\n\n{}\n",
@@ -160,7 +160,10 @@ impl Member {
                 let principal = self.principal();
                 super::normalize(service, client, uid, &principal, &mut reply)?;
                 let author = self.github_id.map(|_| format!("github:{}", self.name));
-                let actor = service.workspace.human_actor(&principal, &self.name);
+                let actor = service
+                    .workspace
+                    .primary()
+                    .human_actor(&principal, &self.name);
                 service
                     .request_as(&reply, None, Some(actor), author.as_deref())
                     .await?;
