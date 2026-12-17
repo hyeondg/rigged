@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uuid::Uuid;
 
-use crate::{parse_uuid, stable_uuid};
+use crate::{ActorId, stable_uuid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,10 +68,10 @@ impl Role {
 pub struct Actor {
     #[serde(rename = "kind")]
     pub role: Role,
-    pub id: Uuid,
+    pub id: ActorId,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<Uuid>,
+    pub parent_id: Option<ActorId>,
 }
 
 impl Actor {
@@ -89,7 +88,7 @@ impl Actor {
         };
         Self {
             role: Role::Human,
-            id: stable_uuid("teammates:actor:human", key),
+            id: stable_uuid("teammates:actor:human", key).into(),
             name: name.trim().to_owned(),
             parent_id: None,
         }
@@ -103,16 +102,17 @@ impl Actor {
             id: stable_uuid(
                 "teammates:actor:ai_agent",
                 format!("{replica}:agent:{agent}"),
-            ),
+            )
+            .into(),
             name: name.trim().to_owned(),
             parent_id: None,
         }
     }
 
-    pub fn delegated_agent(name: &str, parent_id: Uuid) -> Self {
+    pub fn delegated_agent(name: &str, parent_id: ActorId) -> Self {
         Self {
             role: Role::Agent,
-            id: Uuid::new_v4(),
+            id: ActorId::random(),
             name: name.trim().to_owned(),
             parent_id: Some(parent_id),
         }
@@ -126,10 +126,10 @@ impl TryFrom<Map<String, Value>> for Actor {
         let Some(Value::String(id)) = fields.remove("id") else {
             anyhow::bail!("missing Actor ID");
         };
-        let id = parse_uuid(&id, "id")?;
+        let id = ActorId::parse(&id, "id")?;
         let parent_id = match fields.remove("parent_id") {
             None | Some(Value::Null) => None,
-            Some(Value::String(parent)) => Some(parse_uuid(&parent, "parent_id")?),
+            Some(Value::String(parent)) => Some(ActorId::parse(&parent, "parent_id")?),
             _ => anyhow::bail!("invalid Actor parent"),
         };
         ensure!(parent_id != Some(id), "an Actor cannot be its own parent");
@@ -162,6 +162,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn role_defaults_and_grants() {
@@ -205,11 +206,11 @@ mod tests {
     #[test]
     fn ids_preserve_previously_issued_uuids() {
         assert_eq!(
-            Actor::human("owner", "github:42", "Sam").id,
+            Actor::human("owner", "github:42", "Sam").id.into_uuid(),
             uuid::uuid!("63bb77a3-9a5c-8a7e-9e0b-ead434733c0c")
         );
         assert_eq!(
-            Actor::agent("owner", "native:lead", None).id,
+            Actor::agent("owner", "native:lead", None).id.into_uuid(),
             uuid::uuid!("bf7a348d-415e-8052-bd80-238cb660f370")
         );
     }
@@ -221,11 +222,12 @@ mod tests {
             json!(parent),
             json!({"kind":"agent","id":parent.id,"name":"Lead"})
         );
-        let child = Actor::delegated_agent("Reviewer", parent.id);
+        let parent_id: ActorId = parent.id;
+        let child = Actor::delegated_agent("Reviewer", parent_id);
         let value = json!(child);
         assert_eq!(
             value,
-            json!({"kind":"agent","id":child.id,"name":"Reviewer","parent_id":parent.id})
+            json!({"kind":"agent","id":child.id.to_string(),"name":"Reviewer","parent_id":parent_id.to_string()})
         );
         let restored: Actor = serde_json::from_value(value)?;
         assert_eq!(restored.id, child.id);

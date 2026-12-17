@@ -1,7 +1,9 @@
 mod actor;
+mod identity;
 mod method;
 
 pub use actor::{Access, Actor, Grants, Permission, Role};
+pub use identity::*;
 pub use method::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

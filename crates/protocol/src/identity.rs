@@ -1,10 +1,10 @@
 use std::fmt;
 
+use crate::parse_uuid;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use loro::{Frontiers, LoroDoc};
-use protocol::parse_uuid;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -56,6 +56,12 @@ identifier!(
     ClientId
 );
 
+impl ActorId {
+    pub fn random() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Version {
@@ -78,7 +84,7 @@ impl Version {
         Ok(Self { scope, frontiers })
     }
 
-    pub(super) fn current(scope: Uuid, doc: &LoroDoc) -> Self {
+    pub fn current(scope: Uuid, doc: &LoroDoc) -> Self {
         Self {
             scope,
             frontiers: doc.state_frontiers(),
@@ -89,7 +95,7 @@ impl Version {
         self.scope
     }
 
-    pub(super) fn checked(self, expected: Uuid) -> Result<Frontiers> {
+    pub fn checked(self, expected: Uuid) -> Result<Frontiers> {
         ensure!(
             self.scope == expected,
             "invalid_params: version belongs to another workspace"

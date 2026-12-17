@@ -37,8 +37,6 @@ mod branch;
 mod context;
 mod crdt;
 mod document;
-mod identity;
-pub use identity::*;
 mod integration;
 mod memory;
 mod mutation;
@@ -46,7 +44,10 @@ use mutation::{Claim, Mutation, Rename, TextChange};
 mod projection;
 mod thread;
 mod thread_index;
-pub use protocol::Actor;
+pub use protocol::{
+    Actor, ActorId, AnnotationId, ClientId, DeltaId, DocumentId, RunId, TaskId, ThreadId,
+    ThreadVersion, Version, WorkspaceId,
+};
 pub use thread_index::{Attachment, ThreadSpan};
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;

@@ -512,10 +512,7 @@ impl View {
             }
             if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
                 let actor: super::Actor = serde_json::from_str(record)?;
-                view.actors
-                    .entry(actor.id.into())
-                    .or_default()
-                    .insert(id, delta);
+                view.actors.entry(actor.id).or_default().insert(id, delta);
             }
             if row.get_ref(5)?.as_str_or_null()?.is_some() {
                 file.last_integration = Some(delta);

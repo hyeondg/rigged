@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
-use super::{Actor, Thread, Workspace};
+use super::{Actor, ActorId, Thread, Workspace};
 
 pub(super) fn upgrade(metadata: &mut Value) -> Result<()> {
     if metadata["actor"].is_object() {
@@ -54,7 +54,7 @@ impl Thread {
                 .ok_or_else(|| anyhow::anyhow!("invalid delegated agent route"))?;
             return Ok(Actor {
                 role: protocol::Role::Agent,
-                id: protocol::parse_uuid(id, "id")?,
+                id: ActorId::parse(id, "id")?,
                 name: "Subagent".into(),
                 parent_id: Some(self.agent_actor(parent, None).id),
             });
