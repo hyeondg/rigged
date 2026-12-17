@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use coordinates::{
-    Anchors, Edit, EditBatch, Resolution, initialize, local_anchors, local_bytes,
+    Anchors, Edit, EditBatch, Projection, Resolution, initialize, local_anchors, local_bytes,
     lsp::{Encoding, Lines},
     syntax, text_in,
 };
@@ -68,19 +68,19 @@ fn one_selection_crosses_replicated_history_rope_lsp_and_syntax() -> Result<()> 
     let shifted = bytes.start + prefix.len()..bytes.end + prefix.len();
     assert_eq!(
         anchors.resolve(&doc, "file")?,
-        Resolution::Located {
+        Resolution::Located(Projection {
             bytes: shifted.clone(),
-            total: 4,
-            surviving: 4
-        }
+            original_count: 4,
+            surviving_count: 4
+        })
     );
     assert_eq!(
         anchors.resolve(&pinned, "file")?,
-        Resolution::Located {
+        Resolution::Located(Projection {
             bytes,
-            total: 4,
-            surviving: 4
-        }
+            original_count: 4,
+            surviving_count: 4
+        })
     );
     assert_eq!(text_in(projected.as_rope(), shifted)?, "café");
     let updated = syntax::edited(&tree, before, &after);
@@ -128,6 +128,119 @@ fn invalid_boundaries_never_become_edits() -> Result<()> {
     for caret in [0, 4, 5] {
         let anchors = local_anchors(&buffer, caret..caret)?;
         assert_eq!(local_bytes(&buffer, anchors)?, caret..caret);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_document_caret_and_legacy_opposing_cursors_follow_insertions() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use loro::cursor::Side;
+
+    let doc = LoroDoc::new();
+    let text = doc.get_text("file");
+    let caret = Anchors::capture(&text, 0..0)?;
+    let mut wire = serde_json::to_value(&caret)?;
+    assert_eq!(wire["start_cursor"], wire["end_cursor"]);
+    let left = text.get_cursor(0, Side::Left).context("left cursor")?;
+    wire["end_cursor"] = STANDARD.encode(left.encode()).into();
+    wire.as_object_mut()
+        .context("anchor")?
+        .remove("range_policy");
+    let legacy: Anchors = serde_json::from_value(wire)?;
+    legacy.verify_at_origin(&text, 0..0, "")?;
+    text.insert(0, "한🙂")?;
+    doc.commit();
+    for anchor in [caret, legacy] {
+        assert_eq!(
+            anchor.resolve(&doc, "file")?,
+            Resolution::Located(Projection {
+                bytes: 7..7,
+                original_count: 0,
+                surviving_count: 0,
+            })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn surviving_ids_bound_selection_until_total_deletion() -> Result<()> {
+    let doc = LoroDoc::new();
+    let text = doc.get_text("file");
+    text.insert(0, "aB한Dz")?;
+    doc.commit();
+    let selection = Anchors::capture(&text, 1..6)?;
+    text.delete(3, 1)?;
+    text.delete(1, 1)?;
+    doc.commit();
+    assert_eq!(
+        selection.resolve(&doc, "file")?,
+        Resolution::Located(Projection {
+            bytes: 1..4,
+            original_count: 3,
+            surviving_count: 1,
+        })
+    );
+    text.delete(1, 1)?;
+    doc.commit();
+    text.insert(1, "B한D")?;
+    doc.commit();
+    let Resolution::Located(deleted) = selection.resolve(&doc, "file")? else {
+        anyhow::bail!("missing deletion history")
+    };
+    assert!(deleted.is_deleted());
+    assert_eq!(deleted.bytes.start, deleted.bytes.end);
+    assert_eq!(deleted.original_count, 3);
+    Ok(())
+}
+
+#[test]
+fn imported_origins_require_unique_ids_and_match_the_original_occurrence() -> Result<()> {
+    use serde_json::json;
+    let doc = LoroDoc::new();
+    let text = doc.get_text("file");
+    text.insert(0, "abcabc")?;
+    doc.commit();
+    let first = Anchors::capture(&text, 0..3)?;
+    let second = Anchors::capture(&text, 3..6)?;
+    let mut wire = serde_json::to_value(&first)?;
+    wire["origins"] = serde_json::to_value(&second)?["origins"].take();
+    let forged: Anchors = serde_json::from_value(wire.clone())?;
+    forged.validate(&text, "abc")?;
+    assert!(forged.verify_at_origin(&text, 0..3, "abc").is_err());
+    for origins in [
+        json!([{"peer":"1","start":1,"end":1}]),
+        json!([{"peer":"1","start":2,"end":4},{"peer":"1","start":1,"end":3}]),
+    ] {
+        wire["origins"] = origins;
+        assert!(serde_json::from_value::<Anchors>(wire.clone()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn unused_cursor_history_does_not_block_survivors() -> Result<()> {
+    let doc = LoroDoc::new();
+    let text = doc.get_text("file");
+    text.insert(0, "abc")?;
+    doc.commit();
+    let selection = Anchors::capture(&text, 0..3)?;
+    let other = LoroDoc::new();
+    let unrelated = other.get_text("file");
+    unrelated.insert(0, "xyz")?;
+    other.commit();
+    let missing = Anchors::capture(&unrelated, 0..3)?;
+    assert_eq!(missing.resolve(&doc, "file")?, Resolution::Unavailable);
+    let mut wire = serde_json::to_value(&selection)?;
+    let foreign = serde_json::to_value(&missing)?;
+    for field in ["end_cursor", "start_cursor"] {
+        wire[field] = foreign[field].clone();
+        let restored: Anchors = serde_json::from_value(wire.clone())?;
+        assert_eq!(
+            restored.resolve(&doc, "file")?,
+            selection.resolve(&doc, "file")?
+        );
     }
     Ok(())
 }

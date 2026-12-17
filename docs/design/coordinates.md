@@ -33,7 +33,7 @@ sharing a rope by content does not authorize sharing resolved annotations.
 
 | Consumer | Native representation | Adapter |
 |---|---|---|
-| Persisted annotations | `Range<Cursor>` and compressed `IdSpan` runs | [anchor.rs](../../crates/coordinates/src/anchor.rs) |
+| Persisted annotations | One fallback cursor and compressed `IdSpan` runs | [anchor.rs](../../crates/coordinates/src/anchor.rs) |
 | Rope, snapshot, interval indexes | `Range<usize>` in UTF-8 bytes, local `Range<Anchor>` | [coordinates.rs](../../crates/coordinates/src/coordinates.rs) |
 | Language servers | Zero-based row and negotiated UTF-8, UTF-16 or UTF-32 column | [lsp.rs](../../crates/coordinates/src/lsp.rs) |
 | Syntax trees | Node byte range and `Range<Point>` with LF rows and byte columns | [syntax.rs](../../crates/coordinates/src/syntax.rs) |
@@ -53,14 +53,18 @@ without extending the corresponding text slice.
 ## Read and write paths
 
 1. [Workspace capture](../../crates/workspace/src/anchor.rs) reads the
-   versioned quote. The coordinate layer records inward-facing cursors
+   versioned quote. The coordinate layer records one right-biased fallback cursor
    and groups contiguous counters by peer. The wire fields remain
    `start`, `end`, `start_cursor`, `end_cursor`, `range_policy` and
-   `origins`. Peer IDs remain decimal strings.
+   `origins`. Both cursor fields encode the fallback. Older records use
+   the start cursor, including carets with opposing biases. Peer IDs remain
+   decimal strings. Import checks new targets against their authored checkout
+   when available, including the original quote and ordered insertion IDs.
 2. On read, surviving original IDs bound a nonempty selection. Insertions
    inside it are included, outer insertions are excluded. Total deletion
-   collapses the span. Unavailable history and ambiguous bounds are
-   separate outcomes. The workspace computes the discussion status.
+   collapses the span to the fallback. A caret uses the same fallback.
+   Missing history yields `Unavailable`. Invalid bounds are errors.
+   The workspace reports ambiguity for competing binding claims.
 3. [Mutation dispatch](../../crates/workspace/src/crdt.rs) validates the
    authored version. One batch validates and sorts ranges against that
    preimage. Zed projects the postimage, Loro applies edits right to left,

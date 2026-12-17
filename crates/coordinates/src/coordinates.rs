@@ -21,7 +21,7 @@ mod anchor;
 mod edit;
 pub mod lsp;
 pub mod syntax;
-pub use anchor::{Anchors, Resolution};
+pub use anchor::{Anchors, Projection, Resolution};
 pub use edit::{Edit, EditBatch, initialize, replace};
 
 /// A zero-based, end-exclusive UTF-8 selection within one revision.

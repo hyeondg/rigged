@@ -1,21 +1,130 @@
 use crate::ByteRange;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use loro::cursor::{Cursor, PosType, Side};
 use loro::{ContainerTrait, IdSpan};
-use loro::{LoroDoc, LoroText};
+use loro::{LoroDoc, LoroError, LoroText};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-/// Endpoints and insertion identities captured at one Loro frontier.
+/// A caret has only a fallback. A selection also has nonempty insertion evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredAnchors", into = "StoredAnchors")]
 pub struct Anchors {
+    fallback: Cursor,
+    origins: Option<Origins>,
+}
+
+#[derive(Debug, Clone)]
+struct Origins {
+    spans: Vec<IdSpan>,
+    count: usize,
+}
+
+impl Origins {
+    fn from_stored(spans: Vec<IdSpan>) -> Result<Option<Self>> {
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        // Document order may interleave peers or reverse their counter order.
+        let mut sorted: Vec<_> = spans.iter().collect();
+        sorted.sort_unstable_by_key(|span| (span.peer, span.counter.start));
+        let mut previous = None;
+        let mut count = 0usize;
+        for span in sorted {
+            ensure!(
+                span.counter.start >= 0 && span.counter.start < span.counter.end,
+                "invalid_params: invalid insertion identity span"
+            );
+            if let Some((peer, end)) = previous {
+                ensure!(
+                    peer != span.peer || end <= span.counter.start,
+                    "invalid_params: duplicate insertion identity"
+                );
+            }
+            previous = Some((span.peer, span.counter.end));
+            count = count
+                .checked_add((span.counter.end - span.counter.start) as usize)
+                .context("invalid_params: oversized origin spans")?;
+        }
+        Ok(Some(Self { spans, count }))
+    }
+
+    fn ids(&self) -> impl Iterator<Item = loro::ID> + '_ {
+        self.spans.iter().flat_map(|span| {
+            (span.counter.start..span.counter.end).map(move |counter| loro::ID {
+                peer: span.peer,
+                counter,
+            })
+        })
+    }
+
+    fn capture(text: &LoroText, range: Range<usize>) -> Result<Option<Self>> {
+        if range.is_empty() {
+            return Ok(None);
+        }
+        let count = range.len();
+        let mut origins: Vec<IdSpan> = Vec::new();
+        for position in range {
+            let id = text
+                .get_cursor(position, Side::Middle)
+                .and_then(|c| c.id)
+                .context("invalid_params: missing insertion identity")?;
+            if let Some(previous) = origins.last_mut()
+                && previous.peer == id.peer
+                && previous.counter.end == id.counter
+            {
+                previous.counter.end += 1;
+                continue;
+            }
+            origins.push(IdSpan::new(id.peer, id.counter, id.counter + 1));
+        }
+
+        Ok(Some(Self {
+            spans: origins,
+            count,
+        }))
+    }
+}
+
+// Older readers expect both fields. They use the start for complete deletion
+// and ignore the end when any original character survives.
+#[derive(Serialize, Deserialize)]
+struct StoredAnchors {
     #[serde(flatten, with = "CursorRange")]
     cursors: Range<Cursor>,
-    #[serde(default)]
-    range_policy: RangePolicy,
+    #[serde(default, rename = "range_policy")]
+    policy: RangePolicy,
     #[serde(with = "origin_encoding")]
     origins: Vec<IdSpan>,
+}
+
+impl From<Anchors> for StoredAnchors {
+    fn from(anchor: Anchors) -> Self {
+        Self {
+            cursors: anchor.fallback.clone()..anchor.fallback,
+            policy: RangePolicy::SurvivingOrigins,
+            origins: anchor
+                .origins
+                .map_or_else(Vec::new, |origins| origins.spans),
+        }
+    }
+}
+
+impl TryFrom<StoredAnchors> for Anchors {
+    type Error = anyhow::Error;
+
+    fn try_from(stored: StoredAnchors) -> Result<Self> {
+        ensure!(
+            stored.cursors.start.container == stored.cursors.end.container,
+            "invalid_params: inconsistent cursor containers"
+        );
+        // Legacy empty-document carets had opposing biases. Preserve the start.
+        Ok(Self {
+            fallback: stored.cursors.start,
+            origins: Origins::from_stored(stored.origins)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -37,20 +146,35 @@ struct CursorRange {
 /// Projected selection at the requested frontier.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resolution {
-    /// History cannot resolve at least one endpoint.
+    /// Required insertion or fallback history is unavailable.
     Unavailable,
-    /// Endpoint ordering or bounds are inconsistent.
-    Ambiguous,
-    /// A resolved span may collapse to a caret after deletion.
-    Located {
-        /// Current UTF-8 byte range.
-        bytes: ByteRange,
-        /// Original Unicode scalar count.
-        total: usize,
-        /// Original insertions still visible.
-        surviving: usize,
-    },
+    Located(Projection),
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Projection {
+    /// Current half-open UTF-8 byte range.
+    pub bytes: ByteRange,
+    /// Number of originally selected Unicode scalars.
+    pub original_count: usize,
+    /// Number of original insertion identities still visible.
+    pub surviving_count: usize,
+}
+
+impl Projection {
+    pub fn is_original_caret(&self) -> bool {
+        self.original_count == 0
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        !self.is_original_caret() && self.surviving_count == 0
+    }
+
+    pub fn is_partially_deleted(&self) -> bool {
+        self.surviving_count > 0 && self.surviving_count < self.original_count
+    }
+}
+
 mod cursor_encoding {
     use super::*;
     use serde::{Deserializer, Serializer, de::Error};
@@ -100,21 +224,33 @@ mod origin_encoding {
             .into_iter()
             .map(|span| {
                 let peer = span.peer.parse().map_err(D::Error::custom)?;
-                if span.start < 0 || span.end < span.start {
-                    return Err(D::Error::custom(
-                        "invalid_params: invalid insertion identity span",
-                    ));
-                }
                 Ok(IdSpan::new(peer, span.start, span.end))
             })
             .collect()
     }
 }
 
+fn cursor_position(doc: &LoroDoc, cursor: &Cursor) -> Result<Option<loro::cursor::PosQueryResult>> {
+    match doc.try_get_cursor_pos(cursor) {
+        Ok(position) => Ok(Some(position)),
+        Err(
+            LoroError::NotFoundError(_)
+            | LoroError::FrontiersNotFound(_)
+            | LoroError::SwitchToVersionBeforeShallowRoot,
+        ) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl Anchors {
-    /// Capture inward-facing cursors and compressed original IDs. Input
+    /// Capture a right-biased fallback and compressed original IDs. Input
     /// offsets must round-trip exactly through Loro's scalar coordinates.
     pub fn capture(text: &LoroText, range: ByteRange) -> Result<Self> {
+        let positions = Self::scalar_range(text, range)?;
+        Self::capture_scalars(text, positions)
+    }
+
+    fn scalar_range(text: &LoroText, range: ByteRange) -> Result<Range<usize>> {
         ensure!(
             range.start <= range.end && range.end <= text.len_utf8(),
             "invalid_params: invalid Loro range"
@@ -130,114 +266,106 @@ impl Anchors {
                 && text.convert_pos(last, PosType::Unicode, PosType::Bytes) == Some(range.end),
             "invalid_params: split UTF-8 code point"
         );
-        let start_cursor = text
-            .get_cursor(first, Side::Right)
-            .context("invalid_params: cannot anchor selection start")?;
-        let end_cursor = text
-            .get_cursor(last, Side::Left)
-            .context("invalid_params: cannot anchor selection end")?;
-        let mut origins: Vec<IdSpan> = Vec::new();
-        for position in first..last {
-            let id = text
-                .get_cursor(position, Side::Middle)
-                .and_then(|c| c.id)
-                .context("invalid_params: missing insertion identity")?;
-            if let Some(previous) = origins.last_mut()
-                && previous.peer == id.peer
-                && previous.counter.end == id.counter
-            {
-                previous.counter.end += 1;
-                continue;
-            }
-            origins.push(IdSpan::new(id.peer, id.counter, id.counter + 1));
-        }
+        Ok(first..last)
+    }
 
+    fn capture_scalars(text: &LoroText, positions: Range<usize>) -> Result<Self> {
+        let fallback = text
+            .get_cursor(positions.start, Side::Right)
+            .context("invalid_params: cannot anchor selection start")?;
         Ok(Self {
-            cursors: start_cursor..end_cursor,
-            range_policy: RangePolicy::default(),
-            origins,
+            fallback,
+            origins: Origins::capture(text, positions)?,
         })
     }
 
-    /// Check imported evidence against the owning text and original quote.
+    fn original_count(&self) -> usize {
+        self.origins.as_ref().map_or(0, |origins| origins.count)
+    }
+
+    fn validate_container(&self, text: &LoroText) -> Result<()> {
+        ensure!(
+            self.fallback.container == text.id(),
+            "invalid_params: cursor belongs to another document"
+        );
+        Ok(())
+    }
+
+    /// Validate structure without requiring the original checkout.
     pub fn validate(&self, text: &LoroText, quote: &str) -> Result<()> {
-        let container = text.id();
-        for cursor in [&self.cursors.start, &self.cursors.end] {
-            if cursor.container != container {
-                bail!("invalid_params: annotation cursor belongs to another document");
-            }
-        }
-        let mut count = 0usize;
-        for span in &self.origins {
-            count = count
-                .checked_add((span.counter.end - span.counter.start) as usize)
-                .context("invalid_params: oversized origin span")?;
-            if count > quote.len() {
-                bail!("invalid_params: oversized origin spans");
-            }
-        }
-        if count != quote.chars().count() {
-            bail!("invalid_params: original insertion identities do not match quote length");
-        }
+        self.validate_container(text)?;
+        ensure!(
+            self.original_count() == quote.chars().count(),
+            "invalid_params: original insertion identities do not match quote length"
+        );
+        Ok(())
+    }
+
+    /// The caller must supply the text at the authored frontier.
+    pub fn verify_at_origin(&self, text: &LoroText, range: ByteRange, quote: &str) -> Result<()> {
+        self.validate(text, quote)?;
+        let positions = Self::scalar_range(text, range)?;
+        ensure!(
+            text.slice(positions.start, positions.end)? == quote,
+            "invalid_params: quote differs from original text"
+        );
+        let original = Self::capture_scalars(text, positions)?;
+        ensure!(
+            self.fallback.encode() == original.fallback.encode()
+                && self
+                    .origins
+                    .iter()
+                    .flat_map(Origins::ids)
+                    .eq(original.origins.iter().flat_map(Origins::ids)),
+            "invalid_params: anchor differs from original selection"
+        );
         Ok(())
     }
 
     /// Resolve against the supplied document at its current checkout.
     pub fn resolve(&self, doc: &LoroDoc, root: &str) -> Result<Resolution> {
         let text = doc.get_text(root);
-        ensure!(
-            self.cursors.start.container == text.id() && self.cursors.end.container == text.id(),
-            "invalid_params: cursor belongs to another document"
-        );
-        let positions = match (
-            doc.try_get_cursor_pos(&self.cursors.start),
-            doc.try_get_cursor_pos(&self.cursors.end),
-        ) {
-            (Ok(start), Ok(end)) => start.current.pos..end.current.pos,
-            _ => return Ok(Resolution::Unavailable),
-        };
-        let mut surviving = 0usize;
-        let mut total = 0usize;
-        let mut first_surviving = usize::MAX;
-        let mut last_surviving = 0usize;
-        for span in &self.origins {
-            let peer = span.peer;
-            for counter in span.counter.start..span.counter.end {
-                total += 1;
-                let cursor =
-                    Cursor::new(Some(loro::ID { peer, counter }), text.id(), Side::Middle, 0);
-                let Ok(position) = doc.try_get_cursor_pos(&cursor) else {
-                    return Ok(Resolution::Unavailable);
-                };
-                if position.update.is_none() {
-                    surviving += 1;
-                    first_surviving = first_surviving.min(position.current.pos);
-                    last_surviving = last_surviving.max(position.current.pos);
-                }
+        self.validate_container(&text)?;
+        let mut bounds: Option<Range<usize>> = None;
+        let mut surviving_count = 0;
+        for id in self.origins.iter().flat_map(Origins::ids) {
+            let cursor = Cursor::new(Some(id), text.id(), Side::Middle, 0);
+            let Some(position) = cursor_position(doc, &cursor)? else {
+                return Ok(Resolution::Unavailable);
+            };
+            // Loro supplies a replacement cursor when it traces a deleted ID.
+            if position.update.is_some() {
+                continue;
             }
+            let start = position.current.pos;
+            let end = start.checked_add(1).context("invalid anchor position")?;
+            let span = bounds.get_or_insert(start..end);
+            span.start = span.start.min(start);
+            span.end = span.end.max(end);
+            surviving_count += 1;
         }
-        // Native cursors refer to characters, not universal left/right boundary
-        // affinities. Bound a nonempty selection by its surviving origin IDs so an
-        // insertion immediately after its last character does not enter the span.
-        let positions = if surviving > 0 {
-            first_surviving..last_surviving + 1
-        } else if total > 0 {
-            positions.start..positions.start
+
+        let positions = if let Some(bounds) = bounds {
+            bounds
         } else {
-            positions
+            let Some(position) = cursor_position(doc, &self.fallback)? else {
+                return Ok(Resolution::Unavailable);
+            };
+            position.current.pos..position.current.pos
         };
-        if positions.start > positions.end || positions.end > text.len_unicode() {
-            return Ok(Resolution::Ambiguous);
-        }
+        ensure!(
+            positions.start <= positions.end && positions.end <= text.len_unicode(),
+            "invalid anchor projection"
+        );
         let byte = |position| {
             text.convert_pos(position, PosType::Unicode, PosType::Bytes)
                 .context("invalid_params: invalid Loro cursor offset")
         };
         let bytes = byte(positions.start)?..byte(positions.end)?;
-        Ok(Resolution::Located {
+        Ok(Resolution::Located(Projection {
             bytes,
-            total,
-            surviving,
-        })
+            original_count: self.original_count(),
+            surviving_count,
+        }))
     }
 }

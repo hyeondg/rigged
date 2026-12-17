@@ -1174,6 +1174,7 @@ impl Thread {
         };
         // Reject conflicting immutable IDs before a LWW map could obscure one.
         let mut expected_records = BTreeMap::new();
+        let mut anchor_history = None;
         for namespace in MAPS {
             let local = if adopting {
                 BTreeMap::new()
@@ -1189,6 +1190,15 @@ impl Thread {
                     bail!(
                         "idempotency_conflict: imported immutable {namespace} record differs for {id}"
                     );
+                }
+                if !local.contains_key(&id) && matches!(*namespace, "annotations" | "bindings") {
+                    let field = if *namespace == "annotations" {
+                        "original"
+                    } else {
+                        "target"
+                    };
+                    let range: AnchoredRange = serde_json::from_value(value[field].clone())?;
+                    range.verify_import(anchor_history.get_or_insert_with(|| remote.fork()))?;
                 }
                 if *namespace == "operations" && !local.contains_key(&id) {
                     if let Some(branch) = &self.branch
