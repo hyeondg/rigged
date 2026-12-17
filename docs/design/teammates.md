@@ -31,7 +31,8 @@ A reviewer asks, “Why did we stop retrying a cancelled request?” Use this as
 | **Teammate** | A configured AI Agent Actor with an accountable Human, role, instructions, skills, allowed resources and ongoing responsibilities. | Survives individual tasks. A configuration change creates a revision. |
 | **Workspace** | `WorkspaceId` names a collection of directory roots containing text files. A `RootId` identifies each logical root. | Local absolute paths are bindings on one machine. |
 | **File** | `FileId` names a logical file incarnation. Reuse the existing `document_id`. Resolve `(RootId, relative_path)` at a version. | Rename preserves identity. Retire and recreate allocates another ID. |
-| **Thread** | `ThreadId` names a branchable, replicated collection of text files, directory operations, messages, Discussions and shared decisions. Each node has a CRDT state and zero or more child Threads. | Append-only. An independent root starts a new tree. |
+| **Thread** | A `ThreadId` names one edge of the tree, a linear sequence of published snapshots. A child starts at its immutable `ForkPoint`. | The primary starts at the workspace origin. Each child has one pinned parent. |
+| **ThreadSnapshot** | A node on one Thread, identified by its scoped content version. Each node after the first has one predecessor on the same Thread. | A file or annotation change advances the sequence. Retained nodes can be reopened. |
 | **Discussion** | `DiscussionId` is the existing `annotation_id`. A Discussion anchors comments and replies to evidence inside a Thread. | Keeps the original selection and later binding claims. |
 | **Worktree** | `(ThreadId, RootId)` selects a logical directory view inside the Thread. | Follows its Thread or resolves at a pinned version. |
 | **Checkout** | A machine-local materialization of a Worktree, with a recorded source version and ownership mode. | A managed copy can be rebuilt. An existing user directory remains user-owned. |
@@ -43,7 +44,7 @@ A person plus two editors is one Actor with two client journals. A teammate plus
 
 ### What forms a tree
 
-Each non-root Thread has one immutable parent and one fork point. The Workspace can contain several independent trees. A Thread can include many files and many Discussions. A file may occur in multiple branches. The parent relation supports navigation, ancestry and inherited context.
+The Workspace has one primary Thread. A fork pins a particular parent revision and starts a new Thread. A Thread can include many files and many Discussions. A file may occur in multiple branches. The parent relation supports navigation, ancestry and inherited context.
 
 ```mermaid
 flowchart TD
@@ -94,24 +95,35 @@ The inherited prefix costs one reference per inherited Delta and the snapshot
 retains native history. The covering index reduces browsing cost, leaving
 fork creation cost proportional to retained history.
 
+#### Snapshots on one Thread
+
 ```mermaid
 flowchart TD
-    B["Shared base"] --> A["Parent edit by Human"]
-    B --> C["Parent edit by AI Agent"]
-    B --> D["Child edit by Subagent"]
-    A --> V["Observed parent version"]
-    C --> V
-    V --> M["Reviewed integration in parent"]
-    D -.->|source evidence| M
+    P0["Primary origin"] -->|Open file| P1["P1"]
+    P1 -->|Human annotation| P2["P2"]
+    P2 -->|Rename file| P3["P3"]
+    P2 -.->|Fork| C0["Child origin"]
+    C0 -->|Agent reply| C1["C1"]
+    C1 -->|Edit file| C2["C2"]
 ```
 
-#### What a loaded Thread must remember
+A [Thread](../../crates/workspace/src/thread.rs) owns its Loro document,
+current [ThreadSnapshot](../../crates/workspace/src/projection.rs) and local
+undo state. A child also records its immutable fork point. Solid arrows show
+local snapshot order. The dashed link records ancestry. The child origin has
+no local predecessor, even when its Delta journal includes inherited entries.
 
-A [Thread](../../crates/workspace/src/thread.rs) owns mutable Loro state, a
-projection of its current head and local undo state. Its optional
-[ForkPoint](../../crates/workspace/src/thread.rs) records one immutable edge.
-The primary has no edge. Loading a child and reading an ancestry page
-decode the same edge.
+A publication creates one node if it changes text, a file record, a path,
+retirement, an annotation, a reply, a binding or a status. A single import
+can merge several concurrent edits into one node. Replacing identical bytes
+still changes insertion identities. Replaying an import, opening an existing
+file and recording an assignment leave the content node in place.
+
+Both primary and child writes compare the prior revision in the SQLite
+transaction. Only a successful commit advances the in-memory head. On reopen,
+the owner follows the local publication records backwards and checks the
+changed Loro containers to recover the previous content version. The owner
+can reconstruct older nodes on demand without retaining a linked list in memory.
 
 Suppose B forks from A at A4, then C forks from B at B2. A later edit advances
 B to B3. C still integrates into B using B2 as the base. C's first checkout
@@ -121,7 +133,7 @@ scope check alone.
 
 | Priority | Invariant and change | Risk |
 | --- | --- | --- |
-| P0 | Keep the child UUID. `stage_fork` generates it, `persist` keys the head by it and `Thread::id` routes later operations. [Publication](../../crates/workspace/src/workspace.rs) matches both the child ID and previous head version. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
+| P0 | Keep the child UUID. `stage_fork` generates it, `persist` keys the head by it and `Thread::id` routes later operations. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
 | P0 | Keep `parent_id` and `parent_version` together on the fork. Staging writes the parent ID and version into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
 | P0 | Keep `initial_version` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads and imports check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. Version scope alone admits relabelled frontiers. |
 | P0 | Keep the history boundary separate from version tokens. `history_bound` selects an admitted checkpoint, then [persistence](../../crates/store/src/fork.rs) copies references through the selected sequence. `inherited_through` reports that fixed prefix. | A later parent edit must stay out of a child. One publication can carry several Deltas, so publication and history sequence numbers cannot be interchanged. |
@@ -133,12 +145,14 @@ scope check alone.
 
 | Intent | Entry point and contract |
 | --- | --- |
-| Browse | Use [Workspace::request](../../crates/workspace/src/workspace.rs). `thread.list` is workspace-wide and rejects a thread selector. `thread.read` returns the selected head. `thread.children` lists direct descendants. For `thread.ancestry`, pass the returned `next` as the next `thread_id`. These queries read SQLite without loading child documents. |
+| Browse | Use [Workspace::request](../../crates/workspace/src/workspace.rs). `thread.list` is workspace-wide and rejects a thread selector. `thread.read` returns the latest replicated revision, including service records. `thread.children` lists direct descendants. For `thread.ancestry`, pass the returned `next` as the next `thread_id`. These queries read SQLite without loading child documents. |
 | Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `Thread::cursor` is for workspace change delivery, a separate sequence. |
 | Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally a published `version`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
-| Open state | `Workspace::primary` and `primary_mut` select the primary. `scoped_thread` accepts either kind. `branch_mut` requires a child. `is_child_request` classifies a selector without checking existence. `Thread::branch_request` dispatches a supported operation on an already bound child. |
-| Inspect identity | `Thread::id() -> ThreadId` identifies the selected thread. `parent() -> Option<(ThreadId, &Version)>` returns the direct parent ID and borrows its pinned version. `default_thread_id() -> String` always names the primary. Primary version tokens use the workspace UUID as their scope. Child tokens use the child UUID. Preserve the complete token returned by `head_version()`. |
-| Read text | `Thread::document(id, version)` returns a [DocumentView](../../crates/workspace/src/document.rs) with the shared document and observed version. Use `None` for the head and `text_in` for UTF-8 byte ranges. Native anchor capture stays internal to the annotation implementation. |
+| Open state | `Workspace::primary()` and `primary_mut()` select the primary. `thread(id)` loads either kind. `child(id)` requires a child. `Thread::request_child` dispatches a supported operation on a bound child. |
+| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` returns the direct parent ID and its pinned revision, or `None` for the primary. |
+| Walk snapshots | Start at `Thread::head()`. Resolve each `ThreadSnapshot::previous_version()` with `Thread::snapshot_at(&version)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
+| Inspect a node | `ThreadSnapshot::documents()` includes retired and disputed documents. `unambiguous_documents()` selects active files with unique paths. `annotation_bindings()` yields active file and annotation pairs. |
+| Read an exact revision | Use `Thread::current_version()` for replication, receipts and write preconditions. `Thread::document(id, version)` and `documents(version)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. `Thread::annotations_in` takes the view's version and a UTF-8 byte range. |
 
 ### Authority and authorship
 
@@ -598,7 +612,7 @@ worker only after commit. The implementation stages below describe the original 
 | [Service](../../crates/service/src/service.rs) initializes the selected ACP command in `start_run` and receives generation-tagged events | Introduce a native coordinator alongside the external route. Move shared policy checks behind one broker. | The writer never waits on model I/O. Late events cannot commit. |
 | [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage process calls, snapshot reads and drafts | Extract reusable permission, read-before-write and durable result logic from transport callbacks. Keep ACP configuration optional for native profiles. | Existing external agents and proposal reviews still work. |
 | [Workspace](../../crates/workspace/src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
-| [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/thread.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Preserve `ThreadSpan` as a legacy Discussion span during migration. | A child cannot borrow a parent’s current spans or parser results. |
+| [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/annotation.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Use `AnnotationSpan` for resolved Discussion ranges. | A child cannot borrow a parent’s current spans or parser results. |
 | [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
 | [Store](../../crates/store/src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
 | [Assignments](../../crates/assignment/src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |

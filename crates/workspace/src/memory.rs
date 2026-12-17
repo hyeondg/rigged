@@ -11,7 +11,6 @@ use semantic::{ByteRange, SemanticIndex, Symbol, SymbolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::thread::ThreadDirectory;
 use super::{
     Workspace, checked, hash, parse_uuid, read_map, read_record, string, validate_path,
     validate_text,
@@ -221,7 +220,7 @@ impl Workspace {
             .unwrap_or_else(|| self.primary.primary_thread_id());
         let version = match request.version {
             Some(version) => version,
-            None => self.thread_by_id(active)?.snapshot.version().clone(),
+            None => self.thread_by_id(active)?.current_version(),
         };
         let revision = hash(&serde_json::to_vec(&semantics.status())?);
         ensure!(
@@ -338,7 +337,8 @@ impl Workspace {
         let doc = branch.checkout(&version)?;
         let document = branch.projected(&doc, &id.to_string())?;
         item["content_hash"] = document.content_hash.clone().into();
-        let mut spans = branch.threads_in(&id.to_string(), &version, 0..document.rope().len())?;
+        let mut spans =
+            branch.annotations_in(&id.to_string(), &version, 0..document.rope().len())?;
         item["more_spans"] = (spans.len() > MAX_SOURCES).into();
         spans.truncate(MAX_SOURCES);
         item["spans"] = serde_json::to_value(spans)?;
@@ -412,6 +412,7 @@ impl super::Thread {
 impl View {
     fn replay(workspace: &super::Thread, version: Version, through: i64) -> Result<Self> {
         let doc = workspace.checkout(&version)?;
+        let snapshot = workspace.snapshot_for_checkout(&doc)?;
         let mut view = Self {
             thread_id: workspace.id(),
             version,
@@ -426,7 +427,10 @@ impl View {
             search: None,
         };
         for (id, record) in read_map::<DocumentId>(&doc, "documents")? {
-            let document = workspace.projected(&doc, &id.to_string())?;
+            let document = snapshot
+                .documents
+                .get(&id)
+                .context("storage: missing file in snapshot")?;
             view.paths
                 .entry(string(&record, "path")?.into())
                 .or_default()
@@ -477,7 +481,7 @@ impl View {
                 id,
             )?;
         }
-        for (file, discussion) in ThreadDirectory::historical(&doc)?.associations() {
+        for (file, discussion) in snapshot.annotation_bindings() {
             view.link_discussion(file, discussion)?;
         }
         let mut statement = workspace.connection.prepare(
@@ -968,10 +972,10 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.rs", "abc");
         let id = string(&file, "document_id")?;
-        let mut versions = vec![instance.workspace.primary.head_version().to_owned()];
+        let mut versions = vec![instance.workspace.primary.current_version().to_string()];
         for _ in 0..super::MAX_VIEWS {
             instance.edit(id, 0..0, "x");
-            versions.push(instance.workspace.primary.head_version().to_owned());
+            versions.push(instance.workspace.primary.current_version().to_string());
         }
         let mut visit = |version: &str| -> Result<()> {
             let page = lookup(

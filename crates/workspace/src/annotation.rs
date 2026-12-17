@@ -1,5 +1,7 @@
 use super::*;
+use coordinates::search_end;
 use serde::{Deserialize, Serialize};
+use sum_tree::{ContextLessSummary, Item, SumTree};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct AnnotationRecord {
@@ -199,5 +201,327 @@ impl Thread {
         value["resolution"] = json!({"status":status,"targets":targets,
         "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
         Ok(value)
+    }
+}
+
+/// One native attachment at a requested frontier. A concurrent rebind can
+/// yield several candidates for one discussion, even across documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnnotationSpan {
+    #[serde(flatten)]
+    /// Half-open UTF-8 byte range at the queried version. Empty ranges represent points.
+    pub range: Range<usize>,
+    #[serde(flatten)]
+    /// Discussion and binding that produced this span.
+    pub attachment: Attachment,
+}
+
+/// Identifies one candidate location for a discussion returned by [`Thread::annotations_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Attachment {
+    /// UUID shared by all candidates for the same discussion.
+    pub annotation_id: AnnotationId,
+    /// Explicit binding UUID, or `None` for the original anchor.
+    pub claim_id: Option<ClaimId>,
+    /// Whether multiple active bindings exist, including bindings in other documents.
+    pub ambiguous: bool,
+}
+
+#[derive(Clone)]
+pub struct Bounds {
+    min_start: usize,
+    max_end: usize,
+}
+
+impl ContextLessSummary for Bounds {
+    fn zero() -> Self {
+        Self {
+            min_start: usize::MAX,
+            max_end: 0,
+        }
+    }
+
+    fn add_summary(&mut self, other: &Self) {
+        self.min_start = self.min_start.min(other.min_start);
+        self.max_end = self.max_end.max(other.max_end);
+    }
+}
+
+impl AnnotationSpan {
+    fn sort_key(&self) -> (usize, usize, Attachment) {
+        (self.range.start, self.range.end, self.attachment)
+    }
+}
+
+impl Ord for AnnotationSpan {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for AnnotationSpan {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Item for AnnotationSpan {
+    type Summary = Bounds;
+
+    fn summary(&self, (): ()) -> Bounds {
+        Bounds {
+            min_start: self.range.start,
+            max_end: search_end(&self.range),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct AnnotationIndex(SumTree<AnnotationSpan>);
+
+impl AnnotationIndex {
+    fn new(mut spans: Vec<AnnotationSpan>) -> Self {
+        spans.sort_unstable();
+        Self(SumTree::from_iter(spans, ()))
+    }
+
+    pub(super) fn intersecting(&self, range: Range<usize>) -> Vec<AnnotationSpan> {
+        let start = range.start;
+        let end = search_end(&range);
+        self.0
+            .filter::<_, ()>((), |bounds| {
+                bounds.min_start < end && bounds.max_end > start
+            })
+            .filter(|span| coordinates::overlaps(&span.range, &range))
+            .cloned()
+            .collect()
+    }
+}
+
+// Keep only keys at the published frontier. Quotes, origins and cursors
+// remain in Loro until a document actually needs an interval index.
+#[derive(Clone, Default)]
+pub(super) struct AnnotationDirectory(BTreeMap<DocumentId, Vec<Attachment>>);
+
+impl AnnotationDirectory {
+    pub(super) fn original(&mut self, document: DocumentId, annotation_id: AnnotationId) {
+        self.0.entry(document).or_default().push(Attachment {
+            annotation_id,
+            claim_id: None,
+            ambiguous: false,
+        });
+    }
+
+    pub(super) fn bind(&mut self, records: BTreeMap<ClaimId, Value>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut bindings = BTreeMap::<AnnotationId, Vec<_>>::new();
+        for (key, claim) in records {
+            bindings
+                .entry(AnnotationId::parse(
+                    string(&claim, "annotation_id")?,
+                    "annotation_id",
+                )?)
+                .or_default()
+                .push((key, claim));
+        }
+        for entries in self.0.values_mut() {
+            entries.retain(|entry| !bindings.contains_key(&entry.annotation_id));
+        }
+        for (annotation_id, claims) in bindings {
+            let active = unsuperseded(claims)?;
+            // Count candidates before partitioning by document.
+            let ambiguous = active.len() > 1;
+            for (key, claim) in active {
+                let document =
+                    DocumentId::parse(string(&claim["target"], "document_id")?, "document_id")?;
+                self.0.entry(document).or_default().push(Attachment {
+                    annotation_id,
+                    claim_id: Some(key),
+                    ambiguous,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
+        let mut directory = Self::default();
+        for (id, annotation) in read_map::<AnnotationId>(doc, "annotations")? {
+            directory.original(
+                DocumentId::parse(
+                    string(&annotation["original"], "document_id")?,
+                    "document_id",
+                )?,
+                id,
+            );
+        }
+        directory.bind(read_map::<ClaimId>(doc, "bindings")?)?;
+        Ok(directory)
+    }
+}
+
+impl ThreadSnapshot {
+    /// Active document and annotation pairs, including competing bindings.
+    /// A single annotation may have several candidate targets.
+    pub fn annotation_bindings(&self) -> impl Iterator<Item = (DocumentId, AnnotationId)> {
+        self.attachments.0.iter().flat_map(|(file, entries)| {
+            entries
+                .iter()
+                .map(move |entry| (*file, entry.annotation_id))
+        })
+    }
+}
+
+impl Thread {
+    fn build_annotation_index(
+        &self,
+        doc: &LoroDoc,
+        document: &Document,
+        current: bool,
+    ) -> Result<AnnotationIndex> {
+        let historical;
+        let directory = if current {
+            &self.head.attachments
+        } else {
+            historical = AnnotationDirectory::historical(doc)?;
+            &historical
+        };
+        let mut spans = Vec::new();
+        for entry in directory.0.get(&document.id).into_iter().flatten() {
+            let value = match &entry.claim_id {
+                Some(key) => require_record(doc, "bindings", &key.to_string())?["target"].take(),
+                None => require_record(doc, "annotations", &entry.annotation_id.to_string())?["original"].take(),
+            };
+            let range: AnchoredRange = serde_json::from_value(value)?;
+            let target = self.resolve_in(doc, &range, document)?;
+            if matches!(
+                target["status"].as_str(),
+                Some("present_unchanged" | "present_modified" | "partially_deleted")
+            ) {
+                spans.push(AnnotationSpan {
+                    attachment: *entry,
+                    range: coordinates::selection(&target)?,
+                });
+            }
+        }
+        Ok(AnnotationIndex::new(spans))
+    }
+
+    /// Return all native and explicitly bound spans in deterministic range order.
+    /// Resolve inferred semantic attachments separately from these native facts.
+    ///
+    /// Pass `&view.version` from the corresponding [document view](crate::DocumentView).
+    /// The query uses UTF-8 byte offsets at `version`. Empty ranges select points,
+    /// including the end of the file. Retired documents yield no spans.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unavailable document or version, invalid byte boundaries,
+    /// or an attachment that cannot be projected.
+    pub fn annotations_in(
+        &mut self,
+        document_id: &str,
+        version: &Version,
+        range: Range<usize>,
+    ) -> Result<Vec<AnnotationSpan>> {
+        let doc = self.checkout(version)?;
+        let document = self.projected(&doc, document_id)?;
+        document.validate_range(&range)?;
+        if document.retired {
+            return Ok(Vec::new());
+        }
+        Ok(self.annotation_index(&doc, &document)?.intersecting(range))
+    }
+
+    pub(super) fn annotation_index(
+        &mut self,
+        doc: &LoroDoc,
+        document: &Document,
+    ) -> Result<AnnotationIndex> {
+        let current = &Version::current(self.scope(), doc) == self.head.version();
+        if current && let Some(index) = self.head.annotation_indexes.get(&document.id) {
+            return Ok(index.clone());
+        }
+        let index = self.build_annotation_index(doc, document, current)?;
+        if current {
+            self.head
+                .annotation_indexes
+                .insert(document.id, index.clone());
+        }
+        Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_spans_keep_flat_wire_fields() -> Result<()> {
+        let annotation_id = AnnotationId::from(Uuid::new_v4());
+        for claim_id in [None, Some(ClaimId::from(Uuid::new_v4()))] {
+            let ambiguous = claim_id.is_some();
+            let span = AnnotationSpan {
+                range: 3..8,
+                attachment: Attachment {
+                    annotation_id,
+                    claim_id,
+                    ambiguous,
+                },
+            };
+            assert_eq!(
+                serde_json::to_value(span)?,
+                serde_json::json!({
+                    "start":3, "end":8, "annotation_id":annotation_id,
+                    "claim_id":claim_id, "ambiguous":ambiguous
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_tree_matches_exhaustive_selection_and_caret_search() {
+        let mut spans = (0..600)
+            .map(|i| {
+                let start = (i * 43) % 101;
+                AnnotationSpan {
+                    range: start..start + (i * 17) % 49,
+                    attachment: Attachment {
+                        annotation_id: AnnotationId::from(Uuid::from_u128(i as u128 + 1)),
+                        claim_id: None,
+                        ambiguous: false,
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        spans.sort();
+        let index = AnnotationIndex::new(spans.clone());
+        for start in 0..=150 {
+            for end in [start, start + 1, start + 17, start + 80] {
+                let expected = spans
+                    .iter()
+                    .filter(|span| {
+                        let in_selection = |p| {
+                            if start == end {
+                                p == start
+                            } else {
+                                start <= p && p < end
+                            }
+                        };
+                        if span.range.start == span.range.end {
+                            in_selection(span.range.start)
+                        } else {
+                            (span.range.start..span.range.end).any(in_selection)
+                        }
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(index.intersecting(start..end), expected, "{start}..{end}");
+            }
+        }
+        assert!(AnnotationIndex::new(vec![]).intersecting(0..0).is_empty());
     }
 }

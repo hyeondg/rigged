@@ -350,7 +350,7 @@ impl Service {
         );
         let document = self
             .workspace
-            .scoped_thread(&input.thread_id)?
+            .thread(&input.thread_id)?
             .document(&input.file_id, Some(&input.version))?;
         ensure!(
             document.version.to_string() == input.version
@@ -406,7 +406,7 @@ impl Service {
     async fn progress(&self, id: &str, thread: &str, kind: &str) -> Result<()> {
         self.emit(
             "agent.progress",
-            json!({"thread_id":thread,"default_thread":thread==self.workspace.primary().default_thread_id(),
+            json!({"thread_id":thread,"default_thread":thread==self.workspace.primary().id().to_string(),
             "run_id":id,"kind":kind}),
         )
         .await
@@ -630,7 +630,7 @@ impl Service {
                 ))
             }
             Input::Propose(patch) if actor.grants.enabled(Permission::ProposeEdit) => {
-                let branch = self.workspace.scoped_thread(thread)?;
+                let branch = self.workspace.thread(thread)?;
                 let current = branch.document(file, None)?;
                 if current.retired
                     || current.path_candidates.len() != 1
@@ -716,7 +716,7 @@ impl Service {
         let version = context["version"]
             .as_str()
             .context("missing native version")?;
-        let branch = self.workspace.scoped_thread(thread)?;
+        let branch = self.workspace.thread(thread)?;
         let document = branch.document(&file, Some(version))?;
         let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
         let (identity, mut child_actor, fork) = if spawn {
@@ -724,7 +724,7 @@ impl Service {
             (
                 format!("native:subagent:{}", child.id),
                 child,
-                Some(branch.stage_fork(version, author.clone())?),
+                Some(branch.stage_fork(&document.version, author.clone())?),
             )
         } else {
             (actor.clone(), profile_actor, None)
@@ -886,7 +886,7 @@ impl Service {
             .context("missing native version")?;
         let document = self
             .workspace
-            .scoped_thread(thread)?
+            .thread(thread)?
             .document(&file, Some(version))?;
         let mut next = context.clone();
         next["revision"] = revision

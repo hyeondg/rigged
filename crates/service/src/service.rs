@@ -222,10 +222,10 @@ impl Service {
                 self.workspace
                     .integration(request.method, &request.params, &mut self.store)?;
             if request.method == Method::IntegrationCommit {
-                if thread == self.workspace.primary().default_thread_id() {
+                if thread == self.workspace.primary().id().to_string() {
                     self.workspace_changed().await?;
                 } else {
-                    let cursor = self.workspace.branch_mut(thread)?.cursor()?;
+                    let cursor = self.workspace.child(thread)?.cursor()?;
                     self.emit("thread.available", cursor).await?;
                 }
             }
@@ -266,11 +266,11 @@ impl Service {
                 "permission_denied: child access requires the owner"
             );
             let id = string(&request.params, "thread_id")?;
-            let child = self.workspace.branch_mut(id)?;
+            let child = self.workspace.child(id)?;
             let before = child.cursor()?;
             let name = child.local_name().to_owned();
             let result =
-                child.branch_request(request.method, request.params.clone(), Some(&name))?;
+                child.request_child(request.method, request.params.clone(), Some(&name))?;
             let after = child.cursor()?;
             if before != after {
                 self.emit("thread.available", after).await?;
@@ -468,7 +468,7 @@ impl Service {
             }
             Method::SemanticSymbols => {
                 let filter = request.params["document_id"].as_str();
-                let docs = self.parsed_documents()?;
+                let docs = self.parsed_documents(None)?;
                 Ok(
                     json!({"documents":docs.into_iter().filter(|d|filter.is_none_or(|id|id==d.document_id)).collect::<Vec<_>>(),"scope":"registered_documents"}),
                 )
@@ -518,7 +518,7 @@ impl Service {
                     let mut documents = if input["semantic"].is_null() {
                         Vec::new()
                     } else {
-                        self.parsed_documents()?
+                        self.parsed_documents(None)?
                     };
                     self.workspace.primary_mut().request_with_receipt(
                         method,
@@ -553,11 +553,7 @@ impl Service {
                 } else if method == Method::AnnotationList
                     && let Some(items) = result["annotations"].as_array_mut()
                 {
-                    let documents = if let Some(v) = pinned {
-                        self.parsed_documents_at(&v)?
-                    } else {
-                        self.parsed_documents()?
-                    };
+                    let documents = self.parsed_documents(pinned.as_deref())?;
                     for item in items.iter_mut() {
                         Self::enrich_with_documents(item, &documents)?;
                     }
@@ -660,19 +656,10 @@ impl Service {
         )
     }
 
-    fn parsed_documents(&self) -> Result<Vec<ParsedDocument>> {
+    fn parsed_documents(&self, version: Option<&str>) -> Result<Vec<ParsedDocument>> {
         self.workspace
             .primary()
-            .documents()?
-            .into_iter()
-            .map(|d| self.parse_document(&d))
-            .collect()
-    }
-
-    fn parsed_documents_at(&self, version: &str) -> Result<Vec<ParsedDocument>> {
-        self.workspace
-            .primary()
-            .documents_at_version(version)?
+            .documents(version)?
             .into_iter()
             .map(|d| self.parse_document(&d))
             .collect()
@@ -701,7 +688,7 @@ impl Service {
         if annotation["semantic"].is_null() {
             return Ok(());
         }
-        let documents = self.parsed_documents_at(string(annotation, "version")?)?;
+        let documents = self.parsed_documents(Some(string(annotation, "version")?))?;
         Self::enrich_with_documents(annotation, &documents)
     }
 
@@ -1019,7 +1006,7 @@ impl Service {
                     "stale_generation: only a completed native run can be approved"
                 );
                 ensure!(
-                    context["thread_id"] == self.workspace.primary().default_thread_id()
+                    context["thread_id"] == self.workspace.primary().id().to_string()
                         && context["file_id"] == document_id
                         && context["version"] == expected_version,
                     "permission_denied: draft belongs to a different file, Thread or version"

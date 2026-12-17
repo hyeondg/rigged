@@ -57,7 +57,7 @@ impl Service {
     }
 
     pub(super) fn thread_page(&mut self, input: &Value) -> Result<Value> {
-        let seed = json!({"annotation_id":string(input,"annotation_id")?,"version":self.workspace.primary().head_version()});
+        let seed = json!({"annotation_id":string(input,"annotation_id")?,"version":self.workspace.primary().current_version()});
         self.workspace
             .primary_mut()
             .selection_context(seed, &self.semantics)
@@ -107,20 +107,21 @@ impl Service {
             );
             (id, version)
         } else {
-            let Some(document) =
-                self.workspace
-                    .primary()
-                    .unambiguous_documents()
-                    .find(|document| {
-                        document.path.to_str() == Some(snapshot.path.as_str())
-                            && coordinates::matches_text(document.rope(), text)
-                    })
+            let Some(document) = self
+                .workspace
+                .primary()
+                .head()
+                .unambiguous_documents()
+                .find(|document| {
+                    document.path.to_str() == Some(snapshot.path.as_str())
+                        && coordinates::matches_text(document.rope(), text)
+                })
             else {
                 return Ok(None);
             };
             (
                 document.id.to_string(),
-                self.workspace.primary().head_version().to_owned(),
+                self.workspace.primary().current_version().to_string(),
             )
         };
         Ok(Some(
@@ -135,7 +136,7 @@ impl Service {
     ) -> Result<Value> {
         let Some(page) = page else {
             return Ok(
-                json!({"available":false,"version":self.workspace.primary().head_version(),"scope":"captured_buffer_only",
+                json!({"available":false,"version":self.workspace.primary().current_version(),"scope":"captured_buffer_only",
                 "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}),
             );
         };
@@ -210,7 +211,7 @@ impl Service {
                     .visit_annotations(version, |mut item| {
                         if !item["semantic"].is_null() {
                             if documents.is_none() {
-                                documents = Some(self.parsed_documents_at(version)?);
+                                documents = Some(self.parsed_documents(Some(version))?);
                             }
                             if let Some(parsed) = documents.as_deref() {
                                 Self::enrich_with_documents(&mut item, parsed)?;
@@ -235,7 +236,7 @@ impl Service {
             }
             ContextRead::Symbols(args) => {
                 let mut search = Search::new(args);
-                for document in self.workspace.primary().documents_at_version(version)? {
+                for document in self.workspace.primary().documents(Some(version))? {
                     if search
                         .document
                         .as_ref()

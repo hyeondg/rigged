@@ -11,8 +11,8 @@ use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::thread::ThreadIndex;
-use super::{DocumentView, Thread, ThreadSpan, checked, integer, require_record, string};
+use super::annotation::AnnotationIndex;
+use super::{AnnotationSpan, DocumentView, Thread, checked, integer, require_record, string};
 
 const PAGE_BYTES: usize = 128 * 1024;
 const PAGE_SIZE: usize = 64;
@@ -53,7 +53,7 @@ struct Handle {
 
 struct Discussion {
     id: AnnotationId,
-    matches: Vec<ThreadSpan>,
+    matches: Vec<AnnotationSpan>,
 }
 
 impl Handle {
@@ -100,7 +100,7 @@ impl Discussions {
             .context("invalid context thread index")
     }
 
-    fn extend(&mut self, spans: Vec<ThreadSpan>) -> Result<()> {
+    fn extend(&mut self, spans: Vec<AnnotationSpan>) -> Result<()> {
         self.items.reserve(spans.len());
         for span in spans {
             // Only concurrent claims can repeat an ID, apart from the
@@ -194,7 +194,7 @@ impl Thread {
                 "retired: select a retained version before retirement"
             );
             let text = document.text_in(range.clone())?;
-            let threads = self.thread_index(&doc, &document)?;
+            let threads = self.annotation_index(&doc, &document)?;
             discussions.extend(threads.intersecting(range.clone()))?;
             if let Some(provider) = provider {
                 semantic = Some(expand_semantic(
@@ -283,7 +283,7 @@ impl Discussions {
 fn expand_semantic(
     doc: &LoroDoc,
     view: &DocumentView,
-    threads: &ThreadIndex,
+    threads: &AnnotationIndex,
     provider: &SemanticIndex,
     range: &Range<usize>,
 ) -> Result<Value> {
@@ -706,7 +706,7 @@ mod benchmark {
                 .insert_utf8(0, &source)?;
         }
         workspace.primary.doc.commit();
-        workspace.primary.snapshot = workspace.primary.validate_project_at(
+        workspace.primary.head = workspace.primary.validate_project_at(
             &workspace.primary.doc,
             workspace.primary.context.workspace_id,
             None,
@@ -755,7 +755,7 @@ mod benchmark {
         }
         workspace.primary.doc.commit();
         let started = Instant::now();
-        workspace.primary.snapshot = workspace.primary.validate_project_at(
+        workspace.primary.head = workspace.primary.validate_project_at(
             &workspace.primary.doc,
             workspace.primary.context.workspace_id,
             None,
@@ -802,7 +802,7 @@ mod benchmark {
             let mut native = seed.clone();
             native["max_depth"] = 0.into();
             let cold = Instant::now();
-            let spans = workspace.primary.threads_in(id, &version, start..end)?;
+            let spans = workspace.primary.annotations_in(id, &version, start..end)?;
             println!(
                 "{id} cold_interval_ms={:.3} hits={}",
                 cold.elapsed().as_secs_f64() * 1000.,
@@ -810,7 +810,7 @@ mod benchmark {
             );
             assert_eq!(spans.len(), expected);
             measure(&format!("{id} interval"), samples, || {
-                workspace.primary.threads_in(id, &version, start..end)
+                workspace.primary.annotations_in(id, &version, start..end)
             })?;
             let mut page = workspace
                 .primary

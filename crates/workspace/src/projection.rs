@@ -1,41 +1,266 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::borrow::Cow;
 
-use anyhow::{Context, Result, bail};
-use loro::LoroDoc;
-use protocol::{ClaimId, DocumentId, MAX_BUFFER_BYTES, Version};
+use anyhow::ensure;
+use loro::ContainerID;
 
-use super::{
-    Document, DocumentRecord, read_map, read_record, require_record, string, text_root,
-    unsuperseded, validate_path, validate_text,
-};
+use super::*;
 
-pub(super) struct ThreadSnapshot {
+/// A published file and annotation state on one thread. Cloning a node shares
+/// immutable documents. Its predecessor never crosses a fork boundary.
+#[derive(Clone)]
+pub struct ThreadSnapshot {
     version: Version,
-    token: OnceLock<String>,
-    pub thread_indexes: BTreeMap<DocumentId, super::thread::ThreadIndex>,
-    pub attachments: super::thread::ThreadDirectory,
-    pub documents: BTreeMap<DocumentId, Arc<Document>>,
+    previous: Option<Version>,
+    pub(super) annotation_indexes: BTreeMap<DocumentId, super::annotation::AnnotationIndex>,
+    pub(super) attachments: super::annotation::AnnotationDirectory,
+    pub(super) documents: BTreeMap<DocumentId, Arc<Document>>,
 }
 
 impl ThreadSnapshot {
-    pub(super) fn new(version: Version) -> Self {
-        Self {
-            version,
-            token: OnceLock::new(),
-            thread_indexes: BTreeMap::new(),
-            attachments: Default::default(),
-            documents: BTreeMap::new(),
+    pub(super) fn project(
+        doc: &LoroDoc,
+        workspace_id: WorkspaceId,
+        scope: VersionScope,
+        previous: Option<&Self>,
+        staged: Option<&Arc<Document>>,
+        refresh: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let identity = require_record(doc, "identity", "workspace")?;
+        if identity["workspace_id"] != workspace_id.to_string()
+            || identity["format"].as_str() != Some(FORMAT)
+        {
+            bail!("workspace_mismatch: envelope identity does not match the replicated workspace");
         }
+        let mut documents = BTreeMap::new();
+        let staged_id = staged.map(|candidate| candidate.id);
+        for key in read_map::<DocumentId>(doc, "documents")?.into_keys() {
+            let id = key.to_string();
+            let previous = if staged_id == Some(key) {
+                staged
+            } else {
+                previous.and_then(|node| node.documents.get(&key))
+            };
+            let document = match previous {
+                Some(document) if !refresh(&id) => Arc::clone(document),
+                _ => Document::project(doc, &id, previous)?,
+            };
+            documents.insert(key, document);
+        }
+        let mut attachments = annotation::AnnotationDirectory::default();
+        for (id, record) in read_map::<AnnotationId>(doc, "annotations")? {
+            let annotation: AnnotationRecord = serde_json::from_value(record)
+                .context("invalid_params: invalid replicated annotation")?;
+            if annotation.annotation_id != id {
+                bail!("invalid_params: annotation identity mismatch");
+            }
+            let document = documents
+                .get(&annotation.original.document_id)
+                .context("invalid_params: annotation references a missing document")?;
+            validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
+            validate_anchored_range(doc, workspace_id, &annotation.original)?;
+            attachments.original(document.id, annotation.annotation_id);
+        }
+        for (key, reply) in read_map::<ReplyId>(doc, "replies")? {
+            if ReplyId::parse(string(&reply, "reply_id")?, "reply_id")? != key {
+                bail!("invalid_params: mismatched reply_id");
+            }
+            require_record(doc, "annotations", string(&reply, "annotation_id")?)?;
+            validate_text(string(&reply, "body")?, MAX_BODY, "replicated reply")?;
+        }
+        for namespace in ["bindings", "statuses"] {
+            let records = read_map::<ClaimId>(doc, namespace)?;
+            for (key, record) in &records {
+                if ClaimId::parse(string(record, "claim_id")?, "claim_id")? != *key {
+                    bail!("invalid_params: mismatched claim_id");
+                }
+                let id = string(record, "annotation_id")?;
+                require_record(doc, "annotations", id)?;
+                validate_supersedes(doc, namespace, id, &record_ids(record, "supersedes")?)?;
+                if namespace == "bindings" {
+                    let target: AnchoredRange = serde_json::from_value(record["target"].clone())?;
+                    validate_anchored_range(doc, workspace_id, &target)?;
+                } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
+                    bail!("invalid_params: invalid replicated annotation status");
+                }
+            }
+            validate_claim_dag(&records, namespace)?;
+            if namespace == "bindings" {
+                attachments.bind(records)?;
+            }
+        }
+        Ok(Self {
+            version: Version::current(scope, doc),
+            previous: None,
+            annotation_indexes: BTreeMap::new(),
+            attachments,
+            documents,
+        })
     }
 
-    pub(super) fn version(&self) -> &Version {
+    /// The exact checkout for reading this node's files and annotations.
+    pub fn version(&self) -> &Version {
         &self.version
     }
 
-    pub(super) fn token(&self) -> &str {
-        self.token.get_or_init(|| self.version.to_string())
+    /// The previous content publication on this edge, or `None` at its origin.
+    pub fn previous_version(&self) -> Option<&Version> {
+        self.previous.as_ref()
+    }
+
+    /// All files at this node, including disputed and retired documents.
+    pub fn documents(&self) -> impl ExactSizeIterator<Item = DocumentView> + '_ {
+        self.documents
+            .values()
+            .map(|document| document.view(self.version.clone()))
+    }
+
+    /// Borrows the shared snapshots of active documents with a unique path.
+    ///
+    /// Excludes documents with multiple candidates and paths claimed by another
+    /// active document. Use [`Self::documents`] to inspect conflicts.
+    pub fn unambiguous_documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        let mut claimed = BTreeSet::new();
+        let mut conflicts = BTreeSet::new();
+        for document in self.documents.values().filter(|doc| !doc.retired) {
+            for path in &document.path_candidates {
+                if !claimed.insert(path) {
+                    conflicts.insert(path);
+                }
+            }
+        }
+        self.documents.values().filter(move |doc| {
+            !doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)
+        })
+    }
+
+    pub(super) fn publish(&mut self, mut next: Self, method: Method, document_id: Option<&str>) {
+        if next.version.scope() == self.version.scope() {
+            next.previous = Some(self.version.clone());
+        }
+        next.annotation_indexes = std::mem::take(&mut self.annotation_indexes);
+        match method {
+            Method::AnnotationReply | Method::AnnotationSetStatus | Method::DocumentRename => {}
+            // A rebind can supersede any number of claims in different documents.
+            Method::WorkspaceImport | Method::AnnotationRebind => next.annotation_indexes.clear(),
+            _ => {
+                if let Some(id) =
+                    document_id.and_then(|id| DocumentId::parse(id, "document_id").ok())
+                {
+                    next.annotation_indexes.remove(&id);
+                } else {
+                    next.annotation_indexes.clear();
+                }
+            }
+        }
+        *self = next;
+    }
+}
+
+// An import can contain several authors' edits, only task records, or no
+// new operations. Native containers also distinguish replacing text with
+// identical bytes from a retry that leaves insertion identities untouched.
+pub(super) fn advances(doc: &LoroDoc, before: &Version, after: &Version) -> Result<bool> {
+    if before.scope() != after.scope() {
+        // An empty replica can adopt a different workspace's root.
+        return Ok(true);
+    }
+    let changes = doc.try_find_id_spans_between(before.frontiers(), after.frontiers())?;
+    ensure!(
+        changes.retreat.is_empty(),
+        "storage: thread publication moved backwards"
+    );
+    for span in changes.get_id_spans_right() {
+        let containers = doc.try_get_changed_containers_in(
+            span.norm_id_start(),
+            usize::try_from(span.counter.end - span.counter.start)?,
+        )?;
+        for container in containers {
+            if let ContainerID::Root { name, .. } = container
+                && (name.starts_with("text:")
+                    || matches!(
+                        name.as_str(),
+                        "teammates.documents"
+                            | "teammates.renames"
+                            | "teammates.retired"
+                            | "teammates.annotations"
+                            | "teammates.replies"
+                            | "teammates.bindings"
+                            | "teammates.statuses"
+                    ))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl Thread {
+    /// Latest published file and annotation state. Clone it to keep a node across writes.
+    pub fn head(&self) -> &ThreadSnapshot {
+        &self.head
+    }
+
+    /// Resolves a published revision to its content node. Service-only revisions
+    /// share the preceding node. Detached edits and foreign revisions are rejected.
+    pub fn snapshot_at(&self, revision: &Version) -> Result<Cow<'_, ThreadSnapshot>> {
+        self.require_published(revision)?;
+        self.snapshot_for_checkout(&self.checkout(revision)?)
+    }
+
+    pub(super) fn snapshot_for_checkout(&self, doc: &LoroDoc) -> Result<Cow<'_, ThreadSnapshot>> {
+        let revision = Version::current(self.scope(), doc);
+        if &revision == self.head.version() || revision == self.current_version() {
+            return Ok(Cow::Borrowed(self.head()));
+        }
+        let mut node = self.validate_project_at(doc, self.context.workspace_id, None, |_| true)?;
+        node.restore_history(&self.connection, self.child_id(), doc)?;
+        Ok(Cow::Owned(node))
+    }
+}
+
+impl ThreadSnapshot {
+    pub(super) fn restore_history(
+        &mut self,
+        connection: &Connection,
+        child: Option<ThreadId>,
+        doc: &LoroDoc,
+    ) -> Result<()> {
+        // Publication order is local to this edge. Loro's causal parents and the
+        // inherited Delta prefix can each describe more than one predecessor.
+        let mut query = connection.prepare_cached(
+            "SELECT before_version FROM workspace_changes
+             WHERE branch_id IS ?1 AND after_version=?2 AND before_version<>after_version
+             ORDER BY sequence DESC LIMIT 1",
+        )?;
+        let branch = child.map(|id| id.to_string());
+        let mut cursor = self.version.clone();
+        let mut found = false;
+        loop {
+            let prior: Option<String> = query
+                .query_row(params![branch, cursor.to_string()], |row| row.get(0))
+                .optional()?;
+            let Some(prior) = prior else { break };
+            let prior = Version::parse(&prior)?;
+            ensure!(prior != cursor, "storage: cyclic thread publication");
+            if prior.scope() != cursor.scope() {
+                break;
+            }
+            if advances(doc, &prior, &cursor)? {
+                if found {
+                    break;
+                }
+                self.version = cursor;
+                found = true;
+            }
+            cursor = prior;
+        }
+        if found {
+            self.previous = Some(cursor);
+        } else {
+            self.version = cursor;
+        }
+        Ok(())
     }
 }
 
@@ -105,13 +330,157 @@ mod tests {
     use crate::*;
 
     #[test]
+    fn only_file_and_annotation_publications_advance_the_edge() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let root = owner.workspace.primary().head().version().clone();
+        let file = owner.create("file.rs", "abc");
+        let id = string(&file, "document_id")?;
+        let opened = owner.workspace.primary().head().clone();
+        assert_eq!(opened.previous_version(), Some(&root));
+        owner.create("file.rs", "abc");
+        let record = uuid();
+        owner.workspace.primary_mut().put_record(
+            "assignments",
+            &record,
+            json!({"assignment_id":record}),
+        )?;
+        let revision = owner.workspace.primary().current_version();
+        assert_ne!(&revision, opened.version());
+        assert_eq!(owner.workspace.primary().head().version(), opened.version());
+        owner.restart();
+        assert_eq!(owner.workspace.primary().head().version(), opened.version());
+        let note = owner.request(
+            Method::AnnotationCreate,
+            json!({
+                "document_id":id, "version":revision, "start":0, "end":1, "body":"question"
+            }),
+        );
+        let annotated = owner.workspace.primary().head().version().clone();
+        let agent = owner.workspace.primary().agent_actor("reviewer", None);
+        let reply = owner.workspace.primary_mut().request_with_receipt(
+            Method::AnnotationReply,
+            json!({"op_id":uuid(), "annotation_id":note["annotation_id"], "body":"answer"}),
+            Some("reviewer"),
+            agent,
+            |_| Ok(()),
+        )?;
+        let replied = Version::parse(string(&reply, "version")?)?;
+        owner.edit(id, 0..1, "a");
+        let replaced = owner.workspace.primary().head().version().clone();
+        assert_ne!(replaced, replied);
+        owner.restart();
+        let thread = owner.workspace.primary();
+        assert_eq!(thread.snapshot_at(&revision)?.version(), opened.version());
+        let mut cursor = Some(thread.head().version().clone());
+        for expected in [&replaced, &replied, &annotated, opened.version(), &root] {
+            let node = thread.snapshot_at(&cursor.context("missing predecessor")?)?;
+            assert_eq!(node.version(), expected);
+            cursor = node.previous_version().cloned();
+        }
+        assert!(cursor.is_none());
+        let original = thread.annotation(
+            string(&note, "annotation_id")?,
+            Some(&annotated.to_string()),
+        )?;
+        assert_eq!(original["replies"], json!([]));
+        assert_eq!(opened.documents().next().context("file")?.text(), "abc");
+        Ok(())
+    }
+
+    #[test]
+    fn child_chain_stops_at_its_initial_snapshot() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("file.rs", "abc");
+        let base = owner.workspace.primary().head().version().clone();
+        let child = owner.request(Method::ThreadFork, json!({"version":base}));
+        let child_id = string(&child, "thread_id")?;
+        let initial = Version::parse(string(&child, "version")?)?;
+        owner.edit(string(&file, "document_id")?, 0..1, "X");
+        owner.request(
+            Method::AnnotationCreate,
+            json!({
+                "thread_id":child_id, "document_id": file["document_id"],
+                "version":initial, "start":0, "end":1, "body":"child"
+            }),
+        );
+        owner.restart();
+        let parent = owner.workspace.primary().id();
+        let thread = owner.workspace.thread(child_id)?;
+        assert_eq!(thread.parent(), Some((parent, &base)));
+        assert_eq!(thread.head().previous_version(), Some(&initial));
+        let first = thread.snapshot_at(&initial)?;
+        assert!(first.previous_version().is_none());
+        assert_eq!(first.documents().next().context("file")?.text(), "abc");
+        assert!(thread.snapshot_at(&base).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_operations_publish_once_and_replay_is_inert() -> Result<()> {
+        let mut source = TestWorkspace::new();
+        let file = source.create("file.rs", "abc");
+        let id = string(&file, "document_id")?;
+        let mut peer = TestWorkspace::new();
+        peer.import(source.export());
+        assert!(peer.workspace.primary().head().previous_version().is_none());
+        peer.edit(id, 3..3, "!");
+        let local = peer.workspace.primary().head().version().clone();
+        source.edit(id, 0..0, "1");
+        source.edit(id, 0..0, "2");
+        let packet = source.export();
+        peer.import(packet.clone());
+        let merged = peer.workspace.primary().head().version().clone();
+        peer.import(packet);
+        let task = uuid();
+        source.workspace.primary_mut().put_record(
+            "assignments",
+            &task,
+            json!({"assignment_id":task}),
+        )?;
+        peer.import(source.export());
+        peer.restart();
+        let head = peer.workspace.primary().head();
+        assert_eq!(head.version(), &merged);
+        assert_eq!(head.previous_version(), Some(&local));
+        assert_eq!(
+            head.documents().next().context("merged file")?.text(),
+            "21abc!"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_primary_cannot_publish_a_second_successor() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let mut stale = Workspace::open(&owner.db, &owner.root)?;
+        let before = stale.primary().current_version();
+        owner.create("winner.rs", "first");
+        let error = stale
+            .request(
+                Method::DocumentOpen,
+                json!({
+                    "op_id": uuid(), "path":"stale.rs", "text":"second"
+                }),
+            )
+            .expect_err("stale primary advanced");
+        assert!(error.to_string().contains("stale_version"));
+        assert_eq!(stale.primary().head().version(), &before);
+        owner.restart();
+        let head = owner.workspace.primary().head();
+        assert_eq!(head.previous_version(), Some(&before));
+        assert_eq!(head.documents().len(), 1);
+        assert_eq!(head.documents().next().context("file")?.text(), "first");
+        Ok(())
+    }
+
+    #[test]
     fn projections_share_unchanged_documents_and_keep_historical_unicode_ranges() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let first = instance.create("first.rs", "a한🙂\r\n");
         let second = instance.create("second.rs", "b");
         let id = string(&first, "document_id")?;
         let other = string(&second, "document_id")?;
-        let version = instance.workspace.primary.head_version().to_owned();
+        let version = instance.workspace.primary.current_version().to_string();
         let original = instance
             .workspace
             .primary
@@ -193,12 +562,12 @@ mod tests {
             .expect_err("receipt should fail");
         assert!(error.to_string().contains("injected receipt failure"));
         assert_eq!(
-            instance.workspace.primary.head_version(),
+            instance.workspace.primary.current_version().to_string(),
             document["version"]
         );
         assert_eq!(
-            instance.workspace.primary.current_version().to_string(),
-            instance.workspace.primary.head_version()
+            &instance.workspace.primary.current_version(),
+            instance.workspace.primary.head().version()
         );
         assert!(Arc::ptr_eq(
             &before,

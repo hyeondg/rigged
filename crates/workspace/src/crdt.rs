@@ -41,8 +41,8 @@ impl Thread {
     ) -> Result<Value> {
         validate_path(path)?;
         let found: Vec<_> = self
-            .documents()?
-            .into_iter()
+            .head()
+            .documents()
             .filter(|d| !d.retired && d.path_candidates.iter().any(|p| p == path))
             .collect();
         if found.len() > 1 {
@@ -287,7 +287,7 @@ impl Thread {
         self.document_view(&self.doc, id)?;
         let path = rename.path;
         validate_path(path)?;
-        if self.documents()?.iter().any(|d| {
+        if self.head().documents().any(|d| {
             !d.retired && d.id.to_string() != id && d.path_candidates.iter().any(|p| p == path)
         }) {
             bail!("path_conflict: another document uses the destination path");

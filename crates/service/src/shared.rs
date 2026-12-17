@@ -250,7 +250,7 @@ impl Owner {
                 Ok(hello)
             } else if req.params.get("thread_id").is_some() {
                 let selected = string(&req.params, "thread_id")
-                    .and_then(|id| self.service.workspace.branch_mut(id))
+                    .and_then(|id| self.service.workspace.child(id))
                     .and_then(|child| child.cursor());
                 selected.map(|cursor| {
                     json!({

@@ -23,7 +23,7 @@
 //! let db = root.path().join("project.sqlite");
 //! let _store = Store::open(&db, root.path())?;
 //! let mut project = Workspace::open(&db, root.path())?;
-//! let initial = project.primary().head_version().to_owned();
+//! let initial = project.primary().head().version().clone();
 //! project.request(Method::DocumentOpen, json!({
 //!     "op_id": Uuid::new_v4(),
 //!     "path": "notes.txt",
@@ -31,9 +31,8 @@
 //! }))?;
 //!
 //! let thread = project.primary();
-//! assert!(thread.documents_at_version(&initial)?.is_empty());
-//! let documents = thread.documents()?;
-//! let view = documents.first().ok_or_else(|| anyhow::anyhow!("missing file"))?;
+//! assert!(thread.snapshot_at(&initial)?.documents().next().is_none());
+//! let view = thread.head().documents().next().ok_or_else(|| anyhow::anyhow!("missing file"))?;
 //! assert_eq!(view.text_in(1..3)?, "λ");
 //! assert!(view.text_in(1..2).is_err());
 //! # Ok(())
@@ -45,14 +44,15 @@
 //! - Use [`Workspace::request`] for protocol operations. Browse heads, Delta history
 //!   and fork points with [`Method::ThreadRead`], [`Method::ThreadHistory`] and
 //!   [`Method::ThreadAncestry`] without opening child documents.
-//! - Use [`Workspace::primary`] for the default thread, [`Workspace::scoped_thread`]
-//!   for either kind, or [`Workspace::branch_mut`] when a child is required.
+//! - Use [`Workspace::primary`] for the default thread, [`Workspace::thread`]
+//!   for either kind, or [`Workspace::child`] when a child is required.
 //!   [`Thread::id`] identifies the selection and [`Thread::parent`] returns the
-//!   direct parent checkout captured at creation. [`Thread::head_version`] changes
-//!   as edits are published.
+//!   direct parent checkout captured at creation.
+//! - [`Thread::head`] is the latest content node. Walk [`ThreadSnapshot::previous_version`]
+//!   with [`Thread::snapshot_at`]. [`Thread::current_version`] includes service records.
 //! - Fork through [`Method::ThreadFork`] with a stable operation UUID. Use
 //!   [`Thread::stage_fork`] only to include the fork in a larger transaction.
-//! - Pair a [`DocumentView`] with its version when querying [`Thread::threads_in`].
+//! - Pair a [`DocumentView`] with its version when querying [`Thread::annotations_in`].
 //!   All selection offsets count UTF-8 bytes in that version.
 //! - Use [`Thread::validate_text_base`] before preparing a proposed edit.
 //!   Selective undo is local to a document and session. Its effects persist,
@@ -77,7 +77,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use self::projection::ThreadSnapshot;
+pub use self::projection::ThreadSnapshot;
 
 mod actor;
 mod anchor;
@@ -93,6 +93,7 @@ mod thread;
 
 use anchor::{AnchoredRange, validate_anchored_range};
 use annotation::AnnotationRecord;
+pub use annotation::{AnnotationSpan, Attachment};
 use document::DocumentRecord;
 pub use document::{Document, DocumentView, Edit};
 use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
@@ -100,7 +101,7 @@ pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, OperationId,
     ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, VersionScope, WorkspaceId,
 };
-pub use thread::{Attachment, Thread, ThreadSpan};
+pub use thread::Thread;
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
@@ -255,28 +256,14 @@ impl Workspace {
              ON thread_deltas(thread_id, json_extract(metadata,'$.file_id'), sequence) WHERE source='local';",
         )?;
         tx.commit()?;
-        let mut this = Thread {
-            fork: None,
-            connection,
-            context: Arc::new(WorkspaceContext {
-                root,
-                workspace_id,
-                local_name: format!("uid:{}", rustix::process::geteuid().as_raw()),
-                replica_id,
-            }),
-            snapshot: ThreadSnapshot::new(Version::current(
-                VersionScope::primary(workspace_id),
-                &doc,
-            )),
-            doc,
-            undo: Default::default(),
-        };
-        this.check_lineage(&this.doc)?;
-        validate_stored_ids(&this.doc)?;
-        this.snapshot =
-            this.validate_project_at(&this.doc, this.context.workspace_id, None, |_| true)?;
+        let context = Arc::new(WorkspaceContext {
+            root,
+            workspace_id,
+            local_name: format!("uid:{}", rustix::process::geteuid().as_raw()),
+            replica_id,
+        });
         Ok(Self {
-            primary: this,
+            primary: Thread::restore(connection, context, doc, None)?,
             branches: BTreeMap::new(),
             memory: memory::Memory::default(),
         })
@@ -310,7 +297,7 @@ impl Workspace {
             return self.primary.thread_query(method, &input);
         }
         if let Some(id) = self.requested_child(&input)? {
-            return self.load_child(id)?.branch_request(method, input, None);
+            return self.load_child(id)?.request_child(method, input, None);
         }
         self.primary.request(method, input)
     }
@@ -334,47 +321,19 @@ impl Thread {
         self.validate_base(document_id, &current, &Version::parse(base_version)?)
     }
 
-    /// Borrows the opaque version of the current projection. Copy it before a write
-    /// to read the same state later with [`Self::documents_at_version`].
-    pub fn head_version(&self) -> &str {
-        self.snapshot.token()
-    }
-
-    /// Borrows the shared snapshots of active documents with a unique path.
-    ///
-    /// Excludes documents with multiple candidates and paths claimed by another
-    /// active document. Use [`Self::documents`] to inspect conflicts.
-    pub fn unambiguous_documents(&self) -> impl Iterator<Item = &Arc<Document>> {
-        let mut claimed = BTreeSet::new();
-        let mut conflicts = BTreeSet::new();
-        for document in self.snapshot.documents.values().filter(|doc| !doc.retired) {
-            for path in &document.path_candidates {
-                if !claimed.insert(path) {
-                    conflicts.insert(path);
-                }
-            }
-        }
-        self.snapshot.documents.values().filter(move |doc| {
-            !doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)
-        })
-    }
-
-    /// Projects all documents at the head, including retired and disputed entries.
+    /// Reads every document at an exact revision, including disputed and retired files.
+    /// Pass `None` for the current revision or use [`ThreadSnapshot::documents`]
+    /// to read a content node without resolving a revision.
     ///
     /// # Errors
     ///
-    /// Fails if a stored record cannot be read or projected.
-    pub fn documents(&self) -> Result<Vec<DocumentView>> {
-        self.documents_at(&self.doc)
-    }
-
-    /// Projects all documents at one retained version without moving the head.
-    ///
-    /// # Errors
-    ///
-    /// Fails for an invalid, foreign, or unavailable version or an invalid projection.
-    pub fn documents_at_version(&self, version: &str) -> Result<Vec<DocumentView>> {
-        self.documents_at(&self.at_version(version)?)
+    /// Fails if the revision or any document cannot be resolved.
+    pub fn documents(&self, version: Option<&str>) -> Result<Vec<DocumentView>> {
+        let doc = self.observed_version(version)?;
+        read_map::<DocumentId>(&doc, "documents")?
+            .keys()
+            .map(|id| self.document_view(&doc, &id.to_string()))
+            .collect()
     }
 
     /// Reads a document by UUID and pairs it with the observed version.
@@ -802,8 +761,9 @@ impl Thread {
                 result = self.annotation_view(&self.doc, id)?;
             }
             // Response versions always include their operation's metadata.
+            let after_version = self.current_version();
             if let Some(object) = result.as_object_mut() {
-                object.insert("version".into(), json!(self.current_version()));
+                object.insert("version".into(), json!(after_version));
                 if method != Method::WorkspaceImport
                     && let Some(delta) = deltas.first()
                 {
@@ -814,23 +774,28 @@ impl Thread {
             let result = checked(result)?;
             // A local document command only changes its returned document.
             // Imports can change arbitrary text and path claims, even on bootstrap.
-            let projection = self.validate_project_at(
-                &self.doc,
-                self.context.workspace_id,
-                staged.as_ref(),
-                |id| match method {
-                    Method::WorkspaceImport => true,
-                    Method::WorkspaceRecord => false,
-                    method if method.is_annotation() => false,
-                    _ => result["document_id"]
-                        .as_str()
-                        .is_none_or(|changed| changed == id),
-                },
-            )?;
+            let projection = if projection::advances(&self.doc, &before_version, &after_version)? {
+                Some(self.validate_project_at(
+                    &self.doc,
+                    self.context.workspace_id,
+                    staged.as_ref(),
+                    |id| {
+                        match method {
+                            Method::WorkspaceImport => true,
+                            method if method.is_annotation() => false,
+                            _ => result["document_id"]
+                                .as_str()
+                                .is_none_or(|changed| changed == id),
+                        }
+                    },
+                )?)
+            } else {
+                None
+            };
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let before_version = before_version.to_string();
-            let after_version = projection.token();
+            let after_version = after_version.to_string();
             let thread = self.id().to_string();
             let child_id = self.child_id();
             let tx = self
@@ -853,19 +818,19 @@ impl Thread {
                     bail!("stale_approval: review preconditions changed");
                 }
             }
-            if let Some(child) = child_id {
-                let changed = tx.execute(
+            let changed = if let Some(child) = child_id {
+                tx.execute(
                     "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=? AND version=?",
                     params![snapshot, after_version, child.to_string(), before_version],
-                )?;
-                if changed != 1 {
-                    bail!("stale_version: child head advanced");
-                }
+                )?
             } else {
                 tx.execute(
-                    "UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1",
-                    params![self.context.workspace_id.to_string(), snapshot, after_version],
-                )?;
+                    "UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1 AND version=?",
+                    params![self.context.workspace_id.to_string(), snapshot, after_version, before_version],
+                )?
+            };
+            if changed != 1 {
+                bail!("stale_version: thread head advanced");
             }
             tx.execute(
                 "INSERT INTO workspace_receipts VALUES (?,?,?,?)",
@@ -921,13 +886,15 @@ impl Thread {
                 )?;
             }
             tx.commit()?;
-            self.snapshot.publish(
-                projection,
-                method,
-                result["document_id"]
-                    .as_str()
-                    .or(input["document_id"].as_str()),
-            );
+            if let Some(projection) = projection {
+                self.head.publish(
+                    projection,
+                    method,
+                    result["document_id"]
+                        .as_str()
+                        .or(input["document_id"].as_str()),
+                );
+            }
             Ok(result)
         })();
         match outcome {
@@ -1056,7 +1023,9 @@ impl Thread {
         Ok(())
     }
 
-    fn current_version(&self) -> Version {
+    /// Current Loro revision for replication, optimistic writes and receipts.
+    /// Service records may change it without advancing [`Self::head`].
+    pub fn current_version(&self) -> Version {
         Version::current(self.scope(), &self.doc)
     }
 
@@ -1078,16 +1047,9 @@ impl Thread {
         Ok(view)
     }
 
-    fn documents_at(&self, doc: &LoroDoc) -> Result<Vec<DocumentView>> {
-        read_map::<DocumentId>(doc, "documents")?
-            .keys()
-            .map(|id| self.document_view(doc, &id.to_string()))
-            .collect()
-    }
-
     fn document_metadata(&self) -> Result<Vec<Value>> {
         Ok(self
-            .documents()?
+            .documents(None)?
             .into_iter()
             .map(|d| {
                 json!({
@@ -1243,76 +1205,14 @@ impl Thread {
         staged: Option<&Arc<Document>>,
         refresh: impl Fn(&str) -> bool,
     ) -> Result<ThreadSnapshot> {
-        let identity = require_record(doc, "identity", "workspace")?;
-        if identity["workspace_id"] != workspace_id.to_string()
-            || identity["format"].as_str() != Some(FORMAT)
-        {
-            bail!("workspace_mismatch: envelope identity does not match the replicated workspace");
-        }
-        let mut documents = BTreeMap::new();
-        let staged_id = staged.map(|candidate| candidate.id);
-        for key in read_map::<DocumentId>(doc, "documents")?.into_keys() {
-            let id = key.to_string();
-            let previous = if staged_id == Some(key) {
-                staged
-            } else {
-                self.snapshot.documents.get(&key)
-            };
-            let document = match previous {
-                Some(document) if !refresh(&id) => Arc::clone(document),
-                _ => Document::project(doc, &id, previous)?,
-            };
-            documents.insert(key, document);
-        }
-        let mut attachments = thread::ThreadDirectory::default();
-        for (id, record) in read_map::<AnnotationId>(doc, "annotations")? {
-            let annotation: AnnotationRecord = serde_json::from_value(record)
-                .context("invalid_params: invalid replicated annotation")?;
-            if annotation.annotation_id != id {
-                bail!("invalid_params: annotation identity mismatch");
-            }
-            let document = documents
-                .get(&annotation.original.document_id)
-                .context("invalid_params: annotation references a missing document")?;
-            validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
-            validate_anchored_range(doc, workspace_id, &annotation.original)?;
-            attachments.original(document.id, annotation.annotation_id);
-        }
-        for (key, reply) in read_map::<ReplyId>(doc, "replies")? {
-            if ReplyId::parse(string(&reply, "reply_id")?, "reply_id")? != key {
-                bail!("invalid_params: mismatched reply_id");
-            }
-            require_record(doc, "annotations", string(&reply, "annotation_id")?)?;
-            validate_text(string(&reply, "body")?, MAX_BODY, "replicated reply")?;
-        }
-        for namespace in ["bindings", "statuses"] {
-            let records = read_map::<ClaimId>(doc, namespace)?;
-            for (key, record) in &records {
-                if ClaimId::parse(string(record, "claim_id")?, "claim_id")? != *key {
-                    bail!("invalid_params: mismatched claim_id");
-                }
-                let id = string(record, "annotation_id")?;
-                require_record(doc, "annotations", id)?;
-                validate_supersedes(doc, namespace, id, &record_ids(record, "supersedes")?)?;
-                if namespace == "bindings" {
-                    let target: AnchoredRange = serde_json::from_value(record["target"].clone())?;
-                    validate_anchored_range(doc, workspace_id, &target)?;
-                } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
-                    bail!("invalid_params: invalid replicated annotation status");
-                }
-            }
-            validate_claim_dag(&records, namespace)?;
-            if namespace == "bindings" {
-                attachments.bind(records)?;
-            }
-        }
-        let mut snapshot = ThreadSnapshot::new(Version::current(
-            self.scope_for_workspace(workspace_id),
+        ThreadSnapshot::project(
             doc,
-        ));
-        snapshot.documents = documents;
-        snapshot.attachments = attachments;
-        Ok(snapshot)
+            workspace_id,
+            self.scope_for_workspace(workspace_id),
+            Some(self.head()),
+            staged,
+            refresh,
+        )
     }
 }
 
@@ -1659,10 +1559,10 @@ fn unsuperseded(claims: Vec<(ClaimId, Value)>) -> Result<Vec<(ClaimId, Value)>> 
 impl Thread {
     fn projected(&self, doc: &LoroDoc, id: &str) -> Result<Arc<Document>> {
         let previous = self
-            .snapshot
+            .head
             .documents
             .get(&DocumentId::parse(id, "document_id")?);
-        if self.snapshot.version() == &Version::current(self.scope(), doc) {
+        if self.head.version() == &Version::current(self.scope(), doc) {
             return previous
                 .cloned()
                 .with_context(|| format!("not_found: documents record {id} does not exist"));
@@ -1786,7 +1686,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(conflicting.to_string().starts_with("idempotency_conflict:"));
-        assert_eq!(a.workspace.primary.documents().unwrap().len(), 1);
+        assert_eq!(a.workspace.primary.documents(None).unwrap().len(), 1);
     }
 
     #[test]
@@ -1815,11 +1715,11 @@ mod tests {
         let before = a
             .workspace
             .primary
-            .threads_in(id, &a.workspace.primary.current_version(), 0..13)
+            .annotations_in(id, &a.workspace.primary.current_version(), 0..13)
             .unwrap();
         assert!(matches!(
             before.as_slice(),
-            [ThreadSpan {
+            [AnnotationSpan {
                 attachment: Attachment {
                     ambiguous: false,
                     ..
@@ -1834,7 +1734,7 @@ mod tests {
         let candidates = a
             .workspace
             .primary
-            .threads_in(id, &a.workspace.primary.current_version(), 0..13)
+            .annotations_in(id, &a.workspace.primary.current_version(), 0..13)
             .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().all(|span| span.attachment.ambiguous));
@@ -1842,7 +1742,7 @@ mod tests {
             candidates,
             b.workspace
                 .primary
-                .threads_in(id, &b.workspace.primary.current_version(), 0..13)
+                .annotations_in(id, &b.workspace.primary.current_version(), 0..13)
                 .unwrap()
         );
         let page = a.workspace.request(
@@ -1901,7 +1801,7 @@ mod tests {
         let at_creation = a
             .workspace
             .primary
-            .documents_at_version(doc["version"].as_str().unwrap())
+            .documents(Some(doc["version"].as_str().unwrap()))
             .unwrap();
         assert_eq!(at_creation[0].text(), "a한🙂z");
     }
@@ -1917,7 +1817,7 @@ mod tests {
         );
         let before = a.export();
         let before_documents =
-            serde_json::to_value(a.workspace.primary.documents().unwrap()).unwrap();
+            serde_json::to_value(a.workspace.primary.documents(None).unwrap()).unwrap();
         let before_annotation = a
             .workspace
             .primary
@@ -1963,7 +1863,7 @@ mod tests {
             before["version"].as_str().unwrap()
         );
         assert_eq!(
-            serde_json::to_value(a.workspace.primary.documents().unwrap()).unwrap(),
+            serde_json::to_value(a.workspace.primary.documents(None).unwrap()).unwrap(),
             before_documents
         );
         assert_eq!(
@@ -2100,7 +2000,7 @@ mod tests {
     }
 
     #[test]
-    fn native_thread_index_tracks_origins_and_historical_bindings() -> Result<()> {
+    fn native_annotation_index_tracks_origins_and_historical_bindings() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let first = instance.create("one.rs", "abcde");
         let second = instance.create("two.rs", "한🙂");
@@ -2114,20 +2014,23 @@ mod tests {
         );
         let thread_id = string(&note, "annotation_id")?;
         let version = instance.workspace.primary.current_version();
-        let original = instance.workspace.primary.threads_in(id, &version, 2..3)?;
+        let original = instance
+            .workspace
+            .primary
+            .annotations_in(id, &version, 2..3)?;
         assert_eq!(original.len(), 1);
         assert!(
             instance
                 .workspace
                 .primary
-                .threads_in(id, &version, 4..4)?
+                .annotations_in(id, &version, 4..4)?
                 .is_empty()
         );
         assert!(
             instance
                 .workspace
                 .primary
-                .threads_in(other, &version, 1..2)
+                .annotations_in(other, &version, 1..2)
                 .is_err()
         );
         instance.request(
@@ -2138,26 +2041,26 @@ mod tests {
             instance
                 .workspace
                 .primary
-                .snapshot
-                .thread_indexes
+                .head
+                .annotation_indexes
                 .contains_key(&DocumentId::parse(id, "document_id")?)
         );
         instance.edit(id, 0..0, "한");
-        let shifted = instance.workspace.primary.threads_in(
+        let shifted = instance.workspace.primary.annotations_in(
             id,
             &instance.workspace.primary.current_version(),
             4..5,
         )?;
         assert!(matches!(
             shifted.as_slice(),
-            [ThreadSpan {
+            [AnnotationSpan {
                 range: Range { start: 4, end: 7 },
                 ..
             }]
         ));
         instance.request(Method::DocumentUndo, json!({"document_id":id}));
         assert_eq!(
-            instance.workspace.primary.threads_in(
+            instance.workspace.primary.annotations_in(
                 id,
                 &instance.workspace.primary.current_version(),
                 2..3
@@ -2166,7 +2069,7 @@ mod tests {
         );
         instance.request(Method::DocumentRedo, json!({"document_id":id}));
         assert_eq!(
-            instance.workspace.primary.threads_in(
+            instance.workspace.primary.annotations_in(
                 id,
                 &instance.workspace.primary.current_version(),
                 4..5
@@ -2179,11 +2082,14 @@ mod tests {
             instance
                 .workspace
                 .primary
-                .threads_in(id, &instance.workspace.primary.current_version(), 0..8)?
+                .annotations_in(id, &instance.workspace.primary.current_version(), 0..8)?
                 .is_empty()
         );
         assert_eq!(
-            instance.workspace.primary.threads_in(id, &version, 2..3)?,
+            instance
+                .workspace
+                .primary
+                .annotations_in(id, &version, 2..3)?,
             original
         );
         instance.request(Method::DocumentUndo, json!({"document_id":id}));
@@ -2197,7 +2103,7 @@ mod tests {
             instance
                 .workspace
                 .primary
-                .threads_in(id, &instance.workspace.primary.current_version(), 4..5)?
+                .annotations_in(id, &instance.workspace.primary.current_version(), 4..5)?
                 .is_empty()
         );
         let before = instance.workspace.primary.current_version();
@@ -2205,7 +2111,7 @@ mod tests {
             instance
                 .workspace
                 .primary
-                .threads_in(other, &before, 0..7)?
+                .annotations_in(other, &before, 0..7)?
                 .is_empty()
         );
         instance.request(
@@ -2220,20 +2126,29 @@ mod tests {
             instance
                 .workspace
                 .primary
-                .threads_in(id, &after, 0..8)?
+                .annotations_in(id, &after, 0..8)?
                 .is_empty()
         );
-        let rebound = instance.workspace.primary.threads_in(other, &after, 3..3)?;
+        let rebound = instance
+            .workspace
+            .primary
+            .annotations_in(other, &after, 3..3)?;
         assert!(
-            matches!(rebound.as_slice(), [ThreadSpan{attachment: Attachment {claim_id:Some(claim),ambiguous:false,..},..}] if claim.to_string()=="5468b4f4-6091-50c7-9fa5-7776c0f54cba")
+            matches!(rebound.as_slice(), [AnnotationSpan{attachment: Attachment {claim_id:Some(claim),ambiguous:false,..},..}] if claim.to_string()=="5468b4f4-6091-50c7-9fa5-7776c0f54cba")
         );
         instance.restart();
         assert_eq!(
-            instance.workspace.primary.threads_in(other, &after, 3..7)?,
+            instance
+                .workspace
+                .primary
+                .annotations_in(other, &after, 3..7)?,
             rebound
         );
         assert_eq!(
-            instance.workspace.primary.threads_in(id, &version, 2..3)?,
+            instance
+                .workspace
+                .primary
+                .annotations_in(id, &version, 2..3)?,
             original
         );
         Ok(())

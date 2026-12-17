@@ -88,7 +88,7 @@ impl Workspace {
         if method == Method::IntegrationPrepare {
             return self.prepare_integration(input, store);
         }
-        let parent = self.scoped_thread(target)?;
+        let parent = self.thread(target)?;
         if method == Method::IntegrationList {
             return parent.review_sources(input);
         }
@@ -187,7 +187,7 @@ impl Workspace {
         let target = string(input, "thread_id")?;
         let source = string(input, "source_thread_id")?;
         let file = string(input, "file_id")?;
-        let child = self.branch_mut(source)?;
+        let child = self.child(source)?;
         let (parent_id, parent_version) = child.parent().context("missing child")?;
         ensure!(
             parent_id.to_string() == target,
@@ -255,7 +255,7 @@ impl Workspace {
             source_deltas.len() <= 1024,
             "budget_exceeded: too many source edits"
         );
-        let parent = self.scoped_thread(target)?;
+        let parent = self.thread(target)?;
         let base = parent.document_view(&parent.checkout(&fork)?, file)?;
         let current = parent.live_file(file)?;
         ensure!(
@@ -305,7 +305,7 @@ impl Thread {
         validate_path(path)?;
         ensure!(
             !self
-                .snapshot
+                .head
                 .documents
                 .iter()
                 .any(|(id, other)| id.to_string() != file
@@ -384,7 +384,7 @@ impl Thread {
         );
         ensure!(
             candidate["source_version"] == head
-                && candidate["target_version"] == self.head_version(),
+                && candidate["target_version"] == self.current_version().to_string(),
             "stale_approval: Thread advanced, prepare another comparison"
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {

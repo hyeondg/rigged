@@ -89,7 +89,7 @@ impl Service {
             for event in page["items"].as_array().context("missing notifications")? {
                 let mut event = event.clone();
                 event["default_thread"] =
-                    json!(event["thread_id"] == self.workspace.primary().default_thread_id());
+                    json!(event["thread_id"] == self.workspace.primary().id().to_string());
                 self.emit("responsibility.progress", event).await?;
             }
             *cursor = page["next"]
@@ -187,7 +187,7 @@ impl Service {
                 value.as_bool().context("invalid_params: expected boolean")
             })?;
             let file = string(input, "file_id")?;
-            let document = self.workspace.scoped_thread(thread)?.document(file, None)?;
+            let document = self.workspace.thread(thread)?.document(file, None)?;
             let profile = self.scheduled_profile(actor)?;
             let revision = profile.revision()?;
             ensure!(
@@ -305,9 +305,9 @@ impl Service {
             Some(version) => version.clone(),
             None => self
                 .workspace
-                .scoped_thread(&plan.thread_id)?
-                .head_version()
-                .to_owned(),
+                .thread(&plan.thread_id)?
+                .current_version()
+                .to_string(),
         };
         let occurrence = Occurrence {
             id: Uuid::new_v4().to_string(),
@@ -363,7 +363,7 @@ impl Service {
         let mut profile = profile.clone();
         profile.restrict(0);
         profile.grants.allow_drafts &= plan.allow_drafts;
-        let branch = self.workspace.scoped_thread(&plan.thread_id)?;
+        let branch = self.workspace.thread(&plan.thread_id)?;
         let document = branch.document(&plan.file_id, Some(&occurrence.source_version))?;
         if document.retired
             || document.path_candidates.len() != 1
@@ -379,7 +379,7 @@ impl Service {
             .agent_actor(&plan.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
         let fork = if actor.grants.enabled(Permission::ProposeEdit) {
-            Some(branch.stage_fork(&occurrence.source_version, actor.clone())?)
+            Some(branch.stage_fork(&document.version, actor.clone())?)
         } else {
             None
         };

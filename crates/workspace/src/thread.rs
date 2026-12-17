@@ -1,50 +1,45 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use coordinates::search_end;
 use loro::{CommitOptions, ExportMode, LoroDoc};
 use protocol::{
-    ClaimId, DocumentId, Method, OperationId, RootId, ThreadId, Version, VersionScope, WorkspaceId,
+    DocumentId, Method, OperationId, RootId, ThreadId, Version, VersionScope, WorkspaceId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use store::StagedFork;
-use sum_tree::{ContextLessSummary, Item, SumTree};
 use uuid::Uuid;
 
 use super::{
-    Actor, AnchoredRange, AnnotationId, DeltaId, Document, MutationOrigin, RunId, TaskId,
-    ThreadSnapshot, Workspace, checked, crdt, hash, insert_record, optional_string, read_map,
-    require_record, stable_uuid, string, unsuperseded,
+    Actor, AnnotationId, DeltaId, MutationOrigin, RunId, TaskId, ThreadSnapshot, Workspace,
+    checked, crdt, hash, insert_record, optional_string, read_map, require_record, stable_uuid,
+    string,
 };
 
-/// A branch of project history with its own Loro state and document projections.
-///
-/// A thread can contain many files and discussions. A [`crate::ThreadSpan`] locates
-/// one discussion within a file. Keep version tokens with their originating thread.
+/// One edge of the workspace tree. Publications on this edge are linear,
+/// even when a single import merges concurrent edits. Follow [`Self::parent`]
+/// only after reaching the first snapshot of this thread.
 pub struct Thread {
-    pub(super) fork: Option<ForkPoint>,
+    fork: Option<ForkPoint>,
     pub(super) connection: Connection,
     pub(super) context: Arc<super::WorkspaceContext>,
     pub(super) doc: LoroDoc,
-    pub(super) snapshot: ThreadSnapshot,
+    pub(super) head: ThreadSnapshot,
     pub(super) undo: crdt::UndoState,
 }
 
 pub(super) struct ForkPoint {
     thread_id: ThreadId,
-    pub(super) parent_id: ThreadId,
+    parent_id: ThreadId,
     parent_version: Version,
-    pub(super) initial_version: Version,
-    pub(super) inherited_through: i64,
+    initial_version: Version,
+    inherited_through: i64,
 }
 
 impl ForkPoint {
-    pub(super) fn parent_json(&self) -> Value {
+    fn parent_json(&self) -> Value {
         json!({"thread_id": self.parent_id, "version": self.parent_version})
     }
 
@@ -289,9 +284,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: WorkspaceId) -> Result<()
 }
 
 impl Thread {
-    /// The routing UUID for this loaded thread. Use [`Self::default_thread_id`]
-    /// to identify the primary thread even when this is a child. A routing UUID
-    /// alone cannot identify a particular checkout.
+    /// Identifies this edge. Use `workspace.primary().id()` for the root.
     pub fn id(&self) -> ThreadId {
         self.child_id().unwrap_or_else(|| self.primary_thread_id())
     }
@@ -302,11 +295,6 @@ impl Thread {
         self.fork
             .as_ref()
             .map(|fork| (fork.parent_id, &fork.parent_version))
-    }
-
-    /// Returns the workspace's root thread UUID, even when called on a child.
-    pub fn default_thread_id(&self) -> String {
-        self.primary_thread_id().to_string()
     }
 
     pub(super) fn primary_thread_id(&self) -> ThreadId {
@@ -393,7 +381,7 @@ impl Workspace {
     /// # Errors
     ///
     /// Fails if the ID is invalid or the requested branch cannot be restored.
-    pub fn scoped_thread(&mut self, id: &str) -> Result<&mut Thread> {
+    pub fn thread(&mut self, id: &str) -> Result<&mut Thread> {
         self.thread_by_id(ThreadId::parse(id, "thread_id")?)
     }
 
@@ -407,12 +395,12 @@ impl Workspace {
 
     /// Resolves a child UUID and rejects the primary. Use this for child-only
     /// operations such as binding a connection or selecting an integration source.
-    /// Use [`Self::scoped_thread`] when either kind is valid.
+    /// Use [`Self::thread`] when either kind is valid.
     ///
     /// # Errors
     ///
     /// Fails if the UUID is malformed or does not identify a loadable child.
-    pub fn branch_mut(&mut self, id: &str) -> Result<&mut Thread> {
+    pub fn child(&mut self, id: &str) -> Result<&mut Thread> {
         self.load_child(ThreadId::parse(id, "thread_id")?)
     }
 
@@ -427,7 +415,7 @@ impl Workspace {
 }
 
 impl Thread {
-    pub(super) fn fork_point(&self, thread_id: ThreadId) -> Result<ForkPoint> {
+    fn fork_point(&self, thread_id: ThreadId) -> Result<ForkPoint> {
         // Reject orphaned links and cycles even when an ancestry page stops at this edge.
         // Inherited entries form a prefix. Check its two neighbors by index
         // so browsing a fork does not scan its entire history.
@@ -494,24 +482,46 @@ impl Thread {
             version.to_string() == head,
             "storage: inconsistent child checkpoint"
         );
-        self.validate_fork_path(&doc, &fork)?;
         let connection = super::open_connection(std::path::Path::new(
             self.connection
                 .path()
                 .context("storage: missing database path")?,
         ))?;
-        let mut child = Self {
-            fork: Some(fork),
+        Self::restore(connection, Arc::clone(&self.context), doc, Some(fork))
+    }
+
+    pub(super) fn restore(
+        connection: Connection,
+        context: Arc<super::WorkspaceContext>,
+        doc: LoroDoc,
+        fork: Option<ForkPoint>,
+    ) -> Result<Self> {
+        let scope = fork.as_ref().map_or_else(
+            || VersionScope::primary(context.workspace_id),
+            |point| VersionScope::fork(point.thread_id),
+        );
+        let mut head =
+            ThreadSnapshot::project(&doc, context.workspace_id, scope, None, None, |_| true)?;
+        head.restore_history(
+            &connection,
+            fork.as_ref().map(|point| point.thread_id),
+            &doc,
+        )?;
+        let thread = Self {
+            fork,
             connection,
-            context: self.context.clone(),
-            snapshot: ThreadSnapshot::new(version),
+            context,
+            head,
             doc,
             undo: Default::default(),
         };
-        super::validate_stored_ids(&child.doc)?;
-        child.snapshot =
-            child.validate_project_at(&child.doc, child.context.workspace_id, None, |_| true)?;
-        Ok(child)
+        if let Some(fork) = &thread.fork {
+            thread.validate_fork_path(&thread.doc, fork)?;
+        } else {
+            thread.check_lineage(&thread.doc)?;
+        }
+        super::validate_stored_ids(&thread.doc)?;
+        Ok(thread)
     }
 
     fn validate_fork_path(&self, doc: &LoroDoc, fork: &ForkPoint) -> Result<()> {
@@ -562,7 +572,7 @@ impl Thread {
     ///
     /// Fails on the primary thread, for unsupported operations, or when validation
     /// or execution of the branch request fails.
-    pub fn branch_request(
+    pub fn request_child(
         &mut self,
         method: Method,
         mut input: Value,
@@ -649,27 +659,35 @@ impl Thread {
         Ok(())
     }
 
-    pub(super) fn history_bound(&self, version: &Version) -> Result<i64> {
+    pub(super) fn require_published(&self, version: &Version) -> Result<()> {
         version.checked_frontiers(self.scope())?;
-        let inherited = match &self.fork {
-            Some(fork) if version == &fork.initial_version => return Ok(fork.inherited_through),
-            Some(fork) => fork.inherited_through,
-            None => 0,
-        };
-        let base = version.to_string();
-        let child = self.child_id().map(|id| id.to_string());
+        if self
+            .fork
+            .as_ref()
+            .is_some_and(|fork| version == &fork.initial_version)
+            || version == &self.current_version()
+        {
+            return Ok(());
+        }
         // A detached edit can lack its operation metadata. Use only published
         // checkpoints so the inherited prefix always includes its provenance.
-        let retained = version == self.snapshot.version()
-            || self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ?1 AND (after_version=?2 OR before_version=?2))",
-                params![child, base],
-                |row| row.get::<_, bool>(0),
-            )?;
+        let retained: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ?1 AND (after_version=?2 OR before_version=?2))",
+            params![self.child_id().map(|id| id.to_string()), version.to_string()],
+            |row| row.get(0),
+        )?;
         ensure!(
             retained,
             "unavailable_history: expected an admitted Thread version"
         );
+        Ok(())
+    }
+
+    pub(super) fn history_bound(&self, version: &Version) -> Result<i64> {
+        self.require_published(version)?;
+        let inherited = self.fork.as_ref().map_or(0, |fork| fork.inherited_through);
+        let child = self.child_id().map(|id| id.to_string());
+        let base = version.to_string();
         // Only the local suffix varies with the checkpoint. A single import
         // can publish multiple Deltas at the same change sequence.
         let through = self.connection.query_row(
@@ -714,10 +732,10 @@ impl Thread {
         }
         // Resolve an omitted cursor only after replaying any earlier receipt.
         let base = match input.get("version") {
-            None => self.head_version(),
-            Some(_) => string(input, "version")?,
+            None => self.current_version(),
+            Some(_) => Version::parse(string(input, "version")?)?,
         };
-        let fork = self.stage_fork(base, self.local_actor())?;
+        let fork = self.stage_fork(&base, self.local_actor())?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -735,9 +753,8 @@ impl Thread {
     ///
     /// Fails if the base cannot be reconstructed in this lineage or the child
     /// snapshot or receipt cannot be produced.
-    pub fn stage_fork(&self, base: &str, actor: Actor) -> Result<StagedFork> {
-        let base = Version::parse(base)?;
-        let inherited = self.history_bound(&base)?;
+    pub fn stage_fork(&self, base: &Version, actor: Actor) -> Result<StagedFork> {
+        let inherited = self.history_bound(base)?;
         let child = self
             .doc
             .fork_at(base.frontiers())
@@ -879,29 +896,6 @@ const LIST_THREADS_QUERY: &str =
      FROM thread_metadata WHERE (?1 OR kind<>'subagent')
      ORDER BY updated_at DESC,revision DESC LIMIT ?2 OFFSET ?3";
 
-#[derive(Serialize)]
-struct ThreadMetadata {
-    thread_id: ThreadId,
-    version: Version,
-    parent_id: Option<ThreadId>,
-    kind: String,
-    created_at: i64,
-    updated_at: i64,
-    inherited_through: i64,
-}
-
-#[derive(Serialize)]
-struct ThreadHead {
-    workspace_id: WorkspaceId,
-    root_id: RootId,
-    thread_id: ThreadId,
-    version: Version,
-    parent: Option<Value>,
-    stream_id: String,
-    through: i64,
-    inherited_through: i64,
-}
-
 fn page_bounds(input: &Value, head: i64, kind: &str) -> Result<(i64, i64)> {
     let after = page_index(input, "after")?;
     let through = if input.get("through").is_some() {
@@ -949,30 +943,40 @@ impl Thread {
             branch.map(|id| id.to_string()),
         ])?;
         let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
-        let head = ThreadHead {
-            workspace_id: self.context.workspace_id,
-            root_id: self.root_id(),
-            thread_id: selected,
-            version: self.checked_version(selected, row.get_ref(0)?.as_str()?)?,
-            parent,
-            stream_id: self.stream_for(branch),
-            inherited_through,
-            through: row.get(1)?,
-        };
+        let version = self.checked_version(selected, row.get_ref(0)?.as_str()?)?;
+        let through: i64 = row.get(1)?;
+        let stream = self.stream_for(branch);
+        let mut response = json!({
+            "thread_id": selected, "stream_id": stream, "parent": parent,
+            "inherited_through": inherited_through, "through": through,
+        });
         if method == Method::ThreadHistory {
-            return self.thread_history(input, &head);
+            ensure!(
+                string(input, "stream_id")? == stream,
+                "resnapshot: wrong history stream"
+            );
+            let (after, through) = page_bounds(input, through, "history")?;
+            let (next, items) = self.history_page(selected, after, through, page_size(input)?)?;
+            response["through"] = through.into();
+            response["next"] = next.into();
+            response["done"] = (next >= through).into();
+            response["items"] = items.into();
+        } else {
+            response["workspace_id"] = json!(self.context.workspace_id);
+            response["root_id"] = json!(self.root_id());
+            response["version"] = json!(version);
         }
-        checked(serde_json::to_value(head)?)
+        checked(response)
     }
 
-    fn thread_history(&self, input: &Value, head: &ThreadHead) -> Result<Value> {
-        let thread = head.thread_id.to_string();
-        ensure!(
-            string(input, "stream_id")? == head.stream_id,
-            "resnapshot: wrong history stream"
-        );
-        let (after, through) = page_bounds(input, head.through, "history")?;
-        let limit = page_size(input)?;
+    fn history_page(
+        &self,
+        thread: ThreadId,
+        after: i64,
+        through: i64,
+        limit: i64,
+    ) -> Result<(i64, Vec<Value>)> {
+        let thread = thread.to_string();
         let mut statement = self.connection.prepare(
             "SELECT e.sequence,d.source,d.metadata,c.before_version,c.after_version,d.thread_id
             FROM thread_history_entries e JOIN thread_deltas d USING(delta_id)
@@ -998,11 +1002,7 @@ impl Thread {
             item["origin_thread_id"] = origin.into();
             items.push(item);
         }
-        checked(
-            json!({"thread_id":thread,"stream_id":head.stream_id,"through":through,
-            "parent":head.parent,"inherited_through":head.inherited_through,
-            "next":next,"done":next>=through,"items":items}),
-        )
+        Ok((next, items))
     }
 
     fn thread_children(&self, parent: ThreadId, input: &Value) -> Result<Value> {
@@ -1063,18 +1063,18 @@ impl Thread {
                 .map(|id| ThreadId::parse(&id, "thread_id"))
                 .transpose()?;
             let thread_id = branch.unwrap_or_else(|| self.primary_thread_id());
-            items.push(ThreadMetadata {
-                thread_id,
-                version: self.checked_version(thread_id, row.get_ref(3)?.as_str()?)?,
-                parent_id: row
-                    .get::<_, Option<String>>(1)?
-                    .map(|id| ThreadId::parse(&id, "parent_id"))
-                    .transpose()?,
-                kind: row.get(2)?,
-                created_at: row.get(4)?,
-                updated_at: row.get(5)?,
-                inherited_through: row.get(6)?,
-            });
+            let parent_id = row
+                .get::<_, Option<String>>(1)?
+                .map(|id| ThreadId::parse(&id, "parent_id"))
+                .transpose()?;
+            let version = self.checked_version(thread_id, row.get_ref(3)?.as_str()?)?;
+            items.push(json!({
+                "thread_id": thread_id, "version": version, "parent_id": parent_id,
+                "kind": row.get_ref(2)?.as_str()?,
+                "created_at": row.get::<_, i64>(4)?,
+                "updated_at": row.get::<_, i64>(5)?,
+                "inherited_through": row.get::<_, i64>(6)?,
+            }));
         }
         let done = items.len() <= limit as usize;
         items.truncate(limit as usize);
@@ -1105,276 +1105,6 @@ impl Thread {
             json!({"workspace_id":self.context.workspace_id,"thread_id":selected,
             "primary_thread_id":root,"items":items,"next":next,"done":next.is_none()}),
         )
-    }
-}
-
-/// One native attachment at a requested frontier. A concurrent rebind can
-/// yield several candidates for one discussion, even across documents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ThreadSpan {
-    #[serde(flatten)]
-    /// Half-open UTF-8 byte range at the queried version. Empty ranges represent points.
-    pub range: Range<usize>,
-    #[serde(flatten)]
-    /// Discussion and binding that produced this span.
-    pub attachment: Attachment,
-}
-
-/// Identifies one candidate location for a discussion returned by [`Thread::threads_in`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct Attachment {
-    /// UUID shared by all candidates for the same discussion.
-    pub annotation_id: AnnotationId,
-    /// Explicit binding UUID, or `None` for the original anchor.
-    pub claim_id: Option<ClaimId>,
-    /// Whether multiple active bindings exist, including bindings in other documents.
-    pub ambiguous: bool,
-}
-
-#[derive(Clone)]
-pub struct Bounds {
-    min_start: usize,
-    max_end: usize,
-}
-
-impl ContextLessSummary for Bounds {
-    fn zero() -> Self {
-        Self {
-            min_start: usize::MAX,
-            max_end: 0,
-        }
-    }
-
-    fn add_summary(&mut self, other: &Self) {
-        self.min_start = self.min_start.min(other.min_start);
-        self.max_end = self.max_end.max(other.max_end);
-    }
-}
-
-impl ThreadSpan {
-    fn sort_key(&self) -> (usize, usize, Attachment) {
-        (self.range.start, self.range.end, self.attachment)
-    }
-}
-
-impl Ord for ThreadSpan {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.sort_key().cmp(&other.sort_key())
-    }
-}
-
-impl PartialOrd for ThreadSpan {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Item for ThreadSpan {
-    type Summary = Bounds;
-
-    fn summary(&self, (): ()) -> Bounds {
-        Bounds {
-            min_start: self.range.start,
-            max_end: search_end(&self.range),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct ThreadIndex(SumTree<ThreadSpan>);
-
-impl ThreadIndex {
-    fn new(mut spans: Vec<ThreadSpan>) -> Self {
-        spans.sort_unstable();
-        Self(SumTree::from_iter(spans, ()))
-    }
-
-    pub(super) fn intersecting(&self, range: Range<usize>) -> Vec<ThreadSpan> {
-        let start = range.start;
-        let end = search_end(&range);
-        self.0
-            .filter::<_, ()>((), |bounds| {
-                bounds.min_start < end && bounds.max_end > start
-            })
-            .filter(|span| coordinates::overlaps(&span.range, &range))
-            .cloned()
-            .collect()
-    }
-}
-
-// Keep only keys at the published frontier. Quotes, origins and cursors
-// remain in Loro until a document actually needs an interval index.
-#[derive(Default)]
-pub(super) struct ThreadDirectory(BTreeMap<DocumentId, Vec<Attachment>>);
-
-impl ThreadDirectory {
-    pub(super) fn original(&mut self, document: DocumentId, annotation_id: AnnotationId) {
-        self.0.entry(document).or_default().push(Attachment {
-            annotation_id,
-            claim_id: None,
-            ambiguous: false,
-        });
-    }
-
-    pub(super) fn bind(&mut self, records: BTreeMap<ClaimId, Value>) -> Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut bindings = BTreeMap::<AnnotationId, Vec<_>>::new();
-        for (key, claim) in records {
-            bindings
-                .entry(AnnotationId::parse(
-                    string(&claim, "annotation_id")?,
-                    "annotation_id",
-                )?)
-                .or_default()
-                .push((key, claim));
-        }
-        for entries in self.0.values_mut() {
-            entries.retain(|entry| !bindings.contains_key(&entry.annotation_id));
-        }
-        for (annotation_id, claims) in bindings {
-            let active = unsuperseded(claims)?;
-            // Count candidates before partitioning by document.
-            let ambiguous = active.len() > 1;
-            for (key, claim) in active {
-                let document =
-                    DocumentId::parse(string(&claim["target"], "document_id")?, "document_id")?;
-                self.0.entry(document).or_default().push(Attachment {
-                    annotation_id,
-                    claim_id: Some(key),
-                    ambiguous,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn associations(&self) -> impl Iterator<Item = (DocumentId, AnnotationId)> {
-        self.0.iter().flat_map(|(file, entries)| {
-            entries
-                .iter()
-                .map(move |entry| (*file, entry.annotation_id))
-        })
-    }
-
-    pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
-        let mut directory = Self::default();
-        for (id, annotation) in read_map::<AnnotationId>(doc, "annotations")? {
-            directory.original(
-                DocumentId::parse(
-                    string(&annotation["original"], "document_id")?,
-                    "document_id",
-                )?,
-                id,
-            );
-        }
-        directory.bind(read_map::<ClaimId>(doc, "bindings")?)?;
-        Ok(directory)
-    }
-}
-
-impl Thread {
-    fn build_thread_index(
-        &self,
-        doc: &LoroDoc,
-        document: &Document,
-        current: bool,
-    ) -> Result<ThreadIndex> {
-        let historical;
-        let directory = if current {
-            &self.snapshot.attachments
-        } else {
-            historical = ThreadDirectory::historical(doc)?;
-            &historical
-        };
-        let mut spans = Vec::new();
-        for entry in directory.0.get(&document.id).into_iter().flatten() {
-            let value = match &entry.claim_id {
-                Some(key) => require_record(doc, "bindings", &key.to_string())?["target"].take(),
-                None => require_record(doc, "annotations", &entry.annotation_id.to_string())?["original"].take(),
-            };
-            let range: AnchoredRange = serde_json::from_value(value)?;
-            let target = self.resolve_in(doc, &range, document)?;
-            if matches!(
-                target["status"].as_str(),
-                Some("present_unchanged" | "present_modified" | "partially_deleted")
-            ) {
-                spans.push(ThreadSpan {
-                    attachment: *entry,
-                    range: coordinates::selection(&target)?,
-                });
-            }
-        }
-        Ok(ThreadIndex::new(spans))
-    }
-
-    /// Return all native and explicitly bound spans in deterministic range order.
-    /// Resolve inferred semantic attachments separately from these native facts.
-    ///
-    /// Pass `&view.version` from the corresponding [document view](crate::DocumentView).
-    /// The query uses UTF-8 byte offsets at `version`. Empty ranges select points,
-    /// including the end of the file. Retired documents yield no spans.
-    ///
-    /// # Errors
-    ///
-    /// Fails for an unavailable document or version, invalid byte boundaries,
-    /// or an attachment that cannot be projected.
-    pub fn threads_in(
-        &mut self,
-        document_id: &str,
-        version: &Version,
-        range: Range<usize>,
-    ) -> Result<Vec<ThreadSpan>> {
-        let doc = self.checkout(version)?;
-        let document = self.projected(&doc, document_id)?;
-        document.validate_range(&range)?;
-        if document.retired {
-            return Ok(Vec::new());
-        }
-        Ok(self.thread_index(&doc, &document)?.intersecting(range))
-    }
-
-    pub(super) fn thread_index(
-        &mut self,
-        doc: &LoroDoc,
-        document: &Document,
-    ) -> Result<ThreadIndex> {
-        let current = &Version::current(self.scope(), doc) == self.snapshot.version();
-        if current && let Some(index) = self.snapshot.thread_indexes.get(&document.id) {
-            return Ok(index.clone());
-        }
-        let index = self.build_thread_index(doc, document, current)?;
-        if current {
-            self.snapshot
-                .thread_indexes
-                .insert(document.id, index.clone());
-        }
-        Ok(index)
-    }
-}
-
-impl ThreadSnapshot {
-    pub(super) fn publish(&mut self, mut next: Self, method: Method, document_id: Option<&str>) {
-        next.thread_indexes = std::mem::take(&mut self.thread_indexes);
-        match method {
-            Method::AnnotationReply
-            | Method::AnnotationSetStatus
-            | Method::WorkspaceRecord
-            | Method::DocumentRename => {}
-            // A rebind can supersede any number of claims in different documents.
-            Method::WorkspaceImport | Method::AnnotationRebind => next.thread_indexes.clear(),
-            _ => {
-                if let Some(id) =
-                    document_id.and_then(|id| DocumentId::parse(id, "document_id").ok())
-                {
-                    next.thread_indexes.remove(&id);
-                } else {
-                    next.thread_indexes.clear();
-                }
-            }
-        }
-        *self = next;
     }
 }
 
@@ -1439,6 +1169,8 @@ mod tests {
         assert_eq!(items[3]["base_version"], vscode["authored_version"]);
         assert_eq!(items[3]["authored_version"], next["authored_version"]);
         assert_eq!(items[3]["after_version"], next["version"]);
+        let detached = Version::parse(string(&items[3], "authored_version")?)?;
+        assert!(instance.workspace.primary().snapshot_at(&detached).is_err());
         assert_eq!(
             instance
                 .workspace
@@ -1555,7 +1287,7 @@ mod tests {
                 .to_string()
                 .contains("injected delta failure")
         );
-        assert!(instance.workspace.primary.documents()?.is_empty());
+        assert!(instance.workspace.primary.documents(None)?.is_empty());
         instance.restart();
         assert_eq!(
             before,
@@ -1746,7 +1478,7 @@ mod tests {
                 original,
                 second.workspace.request(Method::ThreadRead, json!({}))?
             );
-            assert!(second.workspace.primary.documents()?.is_empty());
+            assert!(second.workspace.primary.documents(None)?.is_empty());
         }
         Ok(())
     }
@@ -1766,11 +1498,11 @@ mod tests {
         let child = fork(owner, &root, "child")?;
         let primary_id = string(&root, "thread_id")?;
         let child_id = string(&child, "thread_id")?;
-        assert!(owner.scoped_thread(primary_id)?.parent().is_none());
-        assert!(owner.branch_mut(primary_id).is_err());
-        let selected = owner.scoped_thread(child_id)?;
+        assert!(owner.thread(primary_id)?.parent().is_none());
+        assert!(owner.child(primary_id).is_err());
+        let selected = owner.thread(child_id)?;
         assert_eq!(selected.id().to_string(), child_id);
-        assert_eq!(selected.default_thread_id(), primary_id);
+        assert_ne!(selected.id().to_string(), primary_id);
         let (parent_id, parent_version) = selected.parent().context("missing parent")?;
         assert_eq!(parent_id.to_string(), primary_id);
         assert_eq!(parent_version.to_string(), string(&root, "version")?);
@@ -1781,7 +1513,7 @@ mod tests {
         assert!(selected.check_thread_scope(&root).is_err());
         assert!(
             selected
-                .branch_request(Method::ThreadList, json!({}), None)
+                .request_child(Method::ThreadList, json!({}), None)
                 .is_err()
         );
         Ok(())
@@ -1795,7 +1527,7 @@ mod tests {
         let child = fork(owner, &root, "child")?;
         let leaf = fork(owner, &child, "leaf")?;
         let leaf_id = string(&leaf, "thread_id")?;
-        let selected = owner.branch_mut(leaf_id)?;
+        let selected = owner.child(leaf_id)?;
         let damaged = selected.doc.fork();
         damaged
             .get_map(map_root("identity"))
@@ -1813,14 +1545,12 @@ mod tests {
         instance.restart();
         let error = instance
             .workspace
-            .branch_mut(leaf_id)
+            .child(leaf_id)
             .err()
             .context("accepted missing ancestor")?;
         assert!(error.to_string().contains("missing fork marker"), "{error}");
         assert!(instance.workspace.branches.is_empty());
-        instance
-            .workspace
-            .branch_mut(string(&child, "thread_id")?)?;
+        instance.workspace.child(string(&child, "thread_id")?)?;
         Ok(())
     }
 
@@ -1831,13 +1561,13 @@ mod tests {
         let head = workspace.request(Method::ThreadRead, json!({}))?;
         let first = fork(workspace, &head, "first")?;
         let first_id = string(&first, "thread_id")?;
-        workspace.branch_mut(first_id)?;
+        workspace.child(first_id)?;
         owner.workspace = owner.workspace.with_local_name("Reviewer".into())?;
         let workspace = &mut owner.workspace;
         let second = fork(workspace, &head, "second")?;
         let context = workspace.primary().context.clone();
         for id in [first_id, string(&second, "thread_id")?] {
-            let child = workspace.branch_mut(id)?;
+            let child = workspace.child(id)?;
             assert!(Arc::ptr_eq(&context, &child.context));
             assert_eq!(child.local_name(), "Reviewer");
         }
@@ -1872,11 +1602,8 @@ mod tests {
         assert_ne!(scope, string(&root, "thread_id")?);
 
         let id = string(&child, "thread_id")?;
-        let branch = owner.scoped_thread(id)?;
-        assert_eq!(
-            Version::parse(branch.head_version())?.scope().to_string(),
-            id
-        );
+        let branch = owner.thread(id)?;
+        assert_eq!(branch.current_version().scope().to_string(), id);
         // The child retains the parent's operations, but its fork marker
         // did not exist at the inherited frontier.
         let original = Version::parse(base)?;
@@ -1909,26 +1636,26 @@ mod tests {
         let version = string(&parent, "version")?;
         owner
             .primary_mut()
-            .threads_in(id, &Version::parse(version)?, 0..6)?;
-        let branch = owner.scoped_thread(child_id)?;
+            .annotations_in(id, &Version::parse(version)?, 0..6)?;
+        let branch = owner.thread(child_id)?;
         let original = branch.current_version();
-        branch.threads_in(id, &original, 0..6)?;
+        branch.annotations_in(id, &original, 0..6)?;
         let invalid = json!({"thread_id":child_id,"op_id":Uuid::new_v4(),
             "document_id":id,"base_version":original,"edits":[{"start":1,"end":3,"text":"x"}]});
         assert!(owner.request(Method::DocumentEdit, invalid).is_err());
-        let branch = owner.scoped_thread(child_id)?;
+        let branch = owner.thread(child_id)?;
         assert_eq!(branch.current_version(), original);
-        assert!(branch.snapshot.thread_indexes.contains_key(&key));
+        assert!(branch.head.annotation_indexes.contains_key(&key));
         replace(owner, &child, &file, "updated")?;
         assert!(
             !owner
-                .scoped_thread(child_id)?
-                .snapshot
-                .thread_indexes
+                .thread(child_id)?
+                .head
+                .annotation_indexes
                 .contains_key(&key)
         );
-        assert_eq!(owner.primary().head_version(), version);
-        assert!(owner.primary().snapshot.thread_indexes.contains_key(&key));
+        assert_eq!(owner.primary().current_version().to_string(), version);
+        assert!(owner.primary().head.annotation_indexes.contains_key(&key));
         assert_eq!(owner.primary().document(id, None)?.text(), "한글");
         Ok(())
     }
@@ -2304,7 +2031,7 @@ mod metadata_tests {
                 assert_eq!(error.to_string(), expected);
             }
             let error = workspace
-                .branch_mut(id)
+                .child(id)
                 .err()
                 .context("restored inconsistent fork")?;
             assert_eq!(error.to_string(), expected);
@@ -2486,78 +2213,6 @@ mod metadata_tests {
 }
 
 #[cfg(test)]
-mod index_tests {
-    use super::*;
-
-    #[test]
-    fn resolved_spans_keep_flat_wire_fields() -> Result<()> {
-        let annotation_id = AnnotationId::from(Uuid::new_v4());
-        for claim_id in [None, Some(ClaimId::from(Uuid::new_v4()))] {
-            let ambiguous = claim_id.is_some();
-            let span = ThreadSpan {
-                range: 3..8,
-                attachment: Attachment {
-                    annotation_id,
-                    claim_id,
-                    ambiguous,
-                },
-            };
-            assert_eq!(
-                serde_json::to_value(span)?,
-                serde_json::json!({
-                    "start":3, "end":8, "annotation_id":annotation_id,
-                    "claim_id":claim_id, "ambiguous":ambiguous
-                })
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn filtered_tree_matches_exhaustive_selection_and_caret_search() {
-        let mut spans = (0..600)
-            .map(|i| {
-                let start = (i * 43) % 101;
-                ThreadSpan {
-                    range: start..start + (i * 17) % 49,
-                    attachment: Attachment {
-                        annotation_id: AnnotationId::from(Uuid::from_u128(i as u128 + 1)),
-                        claim_id: None,
-                        ambiguous: false,
-                    },
-                }
-            })
-            .collect::<Vec<_>>();
-        spans.sort();
-        let index = ThreadIndex::new(spans.clone());
-        for start in 0..=150 {
-            for end in [start, start + 1, start + 17, start + 80] {
-                let expected = spans
-                    .iter()
-                    .filter(|span| {
-                        let in_selection = |p| {
-                            if start == end {
-                                p == start
-                            } else {
-                                start <= p && p < end
-                            }
-                        };
-                        if span.range.start == span.range.end {
-                            in_selection(span.range.start)
-                        } else {
-                            (span.range.start..span.range.end).any(in_selection)
-                        }
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                assert_eq!(index.intersecting(start..end), expected, "{start}..{end}");
-            }
-        }
-        assert!(ThreadIndex::new(vec![]).intersecting(0..0).is_empty());
-    }
-}
-
-#[cfg(test)]
 mod history_tests {
     use crate::test_support::TestWorkspace;
     use crate::*;
@@ -2605,7 +2260,7 @@ mod history_tests {
         workspace: &mut crate::Workspace,
         version: &Version,
         id: &str,
-    ) -> Result<Vec<ThreadSpan>> {
+    ) -> Result<Vec<AnnotationSpan>> {
         let result = workspace.request(Method::AnnotationList, json!({"version":version}))?;
         let mut spans = Vec::new();
         for note in result["annotations"]
@@ -2630,7 +2285,7 @@ mod history_tests {
                 {
                     continue;
                 }
-                spans.push(ThreadSpan {
+                spans.push(AnnotationSpan {
                     attachment: Attachment {
                         annotation_id: AnnotationId::parse(
                             string(note, "annotation_id")?,
@@ -2681,7 +2336,7 @@ mod history_tests {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let actual = workspace.primary.threads_in(id, version, start..end)?;
+            let actual = workspace.primary.annotations_in(id, version, start..end)?;
             assert_eq!(actual, expected, "{id} {version} {start}..{end} {text:?}");
             let mut page = workspace.request(
                 Method::ContextSelection,
@@ -2754,7 +2409,10 @@ mod history_tests {
         );
         assert_eq!(instance.read(id).path, renamed);
         for version in [&before, &after] {
-            let spans = instance.workspace.primary.threads_in(id, version, 0..4)?;
+            let spans = instance
+                .workspace
+                .primary
+                .annotations_in(id, version, 0..4)?;
             assert_eq!(spans.len(), 1);
             assert_eq!(
                 spans
@@ -2771,7 +2429,7 @@ mod history_tests {
             instance
                 .workspace
                 .primary
-                .threads_in(other, &after, 0..4)?
+                .annotations_in(other, &after, 0..4)?
                 .is_empty()
         );
         Ok(())
@@ -2895,7 +2553,7 @@ mod history_tests {
                 first
                     .workspace
                     .primary
-                    .threads_in(ids[0], &pending, 0..0)
+                    .annotations_in(ids[0], &pending, 0..0)
                     .is_err()
             );
             let from_first = first.export();
