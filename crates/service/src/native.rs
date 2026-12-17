@@ -51,9 +51,7 @@ impl Profile {
 
     fn restrict_to(&mut self, source: Grants) {
         self.restrict(0);
-        self.grants.allow_read_file &= source.allow_read_file;
-        self.grants.allow_read_context &= source.allow_read_context;
-        self.grants.allow_drafts &= source.allow_drafts;
+        self.grants = self.grants.intersect(source);
     }
 
     fn credential(&self) -> Option<String> {

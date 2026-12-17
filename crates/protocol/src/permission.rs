@@ -62,6 +62,14 @@ impl Access {
 }
 
 impl Grants {
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            allow_read_file: self.allow_read_file && other.allow_read_file,
+            allow_read_context: self.allow_read_context && other.allow_read_context,
+            allow_drafts: self.allow_drafts && other.allow_drafts,
+        }
+    }
+
     pub fn allows(self, permission: Permission) -> bool {
         match permission {
             Permission::Control => false,
@@ -96,6 +104,30 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn delegation_never_expands_either_set_of_grants() {
+        let grants = |bits: u8| Grants {
+            allow_read_file: bits & 1 != 0,
+            allow_read_context: bits & 2 != 0,
+            allow_drafts: bits & 4 != 0,
+        };
+        for parent in (0..8).map(grants) {
+            for child in (0..8).map(grants) {
+                for permission in [
+                    Permission::Control,
+                    Permission::ReadFile,
+                    Permission::ReadContext,
+                    Permission::ProposeEdit,
+                ] {
+                    assert_eq!(
+                        parent.intersect(child).allows(permission),
+                        parent.allows(permission) && child.allows(permission)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn role_defaults_and_grants() {
         use Permission::*;
