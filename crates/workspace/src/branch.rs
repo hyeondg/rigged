@@ -520,6 +520,39 @@ mod tests {
     }
 
     #[test]
+    fn version_scope_and_fork_ancestry_are_independent_checks() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        instance.create("file.txt", "base");
+        let owner = &mut instance.workspace;
+        let root = owner.request(Method::ThreadRead, json!({}))?;
+        let child = fork(owner, &root, "child")?;
+        let base = string(&root, "version")?;
+        let (scope, frontiers) = base.split_once(':').context("missing scope")?;
+        assert_eq!(scope, string(&root, "workspace_id")?);
+        assert_ne!(scope, string(&root, "thread_id")?);
+
+        let id = string(&child, "thread_id")?;
+        let branch = owner.scoped_thread(id)?;
+        assert_eq!(
+            Version::parse(branch.head_version())?.scope().to_string(),
+            id
+        );
+        // The child retains the parent's operations, but its fork marker
+        // did not exist at the inherited frontier.
+        let original = Version::parse(base)?;
+        assert!(branch.doc.fork_at(original.frontiers()).is_ok());
+        assert!(original.checked(branch.scope()).is_err());
+        let relabelled = format!("{id}:{frontiers}");
+        assert!(Version::parse(&relabelled)?.checked(branch.scope()).is_ok());
+        let error = branch
+            .at_version(&relabelled)
+            .err()
+            .context("accepted pre-fork state")?;
+        assert!(error.to_string().starts_with("thread_mismatch:"));
+        Ok(())
+    }
+
+    #[test]
     fn child_publication_keeps_primary_indexes_and_rejects_invalid_edits() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let file = instance.create("file.txt", "한글");

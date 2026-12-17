@@ -194,6 +194,13 @@ version format and keeps its existing change feed. A child has an immutable
 issues a new version token for the child, even when both views contain
 identical text. Versions from another Thread are invalid.
 
+Keep the `thread_id` and `version` returned by `thread.read` together. The
+ID selects a history. The token identifies a checkout in that history.
+For compatibility, the primary Thread uses the Workspace UUID as its token
+prefix and a separate, derived UUID for routing. A child uses its Thread UUID
+for both. Clients should pass tokens through unchanged. Replacing the prefix
+cannot supply the fork marker required to read a child checkout.
+
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `thread.read` | Optional `thread_id` | Current Thread metadata and an inclusive history bound. |

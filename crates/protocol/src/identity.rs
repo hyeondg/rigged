@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 macro_rules! identifier {
-    ($($name:ident),+ $(,)?) => {$(
+    ($($(#[$attr:meta])* $name:ident),+ $(,)?) => {$(
+        $(#[$attr])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "Uuid")]
         pub struct $name(Uuid);
@@ -62,10 +63,14 @@ identifier!(
     OperationId,
     ReplicaId,
     RootId,
+    /// UUID namespace for version tokens and deterministic Delta IDs.
+    ///
+    /// The primary thread uses its [`WorkspaceId`] for compatibility with pre-fork
+    /// history. A child uses its own [`ThreadId`]. The UUID carries no role tag,
+    /// so select the expected scope from the owning thread independently.
     VersionScope
 );
 
-// The primary thread uses the workspace namespace. A fork uses its own thread ID.
 impl From<WorkspaceId> for VersionScope {
     fn from(id: WorkspaceId) -> Self {
         Self(id.0)
@@ -84,6 +89,9 @@ impl ActorId {
     }
 }
 
+/// A Loro checkout identified by its namespace and causal frontiers.
+/// Display and Serde use the same opaque `<scope UUID>:<base64 frontiers>` token.
+/// Equality includes both fields. Use the owning history for causal ordering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Version {
@@ -92,6 +100,12 @@ pub struct Version {
 }
 
 impl Version {
+    /// Decodes a token without consulting any workspace or retained history.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing separator, a noncanonical or nil UUID, invalid base64,
+    /// or a payload Loro cannot decode as frontiers.
     pub fn parse(token: &str) -> Result<Self> {
         let (scope, encoded) = token
             .split_once(':')
@@ -106,6 +120,8 @@ impl Version {
         Ok(Self { scope, frontiers })
     }
 
+    /// Captures the current checkout, which may be detached from the latest state.
+    /// The caller supplies the namespace of the thread that owns `doc`.
     pub fn current(scope: impl Into<VersionScope>, doc: &LoroDoc) -> Self {
         Self {
             scope: scope.into(),
@@ -113,14 +129,23 @@ impl Version {
         }
     }
 
+    /// Returns the token namespace, which differs from the primary thread's routing ID.
     pub fn scope(&self) -> VersionScope {
         self.scope
     }
 
+    /// Borrows the causal position without checking its namespace. Inherited anchors
+    /// retain their original namespace. Validate their origin against the lineage first.
     pub fn frontiers(&self) -> &Frontiers {
         &self.frontiers
     }
 
+    /// Consumes the token and returns its frontiers for the expected namespace.
+    /// The caller must still check history availability and fork ancestry.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a scope mismatch, including between siblings in the same workspace.
     pub fn checked(self, expected: impl Into<VersionScope>) -> Result<Frontiers> {
         ensure!(
             self.scope == expected.into(),
@@ -154,10 +179,15 @@ impl fmt::Display for Version {
     }
 }
 
+/// A thread routing key paired with a pinned checkout for fork links and memory queries.
+/// Deserialization validates each field separately. The workspace checks the pair
+/// against the selected thread when opening the checkout.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadVersion {
+    /// Selects the thread whose history contains the checkout.
     pub thread_id: ThreadId,
+    /// Identifies the checkout in that thread's version namespace.
     pub version: Version,
 }
 
