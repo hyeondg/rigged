@@ -82,7 +82,6 @@ use self::projection::ThreadSnapshot;
 mod actor;
 mod anchor;
 mod annotation;
-mod branch;
 mod context;
 mod crdt;
 mod document;

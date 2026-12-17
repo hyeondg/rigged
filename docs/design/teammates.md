@@ -72,7 +72,7 @@ primary creation time from the earliest retained activity, falling back to
 migration time for an empty Workspace. The original primary creation time was
 never recorded. Fork creation times come from the initial retained views.
 
-[Staging a fork](../../crates/workspace/src/branch.rs) validates the published
+[Staging a fork](../../crates/workspace/src/thread.rs) validates the published
 parent checkout and uses Loro to create an independent snapshot. [Persistence](../../crates/store/src/fork.rs)
 commits the immutable link, child snapshot, initial view, metadata and inherited
 Delta references together. Subagent and scheduled forks participate in their
@@ -82,7 +82,7 @@ before resolving the current head.
 [Thread queries](../../crates/workspace/src/thread_metadata.rs) read SQLite
 without restoring a child's Loro snapshot. For a selected child, `thread.read`,
 `thread.history` and `thread.children` check its direct fork with the same
-[decoder](../../crates/workspace/src/branch.rs) used by ancestry and restore.
+[decoder](../../crates/workspace/src/thread.rs) used by ancestry and restore.
 Each edge must have matching parent IDs, correctly scoped versions and a
 decreasing ordinal toward the primary. Two indexed lookups check the history
 boundary. The last inherited Delta, if present, must originate outside the
@@ -109,10 +109,9 @@ flowchart TD
 
 A [Thread](../../crates/workspace/src/thread.rs) owns mutable Loro state, a
 projection of its current head and local undo state. Its optional
-[ForkPoint](../../crates/workspace/src/branch.rs) records one immutable edge.
-The primary has no edge. The former `branch::Branch` duplicated three fields
-of this record. Loading a child and reading an ancestry page now decode the
-same edge.
+[ForkPoint](../../crates/workspace/src/thread.rs) records one immutable edge.
+The primary has no edge. Loading a child and reading an ancestry page
+decode the same edge.
 
 Suppose B forks from A at A4, then C forks from B at B2. A later edit advances
 B to B3. C still integrates into B using B2 as the base. C's first checkout
@@ -587,7 +586,7 @@ Count every model attempt, including retries, against an explicit model-call bud
 ### Current code and proposed changes
 
 For the current Rust crate boundaries, see the [repository guide](../../README.md#repository-guide).
-The [workspace](../../crates/workspace/src/branch.rs) builds an isolated Loro checkpoint.
+The [workspace](../../crates/workspace/src/thread.rs) builds an isolated Loro checkpoint.
 The [store](../../crates/store/src/fork.rs) persists it in the transaction that admits
 the dependent Run. The [service](../../crates/service/src/native.rs) dispatches the
 worker only after commit. The implementation stages below describe the original plan.

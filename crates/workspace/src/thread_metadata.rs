@@ -4,7 +4,7 @@ use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::branch::{page_index, page_size};
+use super::thread::{page_index, page_size};
 use super::{Thread, checked, string};
 
 const LIST_THREADS_QUERY: &str =
