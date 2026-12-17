@@ -138,7 +138,7 @@ enum EntryKind { Regular, Symlink }
 
 Separate `ProjectId` from `WorkspaceId`. A project identifies the logical repository; different workspaces may contain different branches or snapshots of it. A Git worktree path is one physical implementation of a workspace, not the project's identity.
 
-A session identified by `SessionId` can contain many turns. Each `TurnId` identifies one execution attempt with its own cancellation state and checkpoints.
+Separate `SessionId` from `RunId`. A session can contain many user turns, retries, forks, and child agents. A run is one controlled execution attempt with its own cancellation state and checkpoints.
 
 Separate `ActorId` from `ProducerId`. The actor is the attributed human, agent, or tool. The producer is the component emitting a durable record. An editor notification without an instrumented origin should be attributed to `editor/unknown`: formatters and other plugins can also modify text.
 
@@ -388,7 +388,7 @@ Represent child work as a new run and optional timeline rooted at a recorded sna
 ```rust
 struct InvocationIdentity {
     invocation: InvocationId,       // stable logical operation
-    turn_id: TurnId,
+    run: RunId,
     model_request: ModelRequestId,
     call_position: u32,
     provider_call_id: Option<String>,
@@ -405,7 +405,7 @@ enum EffectState {
 }
 
 struct RunLease {
-    turn_id: TurnId,
+    run: RunId,
     generation: u64,                // fences replaced/cancelled work
 }
 ```

@@ -50,11 +50,8 @@ pub struct Session {
     pub created_at: String,
 }
 
-/// One durable agent interaction, from a captured prompt to a terminal outcome.
-/// A task can span several turns. Each turn can require several model calls.
-/// Protocol v1 addresses this record through `run.*` methods and `run_id` fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Turn {
+pub struct Run {
     pub id: String,
     pub session_id: SessionId,
     pub snapshot_id: SnapshotId,
@@ -109,7 +106,7 @@ pub struct Event {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartParams {
-    pub selection: Option<TurnSelection>,
+    pub selection: Option<RunSelection>,
     pub session_id: SessionId,
     pub snapshot_id: SnapshotId,
     pub prompt: String,
@@ -119,7 +116,7 @@ pub struct StartParams {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct TurnSelection {
+pub struct RunSelection {
     pub document_id: String,
     pub version: String,
     #[serde(flatten)]

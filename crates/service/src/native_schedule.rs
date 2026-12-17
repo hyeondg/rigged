@@ -282,7 +282,7 @@ impl Service {
             if let Some(worker) = self.tasks.remove(&id) {
                 worker.abort();
             }
-            let context = self.store.turn_context(&id)?;
+            let context = self.store.run_context(&id)?;
             self.progress(&id, string(&context, "thread_id")?, "run.cancelled")
                 .await?;
         }

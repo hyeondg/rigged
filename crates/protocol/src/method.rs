@@ -124,10 +124,10 @@ methods! {
         ResponsibilitySet => "responsibility.set",
         ResponsibilityTemplates => "responsibility.templates",
     }
-    is_turn {
-        TurnCancel => "run.cancel",
-        TurnContext => "run.context",
-        TurnStart => "run.start",
+    is_run {
+        RunCancel => "run.cancel",
+        RunContext => "run.context",
+        RunStart => "run.start",
     }
     is_semantic {
         SemanticBind => "semantic.bind",

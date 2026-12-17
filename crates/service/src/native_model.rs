@@ -206,7 +206,7 @@ impl Tool for SpawnAgent<'_> {
 }
 
 impl Worker {
-    pub(super) fn new(sender: mpsc::Sender<RuntimeMessage>, run: &Turn) -> Self {
+    pub(super) fn new(sender: mpsc::Sender<RuntimeMessage>, run: &Run) -> Self {
         Self {
             sender,
             run_id: run.id.clone(),

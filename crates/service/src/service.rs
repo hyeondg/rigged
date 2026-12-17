@@ -88,7 +88,7 @@ struct SessionRef {
     session_id: protocol::SessionId,
 }
 #[derive(Deserialize)]
-struct TurnRef {
+struct RunRef {
     run_id: String,
 }
 #[derive(Deserialize)]
@@ -326,19 +326,19 @@ impl Service {
                 let p: CaptureParams = params(&request.params)?;
                 Ok(serde_json::to_value(self.store.capture(p)?)?)
             }
-            Method::TurnStart => self.start_turn(params(&request.params)?, page),
-            Method::TurnContext => self.store.turn_context(string(&request.params, "run_id")?),
-            Method::TurnCancel => {
-                let p: TurnRef = params(&request.params)?;
+            Method::RunStart => self.start_run(params(&request.params)?, page),
+            Method::RunContext => self.store.run_context(string(&request.params, "run_id")?),
+            Method::RunCancel => {
+                let p: RunRef = params(&request.params)?;
                 ensure!(
                     !self
                         .store
-                        .get_turn(&p.run_id)?
+                        .get_run(&p.run_id)?
                         .agent_id
                         .starts_with("native:"),
                     "permission_denied: use agent.cancel with the Thread and generation"
                 );
-                let run = self.store.cancel_turn(&p.run_id)?;
+                let run = self.store.cancel_run(&p.run_id)?;
                 if let Some(task) = self.tasks.remove(&p.run_id) {
                     task.abort();
                 }
@@ -361,7 +361,7 @@ impl Service {
                 ensure!(
                     !self
                         .store
-                        .get_turn(&proposal.run_id)?
+                        .get_run(&proposal.run_id)?
                         .agent_id
                         .starts_with("native:"),
                     "permission_denied: native drafts require the canonical broker"
@@ -414,7 +414,7 @@ impl Service {
                 }
                 let result = self.assign(&request.params, page)?;
                 if let Some(id) = result.run_id.as_deref() {
-                    self.emit("run.started", self.store.get_turn(id)?).await?;
+                    self.emit("run.started", self.store.get_run(id)?).await?;
                 }
                 self.emit("task.updated", &result).await?;
                 Ok(serde_json::to_value(result)?)
@@ -578,7 +578,7 @@ impl Service {
         }
     }
 
-    fn start_turn(&mut self, mut p: StartParams, page: Option<Value>) -> Result<Value> {
+    fn start_run(&mut self, mut p: StartParams, page: Option<Value>) -> Result<Value> {
         let (id, command) = self.agents.resolve(&p.agent_id)?;
         p.agent_id = id;
         let root = self.root.clone();
@@ -758,11 +758,11 @@ impl Service {
         let mut value = serde_json::to_value(proposal)?;
         if self
             .store
-            .get_turn(&proposal.run_id)?
+            .get_run(&proposal.run_id)?
             .agent_id
             .starts_with("native:")
         {
-            let context = self.store.turn_context(&proposal.run_id)?;
+            let context = self.store.run_context(&proposal.run_id)?;
             value["thread_id"] = context["thread_id"].clone();
             value["document_id"] = context["file_id"].clone();
             value["base_version"] = context["version"].clone();
@@ -939,7 +939,7 @@ impl Service {
                 &json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":prompt,
                 "agent_id":task.agent_id}),
             )?;
-            self.start_turn(p, Some(page))
+            self.start_run(p, Some(page))
         })();
         match outcome {
             Ok(run) => {
@@ -1006,9 +1006,9 @@ impl Service {
                 "unsupported_representation: canonical broker requires a Unix/canonical snapshot; recapture the shared document"
             );
             let current = self.workspace.primary().document(document_id, None)?;
-            let run = self.store.get_turn(&proposal.run_id)?;
+            let run = self.store.get_run(&proposal.run_id)?;
             if run.agent_id.starts_with("native:") {
-                let context = self.store.turn_context(&run.id)?;
+                let context = self.store.run_context(&run.id)?;
                 ensure!(
                     run.status == "completed" && run.generation == proposal.run_generation,
                     "stale_generation: only a completed native run can be approved"
@@ -1050,7 +1050,7 @@ impl Service {
                 .prepare_canonical_proposal(proposal_id, op_id, input, &edit)?
         };
         let proposal = self.store.get_proposal(proposal_id)?;
-        let run = self.store.get_turn(&proposal.run_id)?;
+        let run = self.store.get_run(&proposal.run_id)?;
         ensure!(
             matches!(run.status.as_str(), "running" | "completed")
                 && run.generation == proposal.run_generation,
@@ -1058,7 +1058,7 @@ impl Service {
         );
         // Older native runs pinned the actor only in their context.
         let context = (run.actor.is_none() && run.agent_id.starts_with("native:"))
-            .then(|| self.store.turn_context(&run.id))
+            .then(|| self.store.run_context(&run.id))
             .transpose()?;
         let name = run
             .actor
@@ -1171,7 +1171,7 @@ impl Service {
                             },
                             None => None,
                         };
-                        match self.store.complete_turn(
+                        match self.store.complete_run(
                             &run_id,
                             &generation,
                             &output.answer,
@@ -1248,7 +1248,7 @@ impl Service {
             detail.push_str(" [truncated]");
         }
         let detail = detail.replace('\0', "\\0");
-        match self.store.fail_turn(id, generation, &detail) {
+        match self.store.fail_run(id, generation, &detail) {
             Ok(run) => {
                 self.update_task(id, "failed", Some(detail.clone()))?;
                 self.emit(
@@ -1265,7 +1265,7 @@ impl Service {
     fn shutdown(&mut self) {
         for (id, task) in self.tasks.drain().collect::<Vec<_>>() {
             task.abort();
-            if self.store.cancel_turn(&id).is_ok() {
+            if self.store.cancel_run(&id).is_ok() {
                 let _ = self.update_task(&id, "cancelled", None);
             }
         }
@@ -1466,14 +1466,14 @@ pub async fn serve(
                         Err(error) => Err(error),
                     };
                     let answer = response(&request, result, &languages);
-                    (request.id, answer, request.method == Method::TurnStart, 1)
+                    (request.id, answer, request.method == Method::RunStart, 1)
                 }
                 Some((request, done)) = pending.next(), if !pending.is_empty() => {
                     let page = done.finish(&mut service);
                     let result = service.request(&request, Some(page)).await;
                     let answer = response(&request, result, &languages);
                     let repeats = waiting.remove(&request.id).context("missing context request")?;
-                    (request.id, answer, request.method == Method::TurnStart, repeats)
+                    (request.id, answer, request.method == Method::RunStart, repeats)
                 }
                 Some(message) = runtime_rx.recv() => {
                     service.runtime_message(message).await?;
@@ -1550,8 +1550,8 @@ mod tests {
             )
             .unwrap();
         let run_id = task.run_id.as_deref().unwrap();
-        let generation = service.store.get_turn(run_id).unwrap().generation;
-        service.store.cancel_turn(run_id).unwrap();
+        let generation = service.store.get_run(run_id).unwrap().generation;
+        service.store.cancel_run(run_id).unwrap();
         service.update_task(run_id, "cancelled", None).unwrap();
         service
             .fail(run_id, &generation, "late agent error")

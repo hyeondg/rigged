@@ -378,7 +378,7 @@ A request accepts one live, unambiguous file of up to 256 KiB at a retained
 version and a prompt of up to 64 KiB. The optional limits default to 8 model
 calls and 16 tool calls. Clients may lower either limit, with a minimum of
 one model call and zero tools. The worker has a 180-second deadline and
-requests at most 8,192 output tokens per model turn. The owner admits tool calls in
+requests at most 8,192 output tokens per turn. The owner admits tool calls in
 provider order. A batch over the remaining tool budget fails before dispatch.
 
 | Tool | Arguments | Owner response |
@@ -390,7 +390,7 @@ provider order. A batch over the remaining tool budget fails before dispatch.
 The `read_file` and `memory_for_file` tools require `allow_read_file` and
 `allow_read_context` respectively. Each tool result carries a `receipt_id`, including denials with an `error`.
 Drafts require `allow_drafts: true` and a successful `read_file` receipt
-from an earlier model turn of the same execution and generation. An identical repeated call
+from an earlier turn of that run and generation. An identical repeated call
 ID returns the saved result. Changed arguments fail the run. The draft,
 result event and receipt commit together. No tool applies edits.
 
@@ -565,7 +565,7 @@ Retain the event cursor for the same filter after reconnecting. Use
 `responsibility.progress` as a live hint on the source Thread. A notification
 identifies the occurrence, Task, revision, slot, scheduled and admission
 times, pinned `source_version`, optional `delta_id` and `coalesced` count.
-It also includes `sequence`, `status`, and either `denial` or a Turn handle.
+It also includes `sequence`, `status`, and either `denial` or a Run handle.
 For the answer, use `agent.get` with `run_id` and `run_thread_id` as its
 `thread_id`. Its `responsibility` field links back to the source Thread.
 
@@ -576,18 +576,18 @@ For the answer, use `agent.get` with `run_id` and `run_thread_id` as its
 | `weekly` | IANA `timezone`, ISO `weekday` from Monday 1 to Sunday 7, `hour` 0–23, `minute` 0–59. Skip a nonexistent local time and use the first instant of a repeated one. |
 | `on_change` | `debounce_seconds` from 0 to 86,400. Observe local edits, replacements, renames, undo, redo and retirement on the selected Thread and File ID. The newest matching Delta pins the input. Ignore imports, historical indexing, other files, forks and duplicate deliveries. Retirement blocks dispatch, even if a replacement uses the old path. |
 
-The owner checks once a second while serving. It allows one active Turn per
-responsibility and four concurrent responsibility Turns overall. Each uses
+The owner checks once a second while serving. It allows one active Run per
+responsibility and four concurrent responsibility Runs overall. Each uses
 at most eight model calls and sixteen tool calls. Delegation and handoff
 are disabled. Drafting requires explicit permission in both the definition
-and profile. Every draft-capable Turn uses a fresh child of the source
+and profile. Every draft-capable Run uses a fresh child of the source
 Thread. Only human approval through reviewed integration can apply it.
 
 After downtime or overlap, admit only the latest eligible slot. `coalesced`
 counts earlier slots or edits combined into it. A single SQLite transaction
 records the unique occurrence, Task ID, notification, cursor advance and
-any child, session, snapshot and Turn before provider I/O. A crash after
-admission interrupts the Turn on startup. Recovery never retries that slot.
+any child, session, snapshot and Run before provider I/O. A crash after
+admission interrupts the Run on startup. Recovery never retries that slot.
 This guarantees unique local admission. A provider may have processed an
 interrupted request.
 
@@ -713,16 +713,6 @@ headroom. An oversized result fails its run without terminating the sidecar.
 
 ## Shared values
 
-A **turn** is one durable agent execution against a captured input. A task can
-span multiple turns when work changes hands. A reply is a separately published
-contribution to a discussion. The Rust types are `TurnId`, `TaskId` and `ReplyId`.
-Protocol v1 keeps `run.*` and `run_id` for turn operations and identity.
-
-The native `turn` counter starts at one for each execution and advances with
-each model call. Tool calls from the same response share the same counter.
-For example, a single `run_id` can have a read at `turn: 1` and a draft at
-`turn: 2`.
-
 `BufferLease = {editor_id:string, bufnr:integer, generation:string, changedtick:string}`.
 The two counters use decimal strings. `generation` is an attachment epoch.
 
@@ -768,7 +758,7 @@ paths against the root at capture time. Loading a capture never rereads the file
 
 `Session = {id,title,root,created_at}`.
 `Access = {role,grants:{allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}}`.
-`Turn = {id,session_id,snapshot_id,prompt,agent_id,actor?,access?,status,generation,answer}`.
+`Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,access?,status,generation,answer}`.
 `generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
 base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
 `Event = {sequence,id,session_id,run_id,kind,payload,created_at}`; sequence is a decimal
@@ -786,9 +776,9 @@ separately. An agent request identifies its actual snapshot, prompt and prior me
 | `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
 | `session.events` | `{session_id,after_sequence?:string,limit?:1..100,conversation_only?:bool}` | `{events,next_sequence,done}`; oldest-first, untruncated selected events |
 | `buffer.capture` | `{session_id,path,lines,endofline,fileformat,lease}` | Snapshot |
-| `run.start` | `{session_id,snapshot_id,prompt,selection?,agent_id?:string}` | Turn; execution continues asynchronously |
+| `run.start` | `{session_id,snapshot_id,prompt,selection?,agent_id?:string}` | Run; execution continues asynchronously |
 | `run.context` | `{run_id}` | Exact stored context at run admission, including the selection page when available |
-| `run.cancel` | `{run_id}` | Turn, with incremented generation and durable cancellation |
+| `run.cancel` | `{run_id}` | Run, with incremented generation and durable cancellation |
 | `proposal.get` | `{proposal_id}` | Proposal |
 | `proposal.prepare` | `{proposal_id}` | Proposal, with persisted `applying` state and fresh apply_token |
 | `proposal.record` | `{proposal_id,apply_token,status:"applied"|"stale"|"failed"|"unknown",observed_hash?:string,detail?:string}` | Proposal |
@@ -1034,10 +1024,10 @@ the journal; reconnect alone never applies it.
 
 ## Notifications
 
-`run.started` => Turn; `tool.called` and `tool.result` =>
+`run.started` => Run; `tool.called` and `tool.result` =>
 `{run_id,session_id,name,arguments|result}`; `run.proposal` => Proposal;
-`run.completed` => Turn; `run.failed` => `{run_id,session_id,message}`;
-`run.cancelled` => Turn. Persist domain events before emitting corresponding
+`run.completed` => Run; `run.failed` => `{run_id,session_id,message}`;
+`run.cancelled` => Run. Persist domain events before emitting corresponding
 notifications. No notifications should be required to recover a completed session.
 Oversized tool arguments/results are summarized in live notifications with a
 `truncated` marker, encoded byte count, and hash; the complete event remains in SQLite.

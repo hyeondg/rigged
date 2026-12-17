@@ -53,13 +53,11 @@ enum Stage {
     Reviewed,
 }
 
-/// Tracks a prompt from ACP admission through capture, execution and review.
-/// The durable turn ID becomes available only after `run.start` succeeds.
 #[derive(Debug)]
-struct PendingTurn {
+struct Turn {
     request_id: String,
     prompt: String,
-    selection: Option<protocol::TurnSelection>,
+    selection: Option<protocol::RunSelection>,
     run_id: Option<String>,
     actor: Option<protocol::Actor>,
     access: Option<protocol::Access>,
@@ -153,7 +151,7 @@ struct Adapter {
     next_id: u64,
     sessions: HashSet<String>,
     loading: HashSet<String>,
-    turns: HashMap<String, PendingTurn>,
+    turns: HashMap<String, Turn>,
     pending: HashMap<String, Pending>,
     client_pending: HashMap<String, ClientRequest>,
     seen: HashMap<String, String>,
@@ -608,7 +606,7 @@ impl Adapter {
                 return self.error(id, -32602, "Selection must refer to the attached document");
             }
             value["document_id"] = json!(document);
-            let Ok(selection) = serde_json::from_value::<protocol::TurnSelection>(value) else {
+            let Ok(selection) = serde_json::from_value::<protocol::RunSelection>(value) else {
                 return self.error(id, -32602, "Selection requires version, start and end");
             };
             read["version"] = json!(selection.version);
@@ -618,7 +616,7 @@ impl Adapter {
         };
         self.turns.insert(
             session.clone(),
-            PendingTurn {
+            Turn {
                 selection,
                 request_id: id,
                 prompt,
@@ -825,7 +823,7 @@ impl Adapter {
                 if let Some(agent) = &turn.agent_id {
                     args["agent_id"] = json!(agent);
                 }
-                self.request_owner(Method::TurnStart, args, Pending::Start(session))
+                self.request_owner(Method::RunStart, args, Pending::Start(session))
                     .await
             }
             Pending::Start(session) => {
@@ -839,7 +837,7 @@ impl Adapter {
                 turn.stage = Stage::Running;
                 if turn.cancelled {
                     self.request_owner(
-                        Method::TurnCancel,
+                        Method::RunCancel,
                         json!({"run_id":run}),
                         Pending::Cancel(session),
                     )
@@ -1132,7 +1130,7 @@ impl Adapter {
             Stage::Running => {
                 let run = turn.run_id.clone().context("missing running id")?;
                 self.request_owner(
-                    Method::TurnCancel,
+                    Method::RunCancel,
                     json!({"run_id":run}),
                     Pending::Cancel(session.to_owned()),
                 )

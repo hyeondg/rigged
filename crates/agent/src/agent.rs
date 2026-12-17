@@ -105,7 +105,7 @@ struct ToolState {
     proposal: Option<Draft>,
 }
 
-struct TurnTools {
+struct RunTools {
     access: Access,
     snapshot: Snapshot,
     workspace_context: Value,
@@ -113,7 +113,7 @@ struct TurnTools {
     events: mpsc::Sender<AgentEvent>,
 }
 
-impl TurnTools {
+impl RunTools {
     fn require(&self, permission: Permission) -> Result<(), ToolError> {
         if self.access.allows(permission) {
             Ok(())
@@ -398,7 +398,7 @@ struct Connection {
     session: Option<Value>,
     answer: String,
     path: PathBuf,
-    tools: TurnTools,
+    tools: RunTools,
 }
 
 impl Connection {
@@ -614,7 +614,7 @@ pub async fn run(
         session: None,
         answer: String::new(),
         path,
-        tools: TurnTools {
+        tools: RunTools {
             access,
             snapshot: input.snapshot,
             workspace_context: input.workspace_context,
@@ -792,10 +792,10 @@ mod tests {
         .unwrap()
     }
 
-    fn tools(snapshot: Snapshot) -> (Arc<TurnTools>, mpsc::Receiver<AgentEvent>) {
+    fn tools(snapshot: Snapshot) -> (Arc<RunTools>, mpsc::Receiver<AgentEvent>) {
         let (events, receiver) = mpsc::channel(16);
         (
-            Arc::new(TurnTools {
+            Arc::new(RunTools {
                 access: Access::Agent(Grants {
                     allow_read_file: true,
                     allow_read_context: true,

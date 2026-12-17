@@ -26,13 +26,13 @@ impl Service {
                 .workspace
                 .primary_mut()
                 .selection_context(request.params.clone(), &self.semantics)?,
-            Method::TurnStart => {
+            Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
                 let (_, command) = self.agents.resolve(&input.agent_id)?;
                 if !command.access().allows(Permission::ReadContext) {
                     return Ok(Preparation::Ready(None));
                 }
-                let Some(seed) = self.turn_seed(&input)? else {
+                let Some(seed) = self.run_seed(&input)? else {
                     return Ok(Preparation::Ready(None));
                 };
                 self.workspace
@@ -66,7 +66,7 @@ impl Service {
             .selection_context(seed, &self.semantics)
     }
 
-    fn turn_seed(&self, input: &StartParams) -> Result<Option<Value>> {
+    fn run_seed(&self, input: &StartParams) -> Result<Option<Value>> {
         let snapshot = self.store.snapshot(&input.snapshot_id)?;
         ensure!(
             snapshot.session_id == input.session_id,
@@ -155,12 +155,12 @@ impl Service {
         query: agent::ContextRead,
     ) -> Result<Value> {
         use agent::ContextRead;
-        let run = self.store.get_turn(run_id)?;
+        let run = self.store.get_run(run_id)?;
         ensure!(
             run.status == "running" && run.generation == generation,
             "fenced: run is no longer active"
         );
-        let context = self.store.turn_context(run_id)?;
+        let context = self.store.run_context(run_id)?;
         ensure!(
             context["available"] == true,
             "context_unavailable: captured buffer only"
@@ -379,9 +379,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(service.lookup(&run.id, &run.generation, query)?["total"], 0);
-        service.store.cancel_turn(&run.id)?;
+        service.store.cancel_run(&run.id)?;
         assert!(service.lookup(&run.id, &run.generation, region(0)).is_err());
-        assert_eq!(service.store.turn_context(&run.id)?, pinned);
+        assert_eq!(service.store.run_context(&run.id)?, pinned);
         Ok(())
     }
 }

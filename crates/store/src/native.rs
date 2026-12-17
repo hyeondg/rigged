@@ -23,7 +23,6 @@ impl Command<'_> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Invocation {
-    /// One-based model call counter, shared by all calls in the same response.
     pub turn: usize,
     pub call_id: String,
     pub name: String,
@@ -41,7 +40,7 @@ pub enum Outcome {
     },
 }
 
-pub fn handle(run: &Turn, context: &Value) -> Value {
+pub fn handle(run: &Run, context: &Value) -> Value {
     json!({"task_id":context["task_id"],"revision":context["revision"],"run_id":run.id,"session_id":run.session_id,"generation":run.generation,"status":run.status,
            "thread_id":context["thread_id"],"version":context["version"],"file_id":context["file_id"],
            "actor_id":run.agent_id,"actor":context["actor"],"profile_revision":context["profile_revision"]})
@@ -71,7 +70,7 @@ impl Store {
         transaction: &Transaction<'_>,
         root: &Path,
         input: NativeInput,
-    ) -> Result<Turn> {
+    ) -> Result<Run> {
         let NativeInput {
             capture,
             actor_id,
@@ -100,7 +99,7 @@ impl Store {
         &mut self,
         command: &Command<'_>,
         input: NativeInput,
-    ) -> Result<(Turn, Value)> {
+    ) -> Result<(Run, Value)> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -114,12 +113,12 @@ impl Store {
 
     pub fn start_dependent(
         &mut self,
-        parent: &Turn,
+        parent: &Run,
         call: &Invocation,
         input: NativeInput,
         fork: Option<StagedFork>,
         limit: usize,
-    ) -> Result<Turn> {
+    ) -> Result<Run> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -172,8 +171,8 @@ impl Store {
         let mut links = Vec::new();
         while let Some(row) = rows.next()? {
             let child: String = row.get(0)?;
-            let run = self.get_turn(&child)?;
-            let context = self.turn_context(&child)?;
+            let run = self.get_run(&child)?;
+            let context = self.run_context(&child)?;
             let mut link = handle(&run, &context);
             link["call_id"] = row.get::<_, String>(1)?.into();
             link["kind"] = row.get::<_, String>(2)?.into();
@@ -187,8 +186,8 @@ impl Store {
     }
 
     pub fn dependent_result(&self, child: &str) -> Result<Value> {
-        let run = self.get_turn(child)?;
-        let context = self.turn_context(child)?;
+        let run = self.get_run(child)?;
+        let context = self.run_context(child)?;
         let mut result = json!({"run_id":child, "thread_id":context["thread_id"],"actor_id":run.agent_id,"actor":context["actor"],
             "status":run.status, "profile_actor_id":context["profile_actor_id"]});
         if run.status == "completed" {
@@ -220,17 +219,17 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = load_turn(&transaction, id)?;
+        let run = load_run(&transaction, id)?;
         ensure_generation(&run, parse_generation(generation)?)?;
         ensure_running(&run)?;
         cancel_dependents(&transaction, id)?;
-        let receipt = handle(&Self::cancel_turn_in(&transaction, id)?, context);
+        let receipt = handle(&Self::cancel_run_in(&transaction, id)?, context);
         command.save(&transaction, &receipt)?;
         transaction.commit()?;
         Ok(receipt)
     }
 
-    pub fn previous_invocation(&self, run: &Turn, call: &Invocation) -> Result<Option<Value>> {
+    pub fn previous_invocation(&self, run: &Run, call: &Invocation) -> Result<Option<Value>> {
         replay_invocation(&self.connection, &run.id, &run.generation, call)
     }
 
@@ -244,7 +243,7 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = load_turn(&transaction, id)?;
+        let run = load_run(&transaction, id)?;
         ensure_generation(&run, parse_generation(generation)?)?;
         ensure_running(&run)?;
         let turn = i64::try_from(call.turn)?;
@@ -322,7 +321,7 @@ impl Store {
 
 pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Value) -> Result<()> {
     let draft = load_proposal(transaction, id)?;
-    let run = load_turn(transaction, &draft.run_id)?;
+    let run = load_run(transaction, &draft.run_id)?;
     ensure!(
         run.status == "completed"
             && run.generation == draft.run_generation
@@ -339,7 +338,7 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
         &json!({"proposal_id":id,"integration":receipt}),
         &[
             proposal_last_event(transaction, id)?,
-            turn_last_event(transaction, &run.id)?,
+            run_last_event(transaction, &run.id)?,
         ],
     )?;
     require_cas(transaction.execute(
@@ -400,7 +399,7 @@ pub(super) fn cancel_dependents(tx: &Transaction<'_>, id: &str) -> Result<()> {
         .query_map([id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for child in ids {
-        Store::cancel_turn_in(tx, &child)?;
+        Store::cancel_run_in(tx, &child)?;
     }
     Ok(())
 }
@@ -427,7 +426,7 @@ impl Store {
     pub fn offer_handoff(
         &mut self,
         command: &Command<'_>,
-        run: &Turn,
+        run: &Run,
         mut offer: Value,
     ) -> Result<Value> {
         let tx = self
@@ -443,10 +442,10 @@ impl Store {
     pub fn accept_handoff(
         &mut self,
         command: &Command<'_>,
-        run: &Turn,
+        run: &Run,
         offer: &Value,
         input: NativeInput,
-    ) -> Result<(Turn, Value)> {
+    ) -> Result<(Run, Value)> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -465,7 +464,7 @@ impl Store {
             &json!({"offer_id":offer["offer_id"],"successor":receipt}),
         )?;
         cancel_dependents(&tx, &run.id)?;
-        Self::cancel_turn_in(&tx, &run.id)?;
+        Self::cancel_run_in(&tx, &run.id)?;
         command.save(&tx, &receipt)?;
         tx.commit()?;
         Ok((successor, receipt))
