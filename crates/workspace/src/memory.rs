@@ -180,7 +180,7 @@ impl Workspace {
             request
                 .workspace_id
                 .as_ref()
-                .is_none_or(|id| id.into_uuid() == self.primary.workspace_id),
+                .is_none_or(|id| *id == self.primary.context.workspace_id),
             "workspace_mismatch: wrong Workspace"
         );
         ensure!(
@@ -295,7 +295,7 @@ impl Workspace {
         }
         let next = request.offset + items.len();
         checked(
-            json!({"workspace_id":self.primary.workspace_id,"root_id":self.primary.root_id(),"thread_id":active,
+            json!({"workspace_id":self.primary.context.workspace_id,"root_id":self.primary.root_id(),"thread_id":active,
             "version":version,"scope":scope,"coverage":coverage,"index_revision":revision,"ambiguous":ambiguous,
             "items":items,"next":next,"done":next == count}),
         )
@@ -389,7 +389,7 @@ impl super::Thread {
         // Inherited checkpoints keep the origin's version namespace. Only use
         // frontiers present in this pinned descendant, never the parent's head.
         let scope = if origin == self.default_thread_id() {
-            self.workspace_id.to_string()
+            self.context.workspace_id.to_string()
         } else {
             origin.clone()
         };

@@ -708,7 +708,7 @@ mod benchmark {
         workspace.primary.doc.commit();
         workspace.primary.snapshot = workspace.primary.validate_project_at(
             &workspace.primary.doc,
-            &workspace.primary.workspace_id.to_string(),
+            &workspace.primary.context.workspace_id.to_string(),
             None,
             |_| true,
         )?;
@@ -757,7 +757,7 @@ mod benchmark {
         let started = Instant::now();
         workspace.primary.snapshot = workspace.primary.validate_project_at(
             &workspace.primary.doc,
-            &workspace.primary.workspace_id.to_string(),
+            &workspace.primary.context.workspace_id.to_string(),
             None,
             |_| true,
         )?;

@@ -60,9 +60,9 @@ impl Thread {
         let text = match seed {
             Some(text) => text.to_owned(),
             None => {
-                let source = fs::canonicalize(self.root.join(path))
+                let source = fs::canonicalize(self.context.root.join(path))
                     .context("invalid_params: missing file; provide initial text")?;
-                if !source.starts_with(&self.root) {
+                if !source.starts_with(&self.context.root) {
                     bail!("invalid_params: file resolves outside the project root");
                 }
                 fs::read_to_string(source)

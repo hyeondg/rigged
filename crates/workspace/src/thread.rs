@@ -1,12 +1,11 @@
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use protocol::Method;
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::{
     Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId,
@@ -21,10 +20,7 @@ use super::{
 pub struct Thread {
     pub(super) branch: Option<branch::Branch>,
     pub(super) connection: Connection,
-    pub(super) root: PathBuf,
-    pub(super) workspace_id: Uuid,
-    pub(super) local_name: String,
-    pub(super) replica_id: Uuid,
+    pub(super) context: Arc<super::WorkspaceContext>,
     pub(super) doc: LoroDoc,
     pub(super) snapshot: ThreadSnapshot,
     pub(super) undo: crdt::UndoState,
@@ -176,7 +172,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
 impl Thread {
     /// Returns the workspace's root thread UUID, even when called on a child.
     pub fn default_thread_id(&self) -> String {
-        root_thread(&self.workspace_id.to_string())
+        root_thread(&self.context.workspace_id.to_string())
     }
 
     /// Accepts a missing `thread_id` or one matching this thread.
@@ -296,7 +292,7 @@ impl Thread {
             |r| r.get(0),
         )?;
         Ok(
-            json!({"workspace_id":self.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
+            json!({"workspace_id":self.context.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
             "version":self.version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}),
         )
     }

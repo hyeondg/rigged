@@ -115,6 +115,21 @@ const MAPS: &[&str] = &[
     "task_events",
 ];
 
+#[derive(Clone)]
+struct WorkspaceContext {
+    root: PathBuf,
+    workspace_id: WorkspaceId,
+    replica_id: Uuid,
+    local_name: String,
+}
+
+fn open_connection(db: &Path) -> Result<Connection> {
+    let connection = Connection::open(db)?;
+    connection.busy_timeout(Duration::from_secs(3))?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    Ok(connection)
+}
+
 /// Owns a project's primary [thread](Thread), lazily loaded branches, and memory index.
 ///
 /// Use [`Self::request`] for protocol dispatch or [`Self::primary`] for typed reads.
@@ -136,9 +151,7 @@ impl Workspace {
     /// the schema or snapshot is incompatible, or storage or validation fails.
     pub fn open(db: &Path, root: &Path) -> Result<Self> {
         let root = fs::canonicalize(root).context("invalid_params: unavailable project root")?;
-        let mut connection = Connection::open(db)?;
-        connection.busy_timeout(Duration::from_secs(3))?;
-        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        let mut connection = open_connection(db)?;
         let saved_root: String = connection
             .query_row(
                 "SELECT value FROM metadata WHERE key='project_root'",
@@ -231,17 +244,23 @@ impl Workspace {
         let mut this = Thread {
             branch: None,
             connection,
-            root,
-            workspace_id: parse_uuid(&workspace_id, "workspace_id")?,
-            local_name: format!("uid:{}", rustix::process::geteuid().as_raw()),
-            replica_id: parse_uuid(&replica_id, "replica_id")?,
+            context: Arc::new(WorkspaceContext {
+                root,
+                workspace_id: WorkspaceId::parse(&workspace_id, "workspace_id")?,
+                local_name: format!("uid:{}", rustix::process::geteuid().as_raw()),
+                replica_id: parse_uuid(&replica_id, "replica_id")?,
+            }),
             doc,
             snapshot: ThreadSnapshot::default(),
             undo: Default::default(),
         };
         validate_stored_ids(&this.doc)?;
-        this.snapshot =
-            this.validate_project_at(&this.doc, &this.workspace_id.to_string(), None, |_| true)?;
+        this.snapshot = this.validate_project_at(
+            &this.doc,
+            &this.context.workspace_id.to_string(),
+            None,
+            |_| true,
+        )?;
         Ok(Self {
             primary: this,
             branches: BTreeMap::new(),
@@ -278,7 +297,7 @@ impl Workspace {
 impl Thread {
     /// Returns the persistent UUID of this database replica, shared by its branches.
     pub fn replica_id(&self) -> String {
-        self.replica_id.to_string()
+        self.context.replica_id.to_string()
     }
 
     /// Check a proposal base before a separate application journal is prepared.
@@ -459,7 +478,7 @@ impl Thread {
             |r| r.get(0),
         )?;
         Ok(
-            json!({"stream_id":self.replica_id,"workspace_id":self.workspace_id,"sequence":sequence,"version":self.version()}),
+            json!({"stream_id":self.context.replica_id,"workspace_id":self.context.workspace_id,"sequence":sequence,"version":self.version()}),
         )
     }
 
@@ -734,7 +753,7 @@ impl Thread {
         let before = self.doc.export(ExportMode::Snapshot)?;
         let before_version = self.version();
         let before_vv = self.doc.oplog_vv();
-        let before_workspace = self.workspace_id;
+        let before_context = Arc::clone(&self.context);
         let outcome = (|| -> Result<Value> {
             let mut deltas = Vec::new();
             let mut base = match method {
@@ -778,7 +797,7 @@ impl Thread {
                     &self.doc,
                     "operations",
                     &op_id,
-                    &json!({"method":method,"request_hash":request_hash,"replica_id":self.replica_id,"scope":self.scope(),"delta":delta,
+                    &json!({"method":method,"request_hash":request_hash,"replica_id":self.context.replica_id,"scope":self.scope(),"delta":delta,
                         "document_id":input.get("document_id"),
                         "origin":optional_string(&input,"origin")?.unwrap_or("editor/unknown")}),
                 )?;
@@ -804,7 +823,7 @@ impl Thread {
             // Imports can change arbitrary text and path claims, even on bootstrap.
             let projection = self.validate_project_at(
                 &self.doc,
-                &self.workspace_id.to_string(),
+                &self.context.workspace_id.to_string(),
                 staged.as_ref(),
                 |id| match method {
                     Method::WorkspaceImport => true,
@@ -855,7 +874,7 @@ impl Thread {
             } else {
                 tx.execute(
                     "UPDATE workspace_state SET workspace_id=?,snapshot=?,version=? WHERE singleton=1",
-                    params![self.workspace_id.to_string(), snapshot, after_version],
+                    params![self.context.workspace_id.to_string(), snapshot, after_version],
                 )?;
             }
             tx.execute(
@@ -928,7 +947,7 @@ impl Thread {
                     self.doc.try_checkout_to_latest()?;
                 }
                 if self.version() != before_version
-                    || self.workspace_id != before_workspace
+                    || self.context.workspace_id != before_context.workspace_id
                     || self.doc.is_detached()
                     || self.doc.oplog_vv() != before_vv
                 {
@@ -937,7 +956,7 @@ impl Thread {
                         .import(&before)
                         .context("storage: could not restore workspace checkpoint")?;
                     self.doc = restored;
-                    self.workspace_id = before_workspace;
+                    self.context = before_context;
                     self.undo = Default::default();
                 }
                 Err(error)
@@ -1090,7 +1109,7 @@ impl Thread {
 
     fn status(&self) -> Result<Value> {
         Ok(
-            json!({"workspace_id":self.workspace_id,"thread_id":self.thread_id(),"replica_id":self.replica_id,
+            json!({"workspace_id":self.context.workspace_id,"thread_id":self.thread_id(),"replica_id":self.context.replica_id,
             "version":self.version(),"engine":"loro-1.20.0","index":"zed-rope","tree":"gpui_sum_tree",
             "documents":read_map(&self.doc,"documents")?.len(),
             "annotations":read_map(&self.doc,"annotations")?.len(),
@@ -1101,7 +1120,7 @@ impl Thread {
 
     fn export(&self, input: &Value) -> Result<Value> {
         let document = self.observed_version(optional_string(input, "version")?)?;
-        let mut envelope = json!({"format":FORMAT,"workspace_id":self.workspace_id,
+        let mut envelope = json!({"format":FORMAT,"workspace_id":self.context.workspace_id,
             "version":version_of(self.scope(),&document),"data":BASE64.encode(document.export(ExportMode::Snapshot)?)});
         if let Some(branch) = &self.branch {
             envelope["thread_id"] = json!(branch.id);
@@ -1131,7 +1150,7 @@ impl Thread {
         }
         self.check_lineage(&remote)?;
         self.validate_project_at(&remote, remote_id, None, |_| true)?;
-        let adopting = remote_key != self.workspace_id;
+        let adopting = remote_key != self.context.workspace_id.into_uuid();
         if adopting {
             if self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM thread_forks)",
@@ -1208,13 +1227,13 @@ impl Thread {
         // the live service's ephemeral undo stacks before SQLite admission.
         if adopting {
             self.doc = candidate;
-            self.workspace_id = remote_key;
+            Arc::make_mut(&mut self.context).workspace_id = remote_key.into();
             self.undo = Default::default();
         } else {
             self.doc.import_with(&bytes, "teammates/import")?;
         }
         Ok(
-            json!({"workspace_id":self.workspace_id,"changed":before!=self.doc.oplog_vv(),
+            json!({"workspace_id":self.context.workspace_id,"changed":before!=self.doc.oplog_vv(),
             "documents":self.document_metadata()?}),
         )
     }
