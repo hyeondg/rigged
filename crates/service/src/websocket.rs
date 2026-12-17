@@ -88,11 +88,13 @@ impl Member {
                 }
                 Ok(json!({"items":items}))
             }
-            Method::SharedRead
-                if req.params["kind"] == "session" && access.sessions.iter().any(|s| s == id) =>
-            {
+            Method::SharedRead if req.params["kind"] == "session" => {
+                let session = protocol::SessionId::parse(id, "session_id")
+                    .ok()
+                    .filter(|session| access.sessions.contains(session))
+                    .context("permission_denied: item or action not shared")?;
                 let after = req.params["after"].as_str().unwrap_or("0");
-                let page = service.store.event_page(id, after, 100, true)?;
+                let page = service.store.event_page(&session, after, 100, true)?;
                 let mut text = String::new();
                 let mut author_lines = Vec::new();
                 let mut line = 0;

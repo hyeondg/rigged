@@ -85,7 +85,7 @@ struct Service {
 
 #[derive(Deserialize)]
 struct SessionRef {
-    session_id: String,
+    session_id: protocol::SessionId,
 }
 #[derive(Deserialize)]
 struct RunRef {
@@ -299,7 +299,7 @@ impl Service {
                 self.resume_view(&p.session_id)
             }
             Method::SessionEvents => self.store.event_page(
-                string(&request.params, "session_id")?,
+                &protocol::SessionId::parse(string(&request.params, "session_id")?, "session_id")?,
                 request.params["after_sequence"].as_str().unwrap_or("0"),
                 request.params["limit"].as_u64().unwrap_or(100) as usize,
                 request.params["conversation_only"]
@@ -311,15 +311,19 @@ impl Service {
                     string(&request.params, "document_id")?,
                     Some(string(&request.params, "version")?),
                 )?;
-                let snapshot =
-                    self.capture_document(string(&request.params, "session_id")?.into(), &doc)?;
+                let snapshot = self.capture_document(
+                    protocol::SessionId::parse(
+                        string(&request.params, "session_id")?,
+                        "session_id",
+                    )?,
+                    &doc,
+                )?;
                 Ok(
                     json!({"id":snapshot.id,"document_id":doc.id,"version":doc.version,"content_hash":doc.content_hash}),
                 )
             }
             Method::BufferCapture => {
                 let p: CaptureParams = params(&request.params)?;
-                validate_source_path(&self.root, &p.path)?;
                 Ok(serde_json::to_value(self.store.capture(p)?)?)
             }
             Method::RunStart => self.start_run(params(&request.params)?, page),
@@ -723,33 +727,24 @@ impl Service {
 
     fn capture_document(
         &mut self,
-        session_id: String,
+        session_id: protocol::SessionId,
         document: &workspace::DocumentView,
     ) -> Result<protocol::Snapshot> {
-        self.store.capture_bound(
-            self.workspace_capture(session_id, document)?,
-            Some((&document.id.to_string(), &document.version)),
+        self.store.capture_workspace(
+            session_id,
+            Self::workspace_capture(document, &document.version)?,
         )
     }
 
     fn workspace_capture(
-        &self,
-        session_id: String,
         document: &workspace::DocumentView,
-    ) -> Result<CaptureParams> {
-        let lines = coordinates::lines(document.rope());
-        Ok(CaptureParams {
-            path: document.path_str()?.to_owned(),
-            lines,
-            endofline: false,
-            fileformat: "unix".into(),
-            lease: protocol::BufferLease {
-                editor_id: format!("workspace:{}", self.workspace.primary().replica_id()),
-                bufnr: 1,
-                generation: "1".into(),
-                changedtick: "1".into(),
-            },
-            session_id,
+        version: &str,
+    ) -> Result<store::WorkspaceCapture> {
+        Ok(store::WorkspaceCapture {
+            document_id: document.id,
+            version: protocol::Version::parse(version)?,
+            path: protocol::ProjectPath::try_from(document.path_str()?.to_owned())?,
+            text: document.text(),
         })
     }
 
@@ -934,7 +929,7 @@ impl Service {
             let session = self
                 .store
                 .create_session(&format!("Assignment {}", &task.id[..8]))?;
-            let snapshot = self.capture_document(session.id.clone(), &document)?;
+            let snapshot = self.capture_document(session.id, &document)?;
             let prompt = format!(
                 "Explicit assignment from a positional discussion.\nInstruction:\n{instruction}\n\nOriginal code evidence:\n{}\n\nCurrent attachment evidence:\n{}\n\nUse the supplied thread and replies as context. If an edit is needed, propose it for the captured document.",
                 annotation["original"]["quote"].as_str().unwrap_or(""),
@@ -1007,7 +1002,7 @@ impl Service {
                 "invalid_state: only an unprepared proposal can enter the canonical broker"
             );
             ensure!(
-                proposal.base.fileformat == "unix",
+                proposal.base.fileformat() == protocol::FileFormat::Unix,
                 "unsupported_representation: canonical broker requires a Unix/canonical snapshot; recapture the shared document"
             );
             let current = self.workspace.primary().document(document_id, None)?;
@@ -1029,6 +1024,12 @@ impl Service {
                     "stale_version: file unavailable"
                 );
             }
+            if let Some((bound_id, version)) = proposal.base.binding() {
+                ensure!(
+                    bound_id.to_string() == document_id && version.to_string() == expected_version,
+                    "source_mismatch: proposal belongs to a different document or version"
+                );
+            }
             let base = self
                 .workspace
                 .primary()
@@ -1038,9 +1039,9 @@ impl Service {
                 .validate_text_base(document_id, expected_version)?;
             let preimage = proposal.base.text();
             ensure!(
-                coordinates::matches_text(base.rope(), &preimage)
-                    && coordinates::matches_text(current.rope(), &preimage)
-                    && current.path_str()? == proposal.base.path,
+                coordinates::matches_text(base.rope(), preimage)
+                    && coordinates::matches_text(current.rope(), preimage)
+                    && current.path_str()? == proposal.base.path.as_str(),
                 "stale_version: proposal preimage no longer matches the shared document"
             );
             let edit = json!({"op_id":protocol::stable_uuid("proposal",proposal_id),"document_id":document_id,"base_version":expected_version,
@@ -1270,7 +1271,7 @@ impl Service {
         }
     }
 
-    fn resume_view(&self, session_id: &str) -> Result<Value> {
+    fn resume_view(&self, session_id: &protocol::SessionId) -> Result<Value> {
         let session = self.store.get_session(session_id)?;
         let events = self.store.events(session_id)?;
         let proposals = self.store.proposals(session_id)?;

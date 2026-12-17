@@ -255,8 +255,9 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("state");
     let store = Store::open(&db, root.path())?;
+    let session = protocol::SessionId::from(uuid::Uuid::new_v4());
     let grant = Grants {
-        sessions: vec!["one".into()],
+        sessions: vec![session],
         ..Grants::default()
     };
     assert!(store.set_github_access(42, None).is_err());
@@ -277,7 +278,7 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
         workspace.primary().human_actor("github:43", "before").id,
         original.id
     );
-    assert_eq!(store.github_access(42)?.sessions, ["one"]);
+    assert_eq!(store.github_access(42)?.sessions, [session]);
     assert!(store.github_access(43)?.sessions.is_empty());
     Ok(())
 }

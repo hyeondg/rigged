@@ -73,11 +73,12 @@ impl Service {
             "invalid_params: snapshot belongs to another session"
         );
         let text = snapshot.text();
-        let binding = self.store.source(&snapshot.id)?;
+        let binding = snapshot.binding();
         if let Some(selection) = &input.selection {
             if let Some((document, version)) = &binding {
                 ensure!(
-                    document == &selection.document_id && version == &selection.version,
+                    document.to_string() == selection.document_id
+                        && version.to_string() == selection.version,
                     "source_mismatch: selection disagrees with canonical capture"
                 );
             }
@@ -86,18 +87,20 @@ impl Service {
                 .primary()
                 .document(&selection.document_id, Some(&selection.version))?;
             ensure!(
-                document.path_str()? == snapshot.path
-                    && coordinates::matches_text(document.rope(), &text),
+                document.path_str()? == snapshot.path.as_str()
+                    && coordinates::matches_text(document.rope(), text),
                 "source_mismatch: selection does not match captured buffer"
             );
             coordinates::validate(document.rope(), &selection.range)?;
             return Ok(Some(serde_json::to_value(selection)?));
         }
         let (id, version) = if let Some((id, version)) = binding {
+            let id = id.to_string();
+            let version = version.to_string();
             let document = self.workspace.primary().document(&id, Some(&version))?;
             ensure!(
-                document.path_str()? == snapshot.path
-                    && coordinates::matches_text(document.rope(), &text),
+                document.path_str()? == snapshot.path.as_str()
+                    && coordinates::matches_text(document.rope(), text),
                 "source_mismatch: snapshot does not match retained document"
             );
             (id, version)
@@ -108,7 +111,7 @@ impl Service {
                     .unambiguous_documents()
                     .find(|(_, path, _, rope)| {
                         path.to_str() == Some(snapshot.path.as_str())
-                            && coordinates::matches_text(rope, &text)
+                            && coordinates::matches_text(rope, text)
                     })
             else {
                 return Ok(None);
@@ -134,13 +137,13 @@ impl Service {
                 "annotations":[],"symbols":[],"reason":"captured buffer does not match a registered document at this frontier"}),
             );
         };
-        let binding = self.store.source(&snapshot.id)?;
+        let binding = snapshot.binding();
         let document_id = binding
-            .map(|(id, _)| Value::String(id))
+            .map(|(id, _)| json!(id))
             .unwrap_or_else(|| page["root"]["document_id"].clone());
         let mut context = json!({"available":true,"version":page["version"],"scope":"selection",
             "document_id":document_id,"annotations":page["threads"],"text_snapshot_id":snapshot.id,
-            "text_hash":snapshot.content_hash});
+            "text_hash":snapshot.text_hash()});
         context["selection"] = page;
         Ok(context)
     }
@@ -342,7 +345,7 @@ mod tests {
             .workspace
             .primary()
             .document(string(&doc, "document_id")?, None)?;
-        let snapshot = service.capture_document(session.id.clone(), &document)?;
+        let snapshot = service.capture_document(session.id, &document)?;
         let pinned = service.pinned_context(&snapshot, Some(page))?;
         let input: StartParams = params(
             &json!({"session_id":session.id,"snapshot_id":snapshot.id,"prompt":"why","agent_id":"teammates"}),

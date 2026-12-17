@@ -45,6 +45,8 @@ macro_rules! identifier {
 }
 
 identifier!(
+    SessionId,
+    SnapshotId,
     WorkspaceId,
     ThreadId,
     DocumentId,

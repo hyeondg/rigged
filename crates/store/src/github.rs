@@ -6,7 +6,7 @@ use super::*;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Grants {
-    pub sessions: Vec<String>,
+    pub sessions: Vec<SessionId>,
     pub threads: Vec<String>,
     pub reply: bool,
 }

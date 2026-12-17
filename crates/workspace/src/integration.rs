@@ -210,10 +210,19 @@ impl Workspace {
                 context["thread_id"] == source && context["file_id"] == file,
                 "thread_mismatch: draft scope differs"
             );
-            child.validate_text_base(file, string(&context, "version")?)?;
+            let version = string(&context, "version")?;
             ensure!(
-                proposal.base.path == incoming.path_str()?
-                    && coordinates::matches_text(incoming.rope(), &proposal.base.lines.join("\n")),
+                proposal
+                    .base
+                    .binding()
+                    .is_some_and(|(document, base)| document.to_string() == file
+                        && base.to_string() == version),
+                "source_mismatch: draft does not match the captured child document"
+            );
+            child.validate_text_base(file, version)?;
+            ensure!(
+                proposal.base.path.as_str() == incoming.path_str()?
+                    && coordinates::matches_text(incoming.rope(), proposal.base.text()),
                 "stale_version: draft no longer matches the child"
             );
             draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
@@ -229,7 +238,7 @@ impl Workspace {
                 draft["parent"] = context["parent"].clone();
                 draft["profile_actor_id"] = context["profile_actor_id"].clone();
             }
-            proposal.replacement_lines.join("\n")
+            proposal.replacement_text()
         } else {
             incoming.text()
         };

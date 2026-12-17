@@ -715,7 +715,13 @@ headroom. An oversized result fails its run without terminating the sidecar.
 
 `BufferLease = {editor_id:string, bufnr:integer, generation:string, changedtick:string}`.
 The two counters use decimal strings. `generation` is an attachment epoch.
-`Snapshot = {id,session_id,path,lines,content_hash,endofline,fileformat,lease}`.
+
+Snapshot IDs and session IDs are canonical, non-nil UUID strings. A proposal's
+`base` contains `id`, `session_id`, `path`, `lines`, `content_hash`, `endofline`
+and `fileformat`. Editor captures also contain `lease`. Workspace captures carry
+`document_id` and `version` instead. The compact `document.capture` response
+remains `{id,document_id,version,content_hash}`.
+
 `path` is normalized relative to the service root. `lines` is a nonempty list of
 UTF-8 lines with no LF or NUL characters. SHA-256 hashes `lines.join("\n")` as UTF-8,
 without an implicit final newline. Final newline and fileformat are separate
@@ -732,12 +738,23 @@ base. The store can reload the base after the editor closes or the document chan
 | `buffer.capture` | `lines=["a"]`, `endofline=true` | Neovim checks the live lease, path, exact lines, final newline and file format. |
 | `document.capture` | `lines=["a",""]`, `endofline=false` | The store binds the capture to a document ID and version. The canonical broker checks the requested base and current text and path. |
 
-Workspace captures use `unix` and a synthetic lease. This lease cannot identify a
-live Neovim attachment. The two examples reconstruct identical LF text but hash
+Workspace captures use `unix`. The store recognizes older workspace records by
+their `snapshot_sources` binding and ignores their synthetic lease. Approval
+requires the bound document ID and version. The two examples reconstruct identical LF text but hash
 different blobs. Conversely, changing only the flag preserves the blob hash and
 changes the text. Use `Snapshot::text()` and `Proposal::replacement_text()` for LF
-text. Use `content_hash` for the stored blob. Neither a digest nor a path alone
-establishes that an edit is safe to apply.
+text. The snapshot field `content_hash` and the ACP `base_hash` identify the stored
+body (`Snapshot::blob_hash()`). The `text_hash` in newly recorded capture events,
+request manifests and pinned context covers the complete LF text
+(`Snapshot::text_hash()`). Neither a digest nor a path alone establishes that an
+edit is safe to apply.
+
+Rust callers use `Store::capture(CaptureParams)` for editor input and
+`Store::capture_workspace(SessionId, WorkspaceCapture)` for retained documents.
+`Store::snapshot(&SnapshotId)` loads both text and provenance. Use
+`Snapshot::source()` to distinguish the two variants, `binding()` for a workspace
+document and version, or `lease()` for an editor attachment. The store validates
+paths against the root at capture time. Loading a capture never rereads the file.
 
 `Session = {id,title,root,created_at}`.
 `Access = {role,grants:{allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}}`.
@@ -999,8 +1016,7 @@ Imported assignment records never dispatch runs and never import local grants.
 Review is the default mode. Direct permission is checked again at application.
 
 Assigned-run proposals additionally return `document_id`, `base_version`,
-`task_id`, and `mode`. They use `proposal.commit`, not the obsolete synthetic
-editor lease. The canonical broker accepts Unix/canonical snapshots, verifies
+`task_id`, and `mode`. They use `proposal.commit` with the captured document binding. The canonical broker accepts Unix/canonical snapshots, verifies
 the materialized base including final LF, and checks the retained text frontier.
 Its prepare token and intent are atomically journaled, then its native operation
 ID provides recovery across a later crash. An explicit exact retry may finish

@@ -53,7 +53,7 @@ struct Prepared {
     profile: Profile,
     key: String,
     context: Value,
-    capture: CaptureParams,
+    capture: store::WorkspaceCapture,
     fork: Option<StagedFork>,
 }
 
@@ -394,7 +394,7 @@ impl Service {
             profile,
             key,
             context,
-            capture: self.workspace_capture(String::new(), &document)?,
+            capture: Self::workspace_capture(&document, version)?,
             fork,
         }))
     }

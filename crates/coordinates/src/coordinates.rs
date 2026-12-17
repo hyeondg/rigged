@@ -112,13 +112,3 @@ pub fn line_count(rope: &Rope) -> usize {
 pub fn matches_text(rope: &Rope, expected: &str) -> bool {
     rope.chunks().equals_str(expected)
 }
-
-/// Copy logical lines without flattening the full snapshot first.
-pub fn lines(rope: &Rope) -> Vec<String> {
-    let mut lines = Vec::with_capacity(line_count(rope));
-    let mut source = rope.chunks().lines();
-    while let Some(line) = source.next() {
-        lines.push(line.to_owned());
-    }
-    lines
-}

@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{
-    BufferLease, CaptureParams, Event, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Proposal, Run, Session,
-    Snapshot, StartParams,
+    BufferLease, CaptureParams, DocumentId, Event, FileFormat, MAX_BUFFER_BYTES, MAX_FRAME_BYTES,
+    ProjectPath, Proposal, Run, Session, SessionId, Snapshot, SnapshotId, SnapshotSource,
+    StartParams, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -30,6 +31,29 @@ const MAX_STORED_RESULT_BYTES: usize = MAX_FRAME_BYTES - 1024;
 pub struct Store {
     connection: Connection,
     root: PathBuf,
+}
+
+/// Canonical LF text at a retained workspace or fork version.
+pub struct WorkspaceCapture {
+    pub path: ProjectPath,
+    pub text: String,
+    pub document_id: DocumentId,
+    pub version: Version,
+}
+
+impl WorkspaceCapture {
+    fn into_snapshot(self, session: SessionId) -> Result<Snapshot> {
+        Snapshot::from_blob(
+            Uuid::new_v4().into(),
+            session,
+            self.path,
+            self.text,
+            SnapshotSource::Workspace {
+                document_id: self.document_id,
+                version: self.version,
+            },
+        )
+    }
 }
 
 impl Store {
@@ -127,6 +151,7 @@ impl Store {
                 .execute_batch(include_str!("../../../migrations/012_responsibilities.sql"))?;
         }
         connection.execute_batch(include_str!("../../../migrations/005_github.sql"))?;
+        connection.execute_batch(include_str!("../../../migrations/013_snapshot_sources.sql"))?;
         let mut store = Self { connection, root };
         store.reconcile_startup()?;
         Ok(store)
@@ -149,14 +174,19 @@ impl Store {
         };
         validate_text(title, 512, "session title")?;
         let session = Session {
-            id: new_id(),
+            id: Uuid::new_v4().into(),
             title: title.to_owned(),
             root: path_text(root)?,
             created_at: now(),
         };
         tx.execute(
             "INSERT INTO sessions VALUES (?,?,?,?)",
-            params![session.id, session.title, session.root, session.created_at],
+            params![
+                session.id.to_string(),
+                session.title,
+                session.root,
+                session.created_at
+            ],
         )?;
         append_event(
             tx,
@@ -182,18 +212,18 @@ impl Store {
         Ok(values)
     }
 
-    pub fn get_session(&self, id: &str) -> Result<Session> {
+    pub fn get_session(&self, id: &SessionId) -> Result<Session> {
         load_session(&self.connection, id)
     }
 
-    pub fn events(&self, session: &str) -> Result<Vec<Event>> {
+    pub fn events(&self, session: &SessionId) -> Result<Vec<Event>> {
         load_session(&self.connection, session)?;
         let mut statement = self.connection.prepare(
             "SELECT e.sequence,e.id,e.session_id,e.run_id,e.kind,b.bytes,e.created_at \
              FROM events e JOIN blobs b ON b.hash=e.payload_hash WHERE e.session_id=? ORDER BY e.sequence",
         )?;
         let rows = statement
-            .query_map([session], event_row)?
+            .query_map([session.to_string()], event_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(decode_event).collect()
     }
@@ -202,7 +232,7 @@ impl Store {
     /// the UI resume window, an event payload is never silently truncated.
     pub fn event_page(
         &self,
-        session: &str,
+        session: &SessionId,
         after: &str,
         limit: usize,
         conversation_only: bool,
@@ -212,7 +242,7 @@ impl Store {
 
     pub fn scoped_event_page(
         &self,
-        session: &str,
+        session: &SessionId,
         run: Option<&str>,
         after: &str,
         limit: usize,
@@ -235,7 +265,7 @@ impl Store {
         let rows = statement
             .query_map(
                 params![
-                    session,
+                    session.to_string(),
                     after,
                     run,
                     run,
@@ -270,60 +300,48 @@ impl Store {
 
     /// Validates and persists an editor capture without a workspace binding.
     pub fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
-        self.capture_bound(input, None)
+        validate_lines(&input.lines)?;
+        validate_lease(&input.lease)?;
+        let snapshot = Snapshot::from_blob(
+            Uuid::new_v4().into(),
+            input.session_id,
+            input.path,
+            input.lines.join("\n"),
+            SnapshotSource::Editor {
+                lease: input.lease,
+                endofline: input.endofline,
+                fileformat: input.fileformat,
+            },
+        )?;
+        self.persist_capture(snapshot)
     }
 
-    /// Returns the optional (document ID, version) binding for a snapshot ID.
-    pub fn source(&self, id: &str) -> Result<Option<(String, String)>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT document_id,version FROM snapshot_sources WHERE snapshot_id=?",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    }
-
-    /// Persists a capture and its optional (document ID, version) binding atomically.
-    /// The caller supplies the source identity from the retained document view.
-    pub fn capture_bound(
+    /// Atomically records the document and version with its complete text.
+    pub fn capture_workspace(
         &mut self,
-        input: CaptureParams,
-        source: Option<(&str, &str)>,
+        session: SessionId,
+        capture: WorkspaceCapture,
     ) -> Result<Snapshot> {
+        self.persist_capture(capture.into_snapshot(session)?)
+    }
+
+    fn persist_capture(&mut self, snapshot: Snapshot) -> Result<Snapshot> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = Self::capture_bound_in(&tx, &self.root, input, source)?;
+        Self::capture_in(&tx, &self.root, &snapshot)?;
         tx.commit()?;
-        Ok(result)
+        Ok(snapshot)
     }
 
-    fn capture_bound_in(
-        tx: &Transaction<'_>,
-        root: &Path,
-        input: CaptureParams,
-        source: Option<(&str, &str)>,
-    ) -> Result<Snapshot> {
-        validate_path(root, &input.path)?;
-        validate_lines(&input.lines)?;
-        validate_lease(&input.lease)?;
-        if !matches!(input.fileformat.as_str(), "unix" | "dos") {
-            bail!("invalid_params: only unix and dos fileformat are supported");
-        }
-        load_session(tx, &input.session_id)?;
-        let content_hash = put_blob(tx, input.lines.join("\n").as_bytes())?;
-        let snapshot = Snapshot {
-            id: new_id(),
-            session_id: input.session_id,
-            path: input.path,
-            lines: input.lines,
-            content_hash,
-            endofline: input.endofline,
-            fileformat: input.fileformat,
-            lease: input.lease,
-        };
+    fn capture_in(tx: &Transaction<'_>, root: &Path, snapshot: &Snapshot) -> Result<()> {
+        validate_path(root, &snapshot.path)?;
+        load_session(tx, &snapshot.session_id)?;
+        put_blob_with_hash(
+            tx,
+            snapshot.body().as_bytes(),
+            snapshot.blob_hash().as_str(),
+        )?;
         let event_id = new_id();
         let parents = latest_session_event(tx, &snapshot.session_id)?
             .into_iter()
@@ -334,39 +352,34 @@ impl Store {
             &snapshot.session_id,
             None,
             "buffer.captured",
-            &json!({
-                "snapshot_id": snapshot.id, "path": snapshot.path,
-                "content_hash": snapshot.content_hash, "endofline": snapshot.endofline,
-                "fileformat": snapshot.fileformat, "lease": snapshot.lease,
-                "representation": "neovim-lines-lf-joined", "attribution": "editor_unknown"
-            }),
+            &snapshot_metadata(snapshot, json!({})),
             &parents,
         )?;
         tx.execute(
             "INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?)",
             params![
-                snapshot.id,
-                snapshot.session_id,
-                snapshot.path,
-                snapshot.content_hash,
-                snapshot.endofline,
-                snapshot.fileformat,
-                serde_json::to_string(&snapshot.lease)?,
+                snapshot.id.to_string(),
+                snapshot.session_id.to_string(),
+                snapshot.path.as_str(),
+                snapshot.blob_hash().as_str(),
+                snapshot.endofline(),
+                snapshot.fileformat().as_str(),
+                serde_json::to_string(&snapshot.lease())?,
                 event_id,
                 now()
             ],
         )?;
-        if let Some((id, version)) = source {
+        if let Some((id, version)) = snapshot.binding() {
             tx.execute(
                 "INSERT INTO snapshot_sources VALUES (?,?,?)",
-                params![snapshot.id, id, version],
+                params![snapshot.id.to_string(), id.to_string(), version.to_string()],
             )?;
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     /// Loads the original capture by snapshot ID without consulting the live buffer or disk.
-    pub fn snapshot(&self, id: &str) -> Result<Snapshot> {
+    pub fn snapshot(&self, id: &SnapshotId) -> Result<Snapshot> {
         load_snapshot(&self.connection, id)
     }
 
@@ -401,7 +414,7 @@ impl Store {
         }
         let dedicated: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=? AND agent_id GLOB 'native:*')",
-            [&input.session_id],
+            [input.session_id.to_string()],
             |row| row.get(0),
         )?;
         ensure!(
@@ -410,7 +423,7 @@ impl Store {
         );
         let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='running')",
-            [&input.session_id],
+            [input.session_id.to_string()],
             |r| r.get(0),
         )?;
         if active {
@@ -423,21 +436,21 @@ impl Store {
             bail!("context_too_large: pinned context exceeds 2 MiB, narrow the selection");
         }
         let context_hash = put_blob(tx, &context_bytes)?;
-        let manifest = json!({
-            "schema_version": 1, "representation": "neovim-lines-lf-joined",
-            "snapshot_id": snapshot.id, "path": snapshot.path,
-            "content_hash": snapshot.content_hash, "endofline": snapshot.endofline,
-            "fileformat": snapshot.fileformat, "lease": snapshot.lease,
-            "prompt": input.prompt, "history_hash": history_hash,
-            "agent_id": input.agent_id, "actor":context["actor"], "access":context["access"],
-            "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
-            "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
-        });
+        let manifest = snapshot_metadata(
+            &snapshot,
+            json!({
+                "schema_version": 1,
+                "prompt": input.prompt, "history_hash": history_hash,
+                "agent_id": input.agent_id, "actor":context["actor"], "access":context["access"],
+                "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
+                "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
+            }),
+        );
         let manifest_hash = put_blob(tx, &serde_json::to_vec(&manifest)?)?;
         let run = Run {
             id: new_id(),
-            session_id: input.session_id.clone(),
-            snapshot_id: input.snapshot_id.clone(),
+            session_id: input.session_id,
+            snapshot_id: input.snapshot_id,
             prompt: input.prompt.clone(),
             agent_id: input.agent_id.clone(),
             actor: serde_json::from_value(context["actor"].clone())?,
@@ -452,8 +465,8 @@ impl Store {
              request_manifest_hash,started_event_id,last_event_id,created_at) VALUES (?,?,?,?,?,'running',0,?,?,?,?)",
             params![
                 run.id,
-                run.session_id,
-                run.snapshot_id,
+                run.session_id.to_string(),
+                run.snapshot_id.to_string(),
                 run.prompt,
                 run.agent_id,
                 manifest_hash,
@@ -464,7 +477,7 @@ impl Store {
         )?;
         let capture_parent: String = tx.query_row(
             "SELECT capture_event_id FROM snapshots WHERE id=?",
-            [&snapshot.id],
+            [snapshot.id.to_string()],
             |r| r.get(0),
         )?;
         let mut parents = vec![capture_parent];
@@ -472,7 +485,7 @@ impl Store {
             tx.prepare("SELECT last_event_id FROM runs WHERE session_id=? AND status='completed'")?;
         parents.extend(
             statement
-                .query_map([&run.session_id], |r| r.get::<_, String>(0))?
+                .query_map([run.session_id.to_string()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         );
         drop(statement);
@@ -540,7 +553,7 @@ impl Store {
         load_run(&self.connection, id)
     }
 
-    pub fn history(&self, session: &str) -> Result<Value> {
+    pub fn history(&self, session: &SessionId) -> Result<Value> {
         load_session(&self.connection, session)?;
         load_history(&self.connection, session)
     }
@@ -769,10 +782,10 @@ impl Store {
              replacement_hash,reason,status,created_event_id,last_event_id) VALUES (?,?,?,?,?,?,?,'proposed',?,?)",
             params![
                 proposal_id,
-                run.session_id,
+                run.session_id.to_string(),
                 id,
                 expected,
-                run.snapshot_id,
+                run.snapshot_id.to_string(),
                 replacement_hash,
                 reason,
                 event_id,
@@ -792,13 +805,13 @@ impl Store {
         load_proposal(&self.connection, id)
     }
 
-    pub fn proposals(&self, session: &str) -> Result<Vec<Proposal>> {
+    pub fn proposals(&self, session: &SessionId) -> Result<Vec<Proposal>> {
         load_session(&self.connection, session)?;
         let mut statement = self
             .connection
             .prepare("SELECT id FROM proposals WHERE session_id=? ORDER BY rowid")?;
         let ids = statement
-            .query_map([session], |r| r.get::<_, String>(0))?
+            .query_map([session.to_string()], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter()
             .map(|id| load_proposal(&self.connection, id))
@@ -1030,17 +1043,19 @@ impl Store {
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
-        id: row.get(0)?,
+        id: SessionId::parse(row.get_ref(0)?.as_str()?, "session_id").map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, err.into())
+        })?,
         title: row.get(1)?,
         root: row.get(2)?,
         created_at: row.get(3)?,
     })
 }
 
-fn load_session(db: &Connection, id: &str) -> Result<Session> {
+fn load_session(db: &Connection, id: &SessionId) -> Result<Session> {
     db.query_row(
         "SELECT id,title,root,created_at FROM sessions WHERE id=?",
-        [id],
+        [id.to_string()],
         session_row,
     )
     .optional()?
@@ -1060,8 +1075,8 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
         .with_context(|| format!("not_found: run {id}"))?;
     Ok(Run {
         id: row.get(0)?,
-        session_id: row.get(1)?,
-        snapshot_id: row.get(2)?,
+        session_id: SessionId::parse(row.get_ref(1)?.as_str()?, "session_id")?,
+        snapshot_id: SnapshotId::parse(row.get_ref(2)?.as_str()?, "snapshot_id")?,
         prompt: row.get(3)?,
         agent_id: row.get(4)?,
         status: row.get(5)?,
@@ -1080,37 +1095,74 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
     })
 }
 
-fn load_snapshot(db: &Connection, id: &str) -> Result<Snapshot> {
-    let row = db
-        .query_row(
-            "SELECT s.session_id,s.path,s.content_hash,s.endofline,s.fileformat,s.lease_json,b.bytes \
-         FROM snapshots s JOIN blobs b ON b.hash=s.content_hash WHERE s.id=?",
-            [id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Vec<u8>>(6)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| anyhow!("not_found: snapshot {id}"))?;
-    let text = std::str::from_utf8(&row.6).context("storage: invalid snapshot UTF-8")?;
-    Ok(Snapshot {
-        id: id.to_owned(),
-        session_id: row.0,
-        path: row.1,
-        content_hash: row.2,
-        endofline: row.3,
-        fileformat: row.4,
-        lease: serde_json::from_str(&row.5)?,
-        lines: text.split('\n').map(str::to_owned).collect(),
-    })
+fn snapshot_metadata(snapshot: &Snapshot, mut metadata: Value) -> Value {
+    metadata["snapshot_id"] = json!(snapshot.id);
+    metadata["path"] = json!(snapshot.path);
+    metadata["content_hash"] = json!(snapshot.blob_hash());
+    metadata["text_hash"] = json!(snapshot.text_hash());
+    metadata["endofline"] = snapshot.endofline().into();
+    metadata["fileformat"] = json!(snapshot.fileformat());
+    match snapshot.source() {
+        SnapshotSource::Editor { lease, .. } => {
+            metadata["representation"] = "neovim-lines-lf-joined".into();
+            metadata["attribution"] = "editor_unknown".into();
+            metadata["lease"] = json!(lease);
+        }
+        SnapshotSource::Workspace {
+            document_id,
+            version,
+        } => {
+            metadata["representation"] = "workspace-lf".into();
+            metadata["attribution"] = "workspace".into();
+            metadata["document_id"] = json!(document_id);
+            metadata["version"] = json!(version);
+        }
+    }
+    metadata
+}
+
+fn load_snapshot(db: &Connection, id: &SnapshotId) -> Result<Snapshot> {
+    let mut query = db.prepare_cached("SELECT s.session_id,s.path,s.content_hash,s.endofline,s.fileformat,s.lease_json,b.bytes,w.document_id,w.version
+        FROM snapshots s JOIN blobs b ON b.hash=s.content_hash
+        LEFT JOIN snapshot_sources w ON w.snapshot_id=s.id WHERE s.id=?")?;
+    let mut rows = query.query([id.to_string()])?;
+    let row = rows
+        .next()?
+        .with_context(|| format!("not_found: snapshot {id}"))?;
+    let session = SessionId::parse(row.get_ref(0)?.as_str()?, "session_id")?;
+    let path = ProjectPath::try_from(row.get::<_, String>(1)?)?;
+    let endofline = row.get::<_, bool>(3)?;
+    let fileformat = match row.get_ref(4)?.as_str()? {
+        "unix" => FileFormat::Unix,
+        "dos" => FileFormat::Dos,
+        _ => bail!("storage: invalid file format"),
+    };
+    // Older workspace rows stored synthetic editor leases. The binding is authoritative.
+    let source = if let Some(document) = row.get_ref(7)?.as_str_or_null()? {
+        ensure!(
+            !endofline && fileformat == FileFormat::Unix,
+            "storage: inconsistent workspace snapshot"
+        );
+        SnapshotSource::Workspace {
+            document_id: DocumentId::parse(document, "document_id")?,
+            version: Version::parse(row.get_ref(8)?.as_str()?)?,
+        }
+    } else {
+        let lease = serde_json::from_str(row.get_ref(5)?.as_str()?)?;
+        validate_lease(&lease)?;
+        SnapshotSource::Editor {
+            lease,
+            fileformat,
+            endofline,
+        }
+    };
+    let snapshot =
+        Snapshot::from_blob(*id, session, path, String::from_utf8(row.get(6)?)?, source)?;
+    ensure!(
+        snapshot.blob_hash().as_str() == row.get_ref(2)?.as_str()?,
+        "storage: corrupted snapshot blob"
+    );
+    Ok(snapshot)
 }
 
 fn load_proposal(db: &Connection, id: &str) -> Result<Proposal> {
@@ -1141,10 +1193,10 @@ fn load_proposal(db: &Connection, id: &str) -> Result<Proposal> {
         .collect();
     Ok(Proposal {
         id: id.to_owned(),
-        session_id: row.0,
+        session_id: SessionId::parse(&row.0, "session_id")?,
         run_id: row.1,
         run_generation: row.2.to_string(),
-        base: load_snapshot(db, &row.3)?,
+        base: load_snapshot(db, &SnapshotId::parse(&row.3, "snapshot_id")?)?,
         replacement_lines: lines,
         reason: row.5,
         status: row.6,
@@ -1152,13 +1204,13 @@ fn load_proposal(db: &Connection, id: &str) -> Result<Proposal> {
     })
 }
 
-fn load_history(db: &Connection, session: &str) -> Result<Value> {
+fn load_history(db: &Connection, session: &SessionId) -> Result<Value> {
     let mut statement = db.prepare(
         "SELECT b.bytes FROM runs r JOIN blobs b ON b.hash=r.messages_hash \
          JOIN events e ON e.id=r.started_event_id WHERE r.session_id=? AND r.status='completed' ORDER BY e.sequence",
     )?;
     let rows = statement
-        .query_map([session], |r| r.get::<_, Vec<u8>>(0))?
+        .query_map([session.to_string()], |r| r.get::<_, Vec<u8>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut history = Vec::new();
     for bytes in rows {
@@ -1192,7 +1244,7 @@ fn decode_event(row: EventRow) -> Result<Event> {
     Ok(Event {
         sequence: row.0.to_string(),
         id: row.1,
-        session_id: row.2,
+        session_id: SessionId::parse(&row.2, "session_id")?,
         run_id: row.3,
         kind: row.4,
         payload: serde_json::from_slice(&row.5)?,
@@ -1203,7 +1255,7 @@ fn decode_event(row: EventRow) -> Result<Event> {
 fn append_event(
     tx: &Transaction<'_>,
     id: &str,
-    session: &str,
+    session: &SessionId,
     run: Option<&str>,
     kind: &str,
     payload: &Value,
@@ -1216,13 +1268,13 @@ fn append_event(
     let hash = put_blob(tx, &bytes)?;
     let created_at = now();
     tx.execute("INSERT INTO events(id,session_id,run_id,kind,payload_hash,created_at) VALUES (?,?,?,?,?,?)", params![
-        id, session, run, kind, hash, created_at
+        id, session.to_string(), run, kind, hash, created_at
     ])?;
     let sequence = tx.last_insert_rowid();
     for parent in parents.iter().collect::<BTreeSet<_>>() {
         tx.execute(
             "INSERT INTO event_parents VALUES (?,?,?)",
-            params![session, id, parent],
+            params![session.to_string(), id, parent],
         )?;
     }
     tx.execute(
@@ -1232,7 +1284,7 @@ fn append_event(
     Ok(Event {
         sequence: sequence.to_string(),
         id: id.to_owned(),
-        session_id: session.to_owned(),
+        session_id: *session,
         run_id: run.map(str::to_owned),
         kind: kind.to_owned(),
         payload: payload.clone(),
@@ -1242,6 +1294,11 @@ fn append_event(
 
 fn put_blob(db: &Connection, bytes: &[u8]) -> Result<String> {
     let hash = hash_bytes(bytes);
+    put_blob_with_hash(db, bytes, &hash)?;
+    Ok(hash)
+}
+
+fn put_blob_with_hash(db: &Connection, bytes: &[u8], hash: &str) -> Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO blobs(hash,bytes) VALUES (?,?)",
         params![hash, bytes],
@@ -1252,7 +1309,7 @@ fn put_blob(db: &Connection, bytes: &[u8]) -> Result<String> {
     if existing != bytes {
         bail!("storage: content hash collision or corrupted blob");
     }
-    Ok(hash)
+    Ok(())
 }
 
 fn run_last_event(db: &Connection, id: &str) -> Result<String> {
@@ -1269,11 +1326,11 @@ fn proposal_last_event(db: &Connection, id: &str) -> Result<String> {
         |r| r.get(0),
     )?)
 }
-fn latest_session_event(db: &Connection, id: &str) -> Result<Option<String>> {
+fn latest_session_event(db: &Connection, id: &SessionId) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT id FROM events WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
-            [id],
+            [id.to_string()],
             |r| r.get(0),
         )
         .optional()?)
@@ -1376,18 +1433,8 @@ fn validate_messages(value: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn validate_path(root: &Path, value: &str) -> Result<()> {
-    validate_text(value, 4096, "relative path")?;
-    if value.is_empty()
-        || value.contains('\\')
-        || value.starts_with('/')
-        || value
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        || Path::new(value).is_absolute()
-    {
-        bail!("invalid_params: path must be a clean, relative, forward-slash path");
-    }
+fn validate_path(root: &Path, path: &ProjectPath) -> Result<()> {
+    let value = path.as_str();
     let mut current = root.to_path_buf();
     let parts = value.split('/').collect::<Vec<_>>();
     for (index, part) in parts.iter().enumerate() {
@@ -1504,13 +1551,13 @@ mod tests {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
-    fn input(session: &str) -> CaptureParams {
+    fn input(session: &SessionId) -> CaptureParams {
         CaptureParams {
-            session_id: session.to_owned(),
-            path: "src/main.rs".to_owned(),
+            session_id: *session,
+            path: ProjectPath::try_from("src/main.rs".to_owned()).unwrap(),
             lines: vec!["fn main() { println!(\"unsaved\"); }".to_owned()],
             endofline: true,
-            fileformat: "unix".to_owned(),
+            fileformat: FileFormat::Unix,
             lease: BufferLease {
                 editor_id: "editor-1".to_owned(),
                 bufnr: 1,
@@ -1529,8 +1576,8 @@ mod tests {
             .start_with_context(
                 &StartParams {
                     selection: None,
-                    session_id: session.id.clone(),
-                    snapshot_id: snapshot.id.clone(),
+                    session_id: session.id,
+                    snapshot_id: snapshot.id,
                     prompt: prompt.to_owned(),
                     agent_id: "fixture".into(),
                 },
@@ -1557,25 +1604,25 @@ mod tests {
         use super::native::{Command, Invocation, NativeInput, Outcome};
         let project = Project::new();
         let mut store = project.open();
-        // Native captures bind a workspace version through snapshot_sources.
-        // Install its schema without constructing a CRDT or depending on the workspace crate.
-        store
-            .connection
-            .execute_batch(include_str!("../../../migrations/002_workspace.sql"))?;
-        store
-            .connection
-            .execute_batch(include_str!("../../../migrations/003_shared.sql"))?;
         let command = Command {
             thread: "thread",
             operation: "start",
             fingerprint: "one".into(),
         };
         let actor = protocol::Actor::agent("owner", "native:review", Some("Reviewer"));
-        let context = json!({"file_id":"file","thread_id":"thread","version":"base","actor":actor});
+        let document_id = DocumentId::from(Uuid::new_v4());
+        let version = Version::parse(&format!("{}:AA==", Uuid::new_v4()))?;
+        let context =
+            json!({"file_id":document_id,"thread_id":"thread","version":version,"actor":actor});
         let (run, _) = store.start_native(
             &command,
             NativeInput {
-                capture: input(""),
+                capture: WorkspaceCapture {
+                    path: ProjectPath::try_from("src/main.rs".to_owned())?,
+                    text: "original".into(),
+                    document_id,
+                    version,
+                },
                 actor_id: "native:review".into(),
                 prompt: "review".into(),
                 context: &context,
@@ -1595,7 +1642,7 @@ mod tests {
             turn: 1,
             call_id: "r".into(),
             name: "read_file".into(),
-            arguments: json!({"file_id":"file"}),
+            arguments: json!({"file_id":document_id}),
         };
         let result = store.native_result(
             &run.id,
@@ -1797,11 +1844,11 @@ mod tests {
         let (session, first) = setup(&mut store);
         let mut second_input = input(&session.id);
         second_input.endofline = false;
-        second_input.fileformat = "dos".to_owned();
+        second_input.fileformat = FileFormat::Dos;
         let second = store.capture(second_input).unwrap();
-        assert_eq!(first.content_hash, second.content_hash);
+        assert_eq!(first.blob_hash(), second.blob_hash());
         assert_ne!(first.id, second.id);
-        assert_ne!(first.endofline, second.endofline);
+        assert_ne!(first.endofline(), second.endofline());
         let loaded = store.snapshot(&second.id).unwrap();
         assert_eq!(first.text(), format!("{}\n", loaded.text()));
         assert_eq!(
@@ -1809,12 +1856,27 @@ mod tests {
             serde_json::to_value(&second).unwrap()
         );
 
-        let mut canonical = input(&session.id);
-        canonical.lines.push(String::new());
-        canonical.endofline = false;
-        let canonical = store.capture(canonical).unwrap();
+        assert_ne!(first.text_hash(), loaded.text_hash());
+        let canonical = store
+            .capture_workspace(
+                session.id,
+                WorkspaceCapture {
+                    path: ProjectPath::try_from("src/main.rs".to_owned()).unwrap(),
+                    document_id: Uuid::new_v4().into(),
+                    version: Version::parse(&format!("{}:AA==", Uuid::new_v4())).unwrap(),
+                    text: first.text().to_owned(),
+                },
+            )
+            .unwrap();
+        let restored = store.snapshot(&canonical.id).unwrap();
+        assert_eq!(restored.binding(), canonical.binding());
+        assert!(restored.lease().is_none());
+        assert_eq!(restored.text_hash(), first.text_hash());
+        let wire = json!(restored);
+        assert!(wire.get("lease").is_none());
+        assert_eq!(wire["lines"], json!([first.body(), ""]));
         assert_eq!(canonical.text(), first.text());
-        assert_ne!(canonical.content_hash, first.content_hash);
+        assert_ne!(canonical.blob_hash(), first.blob_hash());
         assert_eq!(
             fs::read_to_string(project.root.join("src/main.rs")).unwrap(),
             "original disk contents\n"
@@ -1831,6 +1893,35 @@ mod tests {
                 .execute("UPDATE events SET kind='changed'", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn legacy_workspace_binding_takes_precedence_over_synthetic_lease() -> Result<()> {
+        let project = Project::new();
+        let mut store = project.open();
+        let session = store.create_session("legacy")?;
+        let mut capture = input(&session.id);
+        capture.lease.editor_id = format!("workspace:{}", Uuid::new_v4());
+        capture.endofline = false;
+        capture.lines = vec!["한🙂".into(), String::new(), String::new()];
+        let legacy = store.capture(capture)?;
+        let document = DocumentId::from(Uuid::new_v4());
+        let version = Version::parse(&format!("{}:AA==", Uuid::new_v4()))?;
+        store.connection.execute(
+            "INSERT INTO snapshot_sources VALUES (?,?,?)",
+            params![
+                legacy.id.to_string(),
+                document.to_string(),
+                version.to_string()
+            ],
+        )?;
+        drop(store);
+        let restored = project.open().snapshot(&legacy.id)?;
+        assert_eq!(restored.binding(), Some((document, &version)));
+        assert!(restored.lease().is_none());
+        assert_eq!(restored.text(), "한🙂\n\n");
+        assert_eq!(restored.blob_hash(), legacy.blob_hash());
+        Ok(())
     }
 
     #[test]
@@ -1872,7 +1963,7 @@ mod tests {
         assert_eq!(store.history(&a.id).unwrap(), messages());
         let bad = StartParams {
             selection: None,
-            session_id: a.id.clone(),
+            session_id: a.id,
             snapshot_id: sb.id,
             prompt: "wrong snapshot".into(),
             agent_id: "fixture".into(),
@@ -1894,8 +1985,8 @@ mod tests {
         let run = start(&mut store, &session, &snapshot, "first");
         let duplicate = StartParams {
             selection: None,
-            session_id: session.id.clone(),
-            snapshot_id: snapshot.id.clone(),
+            session_id: session.id,
+            snapshot_id: snapshot.id,
             prompt: "second".into(),
             agent_id: "fixture".into(),
         };
@@ -2049,9 +2140,7 @@ mod tests {
             "src\\main.rs",
             "src/./main.rs",
         ] {
-            let mut p = input(&session.id);
-            p.path = path.into();
-            assert!(store.capture(p).is_err(), "{path}");
+            assert!(ProjectPath::try_from(path.to_owned()).is_err(), "{path}");
         }
         for lines in [
             vec![],
@@ -2086,7 +2175,7 @@ mod tests {
         symlink(project.root.join("src"), project.root.join("linked")).unwrap();
         for path in ["link.rs", "linked/main.rs"] {
             let mut p = input(&session.id);
-            p.path = path.into();
+            p.path = ProjectPath::try_from(path.to_owned()).unwrap();
             assert!(store.capture(p).is_err());
         }
     }
@@ -2110,7 +2199,7 @@ mod tests {
             )
             .unwrap();
         let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
-        assert_eq!(manifest["snapshot_id"], snapshot.id);
+        assert_eq!(manifest["snapshot_id"], json!(snapshot.id));
         assert_eq!(manifest["prompt"], "second");
         let history_bytes: Vec<u8> = store
             .connection

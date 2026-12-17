@@ -364,7 +364,7 @@ impl Service {
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "grants":profile.grants,"allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
-        let capture = self.workspace_capture(String::new(), &document)?;
+        let capture = Self::workspace_capture(&document, &document.version)?;
         let (run, receipt) = self.store.start_native(
             &command,
             NativeInput {
@@ -519,7 +519,7 @@ impl Service {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
                     json!({"thread_id":thread,"version":version,"file_id":file,
-                    "path":snapshot.path,"content_hash":snapshot.content_hash,"text":snapshot.text()}),
+                    "path":snapshot.path,"content_hash":snapshot.text_hash(),"text":snapshot.text()}),
                 ))
             }
             Input::Memory(_) if grants.allows(Permission::ReadContext) => {
@@ -670,7 +670,7 @@ impl Service {
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
         });
         let input = NativeInput {
-            capture: self.workspace_capture(String::new(), &document)?,
+            capture: Self::workspace_capture(&document, string(scope, "version")?)?,
             actor_id: identity,
             prompt,
             context: &child_context,
@@ -818,7 +818,7 @@ impl Service {
         let turns = serde_json::from_value(next["limits"]["max_model_calls"].clone())?;
         let tools = serde_json::from_value(next["limits"]["max_tool_calls"].clone())?;
         let input = NativeInput {
-            capture: self.workspace_capture(String::new(), &document)?,
+            capture: Self::workspace_capture(&document, &document.version)?,
             actor_id: actor.to_owned(),
             prompt: run.prompt.clone(),
             context: &next,

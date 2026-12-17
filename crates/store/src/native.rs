@@ -72,16 +72,19 @@ impl Store {
         input: NativeInput,
     ) -> Result<Run> {
         let NativeInput {
-            mut capture,
+            capture,
             actor_id,
             prompt,
             context,
         } = input;
         let session = Self::create_session_in(transaction, root, &actor_id)?;
-        capture.session_id = session.id.clone();
-        let file = context["file_id"].as_str().context("missing file id")?;
-        let version = context["version"].as_str().context("missing version")?;
-        let snapshot = Self::capture_bound_in(transaction, root, capture, Some((file, version)))?;
+        ensure!(
+            context["file_id"] == json!(capture.document_id)
+                && context["version"] == json!(capture.version),
+            "source_mismatch: native capture differs from run context"
+        );
+        let snapshot = capture.into_snapshot(session.id)?;
+        Self::capture_in(transaction, root, &snapshot)?;
         let input = StartParams {
             agent_id: actor_id,
             session_id: session.id,
@@ -345,7 +348,7 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
 }
 
 pub struct NativeInput<'a> {
-    pub capture: CaptureParams,
+    pub capture: WorkspaceCapture,
     pub actor_id: String,
     pub prompt: String,
     pub context: &'a Value,

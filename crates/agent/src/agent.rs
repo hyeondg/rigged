@@ -125,12 +125,12 @@ impl RunTools {
     }
 
     fn validate_target(&self, path: &str, base_hash: &str) -> Result<(), ToolError> {
-        if path != self.snapshot.path {
+        if path != self.snapshot.path.as_str() {
             return Err(ToolError(
                 "path does not match the one captured buffer for this run".into(),
             ));
         }
-        if base_hash != self.snapshot.content_hash {
+        if base_hash != self.snapshot.blob_hash().as_str() {
             return Err(ToolError(
                 "base_hash does not match the immutable snapshot for this run".into(),
             ));
@@ -148,10 +148,10 @@ impl RunTools {
         Ok(json!({
             "snapshot_id": self.snapshot.id,
             "path": self.snapshot.path,
-            "base_hash": self.snapshot.content_hash,
-            "lines": self.snapshot.lines,
-            "endofline": self.snapshot.endofline,
-            "fileformat": self.snapshot.fileformat,
+            "base_hash": self.snapshot.blob_hash(),
+            "lines": self.snapshot.body().split('\n').collect::<Vec<_>>(),
+            "endofline": self.snapshot.endofline(),
+            "fileformat": self.snapshot.fileformat(),
         }))
     }
 
@@ -184,7 +184,7 @@ impl RunTools {
         Ok(json!({
             "status": "pending_review",
             "path": self.snapshot.path,
-            "base_hash": self.snapshot.content_hash,
+            "base_hash": self.snapshot.blob_hash(),
             "replacement_line_count": line_count,
             "applied": false,
         }))
@@ -506,8 +506,8 @@ impl Connection {
                     params["path"].as_str() == self.path.to_str() && params["path"].is_string(),
                     "only the captured document is available"
                 );
-                let path = snapshot.path.clone();
-                let base_hash = snapshot.content_hash.clone();
+                let path = snapshot.path.as_str().to_owned();
+                let base_hash = snapshot.blob_hash().as_str().to_owned();
                 if matches!(permission, Permission::ReadFile) {
                     ensure!(
                         (params["line"].is_null() || params["line"] == 1)
@@ -527,7 +527,7 @@ impl Connection {
                         .as_str()
                         .context("missing replacement")?
                         .replace("\r\n", "\n");
-                    let text = if snapshot.endofline {
+                    let text = if snapshot.endofline() {
                         text.strip_suffix('\n').unwrap_or(&text)
                     } else {
                         &text
@@ -592,12 +592,12 @@ pub async fn run(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("could not start ACP agent {}", input.agent_id))?;
-    let path = root.join(&input.snapshot.path);
+    let path = root.join(input.snapshot.path.as_str());
     let mut context = json!({});
     if supports(access, READ_FILE) {
         context["path"] = json!(path);
-        context["base_hash"] = json!(input.snapshot.content_hash);
-        context["endofline"] = input.snapshot.endofline.into();
+        context["base_hash"] = json!(input.snapshot.blob_hash());
+        context["endofline"] = input.snapshot.endofline().into();
     }
     if supports(access, CONTEXT) {
         context["history"] = input.history;
@@ -773,21 +773,23 @@ mod tests {
     }
 
     fn snapshot() -> Snapshot {
-        Snapshot {
-            id: "snapshot-1".into(),
-            session_id: "session-1".into(),
-            path: "src/main.rs".into(),
-            lines: vec!["fn main() {}".into()],
-            content_hash: "captured-hash".into(),
-            endofline: true,
-            fileformat: "unix".into(),
-            lease: BufferLease {
-                editor_id: "editor-1".into(),
-                bufnr: 7,
-                generation: "1".into(),
-                changedtick: "42".into(),
+        Snapshot::from_blob(
+            protocol::stable_uuid("snapshot", "1").into(),
+            protocol::stable_uuid("session", "1").into(),
+            protocol::ProjectPath::try_from("src/main.rs".to_owned()).unwrap(),
+            "fn main() {}".into(),
+            protocol::SnapshotSource::Editor {
+                endofline: true,
+                fileformat: protocol::FileFormat::Unix,
+                lease: BufferLease {
+                    editor_id: "editor-1".into(),
+                    bufnr: 7,
+                    generation: "1".into(),
+                    changedtick: "42".into(),
+                },
             },
-        }
+        )
+        .unwrap()
     }
 
     fn tools(snapshot: Snapshot) -> (Arc<RunTools>, mpsc::Receiver<AgentEvent>) {
@@ -811,14 +813,14 @@ mod tests {
     fn read_args() -> ReadArgs {
         ReadArgs {
             path: "src/main.rs".into(),
-            base_hash: "captured-hash".into(),
+            base_hash: snapshot().blob_hash().as_str().to_owned(),
         }
     }
 
     fn proposal(lines: Vec<String>) -> ProposeArgs {
         ProposeArgs {
             path: "src/main.rs".into(),
-            base_hash: "captured-hash".into(),
+            base_hash: snapshot().blob_hash().as_str().to_owned(),
             replacement_lines: lines,
             reason: "Explain the entry point".into(),
         }
@@ -841,7 +843,7 @@ mod tests {
 
         let output = shared.read(&read_args()).unwrap();
         assert_eq!(output["lines"], json!(["fn main() {}"]));
-        assert_eq!(output["base_hash"], "captured-hash");
+        assert_eq!(output["base_hash"], snapshot().blob_hash().as_str());
         let mut other = read_args();
         other.path = "../private.txt".into();
         assert!(shared.read(&other).is_err());
@@ -870,7 +872,7 @@ mod tests {
                 .replacement_lines,
             changed
         );
-        assert_eq!(shared.snapshot.lines, vec!["fn main() {}"]);
+        assert_eq!(shared.snapshot.text(), "fn main() {}\n");
     }
 
     #[test]

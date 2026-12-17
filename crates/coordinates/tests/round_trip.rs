@@ -252,9 +252,7 @@ fn unused_cursor_history_does_not_block_survivors() -> Result<()> {
 
 #[test]
 fn wire_bounds_require_a_snapshot_and_index_bounds_never_extend_text() -> Result<()> {
-    use coordinates::{
-        encloses, line_count, lines, matches_text, overlaps, search_end, selection, slice,
-    };
+    use coordinates::{encloses, line_count, matches_text, overlaps, search_end, selection, slice};
     use serde_json::json;
 
     let source = "a🙂\n";
@@ -272,7 +270,6 @@ fn wire_bounds_require_a_snapshot_and_index_bounds_never_extend_text() -> Result
     assert_eq!(text_in(&rope, eof.clone())?, "");
     assert!(text_in(&rope, eof.start..search_end(&eof)).is_err());
     assert_eq!(line_count(&rope), 2);
-    assert_eq!(lines(&rope), ["a🙂", ""]);
     assert!(matches_text(&rope, source));
     assert!(!matches_text(&rope, "a🙂"));
     Ok(())
