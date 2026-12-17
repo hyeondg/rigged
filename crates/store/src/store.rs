@@ -268,10 +268,12 @@ impl Store {
         Ok(json!({"events":events,"next_sequence":next,"done":done}))
     }
 
+    /// Validates and persists an editor capture without a workspace binding.
     pub fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
         self.capture_bound(input, None)
     }
 
+    /// Returns the optional (document ID, version) binding for a snapshot ID.
     pub fn source(&self, id: &str) -> Result<Option<(String, String)>> {
         Ok(self
             .connection
@@ -283,6 +285,8 @@ impl Store {
             .optional()?)
     }
 
+    /// Persists a capture and its optional (document ID, version) binding atomically.
+    /// The caller supplies the source identity from the retained document view.
     pub fn capture_bound(
         &mut self,
         input: CaptureParams,
@@ -361,14 +365,13 @@ impl Store {
         Ok(snapshot)
     }
 
+    /// Loads the original capture by snapshot ID without consulting the live buffer or disk.
     pub fn snapshot(&self, id: &str) -> Result<Snapshot> {
         load_snapshot(&self.connection, id)
     }
 
-    pub fn start_run(&mut self, input: &StartParams) -> Result<Run> {
-        self.start_with_context(input, &Value::Null)
-    }
-
+    /// Starts a run after checking that the requested snapshot belongs to the session.
+    /// The run and its input context are recorded in the same transaction.
     pub fn start_with_context(&mut self, input: &StartParams, context: &Value) -> Result<Run> {
         let tx = self
             .connection
@@ -1523,13 +1526,16 @@ mod tests {
     }
     fn start(store: &mut Store, session: &Session, snapshot: &Snapshot, prompt: &str) -> Run {
         store
-            .start_run(&StartParams {
-                selection: None,
-                session_id: session.id.clone(),
-                snapshot_id: snapshot.id.clone(),
-                prompt: prompt.to_owned(),
-                agent_id: "fixture".into(),
-            })
+            .start_with_context(
+                &StartParams {
+                    selection: None,
+                    session_id: session.id.clone(),
+                    snapshot_id: snapshot.id.clone(),
+                    prompt: prompt.to_owned(),
+                    agent_id: "fixture".into(),
+                },
+                &Value::Null,
+            )
             .unwrap()
     }
     fn messages() -> Value {
@@ -1796,7 +1802,19 @@ mod tests {
         assert_eq!(first.content_hash, second.content_hash);
         assert_ne!(first.id, second.id);
         assert_ne!(first.endofline, second.endofline);
-        assert_eq!(store.snapshot(&second.id).unwrap(), second);
+        let loaded = store.snapshot(&second.id).unwrap();
+        assert_eq!(first.text(), format!("{}\n", loaded.text()));
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&second).unwrap()
+        );
+
+        let mut canonical = input(&session.id);
+        canonical.lines.push(String::new());
+        canonical.endofline = false;
+        let canonical = store.capture(canonical).unwrap();
+        assert_eq!(canonical.text(), first.text());
+        assert_ne!(canonical.content_hash, first.content_hash);
         assert_eq!(
             fs::read_to_string(project.root.join("src/main.rs")).unwrap(),
             "original disk contents\n"
@@ -1861,7 +1879,7 @@ mod tests {
         };
         assert!(
             store
-                .start_run(&bad)
+                .start_with_context(&bad, &Value::Null)
                 .unwrap_err()
                 .to_string()
                 .contains("different session")
@@ -1883,7 +1901,7 @@ mod tests {
         };
         assert!(
             store
-                .start_run(&duplicate)
+                .start_with_context(&duplicate, &Value::Null)
                 .unwrap_err()
                 .to_string()
                 .starts_with("busy:")

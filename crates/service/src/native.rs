@@ -519,7 +519,7 @@ impl Service {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
                     json!({"thread_id":thread,"version":version,"file_id":file,
-                    "path":snapshot.path,"content_hash":snapshot.content_hash,"text":snapshot.lines.join("\n")}),
+                    "path":snapshot.path,"content_hash":snapshot.content_hash,"text":snapshot.text()}),
                 ))
             }
             Input::Memory(_) if grants.allows(Permission::ReadContext) => {

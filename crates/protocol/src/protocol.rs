@@ -39,24 +39,57 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Preconditions for applying a proposal to a live editor buffer.
+/// Workspace captures supply a synthetic lease and use document version checks for approval.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BufferLease {
+    /// Editor instance that owns the attachment.
     pub editor_id: String,
+    /// Positive buffer number local to that instance.
     pub bufnr: u64,
+    /// Decimal attachment epoch, changed on reattachment.
     pub generation: String,
+    /// Decimal editor change counter at capture time.
     pub changedtick: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Persisted input to a run and the preimage of any resulting proposal.
+/// The store validates [`CaptureParams`] and assigns the capture ID and digest.
+/// A workspace document and version, when known, are stored separately.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Unique capture ID, even when two captures share the same blob.
     pub id: String,
+    /// Session allowed to start runs from this capture.
     pub session_id: String,
+    /// Clean, forward-slash path relative to the service root at capture time.
     pub path: String,
+    /// Nonempty sequence of UTF-8 lines without LF or NUL.
     pub lines: Vec<String>,
+    /// Lowercase SHA-256 of `lines.join("\n")` before applying [`Self::endofline`].
     pub content_hash: String,
+    /// Append one LF after joining lines. Workspace captures already encode
+    /// any final LF as a trailing empty line and set this flag to false.
     pub endofline: bool,
+    /// Editor line-ending convention (`unix` or `dos`). Workspace captures use `unix`.
     pub fileformat: String,
+    /// Buffer freshness checks for editor-side application.
     pub lease: BufferLease,
+}
+
+impl Snapshot {
+    /// Reconstructs the captured text with LF separators, including the final LF if present.
+    pub fn text(&self) -> String {
+        self.render_lines(&self.lines)
+    }
+
+    fn render_lines(&self, lines: &[String]) -> String {
+        let mut text = lines.join("\n");
+        if self.endofline {
+            text.push('\n');
+        }
+        text
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,17 +116,26 @@ pub struct Run {
     pub answer: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Proposal {
     pub id: String,
     pub session_id: String,
     pub run_id: String,
     pub run_generation: String,
+    /// Exact capture against which the edit was proposed.
     pub base: Snapshot,
+    /// Complete replacement using the base capture's line representation.
     pub replacement_lines: Vec<String>,
     pub reason: String,
     pub status: String,
     pub apply_token: Option<String>,
+}
+
+impl Proposal {
+    /// Reconstructs the proposed LF text using the base capture's final newline flag.
+    pub fn replacement_text(&self) -> String {
+        self.base.render_lines(&self.replacement_lines)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,7 +149,9 @@ pub struct Event {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Unvalidated input to `buffer.capture`. See [`Snapshot`] for field semantics.
+/// The store computes the content hash and assigns a fresh capture ID.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CaptureParams {
     pub session_id: String,
     pub path: String,

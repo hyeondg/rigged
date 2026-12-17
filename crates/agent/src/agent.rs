@@ -520,10 +520,7 @@ impl Connection {
                     tools
                         .finished("read_buffer", tools.read(&ReadArgs { path, base_hash }))
                         .await?;
-                    let mut text = snapshot.lines.join("\n");
-                    if snapshot.endofline {
-                        text.push('\n');
-                    }
+                    let text = snapshot.text();
                     Ok(json!({"content":text}))
                 } else {
                     let text = params["content"]
@@ -840,10 +837,7 @@ mod tests {
 
     #[test]
     fn tools_read_only_the_captured_snapshot() {
-        let mut live = snapshot();
-        let (shared, _receiver) = tools(live.clone());
-        live.lines[0] = "fn main() { panic!(); }".into();
-        live.content_hash = "new-live-hash".into();
+        let (shared, _receiver) = tools(snapshot());
 
         let output = shared.read(&read_args()).unwrap();
         assert_eq!(output["lines"], json!(["fn main() {}"]));
@@ -852,7 +846,7 @@ mod tests {
         other.path = "../private.txt".into();
         assert!(shared.read(&other).is_err());
         other.path = "src/main.rs".into();
-        other.base_hash = live.content_hash;
+        other.base_hash = "new-live-hash".into();
         assert!(shared.read(&other).is_err());
     }
 

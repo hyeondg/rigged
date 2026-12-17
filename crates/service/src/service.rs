@@ -1036,7 +1036,7 @@ impl Service {
             self.workspace
                 .primary()
                 .validate_text_base(document_id, expected_version)?;
-            let preimage = materialized_text(&proposal.base, &proposal.base.lines);
+            let preimage = proposal.base.text();
             ensure!(
                 coordinates::matches_text(base.rope(), &preimage)
                     && coordinates::matches_text(current.rope(), &preimage)
@@ -1044,7 +1044,7 @@ impl Service {
                 "stale_version: proposal preimage no longer matches the shared document"
             );
             let edit = json!({"op_id":protocol::stable_uuid("proposal",proposal_id),"document_id":document_id,"base_version":expected_version,
-                    "text":materialized_text(&proposal.base,&proposal.replacement_lines),"origin":"agent"});
+                    "text":proposal.replacement_text(),"origin":"agent"});
             self.store
                 .prepare_canonical_proposal(proposal_id, op_id, input, &edit)?
         };
@@ -1326,14 +1326,6 @@ fn is_fenced(error: &anyhow::Error) -> bool {
 
 /// Shared text uses LF coordinates. Legacy captures represent their final LF
 /// separately; a joined-lines hash alone cannot establish canonical equality.
-fn materialized_text(snapshot: &protocol::Snapshot, lines: &[String]) -> String {
-    let mut text = lines.join("\n");
-    if snapshot.endofline {
-        text.push('\n');
-    }
-    text
-}
-
 fn validate_source_path(root: &std::path::Path, relative: &str) -> Result<()> {
     use std::path::Component;
     let path = std::path::Path::new(relative);

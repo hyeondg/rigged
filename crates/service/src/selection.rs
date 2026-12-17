@@ -72,10 +72,7 @@ impl Service {
             snapshot.session_id == input.session_id,
             "invalid_params: snapshot belongs to another session"
         );
-        let mut text = snapshot.lines.join("\n");
-        if snapshot.endofline {
-            text.push('\n');
-        }
+        let text = snapshot.text();
         let binding = self.store.source(&snapshot.id)?;
         if let Some(selection) = &input.selection {
             if let Some((document, version)) = &binding {

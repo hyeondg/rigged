@@ -721,8 +721,23 @@ UTF-8 lines with no LF or NUL characters. SHA-256 hashes `lines.join("\n")` as U
 without an implicit final newline. Final newline and fileformat are separate
 preconditions. MVP supports UTF-8, unix/dos line endings and regular named files.
 Symlinks, binary buffers, non-UTF-8 encodings, unnamed and special buffers are
-rejected. These legacy snapshots are captured on demand; attached shared documents
-use the continuous UTF-8 text protocol below.
+rejected.
+
+A snapshot pins the input to a run. Each capture gets a fresh ID in its session,
+even if the store reuses a content blob. A proposal retains that capture as its
+base. The store can reload the base after the editor closes or the document changes.
+
+| Capture method | Representation of `"a\n"` | Application checks |
+|---|---|---|
+| `buffer.capture` | `lines=["a"]`, `endofline=true` | Neovim checks the live lease, path, exact lines, final newline and file format. |
+| `document.capture` | `lines=["a",""]`, `endofline=false` | The store binds the capture to a document ID and version. The canonical broker checks the requested base and current text and path. |
+
+Workspace captures use `unix` and a synthetic lease. This lease cannot identify a
+live Neovim attachment. The two examples reconstruct identical LF text but hash
+different blobs. Conversely, changing only the flag preserves the blob hash and
+changes the text. Use `Snapshot::text()` and `Proposal::replacement_text()` for LF
+text. Use `content_hash` for the stored blob. Neither a digest nor a path alone
+establishes that an edit is safe to apply.
 
 `Session = {id,title,root,created_at}`.
 `Access = {role,grants:{allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}}`.
