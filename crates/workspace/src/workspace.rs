@@ -92,7 +92,7 @@ pub use document::{Document, DocumentView, Edit};
 use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, OperationId,
-    ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, ThreadVersion, Version, VersionScope,
+    ReplicaId, ReplyId, RootId, TaskId, ThreadId, ThreadVersion, TurnId, Version, VersionScope,
     WorkspaceId,
 };
 pub use thread::Thread;
@@ -606,21 +606,21 @@ impl Thread {
         origin: MutationOrigin<'_>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
-        let (actor, display_author, run_id, approval) = match origin {
+        let (actor, display_author, turn_id, approval) = match origin {
             MutationOrigin::System => (None, None, None, None),
             MutationOrigin::Actor {
                 actor,
                 display_author,
             } => (Some(actor), display_author, None, None),
-            MutationOrigin::Agent { actor, run_id } => (Some(actor), None, Some(run_id), None),
+            MutationOrigin::Agent { actor, turn_id } => (Some(actor), None, Some(turn_id), None),
             MutationOrigin::Integration {
                 actor,
-                run_id,
+                turn_id,
                 approval,
             } => (
                 Some(actor),
                 Some(approval.approver.name.as_str()),
-                run_id,
+                turn_id,
                 Some(approval),
             ),
         };
@@ -788,7 +788,7 @@ impl Thread {
             // Transport receipt IDs stay local. Replicating a new CRDT event on
             // every import would create an endless synchronization ping-pong.
             if method != Method::WorkspaceImport {
-                let mut delta = self.delta(method, &input, &result, base, actor, run_id)?;
+                let mut delta = self.delta(method, &input, &result, base, actor, turn_id)?;
                 if let Some(approval) = approval {
                     delta.task_id = approval.candidate["draft"]["task_id"]
                         .as_str()

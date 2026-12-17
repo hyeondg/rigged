@@ -8,11 +8,11 @@ pub(super) enum MutationOrigin<'a> {
     },
     Agent {
         actor: Actor,
-        run_id: RunId,
+        turn_id: TurnId,
     },
     Integration {
         actor: Actor,
-        run_id: Option<RunId>,
+        turn_id: Option<TurnId>,
         approval: &'a integration::Approval<'a>,
     },
 }

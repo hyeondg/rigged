@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId,
-    ThreadSnapshot, branch, checked, crdt, require_record, stable_uuid, string, version_frontiers,
+    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, TaskId, ThreadSnapshot,
+    TurnId, branch, checked, crdt, require_record, stable_uuid, string, version_frontiers,
 };
 
 /// A branch of project history with its own Loro state and document projections.
@@ -31,7 +31,8 @@ pub(super) struct Delta {
     pub(super) delta_id: DeltaId,
     method: Method,
     actor: Option<Actor>,
-    run_id: Option<RunId>,
+    #[serde(rename = "run_id")]
+    turn_id: Option<TurnId>,
     pub(super) task_id: Option<TaskId>,
     file_id: Option<DocumentId>,
     discussion_id: Option<AnnotationId>,
@@ -148,7 +149,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: WorkspaceId) -> Result<()
             delta_id: delta_id(workspace.into(), &operation),
             method: Method::from_wire(row.get_ref(2)?.as_str()?),
             actor: None,
-            run_id: None,
+            turn_id: None,
             task_id: None,
             file_id: row
                 .get::<_, Option<String>>(3)?
@@ -193,28 +194,28 @@ impl Thread {
         Ok(())
     }
 
-    /// Submits a document replacement attributed to the run and its recorded actor.
-    /// If the run lacks an actor, derives one from its agent ID and `name`.
+    /// Submits a document replacement attributed to the turn and its recorded actor.
+    /// If the turn lacks an actor, derives one from its agent ID and `name`.
     ///
     /// # Errors
     ///
-    /// Fails for an invalid run UUID or a rejected or unpersistable replacement.
+    /// Fails for an invalid turn UUID or a rejected or unpersistable replacement.
     pub fn apply_agent_edit(
         &mut self,
         edit: Value,
-        run: &protocol::Run,
+        turn: &protocol::Turn,
         name: Option<&str>,
     ) -> Result<Value> {
-        let actor = run
+        let actor = turn
             .actor
             .clone()
-            .unwrap_or_else(|| self.agent_actor(&run.agent_id, name));
+            .unwrap_or_else(|| self.agent_actor(&turn.agent_id, name));
         self.admit(
             Method::DocumentReplace,
             edit,
             MutationOrigin::Agent {
                 actor,
-                run_id: RunId::parse(&run.id, "run_id")?,
+                turn_id: TurnId::parse(&turn.id, "run_id")?,
             },
             |_| Ok(()),
         )
@@ -227,7 +228,7 @@ impl Thread {
         result: &Value,
         base: String,
         actor: Option<Actor>,
-        run: Option<RunId>,
+        turn: Option<TurnId>,
     ) -> Result<Delta> {
         let file = result["document_id"]
             .as_str()
@@ -241,7 +242,7 @@ impl Thread {
             delta_id: delta_id(self.scope(), string(input, "op_id")?),
             method,
             actor,
-            run_id: run,
+            turn_id: turn,
             task_id: None,
             file_id: file
                 .map(|id| DocumentId::parse(id, "file_id"))
@@ -278,9 +279,9 @@ impl Thread {
                     .as_str()
                     .map(|id| TaskId::parse(id, "task_id"))
                     .transpose()?;
-                delta.run_id = record["run_id"]
+                delta.turn_id = record["run_id"]
                     .as_str()
-                    .map(|id| RunId::parse(id, "run_id"))
+                    .map(|id| TurnId::parse(id, "run_id"))
                     .transpose()?;
             }
         }

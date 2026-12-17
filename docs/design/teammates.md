@@ -36,10 +36,10 @@ A reviewer asks, “Why did we stop retrying a cancelled request?” Use this as
 | **Worktree** | `(ThreadId, RootId)` selects a logical directory view inside the Thread. | Follows its Thread or resolves at a pinned version. |
 | **Checkout** | A machine-local materialization of a Worktree, with a recorded source version and ownership mode. | A managed copy can be rebuilt. An existing user directory remains user-owned. |
 | **Memory** | A versioned, permission-filtered file-to-Thread map with reverse links and query indexes. | Reconstructible from retained records and authorized evidence. |
-| **Responsibility / Task / Run** | A standing goal generates discrete obligations. A Run is one execution attempt for one Task by one Actor. | A Task may outlive several Runs and change assignee. |
+| **Responsibility / Task / Turn** | A standing goal generates discrete obligations. A Turn is one execution attempt for one Task by one Actor. | A Task may outlive several Turns and change assignee. |
 | **Session** | A bounded interaction with an Actor, linked to a Thread and selected history. | Multiple Sessions can work in the same Thread. A Session can end while the Task continues. |
 
-A person plus two editors is one Actor with two client journals. A teammate plus two simultaneous Runs is one Actor with two execution identities. A spawned Subagent has its own Actor ID and a link to its delegator. A provider name, a Loro peer, an OS process and a display name each serve different purposes. None establishes authorship on its own.
+A person plus two editors is one Actor with two client journals. A teammate plus two simultaneous Turns is one Actor with two execution identities. A spawned Subagent has its own Actor ID and a link to its delegator. A provider name, a Loro peer, an OS process and a display name each serve different purposes. None establishes authorship on its own.
 
 ### What forms a tree
 
@@ -69,7 +69,7 @@ flowchart TD
 
 The owner resolves the authenticated principal to an Actor. Keep the current private socket trust model explicit. Two clients under the same local UID cannot claim distinct verified Human identities by changing their username. Require distinct authenticated principals for independently accountable collaborators. Map GitHub accounts by immutable numeric ID. Preserve existing restricted guest access until the owner grants more.
 
-For machine-authored work, the owner binds an Actor to a Task, Run generation and scoped grant. The model supplies arguments only. Store the initiating Human, actual author, delegator, executor and approver separately. A Human approving a patch does not become the author of the Subagent’s original lines. A Human modifying that patch authors the resolution.
+For machine-authored work, the owner binds an Actor to a Task, Turn generation and scoped grant. The model supplies arguments only. Store the initiating Human, actual author, delegator, executor and approver separately. A Human approving a patch does not become the author of the Subagent’s original lines. A Human modifying that patch authors the resolution.
 
 Effective permissions are the intersection of Workspace policy, Thread membership, Actor capabilities, task scope, current grant and any delegation limits. Recheck at read, model egress, tool dispatch and commit. Revocation fences pending actions. A fork can narrow visibility. Widening it requires explicit publication of permitted material. A raw historical snapshot may contain retired text and private discussions, so never distribute one to a partially authorized principal.
 
@@ -91,7 +91,7 @@ struct Delta {
     author: ActorId,
     base: ThreadVersion,
     cause: Option<DeltaId>,
-    run: Option<RunId>,
+    turn_id: Option<TurnId>,
     evidence: Vec<EvidenceRef>,
     payload: Change,
 }
@@ -150,7 +150,7 @@ Start with one owner and one Workspace. Model each root as a directory tree with
 | Join Thread | Same authorized history | Same replicated Worktrees | Each Actor has its own authority |
 | Fork at a message or version | Inherited prefix is read-only | Independent Worktrees at the fork point | No implicit continuation |
 | Spawn isolated Subagent | New task brief and selected evidence | Independent child based on a pinned version | Child reports an outcome, integration is explicit |
-| Delegate in place | Shared authorized Thread | Same logical Worktrees | Narrow grant, separate Run |
+| Delegate in place | Shared authorized Thread | Same logical Worktrees | Narrow grant, separate Turn |
 | Ask a peer | Question and linked reply | Read only by default | No ownership transfer |
 
 Use a fresh native writer for each fork. Validate the supplied frontier against the parent, reconstruct it with `LoroDoc::fork_at`, preserve the inherited history and install a distinct branch record. The copied Loro state can contain the entire prefix. Restrict raw access to the owner. A Subagent’s model sees only the authorized projection and task brief. For independent trust domains, create a new root from a reviewed, sanitized export and retain a restricted provenance link. Forks inherit neither scheduled jobs nor credentials.
@@ -326,8 +326,8 @@ independently authenticated recipients and pooled budgets remain future work.
 
 - **`message`** asks an existing peer a question about the same problem. Preserve the Task owner and include a correlation ID, question, permitted evidence references and reply destination. The recipient may reply, decline or request access. A message carries no grant.
 - **`spawn_agent`** creates a distinct Subagent and a smaller child Task with a completion contract, parent Task ID, delegated resources, deadline and permitted tools. Default to an isolated child Thread for editing. For a read-only investigation, use a pinned projection. Return evidence and outcome to the parent, with a separate action for integration.
-- **`handoff`** transfers responsibility for an existing Task. The recipient explicitly accepts a specific revision. Compare-and-swap the assignee, fence the previous Run and preserve the transfer chain. A pending offer does not create two active owners.
-- **Human steering** appends an instruction referring to an observed revision. Pause at a safe boundary or cancel and start a successor Run. Present conflicting directions for resolution by the accountable Human. Do not silently prioritize the most recent speaker.
+- **`handoff`** transfers responsibility for an existing Task. The recipient explicitly accepts a specific revision. Compare-and-swap the assignee, fence the previous Turn and preserve the transfer chain. A pending offer does not create two active owners.
+- **Human steering** appends an instruction referring to an observed revision. Pause at a safe boundary or cancel and start a successor Turn. Present conflicting directions for resolution by the accountable Human. Do not silently prioritize the most recent speaker.
 
 Track mailbox delivery, acknowledgement and reply separately. Deduplicate by event and recipient. Detect cycles in blocking waits, bound delegation depth and fan-out, reserve child budgets from the parent atomically, and return unused reservations on terminal states. A parent waiting for work releases its worker slot. A child completion can wake a parent once. Cancellation propagates to dependent children and leaves independently accepted handoffs intact.
 
@@ -336,8 +336,8 @@ Track mailbox delivery, acknowledgement and reply separately. Deduplicate by eve
 **Implemented in milestone 7.** The [owner protocol](../protocol.md#recurring-responsibilities)
 supports manual checks, fixed intervals, weekly local times and monitored
 file changes. An owner transaction admits one Task for the latest due
-slot, then starts a generation-fenced native Run. The owner lock provides
-exclusive dispatch. The current implementation records interrupted Runs
+slot, then starts a generation-fenced native Turn. The owner lock provides
+exclusive dispatch. The current implementation records interrupted Turns
 without redispatch and keeps notifications in the owner database. Both
 editors expose activation, pause, results and explicit prompt revisions.
 Distributed leases, external delivery and connector execution remain open.
@@ -365,7 +365,7 @@ stateDiagram-v2
     Reconciling --> Cancelled
 ```
 
-This diagram describes a Run. `Waiting` records a reason such as approval, a peer, a child or a retry timer. Resume only while the generation and permissions are current. An interrupted attempt is reconciled from receipts. If further execution is required, create a successor Run on the same Task. A completed Run can leave a Task awaiting Human review. A Task is done only when its acceptance criteria are satisfied.
+This diagram describes a Turn. `Waiting` records a reason such as approval, a peer, a child or a retry timer. Resume only while the generation and permissions are current. An interrupted attempt is reconciled from receipts. If further execution is required, create a successor Turn on the same Task. A completed Turn can leave a Task awaiting Human review. A Task is done only when its acceptance criteria are satisfied.
 
 ### External integrations
 
@@ -389,7 +389,7 @@ flowchart TD
     Trigger["Schedules and authorized events"] --> Owner
     Owner --> Journal["Thread history and execution journal"]
     Owner --> Memory["Pinned Memory projections"]
-    Owner --> Runner["Teammates Run coordinator"]
+    Owner --> Runner["Teammates Turn coordinator"]
     Runner --> Model["Rig model calls"]
     Runner --> Tools["Rig typed tools"]
     Tools --> Broker["Owner permission and effect broker"]
@@ -404,7 +404,7 @@ Add a native Rust execution path in the existing service. Retain ACP for existin
 | --- | --- | --- |
 | Build one turn | [`CompletionRequest`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/completion/request.rs#L1550-L1633) | Assemble authorized messages, model profile, tools, constraints and token allowance |
 | Invoke a model | [`Model::call` and `Model::stream`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/driver.rs#L369-L392) | Select provider, apply timeout and cancellation, record attempts, usage and normalized outcomes |
-| Define a tool | [`Tool`, `ToolContext`, `tool_definition` and `DynamicTool`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/tool/contextual.rs) | Register typed handlers, validate arguments, inject trusted Run context and enforce side-effect policy |
+| Define a tool | [`Tool`, `ToolContext`, `tool_definition` and `DynamicTool`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/tool/contextual.rs) | Register typed handlers, validate arguments, inject trusted Turn context and enforce side-effect policy |
 | Pair requests and results | [`ToolCall` and `ToolResult`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/completion/message.rs#L411-L520) | Preserve provider identifiers and order, store receipts, map to durable invocation IDs |
 
 Use one owner-driven loop. A tool implemented with Rig’s `Tool::call` sends a typed request to the owner broker and awaits the recorded result. For runtime registrations, constrain schema and callback origin. Treat declared annotations and footprints as scheduling hints. The owner derives the allowed read and write sets from authenticated state. Keep grants, credentials, run generation and writable root handles out of model-generated arguments. Never let a second autonomous loop issue the same effect.
@@ -416,7 +416,7 @@ Define a small vocabulary over the same owner commands used by people. A tool re
 | Rig tool | Model-supplied arguments | Owner behavior |
 | --- | --- | --- |
 | `read_file` | File ID, optional range | Resolve in the bound Thread, return source span, digest and observed version |
-| `memory_for_file`, `memory_related` | File ID or query, bounded limit | Apply Run scope and return evidence handles |
+| `memory_for_file`, `memory_related` | File ID or query, bounded limit | Apply Turn scope and return evidence handles |
 | `read_discussion`, `thread_history` | Authorized reference, optional cursor | Resolve messages, decisions and original source at the pinned version |
 | `message` | Recipient, question, evidence handles | Verify both audiences and append one linked question |
 | `spawn_agent` | Profile, subproblem, evidence handles, completion criterion | Validate delegation and create a child with an owner-selected scope and budget |
@@ -439,8 +439,8 @@ Extend the existing v1 JSONL envelope through negotiated capabilities. These met
 | `memory.for_file`, `memory.related` | File ID or query, view, scope, limit, cursor | Evidence, ranked pairs, coverage and watermark |
 | `responsibility.set`, `responsibility.pause` | Goal, trigger, policy, target and expected revision | Schedule and next eligible occurrence |
 | `task.create`, `task.delegate`, `task.handoff` | Goal, Actor, parent, view, constraints | Task identity, assignee revision and status |
-| `agent.start`, `agent.get`, `agent.events` | Task, view, optional Session and bounded Run policy | Run handle, state, cursor and paged events |
-| `agent.steer`, `agent.cancel`, `approval.decide` | Run, generation, instruction or specific decision | Fencing outcome, successor or effect receipt |
+| `agent.start`, `agent.get`, `agent.events` | Task, view, optional Session and bounded Turn policy | Turn handle, state, cursor and paged events |
+| `agent.steer`, `agent.cancel`, `approval.decide` | Turn, generation, instruction or specific decision | Fencing outcome, successor or effect receipt |
 
 `thread.append` accepts only the variants the caller can author directly. Execution facts, integrations, grants and approvals have dedicated owner transitions. Existing `memory.search` continues returning session events. Existing `shared.read` with kind `thread` continues addressing legacy Discussions. A negotiation failure must never redirect a child edit to the default Thread.
 
@@ -475,9 +475,9 @@ Extend the existing v1 JSONL envelope through negotiated capabilities. These met
 }
 ```
 
-Validate that the Session, Task and requested Thread version are compatible. Clients can narrow the budget. Return `permission_denied`, `unknown_version`, `stale_generation`, `idempotency_conflict` or `budget_exceeded` as structured errors with safe recovery guidance. Avoid revealing the existence of inaccessible resources. Support immediate return and continuation by Run ID. An attached client can consume progress through the publication stream and use `agent.events` to recover missed durable events.
+Validate that the Session, Task and requested Thread version are compatible. Clients can narrow the budget. Return `permission_denied`, `unknown_version`, `stale_generation`, `idempotency_conflict` or `budget_exceeded` as structured errors with safe recovery guidance. Avoid revealing the existence of inaccessible resources. Support immediate return and continuation by Turn ID. An attached client can consume progress through the publication stream and use `agent.events` to recover missed durable events.
 
-### One Run, turn by turn
+### Model calls within a Turn
 
 | Step | Model-visible history | Durable action |
 | --- | --- | --- |
@@ -502,7 +502,7 @@ The context manifest records the exact permitted spans, paths and versions suppl
 | Model request | Reserve budget, persist intent, then issue via Rig | Preserve attempt as uncertain if the outcome is unknown. Never claim an unobserved request was free. |
 | External write | Require destination-specific authority, approval if needed and a durable outbound intent | Use the provider’s idempotency key or reconcile externally. Otherwise pause for Human confirmation. |
 
-Scope a tool invocation by Run, generation, turn and call identity. Record the argument fingerprint. A reused ID with changed arguments fails. A new model call ID can still describe the same real-world action, so also bind an external write to its approved business operation ID. Record approval, intent and receipt separately. An approval covers only the exact payload and destination until expiry. Denial is a recorded result. Repeated model requests cannot bypass it.
+Scope a tool invocation by Turn ID, generation, model turn counter and call identity. Record the argument fingerprint. A reused ID with changed arguments fails. A new model call ID can still describe the same real-world action, so also bind an external write to its approved business operation ID. Record approval, intent and receipt separately. An approval covers only the exact payload and destination until expiry. Denial is a recorded result. Repeated model requests cannot bypass it.
 
 Count every model attempt, including retries, against an explicit model-call budget. Independently bound tool invocations, elapsed time, token usage, concurrent workers and external cost. A final answer requires a reserved call or remaining budget. If exhausted, return `incomplete` as a Task outcome with the available evidence. Never report an incomplete investigation as verified. Use bounded jittered backoff for retryable transport failures, honor provider wait hints, and refuse automatic replay of uncertain external writes. Disconnecting an editor detaches its stream. Cancellation invalidates the generation and records already committed effects.
 
@@ -513,7 +513,7 @@ Count every model attempt, including retries, against an explicit model-call bud
 For the current Rust crate boundaries, see the [repository guide](../../README.md#repository-guide).
 The [workspace](../../crates/workspace/src/branch.rs) builds an isolated Loro checkpoint.
 The [store](../../crates/store/src/fork.rs) persists it in the transaction that admits
-the dependent Run. The [service](../../crates/service/src/native.rs) dispatches the
+the dependent Turn. The [service](../../crates/service/src/native.rs) dispatches the
 worker only after commit. The implementation stages below describe the original plan.
 
 | Existing implementation | Change to make | Invariant to preserve |
@@ -523,7 +523,7 @@ worker only after commit. The implementation stages below describe the original 
 | [Workspace](../../crates/workspace/src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
 | [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/thread_index.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Preserve `ThreadSpan` as a legacy Discussion span during migration. | A child cannot borrow a parent’s current spans or parser results. |
 | [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
-| [Store](../../crates/store/src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
+| [Store](../../crates/store/src/store.rs) journals Sessions, Turns and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
 | [Assignments](../../crates/assignment/src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |
 | [Shared owner](../../crates/service/src/shared.rs) and [WebSocket access](../../crates/service/src/websocket.rs) separate owner and guest rights | Derive Actor from connection identity and enforce capabilities on reads, streams, search and effects. | Guests retain only the items and operations explicitly shared. |
 | [VS Code](../../extensions/vscode/src/core.ts) and [Neovim](../../lua/teammates/workspace.lua) keep client state and offline journals | Namespace attachments, undo, pending operations and cursors by Workspace, Thread and file incarnation. | Switching branches cannot relabel queued edits. |
@@ -542,7 +542,7 @@ Keep Loro, SQLite and the existing serialized owner. Use separate tables for imm
 | `thread_publications` | Monotonic local cursor plus Thread ID and version | Post-commit invalidation and index feed, independent of causal order. |
 | `file_thread_edges`, `entity_edges`, `evidence_fts` | Index both `(file, thread)` and `(thread, file)` and edge endpoints | Rebuildable relationships, source evidence, visibility scope and index revision. |
 | `responsibilities`, `occurrences`, `task_transitions` | Unique occurrence key and expected Task revision | Durable triggers, reassignment and wake-up conditions. Mutable ready queues derive from these records. |
-| `run_bindings`, `model_attempts`, `tool_invocations` | Run ID, generation and per-attempt or per-call key | Pinned profile, input manifest, private provider data, usage and pending calls. |
+| `run_bindings`, `model_attempts`, `tool_invocations` | Turn ID, generation and per-attempt or per-call key | Pinned profile, input manifest, private provider data, usage and pending calls. |
 | `approvals`, `effect_intents`, `effect_receipts`, `outbox` | Unique effect and destination-specific deduplication key | Local authority, payload digest, expiry, reconciliation and delivery outcome. |
 
 Treat native Loro history as authoritative for file contents and shared records. The owner adds immutable attribution records in the same admission path. Derived SQL indexes must be reproducible from retained facts. Keep provider attempts, secrets, unpublished answers, leases and grants local. A shared status update contains an explicit safe projection. A capability to read the final answer must never imply access to all of its inputs.
@@ -554,7 +554,7 @@ Treat native Loro history as authoritative for file contents and shared records.
 1. **Inventory and back up.** Acquire the existing exclusive owner lock, stop writers and make a consistent SQLite backup including committed WAL state. Record Workspace ID, native frontier, document hashes, cursor samples, outstanding grants and interrupted operations. Test restore before enabling upgrades.
 2. **Separate migration counters.** [Initial storage](../../migrations/001_initial.sql) and [ACP migration](../../migrations/006_acp_agents.sql) use `PRAGMA user_version`. [Workspace storage](../../migrations/002_workspace.sql) checks its own schema marker. [Publications](../../migrations/003_shared.sql) refer to a singleton state. Introduce explicit version gates for both stores and fail closed with older writers. Do not edit historical migrations.
 3. **Adopt the root.** Create a deterministic default Thread ID from the Workspace identity and a fixed migration namespace. Map the current directory to its first Root ID. Retain all existing Loro bytes, document IDs, version tokens, annotations, replies and source anchors. Accept old tokens only on the default Thread. Expose existing annotations as Discussions. Never merge distinct objects by title or path.
-4. **Backfill honestly.** Index historical changes by stable source identity using a migration namespace. Preserve known authors and mark unknown or unverified attribution explicitly. A bulk import with insufficient attribution remains an import record. Never fabricate one Human per native peer or one Delta per keystroke. Preserve legacy Run sources. Leave inherited grants confined to their original scope.
+4. **Backfill honestly.** Index historical changes by stable source identity using a migration namespace. Preserve known authors and mark unknown or unverified attribution explicitly. A bulk import with insufficient attribution remains an import record. Never fabricate one Human per native peer or one Delta per keystroke. Preserve legacy Turn sources. Leave inherited grants confined to their original scope.
 5. **Make branch scope explicit.** Include Thread IDs in the client operation namespace, previous-operation chain, per-document sequence, undo ledger, view token, subscriptions, snapshot bindings, grants, proposals and cache keys. Keep v1 clients on the default Thread. Expose a separate scoped change feed for new clients. Avoid placing child records or counts into legacy feeds.
 6. **Verify before activation.** Compare replayed old and new default views at multiple historical versions, including retired files, concurrent rebindings and pending proposals. Rebuild secondary indexes. No trigger may fire during backfill. Enable capabilities separately for reads, forks, native model calls, effects and scheduling.
 7. **Rollback.** Disable new dispatch, fence workers, reconcile pending effects and preserve all new history. Before any new writes, restore the verified backup if needed. After new writes, keep a compatible reader and use forward repair or verified lossless export. Restoring only the pre-upgrade backup would discard accepted Deltas.
@@ -590,7 +590,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 | [Workspace tests](../../crates/workspace/src/workspace.rs) and [hardening](../../crates/workspace/src/thread_index.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
 | [Upgrade](../../tests/upgrade.py) and [workspace](../../tests/workspace.py) | Legacy imports with unknown authors, process kill before and after commit, duplicate operation with changed body | Stable provenance, one receipt per intent, zero dispatch during replay |
 | [Shared server](../../tests/shared.py) and [protocol](../../tests/protocol.py) | Two clients, stale connection, concurrent branch switch, offline journals and invalidation gaps | No cross-branch writes, duplicate edits or lost acknowledged changes |
-| New native Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |
+| New native Turn fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |
 | New Memory fixtures | Same identifier in multiple roots, missing parser, renamed symbol, stale LSP, rejected fork, access revocation and delayed index | Explainable ranked evidence or explicit uncertainty. Zero unauthorized snippets, counts or graph paths. |
 | New scheduling fixtures | Fake clock, duplicate event, cyclic delegation, lease loss, crash after external dispatch and resume after denial | At most one admitted occurrence per key. Irreversible uncertain outcomes require reconciliation. |
 | [Cross-editor tests](../../tests/cross.lua) and [Neovim recovery](../../tests/neovim_offline.lua) | Comment in VS Code, fork in Neovim, approve in VS Code, reconnect and inspect authorship | Both clients agree on text, branch, author, source version and decision. |

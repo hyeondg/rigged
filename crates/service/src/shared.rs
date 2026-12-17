@@ -339,7 +339,7 @@ impl Owner {
         } else {
             response(req, result, &self.languages)
         };
-        if req.method == Method::RunStart
+        if req.method == Method::TurnStart
             && let Some(run) = answer.get("result")
         {
             self.service.emit("run.started", run).await?;

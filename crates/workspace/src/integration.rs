@@ -197,7 +197,7 @@ impl Workspace {
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
             let proposal = store.get_proposal(id)?;
-            let run = store.get_run(&proposal.run_id)?;
+            let run = store.get_turn(&proposal.run_id)?;
             ensure!(
                 run.agent_id.starts_with("native:")
                     && run.status == "completed"
@@ -205,7 +205,7 @@ impl Workspace {
                     && proposal.status == "proposed",
                 "invalid_state: expected a completed native run with a pending draft"
             );
-            let context = store.run_context(&run.id)?;
+            let context = store.turn_context(&run.id)?;
             ensure!(
                 context["thread_id"] == source && context["file_id"] == file,
                 "thread_mismatch: draft scope differs"
@@ -541,7 +541,7 @@ impl Thread {
             edit,
             MutationOrigin::Integration {
                 actor,
-                run_id: run.map(|id| RunId::parse(id, "run_id")).transpose()?,
+                turn_id: run.map(|id| TurnId::parse(id, "run_id")).transpose()?,
                 approval: &approval,
             },
             |_| Ok(()),

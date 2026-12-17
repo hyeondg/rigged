@@ -169,7 +169,7 @@ impl Trigger {
     }
 }
 
-fn active_run(db: &Connection, id: &str) -> Result<Option<String>> {
+fn active_turn(db: &Connection, id: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT r.id FROM responsibility_occurrences o JOIN runs r ON r.id=o.run_id
@@ -190,7 +190,7 @@ fn view(db: &Connection, plan: &Plan) -> Result<Value> {
     )?;
     value["next_at"] = json!(next);
     value["blocked"] = json!(blocked);
-    value["running_run_id"] = json!(active_run(db, id)?);
+    value["running_run_id"] = json!(active_turn(db, id)?);
     let last: Option<i64> = db.query_row(
         "SELECT max(n.sequence) FROM responsibility_notifications n
         JOIN responsibility_occurrences o ON o.id=n.occurrence_id WHERE o.responsibility_id=?",
@@ -267,13 +267,13 @@ impl Store {
             current.unwrap_or_default() == prior,
             "stale_revision: responsibility changed"
         );
-        let running = active_run(&tx, id)?;
+        let running = active_turn(&tx, id)?;
         if let Some(run) = &running {
             ensure!(
                 action == Method::ResponsibilityPause,
                 "busy: pause the active run before revising"
             );
-            Self::cancel_run_in(&tx, run)?;
+            Self::cancel_turn_in(&tx, run)?;
         }
         let next = plan.trigger.next(now)?.filter(|_| plan.active);
         let cursor: i64 = tx.query_row(
@@ -392,7 +392,7 @@ impl Store {
         occurrence: &Occurrence<'_>,
         command: Option<&Command<'_>>,
         execution: Result<(NativeInput<'_>, Option<StagedFork>), &'static str>,
-    ) -> Result<(Value, Option<Run>)> {
+    ) -> Result<(Value, Option<Turn>)> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -410,7 +410,7 @@ impl Store {
             "stale_revision: schedule changed"
         );
         ensure!(
-            active_run(&tx, id)?.is_none(),
+            active_turn(&tx, id)?.is_none(),
             "busy: responsibility already running"
         );
         let (run, run_thread, denial) = match execution {

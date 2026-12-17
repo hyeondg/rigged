@@ -359,13 +359,13 @@ mod tests {
             ContextId::from(stable_uuid("context", wire.as_bytes()))
         );
 
-        let selection: protocol::RunSelection = serde_json::from_str(&wire)?;
+        let selection: protocol::TurnSelection = serde_json::from_str(&wire)?;
         assert_eq!(selection.range, 3..3);
         let mut fields: Value = serde_json::from_str(&wire)?;
         assert_eq!(serde_json::to_value(selection)?, fields);
         fields["extra"] = true.into();
         assert!(serde_json::from_value::<super::Seed>(fields.clone()).is_err());
-        assert!(serde_json::from_value::<protocol::RunSelection>(fields).is_err());
+        assert!(serde_json::from_value::<protocol::TurnSelection>(fields).is_err());
         Ok(())
     }
 

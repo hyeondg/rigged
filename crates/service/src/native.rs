@@ -5,7 +5,7 @@ mod schedule;
 
 use std::collections::BTreeMap;
 
-use protocol::{Grants, Method, Run};
+use protocol::{Grants, Method, Turn};
 use serde::Serialize;
 use store::native::{Command, Invocation, NativeInput, Outcome, handle};
 use tokio::sync::oneshot;
@@ -217,7 +217,7 @@ impl Service {
             return self.start_native(command, params(input)?);
         }
         let id = string(input, "run_id")?;
-        let (run, context) = self.native_run(id)?;
+        let (run, context) = self.native_turn(id)?;
         ensure!(
             context["thread_id"] == thread,
             "thread_mismatch: run belongs to another Thread"
@@ -300,13 +300,13 @@ impl Service {
         }
     }
 
-    fn native_run(&self, id: &str) -> Result<(Run, Value)> {
-        let run = self.store.get_run(id)?;
+    fn native_turn(&self, id: &str) -> Result<(Turn, Value)> {
+        let run = self.store.get_turn(id)?;
         ensure!(
             run.agent_id.starts_with("native:"),
             "not_found: unknown native run"
         );
-        Ok((run, self.store.run_context(id)?))
+        Ok((run, self.store.turn_context(id)?))
     }
 
     fn start_native(&mut self, command: Command<'_>, input: Start) -> Result<Value> {
@@ -380,7 +380,7 @@ impl Service {
 
     fn launch_native(
         &mut self,
-        run: Run,
+        run: Turn,
         profile: Profile,
         key: String,
         file: String,
@@ -436,7 +436,7 @@ impl Service {
             }
             Err(error) => {
                 if terminal && !is_fenced(&error) {
-                    self.store.fail_run(
+                    self.store.fail_turn(
                         &run_id,
                         &generation,
                         "native_storage_error: unable to complete run",
@@ -455,7 +455,7 @@ impl Service {
         generation: &str,
         action: Action,
     ) -> Result<(String, &'static str, Dispatch)> {
-        let (run, context) = self.native_run(id)?;
+        let (run, context) = self.native_turn(id)?;
         ensure!(
             run.generation == generation && run.status == "running",
             "stale_generation: inactive native run"
@@ -492,18 +492,19 @@ impl Service {
             }
             Action::Finish(Ok(answer)) => {
                 let history = json!([{"role":"user","content":run.prompt},{"role":"assistant","content":answer}]);
-                self.store.complete_run(id, generation, &answer, &history)?;
+                self.store
+                    .complete_turn(id, generation, &answer, &history)?;
                 ("run.completed", Value::Null)
             }
             Action::Finish(Err(code)) => {
-                self.store.fail_run(id, generation, code)?;
+                self.store.fail_turn(id, generation, code)?;
                 ("run.failed", Value::Null)
             }
         };
         Ok((thread, kind, Dispatch::Immediate(result)))
     }
 
-    fn native_tool(&mut self, run: &Run, context: &Value, input: model::Input) -> Result<Outcome> {
+    fn native_tool(&mut self, run: &Turn, context: &Value, input: model::Input) -> Result<Outcome> {
         use model::Input;
         let file = string(context, "file_id")?;
         let thread = string(context, "thread_id")?;
@@ -578,7 +579,7 @@ impl Service {
 impl Service {
     fn coordinate(
         &mut self,
-        parent: &Run,
+        parent: &Turn,
         context: &Value,
         call: Invocation,
         actor: String,
@@ -698,7 +699,7 @@ impl Service {
             if let Some(task) = self.tasks.remove(&child) {
                 task.abort();
             }
-            let context = self.store.run_context(&child)?;
+            let context = self.store.turn_context(&child)?;
             self.progress(&child, string(&context, "thread_id")?, "run.cancelled")
                 .await?;
         }
@@ -716,7 +717,7 @@ impl Service {
         let recorded = result.is_ok();
         drop(waiter.reply.send(result));
         if recorded {
-            let context = self.store.run_context(&waiter.parent)?;
+            let context = self.store.turn_context(&waiter.parent)?;
             self.progress(
                 &waiter.parent,
                 string(&context, "thread_id")?,
@@ -729,7 +730,7 @@ impl Service {
 }
 
 impl Service {
-    async fn handoff(&mut self, request: &Request, run: &Run, context: &Value) -> Result<Value> {
+    async fn handoff(&mut self, request: &Request, run: &Turn, context: &Value) -> Result<Value> {
         let input = &request.params;
         let thread = string(input, "thread_id")?;
         let command = command(request, thread)?;

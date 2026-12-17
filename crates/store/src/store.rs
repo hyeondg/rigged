@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{
     BufferLease, CaptureParams, DocumentId, Event, FileFormat, MAX_BUFFER_BYTES, MAX_FRAME_BYTES,
-    ProjectPath, Proposal, Run, Session, SessionId, Snapshot, SnapshotId, SnapshotSource,
-    StartParams, Version,
+    ProjectPath, Proposal, Session, SessionId, Snapshot, SnapshotId, SnapshotSource, StartParams,
+    Turn, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -385,7 +385,7 @@ impl Store {
 
     /// Starts a run after checking that the requested snapshot belongs to the session.
     /// The run and its input context are recorded in the same transaction.
-    pub fn start_with_context(&mut self, input: &StartParams, context: &Value) -> Result<Run> {
+    pub fn start_with_context(&mut self, input: &StartParams, context: &Value) -> Result<Turn> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -398,7 +398,7 @@ impl Store {
         tx: &Transaction<'_>,
         input: &StartParams,
         context: &Value,
-    ) -> Result<Run> {
+    ) -> Result<Turn> {
         validate_text(&input.prompt, MAX_BUFFER_BYTES, "prompt")?;
         if input.prompt.trim().is_empty() {
             bail!("invalid_params: prompt must not be empty");
@@ -447,7 +447,7 @@ impl Store {
             }),
         );
         let manifest_hash = put_blob(tx, &serde_json::to_vec(&manifest)?)?;
-        let run = Run {
+        let run = Turn {
             id: new_id(),
             session_id: input.session_id,
             snapshot_id: input.snapshot_id,
@@ -520,7 +520,7 @@ impl Store {
         Ok(run)
     }
 
-    pub fn run_context(&self, id: &str) -> Result<Value> {
+    pub fn turn_context(&self, id: &str) -> Result<Value> {
         let (hash, bytes, manifest_hash, manifest): (String, Vec<u8>, String, Vec<u8>) = self
             .connection
             .query_row(
@@ -549,8 +549,8 @@ impl Store {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    pub fn get_run(&self, id: &str) -> Result<Run> {
-        load_run(&self.connection, id)
+    pub fn get_turn(&self, id: &str) -> Result<Turn> {
+        load_turn(&self.connection, id)
     }
 
     pub fn history(&self, session: &SessionId) -> Result<Value> {
@@ -560,20 +560,20 @@ impl Store {
 
     /// `messages` is the message history from this successful
     /// run, not the entire conversation. Failed/interrupted suffixes are omitted.
-    pub fn complete_run(
+    pub fn complete_turn(
         &mut self,
         id: &str,
         generation: &str,
         answer: &str,
         messages: &Value,
-    ) -> Result<Run> {
+    ) -> Result<Turn> {
         validate_messages(messages)?;
         validate_text(answer, MAX_FRAME_BYTES, "answer")?;
         let expected = parse_generation(generation)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_run(&tx, id)?;
+        let current = load_turn(&tx, id)?;
         ensure_generation(&current, expected)?;
         if current.status == "completed" {
             let old: Vec<u8> = tx.query_row(
@@ -590,7 +590,7 @@ impl Store {
         }
         ensure_running(&current)?;
         let messages_hash = put_blob(&tx, &serde_json::to_vec(messages)?)?;
-        let parent = run_last_event(&tx, id)?;
+        let parent = turn_last_event(&tx, id)?;
         let event_id = new_id();
         append_event(
             &tx,
@@ -608,19 +608,19 @@ impl Store {
              WHERE id=? AND generation=? AND status='running'",
             params![answer, messages_hash, event_id, id, expected],
         )?)?;
-        let result = load_run(&tx, id)?;
+        let result = load_turn(&tx, id)?;
         validate_result_frame(&result, "completed run")?;
         tx.commit()?;
         Ok(result)
     }
 
-    pub fn fail_run(&mut self, id: &str, generation: &str, message: &str) -> Result<Run> {
+    pub fn fail_turn(&mut self, id: &str, generation: &str, message: &str) -> Result<Turn> {
         validate_text(message, MAX_BUFFER_BYTES, "failure detail")?;
         let expected = parse_generation(generation)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_run(&tx, id)?;
+        let current = load_turn(&tx, id)?;
         ensure_generation(&current, expected)?;
         if current.status == "failed" {
             return Ok(current);
@@ -637,28 +637,28 @@ impl Store {
             &json!({
                 "generation": generation, "message": message
             }),
-            &[run_last_event(&tx, id)?],
+            &[turn_last_event(&tx, id)?],
         )?;
         require_cas(tx.execute(
             "UPDATE runs SET status='failed',last_event_id=? WHERE id=? AND generation=? AND status='running'",
             params![event_id, id, expected],
         )?)?;
-        let result = load_run(&tx, id)?;
+        let result = load_turn(&tx, id)?;
         tx.commit()?;
         Ok(result)
     }
 
-    pub fn cancel_run(&mut self, id: &str) -> Result<Run> {
+    pub fn cancel_turn(&mut self, id: &str) -> Result<Turn> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = Self::cancel_run_in(&tx, id)?;
+        let result = Self::cancel_turn_in(&tx, id)?;
         tx.commit()?;
         Ok(result)
     }
 
-    fn cancel_run_in(tx: &Transaction<'_>, id: &str) -> Result<Run> {
-        let current = load_run(tx, id)?;
+    fn cancel_turn_in(tx: &Transaction<'_>, id: &str) -> Result<Turn> {
+        let current = load_turn(tx, id)?;
         if current.status == "cancelled" {
             return Ok(current);
         }
@@ -677,14 +677,14 @@ impl Store {
             &json!({
                 "previous_generation": current.generation, "generation": next.to_string()
             }),
-            &[run_last_event(tx, id)?],
+            &[turn_last_event(tx, id)?],
         )?;
         require_cas(tx.execute(
             "UPDATE runs SET status='cancelled',generation=?,last_event_id=? \
              WHERE id=? AND generation=? AND status='running'",
             params![next, event_id, id, previous],
         )?)?;
-        let result = load_run(tx, id)?;
+        let result = load_turn(tx, id)?;
         Ok(result)
     }
 
@@ -715,7 +715,7 @@ impl Store {
             bail!("invalid_params: event kind must not be empty");
         }
         let expected = parse_generation(generation)?;
-        let run = load_run(tx, id)?;
+        let run = load_turn(tx, id)?;
         ensure_generation(&run, expected)?;
         ensure_running(&run)?;
         let event = append_event(
@@ -725,7 +725,7 @@ impl Store {
             Some(id),
             kind,
             payload,
-            &[run_last_event(tx, id)?],
+            &[turn_last_event(tx, id)?],
         )?;
         require_cas(tx.execute(
             "UPDATE runs SET last_event_id=? WHERE id=? AND generation=? AND status='running'",
@@ -759,7 +759,7 @@ impl Store {
         validate_lines(&lines)?;
         validate_text(reason, 64 * 1024, "proposal reason")?;
         let expected = parse_generation(generation)?;
-        let run = load_run(tx, id)?;
+        let run = load_turn(tx, id)?;
         ensure_generation(&run, expected)?;
         ensure_running(&run)?;
         let proposal_id = new_id();
@@ -775,7 +775,7 @@ impl Store {
                 "proposal_id": proposal_id, "base_snapshot_id": run.snapshot_id,
                 "replacement_hash": replacement_hash, "reason": reason, "generation": generation
             }),
-            &[run_last_event(tx, id)?],
+            &[turn_last_event(tx, id)?],
         )?;
         tx.execute(
             "INSERT INTO proposals(id,session_id,run_id,run_generation,base_snapshot_id,\
@@ -987,7 +987,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         for id in runs {
-            let run = load_run(&tx, &id)?;
+            let run = load_turn(&tx, &id)?;
             let previous = parse_generation(&run.generation)?;
             let next = previous
                 .checked_add(1)
@@ -1002,7 +1002,7 @@ impl Store {
                 &json!({
                     "generation": next.to_string(), "message": "Previous service exited before run completion; no automatic replay"
                 }),
-                &[run_last_event(&tx, &id)?],
+                &[turn_last_event(&tx, &id)?],
             )?;
             tx.execute(
                 "UPDATE runs SET status='interrupted',generation=?,last_event_id=? WHERE id=? AND status='running'",
@@ -1062,7 +1062,7 @@ fn load_session(db: &Connection, id: &SessionId) -> Result<Session> {
     .ok_or_else(|| anyhow!("not_found: session {id}"))
 }
 
-fn load_run(db: &Connection, id: &str) -> Result<Run> {
+fn load_turn(db: &Connection, id: &str) -> Result<Turn> {
     let mut statement = db.prepare_cached(
         "SELECT r.id,r.session_id,r.snapshot_id,r.prompt,r.agent_id,r.status,r.generation,r.answer,
                 json_extract(CAST(m.bytes AS TEXT),'$.actor'),
@@ -1073,7 +1073,7 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
     let row = rows
         .next()?
         .with_context(|| format!("not_found: run {id}"))?;
-    Ok(Run {
+    Ok(Turn {
         id: row.get(0)?,
         session_id: SessionId::parse(row.get_ref(1)?.as_str()?, "session_id")?,
         snapshot_id: SnapshotId::parse(row.get_ref(2)?.as_str()?, "snapshot_id")?,
@@ -1312,7 +1312,7 @@ fn put_blob_with_hash(db: &Connection, bytes: &[u8], hash: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_last_event(db: &Connection, id: &str) -> Result<String> {
+fn turn_last_event(db: &Connection, id: &str) -> Result<String> {
     Ok(
         db.query_row("SELECT last_event_id FROM runs WHERE id=?", [id], |r| {
             r.get(0)
@@ -1335,7 +1335,7 @@ fn latest_session_event(db: &Connection, id: &SessionId) -> Result<Option<String
         )
         .optional()?)
 }
-fn ensure_generation(run: &Run, expected: i64) -> Result<()> {
+fn ensure_generation(run: &Turn, expected: i64) -> Result<()> {
     if parse_generation(&run.generation)? != expected {
         bail!(
             "stale_generation: run {} is now generation {}",
@@ -1345,7 +1345,7 @@ fn ensure_generation(run: &Run, expected: i64) -> Result<()> {
     }
     Ok(())
 }
-fn ensure_running(run: &Run) -> Result<()> {
+fn ensure_running(run: &Turn) -> Result<()> {
     if run.status != "running" {
         bail!("invalid_state: run is {}", run.status);
     }
@@ -1480,7 +1480,7 @@ fn now() -> String {
 
 fn prepare_proposal_in(tx: &Transaction<'_>, id: &str) -> Result<Proposal> {
     let proposal = load_proposal(tx, id)?;
-    let run = load_run(tx, &proposal.run_id)?;
+    let run = load_turn(tx, &proposal.run_id)?;
     ensure_generation(&run, parse_generation(&proposal.run_generation)?)?;
     if !matches!(run.status.as_str(), "running" | "completed") {
         bail!(
@@ -1571,7 +1571,7 @@ mod tests {
         let snapshot = store.capture(input(&session.id)).unwrap();
         (session, snapshot)
     }
-    fn start(store: &mut Store, session: &Session, snapshot: &Snapshot, prompt: &str) -> Run {
+    fn start(store: &mut Store, session: &Session, snapshot: &Snapshot, prompt: &str) -> Turn {
         store
             .start_with_context(
                 &StartParams {
@@ -1588,7 +1588,7 @@ mod tests {
     fn messages() -> Value {
         json!([{"role":"user","content":"request"},{"role":"assistant","content":"answer"}])
     }
-    fn proposal(store: &mut Store, run: &Run) -> Proposal {
+    fn proposal(store: &mut Store, run: &Turn) -> Proposal {
         store
             .create_proposal(
                 &run.id,
@@ -1628,7 +1628,7 @@ mod tests {
                 context: &context,
             },
         )?;
-        assert_eq!(json!(store.get_run(&run.id)?.actor), json!(actor));
+        assert_eq!(json!(store.get_turn(&run.id)?.actor), json!(actor));
         assert_eq!(
             store
                 .events(&run.session_id)?
@@ -1644,6 +1644,10 @@ mod tests {
             name: "read_file".into(),
             arguments: json!({"file_id":document_id}),
         };
+        let wire = serde_json::to_value(&read)?;
+        assert_eq!(wire["turn"], 1);
+        let read: Invocation = serde_json::from_value(wire)?;
+        assert_eq!(read.turn, 1);
         let result = store.native_result(
             &run.id,
             "0",
@@ -1673,6 +1677,14 @@ mod tests {
             text: "new".into(),
             reason: "clarify".into(),
         };
+        let same_response = Invocation {
+            turn: read.turn,
+            call_id: "premature-draft".into(),
+            ..call.clone()
+        };
+        let denied = store.native_result(&run.id, "0", &same_response, draft())?;
+        assert_eq!(denied["error"], "read_receipt_required");
+        assert!(store.proposals(&run.session_id)?.is_empty());
         let count = store.events(&run.session_id)?.len();
         store.connection.execute_batch(
             "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON native_invocations
@@ -1734,7 +1746,7 @@ mod tests {
             .connection
             .execute_batch("DROP TRIGGER reject_context")?;
         let run = store.start_with_context(&input, &context)?;
-        assert_eq!(store.run_context(&run.id)?, context);
+        assert_eq!(store.turn_context(&run.id)?, context);
         Ok(())
     }
 
@@ -1756,7 +1768,7 @@ mod tests {
             [&run.id],
         )?;
         let error = store
-            .run_context(&run.id)
+            .turn_context(&run.id)
             .expect_err("misdirected evidence must fail");
         assert!(error.to_string().contains("differs from request manifest"));
         Ok(())
@@ -1827,7 +1839,7 @@ mod tests {
             )
             .unwrap();
         store
-            .complete_run(&run.id, &run.generation, "answer", &messages())
+            .complete_turn(&run.id, &run.generation, "answer", &messages())
             .unwrap();
         let page = store.event_page(&session.id, "0", 100, true).unwrap();
         assert_eq!(page["events"].as_array().unwrap().len(), 2);
@@ -1936,7 +1948,7 @@ mod tests {
         let error = Store::open(&project.db, &other).err().unwrap().to_string();
         assert!(error.starts_with("root_mismatch:"));
         let store = project.open();
-        assert_eq!(store.get_run(&run.id).unwrap().status, "interrupted");
+        assert_eq!(store.get_turn(&run.id).unwrap().status, "interrupted");
     }
 
     #[test]
@@ -1947,18 +1959,18 @@ mod tests {
         let (b, sb) = setup(&mut store);
         let run = start(&mut store, &a, &sa, "history marker");
         store
-            .complete_run(&run.id, &run.generation, "answer", &messages())
+            .complete_turn(&run.id, &run.generation, "answer", &messages())
             .unwrap();
         let count = store.events(&a.id).unwrap().len();
         store
-            .complete_run(&run.id, &run.generation, "answer", &messages())
+            .complete_turn(&run.id, &run.generation, "answer", &messages())
             .unwrap();
         assert_eq!(store.events(&a.id).unwrap().len(), count);
         assert_eq!(store.history(&a.id).unwrap(), messages());
         assert_eq!(store.history(&b.id).unwrap(), json!([]));
         let run = start(&mut store, &a, &sa, "will fail");
         store
-            .fail_run(&run.id, &run.generation, "agent failed")
+            .fail_turn(&run.id, &run.generation, "agent failed")
             .unwrap();
         assert_eq!(store.history(&a.id).unwrap(), messages());
         let bad = StartParams {
@@ -1997,10 +2009,10 @@ mod tests {
                 .to_string()
                 .starts_with("busy:")
         );
-        let cancelled = store.cancel_run(&run.id).unwrap();
+        let cancelled = store.cancel_turn(&run.id).unwrap();
         assert_eq!(cancelled.generation, "1");
         let count = store.events(&session.id).unwrap().len();
-        assert_eq!(store.cancel_run(&run.id).unwrap().generation, "1");
+        assert_eq!(store.cancel_turn(&run.id).unwrap().generation, "1");
         assert!(
             store
                 .record_tool_event(&run.id, "0", "tool.result", &json!({"late":true}))
@@ -2010,7 +2022,7 @@ mod tests {
         );
         assert!(
             store
-                .complete_run(&run.id, "0", "late", &messages())
+                .complete_turn(&run.id, "0", "late", &messages())
                 .is_err()
         );
         assert_eq!(store.events(&session.id).unwrap().len(), count);
@@ -2026,7 +2038,7 @@ mod tests {
         let run = start(&mut store, &session, &snapshot, "edit");
         let p = proposal(&mut store, &run);
         store
-            .complete_run(&run.id, "0", "proposal ready", &messages())
+            .complete_turn(&run.id, "0", "proposal ready", &messages())
             .unwrap();
         let prepared = store.prepare_proposal(&p.id).unwrap();
         let token = prepared.apply_token.unwrap();
@@ -2079,7 +2091,7 @@ mod tests {
         let run = start(&mut store, &session, &snapshot, "edit");
         let p = proposal(&mut store, &run);
         let token = store.prepare_proposal(&p.id).unwrap().apply_token.unwrap();
-        store.cancel_run(&run.id).unwrap();
+        store.cancel_turn(&run.id).unwrap();
         let expected = hash_bytes(p.replacement_lines.join("\n").as_bytes());
         assert_eq!(
             store
@@ -2088,7 +2100,7 @@ mod tests {
                 .status,
             "applied"
         );
-        assert_eq!(store.get_run(&run.id).unwrap().status, "cancelled");
+        assert_eq!(store.get_turn(&run.id).unwrap().status, "cancelled");
     }
 
     #[test]
@@ -2101,7 +2113,7 @@ mod tests {
         let token = store.prepare_proposal(&p.id).unwrap().apply_token.unwrap();
         drop(store);
         let mut store = project.open();
-        assert_eq!(store.get_run(&run.id).unwrap().status, "interrupted");
+        assert_eq!(store.get_turn(&run.id).unwrap().status, "interrupted");
         assert_eq!(store.history(&session.id).unwrap(), json!([]));
         let unknown = store.get_proposal(&p.id).unwrap();
         assert_eq!(unknown.status, "unknown");
@@ -2187,7 +2199,7 @@ mod tests {
         let (session, snapshot) = setup(&mut store);
         let first = start(&mut store, &session, &snapshot, "first");
         store
-            .complete_run(&first.id, "0", "answer", &messages())
+            .complete_turn(&first.id, "0", "answer", &messages())
             .unwrap();
         let second = start(&mut store, &session, &snapshot, "second");
         let manifest_bytes: Vec<u8> = store
@@ -2231,7 +2243,7 @@ mod tests {
         let (a, sa) = setup(&mut store);
         let (b, sb) = setup(&mut store);
         let run = start(&mut store, &a, &sa, "kumquat cache");
-        store.fail_run(&run.id, "0", "unavailable").unwrap();
+        store.fail_turn(&run.id, "0", "unavailable").unwrap();
         start(&mut store, &b, &sb, "banana parser");
         let results = store.search("kumquat", 10).unwrap();
         assert!(!results.is_empty());
@@ -2249,10 +2261,10 @@ mod tests {
         let run = start(&mut store, &session, &snapshot, "test");
         assert!(
             store
-                .complete_run(&run.id, "0", "answer", &json!(["unstructured text"]))
+                .complete_turn(&run.id, "0", "answer", &json!(["unstructured text"]))
                 .is_err()
         );
-        assert_eq!(store.get_run(&run.id).unwrap().status, "running");
+        assert_eq!(store.get_turn(&run.id).unwrap().status, "running");
         assert_eq!(store.history(&session.id).unwrap(), json!([]));
         let violations: i64 = store
             .connection
@@ -2273,7 +2285,7 @@ mod tests {
         let snapshot = store.capture(capture).unwrap();
         let run = start(&mut store, &session, &snapshot, "propose a replacement");
         let events_before = store.events(&session.id).unwrap().len();
-        let head_before = run_last_event(&store.connection, &run.id).unwrap();
+        let head_before = turn_last_event(&store.connection, &run.id).unwrap();
         let blobs_before: i64 = store
             .connection
             .query_row("SELECT count(*) FROM blobs", [], |r| r.get(0))
@@ -2293,7 +2305,7 @@ mod tests {
         assert!(store.proposals(&session.id).unwrap().is_empty());
         assert_eq!(store.events(&session.id).unwrap().len(), events_before);
         assert_eq!(
-            run_last_event(&store.connection, &run.id).unwrap(),
+            turn_last_event(&store.connection, &run.id).unwrap(),
             head_before
         );
         let blobs_after: i64 = store
@@ -2301,8 +2313,8 @@ mod tests {
             .query_row("SELECT count(*) FROM blobs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(blobs_after, blobs_before);
-        assert_eq!(store.get_run(&run.id).unwrap().status, "running");
-        assert_eq!(store.get_run(&run.id).unwrap().generation, "0");
+        assert_eq!(store.get_turn(&run.id).unwrap().status, "running");
+        assert_eq!(store.get_turn(&run.id).unwrap().generation, "0");
     }
 
     #[test]
@@ -2313,30 +2325,30 @@ mod tests {
         let prompt = "p".repeat(MAX_BUFFER_BYTES);
         let run = start(&mut store, &session, &snapshot, &prompt);
         let events_before = store.events(&session.id).unwrap().len();
-        let head_before = run_last_event(&store.connection, &run.id).unwrap();
+        let head_before = turn_last_event(&store.connection, &run.id).unwrap();
         let blobs_before: i64 = store
             .connection
             .query_row("SELECT count(*) FROM blobs", [], |r| r.get(0))
             .unwrap();
-        // The completion event alone fits. The returned Run also includes its
+        // The completion event alone fits. The returned Turn also includes its
         // original prompt, making the complete response too large.
         let answer = "a".repeat(MAX_FRAME_BYTES - MAX_BUFFER_BYTES / 2);
         let error = store
-            .complete_run(&run.id, "0", &answer, &messages())
+            .complete_turn(&run.id, "0", &answer, &messages())
             .unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("serialized completed run exceeds")
         );
-        let current = store.get_run(&run.id).unwrap();
+        let current = store.get_turn(&run.id).unwrap();
         assert_eq!(current.status, "running");
         assert_eq!(current.generation, "0");
         assert!(current.answer.is_none());
         assert_eq!(store.history(&session.id).unwrap(), json!([]));
         assert_eq!(store.events(&session.id).unwrap().len(), events_before);
         assert_eq!(
-            run_last_event(&store.connection, &run.id).unwrap(),
+            turn_last_event(&store.connection, &run.id).unwrap(),
             head_before
         );
         let blobs_after: i64 = store
