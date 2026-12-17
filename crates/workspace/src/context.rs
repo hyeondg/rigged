@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
-use protocol::{AnnotationId, ContextId, DocumentId, Method};
+use protocol::{AnnotationId, ContextId, DocumentId, Method, Version};
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,19 +21,19 @@ const PAGE_SIZE: usize = 64;
 #[serde(untagged, deny_unknown_fields)]
 enum Seed {
     Selection {
-        version: String,
+        version: Version,
         document_id: DocumentId,
         #[serde(flatten)]
         range: Range<usize>,
     },
     Thread {
-        version: String,
+        version: Version,
         annotation_id: AnnotationId,
     },
 }
 
 impl Seed {
-    fn version(&self) -> &str {
+    fn version(&self) -> &Version {
         match self {
             Self::Selection { version, .. } | Self::Thread { version, .. } => version,
         }
@@ -151,7 +151,7 @@ impl Thread {
     ) -> Result<Value> {
         let handle = Handle::from_request(method, input)?;
         let version = handle.seed.version();
-        let doc = self.at_version(version)?;
+        let doc = self.checkout(version)?;
         let mut focus = None;
         let mut discussions = Discussions::default();
         let mut semantic = None;
@@ -288,11 +288,11 @@ fn expand_semantic(
     range: &Range<usize>,
 ) -> Result<Value> {
     let id = view.id;
-    let version = view.version.as_str();
+    let version = &view.version;
     let parsed = provider.for_selection(
         &id.to_string(),
         view.path_str()?,
-        version,
+        &version.to_string(),
         view.rope(),
         &view.content_hash,
     )?;
@@ -312,7 +312,7 @@ fn expand_semantic(
         if end - start <= remaining {
             let seed = Seed::Selection {
                 document_id: id,
-                version: version.into(),
+                version: version.clone(),
                 range: symbol.range.clone(),
             };
             let handle = Handle {
@@ -351,7 +351,11 @@ mod tests {
     #[test]
     fn selection_ranges_preserve_wire_fields_and_context_identity() -> Result<()> {
         let id = Uuid::new_v4();
-        let wire = format!(r#"{{"version":"v","document_id":"{id}","start":3,"end":3}}"#);
+        let version = Version::current(
+            VersionScope::primary(WorkspaceId::from(id)),
+            &LoroDoc::new(),
+        );
+        let wire = format!(r#"{{"version":"{version}","document_id":"{id}","start":3,"end":3}}"#);
         let seed: super::Seed = serde_json::from_str(&wire)?;
         assert_eq!(serde_json::to_string(&seed)?, wire);
         assert_eq!(
@@ -416,7 +420,7 @@ mod tests {
             );
             ids.push(note["annotation_id"].clone());
         }
-        let version = instance.workspace.primary.version();
+        let version = instance.workspace.primary.current_version();
         let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
         let first = instance
             .workspace
@@ -446,7 +450,7 @@ mod tests {
         let detail = instance
             .workspace
             .request(Method::ContextRead, read(&ids[0]))?;
-        assert_eq!(detail["version"], version);
+        assert_eq!(detail["version"], json!(version));
         assert_eq!(detail["replies"], json!([]));
         assert!(
             instance
@@ -465,7 +469,7 @@ mod tests {
         let focal = instance.workspace.request(
             Method::ContextSelection,
             json!({
-                "version":instance.workspace.primary.version(),"annotation_id":ids[0]
+                "version":instance.workspace.primary.current_version(),"annotation_id":ids[0]
             }),
         )?;
         assert_eq!(focal["total"], 1);
@@ -541,7 +545,7 @@ mod tests {
             );
             notes.push(note["annotation_id"].clone());
         }
-        let version = instance.workspace.primary.version();
+        let version = instance.workspace.primary.current_version();
         let seed = json!({"annotation_id":notes[0],"version":version});
         let result = instance
             .workspace
@@ -577,7 +581,7 @@ mod tests {
         );
         instance.edit(id, 0..0, "fn retry() {}\n");
         let current = instance.workspace.primary.selection_context(
-            json!({"version":instance.workspace.primary.version(),"annotation_id":notes[0]}),
+            json!({"version":instance.workspace.primary.current_version(),"annotation_id":notes[0]}),
             &provider,
         )?;
         assert_eq!(
@@ -791,7 +795,7 @@ mod benchmark {
         let mut instance = TestWorkspace::new();
         let workspace = &mut instance.workspace;
         populate(workspace, documents, threads, dense)?;
-        let version = workspace.primary.version();
+        let version = workspace.primary.current_version();
         let start = SOURCE.rfind("retry").context("missing call")?;
         let end = start + 5;
         let provider = symbol_provider()?;

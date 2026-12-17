@@ -63,7 +63,7 @@ impl Thread {
         let id = claim.annotation.to_string();
         let id = id.as_str();
         require_record(&self.doc, "annotations", id)?;
-        let observed = self.observed_version(claim.observed)?;
+        let observed = self.checkout(&claim.observed)?;
         require_record(&observed, "annotations", id)?;
         validate_supersedes(&observed, "bindings", id, &supersedes)?;
         let target = capture.resolve(self)?;
@@ -100,7 +100,7 @@ impl Thread {
         if !matches!(status, "open" | "resolved") {
             bail!("invalid_params: status must be open or resolved");
         }
-        let observed = self.observed_version(claim.observed)?;
+        let observed = self.checkout(&claim.observed)?;
         require_record(&observed, "annotations", id)?;
         let supersedes = if let Some(ids) = supersedes {
             ids
@@ -195,7 +195,7 @@ impl Thread {
         value["reopened_by_reply_ids"] = serde_json::to_value(reopened_by_reply_ids)?;
         value["status_claims"] =
             serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
-        value["version"] = version_of(self.scope(), doc).into();
+        value["version"] = json!(Version::current(self.scope(), doc));
         value["resolution"] = json!({"status":status,"targets":targets,
         "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
         Ok(value)

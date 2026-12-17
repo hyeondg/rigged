@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::{ActorId, DocumentId, ThreadId, ThreadVersion, WorkspaceId};
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
-use protocol::{AnnotationId, ClaimId, DeltaId, Method, ReplyId, RootId, VersionScope};
+use protocol::{AnnotationId, ClaimId, DeltaId, Method, ReplyId, RootId, Version, VersionScope};
 use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::thread_index::ThreadDirectory;
 use super::{
     Workspace, checked, hash, parse_uuid, read_map, read_record, string, validate_path,
-    validate_text, version_frontiers,
+    validate_text,
 };
 
 const MAX_VIEWS: usize = 4;
@@ -44,7 +44,7 @@ struct WireRequest {
     workspace_id: Option<WorkspaceId>,
     root_id: Option<RootId>,
     thread_id: Option<ThreadId>,
-    version: Option<String>,
+    version: Option<Version>,
     #[serde(default)]
     scope: MemoryScope,
     #[serde(default)]
@@ -220,7 +220,7 @@ impl Workspace {
             .unwrap_or_else(|| self.primary.primary_thread_id());
         let version = match request.version {
             Some(version) => version,
-            None => self.thread_by_id(active)?.version(),
+            None => self.thread_by_id(active)?.snapshot.version().clone(),
         };
         let revision = hash(&serde_json::to_vec(&semantics.status())?);
         ensure!(
@@ -229,7 +229,7 @@ impl Workspace {
         );
         let primary = ThreadVersion {
             thread_id: active,
-            version: super::Version::parse(&version)?,
+            version: version.clone(),
         };
         let mut selected = BTreeSet::new();
         let mut results = Vec::new();
@@ -307,7 +307,7 @@ impl Workspace {
                 "match":hit.reasons,"score":hit.score,"excerpt":hit.excerpt,"symbol":hit.symbol,
                 "discussion_ids":file.discussions.iter().take(MAX_SOURCES).collect::<Vec<_>>(),
                 "more_discussions":file.discussions.len()>MAX_SOURCES});
-        let version = view.pin.version.to_string();
+        let version = view.pin.version.clone();
         let message = hit.excerpt.as_ref().and_then(|excerpt| {
             if let Some(reply) = excerpt.reply_id {
                 view.reply_origins.get(&reply)
@@ -325,7 +325,7 @@ impl Workspace {
             file.created,
         ];
         let branch = self.thread_by_id(thread)?;
-        let doc = branch.at_version(&version)?;
+        let doc = branch.checkout(&version)?;
         let document = branch.projected(&doc, &id.to_string())?;
         item["content_hash"] = document.content_hash.clone().into();
         let mut spans = branch.threads_in(&id.to_string(), &version, 0..document.rope().len())?;
@@ -352,11 +352,7 @@ impl Workspace {
             Some(view) => view,
             None => {
                 let branch = self.thread_by_id(pin.thread_id)?;
-                ensure!(
-                    branch.scope() == pin.version.scope(),
-                    "invalid_params: version belongs to another workspace"
-                );
-                let through = branch.history_bound(&pin.version.to_string())?;
+                let through = branch.history_bound(&pin.version)?;
                 View::replay(branch, pin, through)?
             }
         };
@@ -387,12 +383,12 @@ impl super::Thread {
         // Inherited checkpoints keep the origin's version namespace. Only use
         // frontiers present in this pinned descendant, never the parent's head.
         let origin = ThreadId::parse(&origin, "thread_id")?;
-        let scope: VersionScope = if origin == self.primary_thread_id() {
-            self.context.workspace_id.into()
+        let scope = if origin == self.primary_thread_id() {
+            VersionScope::primary(self.context.workspace_id)
         } else {
-            origin.into()
+            VersionScope::fork(origin)
         };
-        let checkpoint = doc.fork_at(&version_frontiers(scope, &version)?)?;
+        let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(scope)?)?;
         let mut metadata: Value = serde_json::from_str(&metadata)?;
         super::actor::upgrade(&mut metadata)?;
         let file = string(&metadata, "file_id")?;
@@ -408,7 +404,7 @@ impl super::Thread {
 
 impl View {
     fn replay(workspace: &super::Thread, pin: ThreadVersion, through: i64) -> Result<Self> {
-        let doc = workspace.at_version(&pin.version.to_string())?;
+        let doc = workspace.checkout(&pin.version)?;
         let mut view = Self {
             pin,
             through,
@@ -642,7 +638,7 @@ impl Search {
                 reply_id UNINDEXED, path, body, tokenize='unicode61');",
         )?;
         let version = view.pin.version.to_string();
-        let doc = workspace.at_version(&version)?;
+        let doc = workspace.checkout(&view.pin.version)?;
         let mut budget = MAX_SEARCH_BYTES;
         let transaction = search.corpus.transaction()?;
         {
@@ -960,10 +956,10 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.rs", "abc");
         let id = string(&file, "document_id")?;
-        let mut versions = vec![instance.workspace.primary.version()];
+        let mut versions = vec![instance.workspace.primary.head_version().to_owned()];
         for _ in 0..super::MAX_VIEWS {
             instance.edit(id, 0..0, "x");
-            versions.push(instance.workspace.primary.version());
+            versions.push(instance.workspace.primary.head_version().to_owned());
         }
         let mut visit = |version: &str| -> Result<()> {
             let page = lookup(

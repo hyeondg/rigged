@@ -353,7 +353,7 @@ impl Service {
             .scoped_thread(&input.thread_id)?
             .document(&input.file_id, Some(&input.version))?;
         ensure!(
-            document.version == input.version
+            document.version.to_string() == input.version
                 && document.path_candidates.len() == 1
                 && !document.retired,
             "invalid_params: require one live, unambiguous file at the pinned version"
@@ -375,7 +375,7 @@ impl Service {
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
-        let capture = Self::workspace_capture(&document, &document.version)?;
+        let capture = Self::workspace_capture(&document, None)?;
         let (run, receipt) = self.store.start_native(
             &command,
             NativeInput {
@@ -760,7 +760,7 @@ impl Service {
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
         });
         let input = NativeInput {
-            capture: Self::workspace_capture(&document, string(scope, "version")?)?,
+            capture: Self::workspace_capture(&document, fork.as_ref())?,
             actor_id: identity,
             prompt,
             context: &child_context,
@@ -913,7 +913,7 @@ impl Service {
         let turns = serde_json::from_value(next["limits"]["max_model_calls"].clone())?;
         let tools = serde_json::from_value(next["limits"]["max_tool_calls"].clone())?;
         let input = NativeInput {
-            capture: Self::workspace_capture(&document, &document.version)?,
+            capture: Self::workspace_capture(&document, None)?,
             actor_id: actor.to_owned(),
             prompt: run.prompt.clone(),
             context: &next,

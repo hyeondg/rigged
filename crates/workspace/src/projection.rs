@@ -1,22 +1,42 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use loro::LoroDoc;
-use protocol::{ClaimId, DocumentId, MAX_BUFFER_BYTES};
+use protocol::{ClaimId, DocumentId, MAX_BUFFER_BYTES, Version};
 
 use super::{
     Document, DocumentRecord, read_map, read_record, require_record, string, text_root,
     unsuperseded, validate_path, validate_text,
 };
 
-#[derive(Default)]
 pub(super) struct ThreadSnapshot {
-    pub version: String,
+    version: Version,
+    token: OnceLock<String>,
     pub thread_indexes: BTreeMap<DocumentId, super::thread_index::ThreadIndex>,
     pub attachments: super::thread_index::ThreadDirectory,
     pub documents: BTreeMap<DocumentId, Arc<Document>>,
+}
+
+impl ThreadSnapshot {
+    pub(super) fn new(version: Version) -> Self {
+        Self {
+            version,
+            token: OnceLock::new(),
+            thread_indexes: BTreeMap::new(),
+            attachments: Default::default(),
+            documents: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn version(&self) -> &Version {
+        &self.version
+    }
+
+    pub(super) fn token(&self) -> &str {
+        self.token.get_or_init(|| self.version.to_string())
+    }
 }
 
 impl Document {
@@ -91,7 +111,7 @@ mod tests {
         let second = instance.create("second.rs", "b");
         let id = string(&first, "document_id")?;
         let other = string(&second, "document_id")?;
-        let version = instance.workspace.primary.snapshot.version.clone();
+        let version = instance.workspace.primary.head_version().to_owned();
         let original = instance
             .workspace
             .primary
@@ -177,12 +197,12 @@ mod tests {
             .expect_err("receipt should fail");
         assert!(error.to_string().contains("injected receipt failure"));
         assert_eq!(
-            instance.workspace.primary.snapshot.version,
+            instance.workspace.primary.head_version(),
             document["version"]
         );
         assert_eq!(
-            instance.workspace.primary.version(),
-            instance.workspace.primary.snapshot.version
+            instance.workspace.primary.current_version().to_string(),
+            instance.workspace.primary.head_version()
         );
         assert!(Arc::ptr_eq(
             &before,

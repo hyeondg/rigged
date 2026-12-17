@@ -69,10 +69,10 @@ pub(super) fn validate_anchored_range(
         bail!("invalid_params: invalid original annotation range");
     }
     let id = range.version.scope().to_string();
-    if range.version.scope() != VersionScope::from(workspace)
+    if range.version.scope() != VersionScope::primary(workspace)
         && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
     {
-        bail!("workspace_mismatch: annotation version belongs to another workspace");
+        bail!("workspace_mismatch: annotation version is outside this thread lineage");
     }
     range.anchors.validate(
         &doc.get_text(text_root(&range.document_id.to_string())),
@@ -114,7 +114,7 @@ impl Thread {
         };
         Ok(
             json!({"status":status,"document_id":range.document_id,"path":view.path,
-        "version":version_of(self.scope(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
+        "version":Version::current(self.scope(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
         "original_characters":projection.original_count,"surviving_original_characters":projection.surviving_count}),
         )
     }
@@ -147,7 +147,7 @@ mod tests {
         envelope["data"] = BASE64.encode(forged.export(ExportMode::Snapshot)?).into();
 
         let mut receiver = TestWorkspace::new();
-        let before = receiver.workspace.primary.version();
+        let before = receiver.workspace.primary.current_version();
         let error = receiver
             .workspace
             .request(
@@ -156,7 +156,7 @@ mod tests {
             )
             .expect_err("forged origins");
         assert!(error.to_string().contains("anchor differs"), "{error:#}");
-        assert_eq!(receiver.workspace.primary.version(), before);
+        assert_eq!(receiver.workspace.primary.current_version(), before);
         Ok(())
     }
 

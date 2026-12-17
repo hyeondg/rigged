@@ -650,7 +650,7 @@ impl Service {
         self.semantics.extract(
             &document.id.to_string(),
             document.path_str()?,
-            &document.version,
+            &document.version.to_string(),
             &document.text(),
         )
     }
@@ -726,19 +726,22 @@ impl Service {
         session_id: protocol::SessionId,
         document: &workspace::DocumentView,
     ) -> Result<protocol::Snapshot> {
-        self.store.capture_workspace(
-            session_id,
-            Self::workspace_capture(document, &document.version)?,
-        )
+        self.store
+            .capture_workspace(session_id, Self::workspace_capture(document, None)?)
     }
 
     fn workspace_capture(
         document: &workspace::DocumentView,
-        version: &str,
+        fork: Option<&store::StagedFork>,
     ) -> Result<store::WorkspaceCapture> {
+        // A staged child shares the parent's text but has its own initial checkpoint.
+        let version = match fork {
+            Some(child) => protocol::Version::parse(string(child.receipt(), "version")?)?,
+            None => document.version.clone(),
+        };
         Ok(store::WorkspaceCapture {
             document_id: document.id,
-            version: protocol::Version::parse(version)?,
+            version,
             path: protocol::ProjectPath::try_from(document.path_str()?.to_owned())?,
             text: document.text(),
         })
@@ -879,7 +882,7 @@ impl Service {
         let page = match page {
             Some(page) => {
                 ensure!(
-                    page["version"] == document.version,
+                    page["version"] == document.version.to_string(),
                     "unresolved_target: workspace changed during assignment, review the thread and retry"
                 );
                 page
@@ -908,7 +911,7 @@ impl Service {
             agent_id,
             executor_replica: self.workspace.primary().replica_id(),
             document_id: document_id.to_owned(),
-            base_version: document.version.clone(),
+            base_version: document.version.to_string(),
             instruction: instruction.clone(),
             mode: mode.into(),
             grant_id,

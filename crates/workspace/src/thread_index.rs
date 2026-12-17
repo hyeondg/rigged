@@ -4,7 +4,7 @@ use std::ops::Range;
 use anyhow::Result;
 use coordinates::search_end;
 use loro::LoroDoc;
-use protocol::{AnnotationId, ClaimId, DocumentId, Method};
+use protocol::{AnnotationId, ClaimId, DocumentId, Method, Version};
 use serde::Serialize;
 use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
@@ -217,6 +217,7 @@ impl Thread {
     /// Return all native and explicitly bound spans in deterministic range order.
     /// Resolve inferred semantic attachments separately from these native facts.
     ///
+    /// Pass `&view.version` from the corresponding [document view](crate::DocumentView).
     /// The query uses UTF-8 byte offsets at `version`. Empty ranges select points,
     /// including the end of the file. Retired documents yield no spans.
     ///
@@ -227,10 +228,10 @@ impl Thread {
     pub fn threads_in(
         &mut self,
         document_id: &str,
-        version: &str,
+        version: &Version,
         range: Range<usize>,
     ) -> Result<Vec<ThreadSpan>> {
-        let doc = self.at_version(version)?;
+        let doc = self.checkout(version)?;
         let document = self.projected(&doc, document_id)?;
         document.validate_range(&range)?;
         if document.retired {
@@ -244,7 +245,7 @@ impl Thread {
         doc: &LoroDoc,
         document: &Document,
     ) -> Result<ThreadIndex> {
-        let current = super::version_of(self.scope(), doc) == self.snapshot.version;
+        let current = &Version::current(self.scope(), doc) == self.snapshot.version();
         if current && let Some(index) = self.snapshot.thread_indexes.get(&document.id) {
             return Ok(index.clone());
         }
@@ -400,7 +401,7 @@ mod history_tests {
     // interval tree, its summary bounds or the selection pagination code.
     fn exhaustive(
         workspace: &mut crate::Workspace,
-        version: &str,
+        version: &Version,
         id: &str,
     ) -> Result<Vec<ThreadSpan>> {
         let result = workspace.request(Method::AnnotationList, json!({"version":version}))?;
@@ -450,12 +451,15 @@ mod history_tests {
 
     fn check(
         workspace: &mut crate::Workspace,
-        version: &str,
+        version: &Version,
         id: &str,
         ranges: &[Range<usize>],
     ) -> Result<()> {
         let all = exhaustive(workspace, version, id)?;
-        let text = workspace.primary.document(id, Some(version))?.text();
+        let text = workspace
+            .primary
+            .document(id, Some(&version.to_string()))?
+            .text();
         for &Range { start, end } in ranges {
             let expected = all
                 .iter()
@@ -517,7 +521,7 @@ mod history_tests {
         let note = instance.request(
             Method::AnnotationCreate,
             json!({"document_id":id,
-            "version":instance.workspace.primary.version(),"start":range.start,"end":range.end,"body":"reason"}),
+            "version":instance.workspace.primary.current_version(),"start":range.start,"end":range.end,"body":"reason"}),
         );
         Ok(string(&note, "annotation_id")?.into())
     }
@@ -530,16 +534,20 @@ mod history_tests {
         let first = instance.create(original, "code");
         let id = string(&first, "document_id")?;
         let note = annotate(&mut instance, id, 0..4)?;
-        let before = instance.workspace.primary.version();
+        let before = instance.workspace.primary.current_version();
         instance.request(
             Method::DocumentRename,
             json!({"document_id":id, "path":renamed}),
         );
         let second = instance.create(original, "code");
         instance.restart();
-        let after = instance.workspace.primary.version();
+        let after = instance.workspace.primary.current_version();
         assert_eq!(
-            instance.workspace.primary.document(id, Some(&before))?.path,
+            instance
+                .workspace
+                .primary
+                .document(id, Some(&before.to_string()))?
+                .path,
             original
         );
         assert_eq!(instance.read(id).path, renamed);
@@ -612,7 +620,7 @@ mod history_tests {
                     6 => {
                         instance.edit(id, 0..0, "🦀");
                         instance.request(Method::DocumentUndo, json!({"document_id":id}));
-                        let undone = instance.workspace.primary.version();
+                        let undone = instance.workspace.primary.current_version();
                         check(
                             &mut instance.workspace,
                             &undone,
@@ -624,7 +632,7 @@ mod history_tests {
                     8 => instance.restart(),
                     _ => history.edit(&mut instance, id, step),
                 }
-                let version = instance.workspace.primary.version();
+                let version = instance.workspace.primary.current_version();
                 for document in ids {
                     let text = instance.read(document).text();
                     let end = text.len();
@@ -664,7 +672,7 @@ mod history_tests {
                 let length = instance.read(id).byte_length();
                 check(
                     &mut instance.workspace,
-                    string(&base, "version")?,
+                    &Version::parse(string(&base, "version")?)?,
                     id,
                     std::slice::from_ref(&(0..length)),
                 )?;
@@ -674,13 +682,13 @@ mod history_tests {
                 instance.edit(ids[0], 0..0, if side == 0 { "α" } else { "β" });
                 let length = instance.read(id).byte_length();
                 instance.request(Method::AnnotationRebind,json!({"document_id":id,"annotation_id":focal,
-                    "version":instance.workspace.primary.version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
+                    "version":instance.workspace.primary.current_version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
                 instance.request(
                     Method::AnnotationReply,
                     json!({"annotation_id":focal,"body":format!("{side}-{round}")}),
                 );
             }
-            let pending = second.workspace.primary.version();
+            let pending = second.workspace.primary.current_version();
             assert!(
                 first
                     .workspace
@@ -695,8 +703,8 @@ mod history_tests {
             first.import(from_second);
             second.import(from_first);
             first.restart();
-            let version = first.workspace.primary.version();
-            assert_eq!(version, second.workspace.primary.version());
+            let version = first.workspace.primary.current_version();
+            assert_eq!(version, second.workspace.primary.current_version());
             assert_eq!(
                 first.workspace.primary.annotation(&focal, None)?,
                 second.workspace.primary.annotation(&focal, None)?

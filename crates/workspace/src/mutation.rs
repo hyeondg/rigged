@@ -19,7 +19,7 @@ pub(super) enum MutationOrigin<'a> {
 
 pub(super) struct Capture<'a> {
     document: DocumentId,
-    version: &'a str,
+    version: Version,
     range: Range<usize>,
     client: bool,
     hash: Option<&'a str>,
@@ -30,7 +30,7 @@ impl<'a> Capture<'a> {
     fn parse(input: &'a Value) -> Result<Self> {
         Ok(Self {
             document: DocumentId::parse(string(input, "document_id")?, "document_id")?,
-            version: string(input, "version")?,
+            version: Version::parse(string(input, "version")?)?,
             range: coordinates::selection(input)?,
             client: input.get("_client").is_some(),
             hash: optional_string(input, "source_hash")?,
@@ -39,7 +39,7 @@ impl<'a> Capture<'a> {
     }
 
     pub(super) fn resolve(self, thread: &Thread) -> Result<AnchoredRange> {
-        let historical = thread.at_version(self.version)?;
+        let historical = thread.checkout(&self.version)?;
         let id = self.document.to_string();
         let original = thread.original_range(&historical, &id, self.range)?;
         if self.client && original.bytes.is_empty() {
@@ -60,7 +60,7 @@ impl<'a> Capture<'a> {
 pub(super) struct Rename<'a> {
     pub document: DocumentId,
     pub path: &'a Path,
-    pub observed: Option<&'a str>,
+    pub observed: Version,
     pub operation: &'a str,
     pub author: String,
 }
@@ -82,16 +82,16 @@ pub(super) struct LocalEdit<'a> {
 
 pub(super) enum TextChange<'a> {
     Retire {
-        base: &'a str,
+        base: Version,
         operation: &'a str,
     },
     Edit {
-        base: &'a str,
+        base: Version,
         edits: Vec<Edit<'a>>,
         agent: bool,
     },
     Replace {
-        base: &'a str,
+        base: Version,
         text: &'a str,
         agent: bool,
     },
@@ -106,7 +106,7 @@ pub(super) struct Claim<'a> {
     pub annotation: AnnotationId,
     pub operation: &'a str,
     pub author: String,
-    pub observed: Option<&'a str>,
+    pub observed: Version,
 }
 
 pub(super) enum Mutation<'a> {
@@ -171,19 +171,40 @@ fn edits(input: &Value) -> Result<Vec<Edit<'_>>> {
 }
 
 impl<'a> Mutation<'a> {
-    pub(super) fn parse(method: Method, input: &'a Value) -> Result<Self> {
+    pub(super) fn base(&self) -> Option<&Version> {
+        match self {
+            Self::Document {
+                change:
+                    TextChange::Retire { base, .. }
+                    | TextChange::Edit { base, .. }
+                    | TextChange::Replace { base, .. },
+                ..
+            } => Some(base),
+            Self::Create { capture, .. } => Some(&capture.version),
+            Self::Rename(rename) => Some(&rename.observed),
+            Self::Rebind { claim, .. } | Self::Status { claim, .. } => Some(&claim.observed),
+            // Local edits resolve their predecessor in the client's private chain.
+            _ => None,
+        }
+    }
+
+    pub(super) fn parse(method: Method, input: &'a Value, head: &Version) -> Result<Self> {
         let operation = string(input, "op_id")?;
         let document = || DocumentId::parse(string(input, "document_id")?, "document_id");
         let annotation = || AnnotationId::parse(string(input, "annotation_id")?, "annotation_id");
+        let observed = || match optional_string(input, "observed_version")? {
+            Some(token) => Version::parse(token),
+            None => Ok(head.clone()),
+        };
         let claim = || -> Result<_> {
             Ok(Claim {
                 annotation: annotation()?,
                 operation,
                 author: author(input)?,
-                observed: optional_string(input, "observed_version")?,
+                observed: observed()?,
             })
         };
-        let base = || string(input, "base_version");
+        let base = || Version::parse(string(input, "base_version")?);
         let agent = || {
             optional_string(input, "origin")
                 .map(|origin| origin.is_some_and(|s| s.starts_with("agent")))
@@ -196,7 +217,7 @@ impl<'a> Mutation<'a> {
             Method::DocumentRename => Self::Rename(Rename {
                 document: document()?,
                 path: Path::new(string(input, "path")?),
-                observed: optional_string(input, "observed_version")?,
+                observed: observed()?,
                 operation,
                 author: author(input)?,
             }),

@@ -402,7 +402,7 @@ impl Service {
             profile,
             key,
             context,
-            capture: Self::workspace_capture(&document, version)?,
+            capture: Self::workspace_capture(&document, fork.as_ref())?,
             fork,
         }))
     }

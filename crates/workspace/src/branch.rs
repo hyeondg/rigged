@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
-use protocol::{DocumentId, Method, OperationId, RootId, VersionScope, WorkspaceId};
+use protocol::{DocumentId, Method, OperationId, RootId, Version, VersionScope, WorkspaceId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use store::StagedFork;
@@ -8,13 +8,13 @@ use uuid::Uuid;
 
 use super::{
     Thread, ThreadId, ThreadSnapshot, Workspace, checked, hash, insert_record, integer,
-    optional_string, read_map, require_record, stable_uuid, string, version_frontiers, version_of,
+    optional_string, read_map, require_record, stable_uuid, string,
 };
 
 pub(super) struct Branch {
     pub(super) id: ThreadId,
     pub(super) parent: super::ThreadVersion,
-    initial: String,
+    initial: Version,
 }
 
 impl Thread {
@@ -23,9 +23,10 @@ impl Thread {
     }
 
     pub(super) fn scope_for(&self, workspace: WorkspaceId) -> VersionScope {
-        self.branch
-            .as_ref()
-            .map_or_else(|| workspace.into(), |branch| branch.id.into())
+        self.branch.as_ref().map_or_else(
+            || VersionScope::primary(workspace),
+            |branch| VersionScope::fork(branch.id),
+        )
     }
 
     pub(super) fn thread_id(&self) -> String {
@@ -125,13 +126,14 @@ impl Thread {
         doc.import(&snapshot)?;
         let parent = super::ThreadVersion {
             thread_id: super::ThreadId::parse(&parent, "thread_id")?,
-            version: super::Version::parse(&base)?,
+            version: Version::parse(&base)?,
         };
+        let version = Version::current(VersionScope::fork(key), &doc);
         let marker = require_record(&doc, "identity", &id)?;
         ensure!(
             marker["parent"] == json!(parent)
                 && marker["thread_id"] == id
-                && version_of(key.into(), &doc) == head,
+                && version.to_string() == head,
             "storage: inconsistent child checkpoint"
         );
         let connection = super::open_connection(std::path::Path::new(
@@ -143,12 +145,12 @@ impl Thread {
             branch: Some(Branch {
                 id: key,
                 parent,
-                initial,
+                initial: Version::parse(&initial)?,
             }),
             connection,
             context: self.context.clone(),
+            snapshot: ThreadSnapshot::new(version),
             doc,
-            snapshot: ThreadSnapshot::default(),
             undo: Default::default(),
         };
         child.check_lineage(&child.doc)?;
@@ -242,10 +244,10 @@ impl Thread {
                 identities == super::read_raw_map(&self.doc, "identity")?,
                 "thread_mismatch: different fork ancestry"
             );
-            let initial = version_frontiers(branch.id.into(), &branch.initial)?;
+            let initial = branch.initial.checked_frontiers(self.scope())?;
             ensure!(
                 matches!(
-                    document.cmp_frontiers(&initial, &document.state_frontiers()),
+                    document.cmp_frontiers(initial, &document.state_frontiers()),
                     Ok(Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Less))
                 ),
                 "thread_mismatch: missing child checkpoint"
@@ -259,11 +261,13 @@ impl Thread {
         Ok(())
     }
 
-    pub(super) fn history_bound(&self, base: &str) -> Result<i64> {
+    pub(super) fn history_bound(&self, version: &Version) -> Result<i64> {
+        version.checked_frontiers(self.scope())?;
+        let base = version.to_string();
         // A detached edit can lack its operation metadata. Use only published
         // checkpoints so the inherited prefix always includes its provenance.
-        let retained = base == self.version()
-            || self.branch.as_ref().is_some_and(|b| b.initial == base)
+        let retained = version == self.snapshot.version()
+            || self.branch.as_ref().is_some_and(|b| &b.initial == version)
             || self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ? AND (after_version=? OR before_version=?))",
                 params![self.branch.as_ref().map(|b| b.id.to_string()), base,base],
@@ -334,11 +338,11 @@ impl Thread {
     /// snapshot or receipt cannot be produced.
     pub fn stage_fork(&self, base: &str, actor: super::Actor) -> Result<StagedFork> {
         let parent = self.thread_id();
-        let frontier = version_frontiers(self.scope(), base)?;
-        let inherited = self.history_bound(base)?;
+        let base = Version::parse(base)?;
+        let inherited = self.history_bound(&base)?;
         let child = self
             .doc
-            .fork_at(&frontier)
+            .fork_at(base.frontiers())
             .context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
         let id = ThreadId::from(Uuid::new_v4());
@@ -346,7 +350,7 @@ impl Thread {
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
-        let initial = version_of(id.into(), &child);
+        let initial = Version::current(VersionScope::fork(id), &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         let receipt = checked(
             json!({"thread_id":id,"parent":link,"workspace_id":self.context.workspace_id,
@@ -416,7 +420,7 @@ impl Thread {
         let next = offset + files.len();
         checked(
             json!({"workspace_id":self.context.workspace_id,"root_id":root,"thread_id":self.thread_id(),
-            "version":version_of(self.scope(),&doc),"files":files,"next":next,"done":next==ids.len()}),
+            "version":Version::current(self.scope(),&doc),"files":files,"next":next,"done":next==ids.len()}),
         )
     }
 
@@ -428,7 +432,7 @@ impl Thread {
         )?;
         Ok(
             json!({"thread_id":branch.id,"workspace_id":self.context.workspace_id,"stream_id":self.stream_id(),
-            "sequence":sequence,"version":self.version()}),
+            "sequence":sequence,"version":self.current_version()}),
         )
     }
 
@@ -541,9 +545,13 @@ mod tests {
         // did not exist at the inherited frontier.
         let original = Version::parse(base)?;
         assert!(branch.doc.fork_at(original.frontiers()).is_ok());
-        assert!(original.checked(branch.scope()).is_err());
+        assert!(original.into_checked_frontiers(branch.scope()).is_err());
         let relabelled = format!("{id}:{frontiers}");
-        assert!(Version::parse(&relabelled)?.checked(branch.scope()).is_ok());
+        assert!(
+            Version::parse(&relabelled)?
+                .into_checked_frontiers(branch.scope())
+                .is_ok()
+        );
         let error = branch
             .at_version(&relabelled)
             .err()
@@ -563,15 +571,17 @@ mod tests {
         let child = fork(owner, &parent, "independent")?;
         let child_id = string(&child, "thread_id")?;
         let version = string(&parent, "version")?;
-        owner.primary_mut().threads_in(id, version, 0..6)?;
+        owner
+            .primary_mut()
+            .threads_in(id, &Version::parse(version)?, 0..6)?;
         let branch = owner.scoped_thread(child_id)?;
-        let original = branch.version();
+        let original = branch.current_version();
         branch.threads_in(id, &original, 0..6)?;
         let invalid = json!({"thread_id":child_id,"op_id":Uuid::new_v4(),
             "document_id":id,"base_version":original,"edits":[{"start":1,"end":3,"text":"x"}]});
         assert!(owner.request(Method::DocumentEdit, invalid).is_err());
         let branch = owner.scoped_thread(child_id)?;
-        assert_eq!(branch.head_version(), original);
+        assert_eq!(branch.current_version(), original);
         assert!(branch.snapshot.thread_indexes.contains_key(&key));
         replace(owner, &child, &file, "updated")?;
         assert!(

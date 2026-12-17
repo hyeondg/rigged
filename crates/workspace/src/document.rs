@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::{DocumentId, MAX_BUFFER_BYTES};
+use protocol::{DocumentId, MAX_BUFFER_BYTES, Version};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,8 +29,8 @@ pub use coordinates::Edit;
 pub struct DocumentView {
     /// Snapshot shared with other readers.
     pub document: Arc<Document>,
-    /// Opaque thread version for interpreting selections against this snapshot.
-    pub version: String,
+    /// Checkout at which selections refer to this document. Serde emits its opaque token.
+    pub version: Version,
 }
 
 impl Deref for DocumentView {
@@ -181,7 +181,7 @@ impl Document {
         }))
     }
 
-    pub(super) fn view(self: &Arc<Self>, version: String) -> DocumentView {
+    pub(super) fn view(self: &Arc<Self>, version: Version) -> DocumentView {
         DocumentView {
             document: Arc::clone(self),
             version,

@@ -192,7 +192,7 @@ impl Workspace {
             link.thread_id.to_string() == target,
             "thread_mismatch: select a direct child of this target"
         );
-        let fork = link.version.to_string();
+        let fork = link.version.clone();
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
@@ -255,7 +255,7 @@ impl Workspace {
             "budget_exceeded: too many source edits"
         );
         let parent = self.scoped_thread(target)?;
-        let base = parent.document(file, Some(&fork))?;
+        let base = parent.document_view(&parent.checkout(&fork)?, file)?;
         let current = parent.live_file(file)?;
         ensure!(
             !base.retired && base.path_candidates.len() == 1 && base.byte_length() <= MAX_FILE,
@@ -382,7 +382,8 @@ impl Thread {
             "already_integrated: fork again for further changes"
         );
         ensure!(
-            candidate["source_version"] == head && candidate["target_version"] == self.version(),
+            candidate["source_version"] == head
+                && candidate["target_version"] == self.head_version(),
             "stale_approval: Thread advanced, prepare another comparison"
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {

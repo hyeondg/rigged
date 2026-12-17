@@ -2,14 +2,14 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::{Method, OperationId, ThreadId, VersionScope, WorkspaceId};
+use protocol::{Method, OperationId, ThreadId, Version, VersionScope, WorkspaceId};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
     Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId,
-    ThreadSnapshot, branch, checked, crdt, require_record, stable_uuid, string, version_frontiers,
+    ThreadSnapshot, branch, checked, crdt, require_record, stable_uuid, string,
 };
 
 /// A branch of project history with its own Loro state and document projections.
@@ -25,6 +25,12 @@ pub struct Thread {
     pub(super) undo: crdt::UndoState,
 }
 
+/// A detached edit's base and result can both differ from the published heads.
+pub(super) struct DeltaVersions {
+    pub base: Version,
+    pub authored: Version,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Delta {
@@ -35,8 +41,8 @@ pub(super) struct Delta {
     pub(super) task_id: Option<TaskId>,
     file_id: Option<DocumentId>,
     discussion_id: Option<AnnotationId>,
-    base_version: Option<String>,
-    authored_version: Option<String>,
+    base_version: Option<Version>,
+    authored_version: Option<Version>,
 }
 
 fn root_thread(workspace: WorkspaceId) -> ThreadId {
@@ -55,6 +61,10 @@ impl Delta {
         record: &Value,
     ) -> Result<Self> {
         OperationId::parse(operation, "op_id")?;
+        ensure!(
+            record["scope"] == scope.to_string(),
+            "thread_mismatch: operation outside the selected Thread"
+        );
         let id = delta_id(scope, operation);
         let method = Method::from_wire(string(record, "method")?);
         ensure!(
@@ -76,30 +86,26 @@ impl Delta {
         if let Some(discussion) = &delta.discussion_id {
             require_record(remote, "annotations", &discussion.to_string())?;
         }
-        let base = version_frontiers(
-            scope,
-            delta
-                .base_version
-                .as_deref()
-                .context("invalid_params: missing Delta base")?,
-        )?;
-        let authored = version_frontiers(
-            scope,
-            delta
-                .authored_version
-                .as_deref()
-                .context("invalid_params: missing authored version")?,
-        )?;
+        let base = delta
+            .base_version
+            .as_ref()
+            .context("invalid_params: missing Delta base")?
+            .checked_frontiers(scope)?;
+        let authored = delta
+            .authored_version
+            .as_ref()
+            .context("invalid_params: missing authored version")?
+            .checked_frontiers(scope)?;
         ensure!(
             matches!(
-                remote.cmp_frontiers(&base, &authored),
+                remote.cmp_frontiers(base, authored),
                 Ok(Some(Ordering::Equal | Ordering::Less))
             ),
             "invalid_params: invalid Delta ancestry"
         );
         ensure!(
             matches!(
-                remote.cmp_frontiers(&authored, &remote.state_frontiers()),
+                remote.cmp_frontiers(authored, &remote.state_frontiers()),
                 Ok(Some(Ordering::Equal | Ordering::Less))
             ),
             "invalid_params: authored version outside the imported history"
@@ -145,7 +151,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: WorkspaceId) -> Result<()
     while let Some(row) = rows.next()? {
         let operation: String = row.get(1)?;
         let delta = Delta {
-            delta_id: delta_id(workspace.into(), &operation),
+            delta_id: delta_id(VersionScope::primary(workspace), &operation),
             method: Method::from_wire(row.get_ref(2)?.as_str()?),
             actor: None,
             run_id: None,
@@ -161,7 +167,11 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: WorkspaceId) -> Result<()
                 .map(|id| AnnotationId::parse(id, "discussion_id"))
                 .transpose()?,
             base_version: None,
-            authored_version: row.get(5)?,
+            authored_version: row
+                .get::<_, Option<String>>(5)?
+                .as_deref()
+                .map(Version::parse)
+                .transpose()?,
         };
         delta.append(tx, &thread, row.get(0)?, "legacy")?;
     }
@@ -225,7 +235,7 @@ impl Thread {
         method: Method,
         input: &Value,
         result: &Value,
-        base: String,
+        versions: DeltaVersions,
         actor: Option<Actor>,
         run: Option<RunId>,
     ) -> Result<Delta> {
@@ -250,13 +260,8 @@ impl Thread {
                 .as_str()
                 .map(|id| AnnotationId::parse(id, "annotation_id"))
                 .transpose()?,
-            base_version: Some(base),
-            authored_version: Some(
-                result["authored_version"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.version()),
-            ),
+            base_version: Some(versions.base),
+            authored_version: Some(versions.authored),
         };
         if method == Method::WorkspaceRecord {
             let record = &input["value"];
@@ -296,7 +301,7 @@ impl Thread {
         )?;
         Ok(
             json!({"workspace_id":self.context.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
-            "version":self.version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}),
+            "version":self.current_version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}),
         )
     }
 
@@ -360,6 +365,22 @@ impl Thread {
 mod tests {
     use crate::test_support::TestWorkspace;
     use crate::*;
+
+    #[test]
+    fn existing_primary_and_fork_delta_ids_are_stable() -> Result<()> {
+        let workspace = WorkspaceId::parse("10000000-0000-4000-8000-000000000001", "workspace_id")?;
+        let child = ThreadId::parse("20000000-0000-4000-8000-000000000002", "thread_id")?;
+        let operation = "815b6a67-9450-55f4-b152-99850cdf8f00";
+        assert_eq!(
+            super::delta_id(VersionScope::primary(workspace), operation).to_string(),
+            "835bf544-74f6-8c57-bc32-963f5b78f479"
+        );
+        assert_eq!(
+            super::delta_id(VersionScope::fork(child), operation).to_string(),
+            "cf82169f-7d0a-8e17-8b79-ba8fef1cf11f"
+        );
+        Ok(())
+    }
 
     #[test]
     fn thread_history_tracks_authored_bases_across_client_chains_and_restarts() -> Result<()> {
@@ -655,11 +676,22 @@ mod tests {
             "operations",
             "815b6a67-9450-55f4-b152-99850cdf8f00",
         )?;
-        for key in ["delta_id", "base_version", "authored_version", "method"] {
+        for key in [
+            "scope",
+            "delta_id",
+            "base_version",
+            "authored_version",
+            "method",
+        ] {
             let mut altered = record.clone();
-            altered["delta"][key] = json!("wrong");
-            if key == "method" {
-                altered["method"] = json!("wrong");
+            if key == "scope" {
+                // Keep the Delta and both tokens valid. Only its enclosing namespace differs.
+                altered["scope"] = original["workspace_id"].clone();
+            } else {
+                altered["delta"][key] = json!("wrong");
+                if key == "method" {
+                    altered["method"] = json!("wrong");
+                }
             }
             first
                 .workspace
@@ -676,12 +708,13 @@ mod tests {
                 Method::WorkspaceImport,
                 json!({"op_id":protocol::stable_uuid("test","attempt"),"envelope":packet}),
             );
-            assert!(
-                result
-                    .expect_err("invalid Delta must fail")
-                    .to_string()
-                    .starts_with("invalid_params:")
-            );
+            let error = result.expect_err("invalid Delta must fail");
+            let prefix = if key == "scope" {
+                "thread_mismatch:"
+            } else {
+                "invalid_params:"
+            };
+            assert!(error.to_string().starts_with(prefix), "{key}: {error}");
             assert_eq!(
                 original,
                 second.workspace.request(Method::ThreadRead, json!({}))?

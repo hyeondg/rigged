@@ -201,6 +201,11 @@ prefix and a separate, derived UUID for routing. A child uses its Thread UUID
 for both. Clients should pass tokens through unchanged. Replacing the prefix
 cannot supply the fork marker required to read a child checkout.
 
+On import, each new operation must declare the selected Thread's version
+namespace. The owner verifies its Delta ID, base and authored versions, and
+their causal order. Inherited operations retain their original namespace.
+The token format and deterministic Delta IDs remain unchanged.
+
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `thread.read` | Optional `thread_id` | Current Thread metadata and an inclusive history bound. |

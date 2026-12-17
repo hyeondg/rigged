@@ -87,7 +87,7 @@ impl Thread {
         coordinates::initialize(&self.doc.get_text(text_root(&id)), &text)?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        let mut value = serde_json::to_value(document.view(self.version()))?;
+        let mut value = serde_json::to_value(document.view(self.current_version()))?;
         *staged = Some(document);
         value["created"] = true.into();
         value["path_incarnation"] = id.into();
@@ -99,7 +99,7 @@ impl Thread {
         &mut self,
         id: &str,
         edit: LocalEdit<'_>,
-        authored_base: &mut String,
+        detached: &mut Option<thread::DeltaVersions>,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
         let client = edit.client.to_string();
@@ -122,7 +122,8 @@ impl Thread {
             ).context("dependency: missing preceding authored edit")?,
             EditBase::Version(version) => version.to_owned(),
         };
-        let base_frontiers = version_frontiers(self.scope(), &base)?;
+        let authored_base = Version::parse(&base)?;
+        let base_frontiers = authored_base.checked_frontiers(self.scope())?;
         let retained: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
             [&base],
@@ -141,29 +142,32 @@ impl Thread {
         if !owned {
             bail!("dependency: private authored source belongs to another chain")
         }
-        authored_base.clone_from(&base);
         let before = self.doc.state_frontiers();
         // Checkout changes the native peer when detached editing is enabled.
         // Only the text delta is authored there. Metadata is committed at head.
-        if base != self.version() {
+        if base_frontiers != &before {
             self.doc.set_detached_editing(true);
-            self.doc.checkout(&base_frontiers)?;
+            self.doc.checkout(base_frontiers)?;
         }
         let current = self.projected(&self.doc, id)?;
         if current.content_hash != edit.before {
             bail!("preimage: wrong source hash")
         }
         self.apply_edits(edit.edits, current, edit.agent, Some(edit.after), staged)?;
-        let authored = self.version();
+        let authored = self.current_version();
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
         let key = (edit.client, DocumentId::parse(id, "document_id")?);
         self.undo.record(key, before, after);
         // Detached edits may merge with newer work when returning to head.
         let merged = Document::project(&self.doc, id, staged.as_ref())?;
-        let mut view = serde_json::to_value(merged.view(self.version()))?;
+        let mut view = serde_json::to_value(merged.view(self.current_version()))?;
         *staged = Some(merged);
-        view["authored_version"] = authored.into();
+        view["authored_version"] = json!(authored);
+        *detached = Some(thread::DeltaVersions {
+            base: authored_base,
+            authored,
+        });
         Ok(view)
     }
 
@@ -188,7 +192,7 @@ impl Thread {
     pub(super) fn replace_document(
         &mut self,
         id: &str,
-        base: &str,
+        base: &Version,
         text: &str,
         agent: bool,
         staged: &mut Option<Arc<Document>>,
@@ -217,7 +221,7 @@ impl Thread {
         apply: impl FnOnce(&loro::LoroText) -> Result<()>,
     ) -> Result<Value> {
         let id = document.id.to_string();
-        let mut result = checked(serde_json::to_value(document.view(self.version()))?)?;
+        let mut result = checked(serde_json::to_value(document.view(self.current_version()))?)?;
         if is_agent || local {
             self.pause_undo();
         } else {
@@ -240,13 +244,18 @@ impl Thread {
             )?;
         }
         self.pause_undo();
-        result["version"] = self.version().into();
+        result["version"] = json!(self.current_version());
         *staged = Some(document);
         Ok(result)
     }
 
-    pub(super) fn validate_base(&self, id: &str, current: &Document, version: &str) -> Result<()> {
-        let historical = self.at_version(version)?;
+    pub(super) fn validate_base(
+        &self,
+        id: &str,
+        current: &Document,
+        version: &Version,
+    ) -> Result<()> {
+        let historical = self.checkout(version)?;
         let base = self.projected(&historical, id)?;
         let before = read_map::<OperationId>(&historical, "operations")?;
         let text_operation_since_base = read_map::<OperationId>(&self.doc, "operations")?
@@ -285,7 +294,7 @@ impl Thread {
         }) {
             bail!("path_conflict: another document uses the destination path");
         }
-        let observed = self.observed_version(rename.observed)?;
+        let observed = self.checkout(&rename.observed)?;
         self.document_view(&observed, id)?;
         self.write_rename(
             &self.doc,
