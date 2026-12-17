@@ -11,7 +11,7 @@ use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::thread_index::ThreadDirectory;
+use super::thread::ThreadDirectory;
 use super::{
     Workspace, checked, hash, parse_uuid, read_map, read_record, string, validate_path,
     validate_text,

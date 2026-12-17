@@ -90,8 +90,6 @@ mod memory;
 mod mutation;
 mod projection;
 mod thread;
-mod thread_index;
-mod thread_metadata;
 
 use anchor::{AnchoredRange, validate_anchored_range};
 use annotation::AnnotationRecord;
@@ -102,8 +100,7 @@ pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, OperationId,
     ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, VersionScope, WorkspaceId,
 };
-pub use thread::Thread;
-pub use thread_index::{Attachment, ThreadSpan};
+pub use thread::{Attachment, Thread, ThreadSpan};
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
@@ -1275,7 +1272,7 @@ impl Thread {
             };
             documents.insert(key, document);
         }
-        let mut attachments = thread_index::ThreadDirectory::default();
+        let mut attachments = thread::ThreadDirectory::default();
         for (id, record) in read_map::<AnnotationId>(doc, "annotations")? {
             let annotation: AnnotationRecord = serde_json::from_value(record)
                 .context("invalid_params: invalid replicated annotation")?;

@@ -305,7 +305,7 @@ unavailable history, stale responses and large paginated results.
 
 ## Hardening and measurements
 
-The [history tests](../../crates/workspace/src/thread_index.rs) compare interval
+The [history tests](../../crates/workspace/src/thread.rs) compare interval
 results and complete context pages with exhaustive discussion reads after
 each step of two seeded edit histories. Two replicas also exchange concurrent
 changes over five rounds, including duplicate deliveries, rebindings to

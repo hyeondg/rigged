@@ -1056,7 +1056,7 @@ continue to work through re-exports.
 | --- | --- | --- |
 | [`teammates`](crates/teammates/src/teammates.rs) | CLI, access commands and public Rust API | All eight libraries below |
 | [`service`](crates/service/src/service.rs) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `protocol`, `semantic`, `store`, `workspace` |
-| [`workspace`](crates/workspace/src/workspace.rs) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees and Deltas](crates/workspace/src/thread.rs), [history queries](crates/workspace/src/thread_metadata.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
+| [`workspace`](crates/workspace/src/workspace.rs) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees, Deltas and history queries](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
 | [`store`](crates/store/src/store.rs) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
 | [`agent`](crates/agent/src/agent.rs) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
 | [`acp`](crates/acp/src/acp.rs) | ACP server adapter for editor sessions and reviews | `protocol` |

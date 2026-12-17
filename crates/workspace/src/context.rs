@@ -11,7 +11,7 @@ use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::thread_index::ThreadIndex;
+use super::thread::ThreadIndex;
 use super::{DocumentView, Thread, ThreadSpan, checked, integer, require_record, string};
 
 const PAGE_BYTES: usize = 128 * 1024;

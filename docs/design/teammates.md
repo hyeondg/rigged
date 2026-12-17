@@ -79,7 +79,7 @@ Delta references together. Subagent and scheduled forks participate in their
 own run transactions. A retry of a head fork looks up the original receipt
 before resolving the current head.
 
-[Thread queries](../../crates/workspace/src/thread_metadata.rs) read SQLite
+[Thread queries](../../crates/workspace/src/thread.rs) read SQLite
 without restoring a child's Loro snapshot. For a selected child, `thread.read`,
 `thread.history` and `thread.children` check its direct fork with the same
 [decoder](../../crates/workspace/src/thread.rs) used by ancestry and restore.
@@ -598,7 +598,7 @@ worker only after commit. The implementation stages below describe the original 
 | [Service](../../crates/service/src/service.rs) initializes the selected ACP command in `start_run` and receives generation-tagged events | Introduce a native coordinator alongside the external route. Move shared policy checks behind one broker. | The writer never waits on model I/O. Late events cannot commit. |
 | [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage process calls, snapshot reads and drafts | Extract reusable permission, read-before-write and durable result logic from transport callbacks. Keep ACP configuration optional for native profiles. | Existing external agents and proposal reviews still work. |
 | [Workspace](../../crates/workspace/src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
-| [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/thread_index.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Preserve `ThreadSpan` as a legacy Discussion span during migration. | A child cannot borrow a parent’s current spans or parser results. |
+| [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/thread.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Preserve `ThreadSpan` as a legacy Discussion span during migration. | A child cannot borrow a parent’s current spans or parser results. |
 | [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
 | [Store](../../crates/store/src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
 | [Assignments](../../crates/assignment/src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |
@@ -664,7 +664,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 
 | Suite | Cases to add | Required observation |
 | --- | --- | --- |
-| [Workspace tests](../../crates/workspace/src/workspace.rs) and [hardening](../../crates/workspace/src/thread_index.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
+| [Workspace tests](../../crates/workspace/src/workspace.rs) and [hardening](../../crates/workspace/src/thread.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
 | [Upgrade](../../tests/upgrade.py) and [workspace](../../tests/workspace.py) | Legacy imports with unknown authors, process kill before and after commit, duplicate operation with changed body | Stable provenance, one receipt per intent, zero dispatch during replay |
 | [Shared server](../../tests/shared.py) and [protocol](../../tests/protocol.py) | Two clients, stale connection, concurrent branch switch, offline journals and invalidation gaps | No cross-branch writes, duplicate edits or lost acknowledged changes |
 | New native Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |

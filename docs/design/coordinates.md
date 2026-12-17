@@ -131,7 +131,7 @@ unchanged. A downstream Rust crate outside this workspace may need migration.
 
 Trace [mutation input](../../crates/workspace/src/mutation.rs) through
 [Document](../../crates/workspace/src/document.rs), then compare the
-[thread index](../../crates/workspace/src/thread_index.rs),
+[thread index](../../crates/workspace/src/thread.rs),
 [semantic index](../../crates/semantic/src/index.rs) and
 [LSP query filters](../../crates/service/src/lsp_query.rs).
 

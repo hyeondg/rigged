@@ -14,8 +14,8 @@ use super::{
 pub(super) struct ThreadSnapshot {
     version: Version,
     token: OnceLock<String>,
-    pub thread_indexes: BTreeMap<DocumentId, super::thread_index::ThreadIndex>,
-    pub attachments: super::thread_index::ThreadDirectory,
+    pub thread_indexes: BTreeMap<DocumentId, super::thread::ThreadIndex>,
+    pub attachments: super::thread::ThreadDirectory,
     pub documents: BTreeMap<DocumentId, Arc<Document>>,
 }
 
