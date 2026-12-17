@@ -124,6 +124,13 @@ impl Discussions {
 }
 
 impl Thread {
+    /// Collects context for a versioned selection. Set `max_depth` to `0` to skip
+    /// semantic lookup or `1` (the default) to use the supplied index.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unsupported depth, an invalid selection, unavailable history,
+    /// or a failure while constructing the response.
     pub fn selection_context(&mut self, mut input: Value, index: &SemanticIndex) -> Result<Value> {
         let depth = input
             .as_object_mut()

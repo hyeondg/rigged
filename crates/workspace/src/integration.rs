@@ -67,6 +67,16 @@ impl Thread {
 }
 
 impl Workspace {
+    /// Manages integration candidates for the target `thread_id`.
+    ///
+    /// Prepare a comparison with [`Method::IntegrationPrepare`] and inspect it with
+    /// [`Method::IntegrationGet`] using the returned `candidate_id`. Supply the
+    /// store belonging to this workspace for proposal and review operations.
+    ///
+    /// # Errors
+    ///
+    /// Fails for invalid identifiers, unavailable candidates, unmet review
+    /// conditions, unsupported methods, or storage errors.
     pub fn integration(
         &mut self,
         method: Method,

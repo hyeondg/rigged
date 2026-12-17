@@ -49,6 +49,12 @@ impl Thread {
 }
 
 impl Workspace {
+    /// Tests whether `thread_id` names a non-default thread without loading it.
+    /// A missing field selects the primary thread. This does not establish existence.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a supplied ID is not a UUID string.
     pub fn is_child_request(&self, input: &Value) -> Result<bool> {
         if input.get("thread_id").is_none() {
             return Ok(false);
@@ -58,6 +64,11 @@ impl Workspace {
         Ok(id != self.primary.default_thread_id())
     }
 
+    /// Borrows the primary thread or loads a child by UUID.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the ID is invalid or the requested branch cannot be restored.
     pub fn scoped_thread(&mut self, id: &str) -> Result<&mut Thread> {
         if id == self.primary.default_thread_id() {
             Ok(&mut self.primary)
@@ -66,6 +77,11 @@ impl Workspace {
         }
     }
 
+    /// Loads and caches a child thread. Use [`Self::scoped_thread`] to accept the root too.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the UUID is malformed or does not identify a loadable child.
     pub fn branch_mut(&mut self, id: &str) -> Result<&mut Thread> {
         let key = ThreadId::parse(id, "thread_id")?;
         Ok(match self.branches.entry(key) {
@@ -139,6 +155,12 @@ impl Thread {
         Ok(child)
     }
 
+    /// Dispatches a supported request on an already selected child thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails on the primary thread, for unsupported operations, or when validation
+    /// or execution of the branch request fails.
     pub fn branch_request(
         &mut self,
         method: Method,
@@ -298,6 +320,13 @@ impl Thread {
         Ok(fork.into_receipt())
     }
 
+    /// Prepares a child snapshot at `base` without publishing the branch.
+    /// The caller can persist the returned [`store::StagedFork`] in a transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the base cannot be reconstructed in this lineage or the child
+    /// snapshot or receipt cannot be produced.
     pub fn stage_fork(&self, base: &str, actor: super::Actor) -> Result<StagedFork> {
         let parent = self.thread_id();
         let frontier = version_frontiers(self.scope(), base)?;

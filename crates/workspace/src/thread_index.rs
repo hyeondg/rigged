@@ -18,15 +18,21 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ThreadSpan {
     #[serde(flatten)]
+    /// Half-open UTF-8 byte range at the queried version. Empty ranges represent points.
     pub range: Range<usize>,
     #[serde(flatten)]
+    /// Discussion and binding that produced this span.
     pub attachment: Attachment,
 }
 
+/// Identifies one candidate location for a discussion returned by [`Thread::threads_in`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Attachment {
+    /// UUID shared by all candidates for the same discussion.
     pub annotation_id: Uuid,
+    /// Explicit binding UUID, or `None` for the original anchor.
     pub claim_id: Option<Uuid>,
+    /// Whether multiple active bindings exist, including bindings in other documents.
     pub ambiguous: bool,
 }
 
@@ -217,6 +223,14 @@ impl Thread {
 
     /// Return all native and explicitly bound spans in deterministic range order.
     /// Resolve inferred semantic attachments separately from these native facts.
+    ///
+    /// The query uses UTF-8 byte offsets at `version`. Empty ranges select points,
+    /// including the end of the file. Retired documents yield no spans.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unavailable document or version, invalid byte boundaries,
+    /// or an attachment that cannot be projected.
     pub fn threads_in(
         &mut self,
         document_id: &str,

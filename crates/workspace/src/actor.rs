@@ -12,6 +12,12 @@ pub(super) fn upgrade(metadata: &mut Value) -> Result<()> {
 }
 
 impl Workspace {
+    /// Sets the local display name for the primary thread and loaded branches.
+    /// The principal used by [`Thread::local_actor`] remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the name violates [`Actor::valid_name`].
     pub fn with_local_name(mut self, name: String) -> Result<Self> {
         ensure!(Actor::valid_name(&name), "invalid local Actor name");
         self.primary.local_name = name.clone();
@@ -23,14 +29,17 @@ impl Workspace {
 }
 
 impl Thread {
+    /// Borrows the display name used for local human actions.
     pub fn local_name(&self) -> &str {
         &self.local_name
     }
 
+    /// Derives a human identity from the replica and principal with the supplied display name.
     pub fn human_actor(&self, principal: &str, name: &str) -> Actor {
         Actor::human(&self.replica_id.to_string(), principal, name)
     }
 
+    /// Identifies the local human by the process's effective user ID and replica.
     pub fn local_actor(&self) -> Actor {
         self.human_actor(
             &format!("uid:{}", rustix::process::geteuid().as_raw()),
@@ -38,6 +47,7 @@ impl Thread {
         )
     }
 
+    /// Derives an agent identity on this replica from the agent key and optional display name.
     pub fn agent_actor(&self, agent: &str, name: Option<&str>) -> Actor {
         Actor::agent(&self.replica_id.to_string(), agent, name)
     }

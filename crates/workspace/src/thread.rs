@@ -155,10 +155,16 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
 }
 
 impl Thread {
+    /// Returns the workspace's root thread UUID, even when called on a child.
     pub fn default_thread_id(&self) -> String {
         root_thread(&self.workspace_id.to_string())
     }
 
+    /// Accepts a missing `thread_id` or one matching this thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the supplied field differs from this thread's ID.
     pub fn check_thread_scope(&self, input: &Value) -> Result<()> {
         if let Some(thread) = input.get("thread_id") {
             ensure!(
@@ -169,6 +175,12 @@ impl Thread {
         Ok(())
     }
 
+    /// Submits a document replacement attributed to the run and its recorded actor.
+    /// If the run lacks an actor, derives one from its agent ID and `name`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid run UUID or a rejected or unpersistable replacement.
     pub fn apply_agent_edit(
         &mut self,
         edit: Value,

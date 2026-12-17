@@ -1,14 +1,56 @@
-//! Durable replicated project text and annotations.
+//! Durable, replicated project text and annotations for Teammates.
 //!
-//! The service must hold its external owner lock before opening this module.
-//! One Loro document contains the complete project, including immutable domain
-//! records. SQLite commits its full-history checkpoint and operation receipt
-//! together. No operation writes an editor buffer, changes project files, or
-//! executes an imported assignment. Zed buffers are immutable views of Loro frontiers.
+//! A [`Workspace`] owns a primary [`Thread`] and loads child threads on demand.
+//! Each thread projects its Loro history into immutable [documents](Document).
+//! SQLite stores checkpoints and operation receipts together. Workspace edits
+//! leave project files and editor buffers untouched. Imported assignments never
+//! start agents automatically.
 //!
-//! Undo is selective to local text edits in one document during this service
-//! session. The effects are durable; public Loro undo stacks are not serialized.
-//! History compaction is deliberately absent: historical cursors remain usable.
+//! # Open a workspace and read a selection
+//!
+//! In a service, acquire the database owner lock before opening either store.
+//! This example uses an isolated temporary directory with a single owner.
+//!
+//! ```
+//! use protocol::Method;
+//! use serde_json::json;
+//! use store::Store;
+//! use uuid::Uuid;
+//! use workspace::Workspace;
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let root = tempfile::tempdir()?;
+//! let db = root.path().join("project.sqlite");
+//! let _store = Store::open(&db, root.path())?;
+//! let mut project = Workspace::open(&db, root.path())?;
+//! let initial = project.primary().head_version().to_owned();
+//! project.request(Method::DocumentOpen, json!({
+//!     "op_id": Uuid::new_v4(),
+//!     "path": "notes.txt",
+//!     "text": "aλb"
+//! }))?;
+//!
+//! let thread = project.primary();
+//! assert!(thread.documents_at_version(&initial)?.is_empty());
+//! let documents = thread.documents()?;
+//! let view = documents.first().ok_or_else(|| anyhow::anyhow!("missing file"))?;
+//! assert_eq!(view.text_in(1..3)?, "λ");
+//! assert!(view.text_in(1..2).is_err());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Choosing an API
+//!
+//! - Route protocol messages through [`Workspace::request`] or select a branch
+//!   by UUID with [`Workspace::scoped_thread`].
+//! - Pair a [`DocumentView`] with its version when querying [`Thread::threads_in`].
+//!   All selection offsets count UTF-8 bytes in that version.
+//! - Use [`Thread::validate_text_base`] before preparing a proposed edit.
+//!   Selective undo is local to a document and session. Its effects persist,
+//!   but reopening the database starts with empty undo stacks.
+//! - Search across threads with [`Workspace::memory`] and review changes with
+//!   [`Workspace::integration`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -118,12 +160,19 @@ struct Ledger {
     redo: Vec<(Frontiers, Frontiers)>,
 }
 
+/// Owns a project's primary [thread](Thread), lazily loaded branches, and memory index.
+///
+/// Use [`Self::request`] for protocol dispatch or [`Self::primary`] for typed reads.
 pub struct Workspace {
     memory: memory::Memory,
     primary: Thread,
     branches: BTreeMap<ThreadId, Thread>,
 }
 
+/// A branch of project history with its own Loro state and document projections.
+///
+/// A thread can contain many files and discussions. A [`ThreadSpan`] locates
+/// one discussion within a file. Keep version tokens with their originating thread.
 pub struct Thread {
     branch: Option<branch::Branch>,
     ledgers: BTreeMap<(ClientId, DocumentId), Ledger>,
@@ -155,6 +204,15 @@ enum MutationOrigin<'a> {
 }
 
 impl Workspace {
+    /// Opens or restores the primary thread for the canonical project `root`.
+    ///
+    /// Hold the external owner lock and initialize `db` with [`store::Store::open`]
+    /// first. Opening runs workspace migrations and validates the restored snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the root is unavailable, the database belongs to another root,
+    /// the schema or snapshot is incompatible, or storage or validation fails.
     pub fn open(db: &Path, root: &Path) -> Result<Self> {
         let root = fs::canonicalize(root).context("invalid_params: unavailable project root")?;
         let mut connection = Connection::open(db)?;
@@ -271,14 +329,24 @@ impl Workspace {
         })
     }
 
+    /// Borrows the default thread for reads at its head or a retained version.
     pub fn primary(&self) -> &Thread {
         &self.primary
     }
 
+    /// Borrows the default thread for mutations and queries that populate indexes.
     pub fn primary_mut(&mut self) -> &mut Thread {
         &mut self.primary
     }
 
+    /// Dispatches a protocol request to the primary thread or the specified `thread_id`.
+    ///
+    /// Use [`Self::memory`] and [`Self::integration`] for operations requiring
+    /// additional services. For retried writes, preserve the original `op_id` and input.
+    ///
+    /// # Errors
+    ///
+    /// Returns routing, validation, execution, or persistence errors from the selected thread.
     pub fn request(&mut self, method: Method, input: Value) -> Result<Value> {
         if self.is_child_request(&input)? {
             return self.with_branch(method, input);
@@ -288,21 +356,33 @@ impl Workspace {
 }
 
 impl Thread {
+    /// Returns the persistent UUID of this database replica, shared by its branches.
     pub fn replica_id(&self) -> String {
         self.replica_id.to_string()
     }
 
     /// Check a proposal base before a separate application journal is prepared.
     /// Mutation entry points repeat this check before writing native text ops.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unavailable base, a changed content hash, or an intervening text
+    /// operation on this document, even if an undo restored the original bytes.
     pub fn validate_text_base(&self, document_id: &str, base_version: &str) -> Result<()> {
         let current = self.projected(&self.doc, document_id)?;
         self.validate_base(document_id, &current, base_version)
     }
 
+    /// Borrows the opaque version of the current projection. Copy it before a write
+    /// to read the same state later with [`Self::documents_at_version`].
     pub fn head_version(&self) -> &str {
         &self.snapshot.version
     }
 
+    /// Yields `(id, path, content_hash, rope)` for active documents with a unique path.
+    ///
+    /// Excludes documents with multiple candidates and paths claimed by another
+    /// active document. Use [`Self::documents`] to inspect conflicts.
     pub fn unambiguous_documents(&self) -> impl Iterator<Item = (Uuid, &Path, &str, &text::Rope)> {
         let mut claimed = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
@@ -324,23 +404,51 @@ impl Thread {
         })
     }
 
+    /// Projects all documents at the head, including retired and disputed entries.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a stored record cannot be read or projected.
     pub fn documents(&self) -> Result<Vec<DocumentView>> {
         self.documents_at(&self.doc)
     }
 
+    /// Projects all documents at one retained version without moving the head.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid, foreign, or unavailable version or an invalid projection.
     pub fn documents_at_version(&self, version: &str) -> Result<Vec<DocumentView>> {
         self.documents_at(&self.at_version(version)?)
     }
 
+    /// Shares the document at `version`, defaulting to the head. Use [`Self::document`]
+    /// when the caller also needs the version token.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the version or document cannot be resolved.
     pub fn document_snapshot(&self, id: &str, version: Option<&str>) -> Result<Arc<Document>> {
         self.projected(&self.observed_version(version)?, id)
     }
 
+    /// Reads a document by UUID and pairs it with the observed version.
+    /// Pass `None` for the current head.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the version or document cannot be resolved.
     pub fn document(&self, id: &str, version: Option<&str>) -> Result<DocumentView> {
         let doc = self.observed_version(version)?;
         self.document_view(&doc, id)
     }
 
+    /// Visits each annotation as it appeared at `version`.
+    ///
+    /// # Errors
+    ///
+    /// Stops at the first version, projection, or callback error. Earlier callback
+    /// side effects are preserved.
     pub fn visit_annotations(
         &self,
         version: &str,
@@ -353,6 +461,11 @@ impl Thread {
         Ok(())
     }
 
+    /// Resolves a discussion by annotation UUID at `version` or the current head.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the ID, version, or stored annotation cannot be resolved.
     pub fn annotation(&self, id: &str, version: Option<&str>) -> Result<Value> {
         parse_uuid(id, "annotation_id")?;
         let doc = self.observed_version(version)?;
@@ -360,6 +473,13 @@ impl Thread {
     }
 
     /// Capture native anchors and an immutable quote for a semantic adapter.
+    ///
+    /// The half-open range uses UTF-8 bytes at `version`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for unavailable history, invalid document IDs or byte boundaries,
+    /// selections over 64 KiB, or anchors that cannot be encoded.
     pub fn capture_range(&self, id: &str, version: &str, range: Range<usize>) -> Result<Value> {
         let historical = self.at_version(version)?;
         Ok(serde_json::to_value(self.original_range(
@@ -371,6 +491,11 @@ impl Thread {
 
     /// Trusted service integration for replicated assignment/task records.
     /// Merely importing or reading a record never dispatches work.
+    ///
+    /// # Errors
+    ///
+    /// Fails for namespaces other than `assignments` and `task_events`, invalid
+    /// UUIDs, conflicting retries, or a failed write.
     pub fn put_record(&mut self, namespace: &str, id: &str, value: Value) -> Result<()> {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
@@ -386,6 +511,11 @@ impl Thread {
         Ok(())
     }
 
+    /// Reads the current values in `assignments` or `task_events` without dispatching work.
+    ///
+    /// # Errors
+    ///
+    /// Fails for other namespaces or unreadable records.
     pub fn records(&self, namespace: &str) -> Result<Vec<Value>> {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
@@ -393,6 +523,12 @@ impl Thread {
         Ok(read_map(&self.doc, namespace)?.into_values().collect())
     }
 
+    /// Returns a subscription checkpoint containing the stream, sequence, and version.
+    /// Resume changes against the same stream. Branches have distinct streams.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the publication sequence cannot be read.
     pub fn cursor(&self) -> Result<Value> {
         if let Some(branch) = &self.branch {
             return self.branch_cursor(branch);
@@ -439,6 +575,13 @@ impl Thread {
         checked(head)
     }
 
+    /// Looks up an annotation receipt before recomputing semantic evidence.
+    /// Returns `Ok(None)` when no receipt exists for the operation.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the operation ID is missing, the saved input differs, or the receipt
+    /// cannot be read or decoded.
     pub fn retry_annotation(&self, input: &Value) -> Result<Option<Value>> {
         let saved = self
             .connection
@@ -487,6 +630,15 @@ impl Thread {
         self.admit(method, input, origin, |_| Ok(()))
     }
 
+    /// Dispatches a request with explicit actor attribution and a result callback.
+    ///
+    /// For a fresh mutation, `enrich` runs before the result is checked and saved.
+    /// A matching replay returns the saved result without rerunning the callback.
+    ///
+    /// # Errors
+    ///
+    /// Propagates request, callback, size limit, and storage failures. A reused
+    /// operation ID with incompatible input causes an idempotency conflict.
     pub fn request_with_receipt(
         &mut self,
         method: Method,
@@ -1468,6 +1620,23 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
     Ok(())
 }
 
+/// Checks recognized UUID fields on a request object, including the elements of
+/// `supersedes` and `observed_reply_ids`. Other fields and non-objects pass through.
+///
+/// # Errors
+///
+/// Fails for malformed IDs or lists. A present `op_id` cannot be null.
+///
+/// # Examples
+///
+/// ```
+/// use serde_json::json;
+/// use workspace::validate_ids;
+///
+/// assert!(validate_ids(&json!({"op_id": null})).is_err());
+/// assert!(validate_ids(&json!({"document_id": "invalid"})).is_err());
+/// assert!(validate_ids(&json!({"supersedes": []})).is_ok());
+/// ```
 pub fn validate_ids(input: &Value) -> Result<()> {
     if !input.is_object() {
         return Ok(());

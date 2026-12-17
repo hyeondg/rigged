@@ -15,14 +15,21 @@ use super::{hash, validate_text};
 /// A UTF-8 byte range in the original document and the text that replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit<'a> {
+    /// Half-open byte offsets before any edits in the batch. An empty range inserts text.
     pub range: Range<usize>,
+    /// Text to insert in place of the range. An empty string deletes the selection.
     pub replacement: &'a str,
 }
 
+/// A shared [`Document`] paired with the thread version at which it was read.
+///
+/// Dereferences to the document. Cloning the view shares its buffer.
 /// A document can be shared by multiple workspace versions.
 #[derive(Clone)]
 pub struct DocumentView {
+    /// Snapshot shared with other readers.
     pub document: Arc<Document>,
+    /// Opaque thread version for interpreting selections against this snapshot.
     pub version: String,
 }
 
@@ -60,12 +67,21 @@ impl Serialize for DocumentView {
     }
 }
 
+/// An immutable text snapshot keyed by UUID across renames.
+///
+/// Use [`Self::rope`] to avoid copying the entire buffer and [`Self::text_in`]
+/// for a validated selection. Use [`DocumentView`] to retain the thread version.
 #[derive(Clone)]
 pub struct Document {
+    /// Stable document identity, independent of the path and text.
     pub id: Uuid,
+    /// Projected project-relative path. Check [`Self::path_candidates`] for conflicts.
     pub path: PathBuf,
+    /// Competing path claims for this document. Other documents can claim the same path.
     pub path_candidates: Vec<PathBuf>,
+    /// Whether the document has been withdrawn from the active file set.
     pub retired: bool,
+    /// Lowercase hexadecimal SHA-256 digest of the text bytes.
     pub content_hash: String,
     buffer: BufferSnapshot,
 }
@@ -102,24 +118,33 @@ impl Document {
         &self.buffer
     }
 
+    /// Borrows the projected path as UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path cannot be represented as UTF-8.
     pub fn path_str(&self) -> Result<&str> {
         self.path
             .to_str()
             .context("invalid_params: document path must be UTF-8")
     }
 
+    /// Borrows the underlying rope without allocating a contiguous string.
     pub fn rope(&self) -> &Rope {
         self.buffer.as_rope()
     }
 
+    /// Returns the UTF-8 byte length, also the largest valid selection endpoint.
     pub fn byte_length(&self) -> usize {
         self.buffer.len()
     }
 
+    /// Counts lines, including the empty line after a final newline. Empty text has one line.
     pub fn line_count(&self) -> usize {
         self.buffer.max_point().row as usize + 1
     }
 
+    /// Copies the entire snapshot into a contiguous string.
     pub fn text(&self) -> String {
         self.buffer.text()
     }
@@ -136,6 +161,11 @@ impl Document {
         Ok(())
     }
 
+    /// Copies a half-open UTF-8 byte range. An empty range returns an empty string.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the range is reversed, exceeds the buffer, or splits a UTF-8 code point.
     pub fn text_in(&self, range: Range<usize>) -> Result<String> {
         self.validate_range(&range)?;
         Ok(self.buffer.text_for_range(range).collect())

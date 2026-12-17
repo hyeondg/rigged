@@ -150,6 +150,15 @@ struct Hit {
 type Hits = BTreeMap<Uuid, Hit>;
 
 impl Workspace {
+    /// Queries indexed history across threads using the requested scope.
+    ///
+    /// Use [`Method::MemoryForFile`] with a file ID or path, [`Method::MemoryForThread`]
+    /// for thread history, or [`Method::MemoryRelated`] with a nonblank `query`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the query shape does not match the method, the requested scope
+    /// or pagination cursor is invalid, or history cannot be loaded.
     pub fn memory(
         &mut self,
         method: Method,
