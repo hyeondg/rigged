@@ -603,17 +603,18 @@ impl Service {
                 json!({"available":false, "reason":"permission_denied"}),
             )
         };
-        workspace_context["actor"] = json!(
-            self.workspace
-                .primary()
-                .agent_actor(&p.agent_id, command.name.as_deref())
-        );
+        let actor = self
+            .workspace
+            .primary()
+            .agent_actor(&p.agent_id, command.name.as_deref());
+        workspace_context["actor"] = json!(actor);
         workspace_context["access"] = json!(access);
         let run = self.store.start_with_context(&p, &workspace_context)?;
         let run_id = run.id.clone();
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
         let input = AgentInput {
+            actor_id: actor.id,
             snapshot,
             prompt: p.prompt.clone(),
             agent_id: p.agent_id,
@@ -1126,7 +1127,7 @@ impl Service {
                         match result {
                             Ok(record) => {
                                 let _ = acknowledgement.send(Ok(record.id.clone()));
-                                if kind == "tool.result" {
+                                if matches!(kind.as_str(), "tool.result" | "acp.subagent_update") {
                                     let mut data = payload;
                                     data["run_id"] = json!(run_id);
                                     data["session_id"] = json!(record.session_id);

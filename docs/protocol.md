@@ -799,7 +799,7 @@ for these extensions. Agents can ignore them.
 | --- | --- | --- |
 | `ReadFile` | `fs.readTextFile` | `fs/read_text_file` |
 | `ReadContext` | `_meta["teammates/context"]` when granted | `_teammates/context` |
-| `ProposeEdit` | `fs.writeTextFile` | `fs/write_text_file` stages a draft |
+| `ProposeEdit` | `_meta["teammates/propose_edit"]` | `_teammates/propose_edit` |
 | `Control` | Reserved for humans | An agent cannot elevate its own permissions |
 
 The owner checks every callback against the registered command's policy.
@@ -810,10 +810,18 @@ The `allow_drafts` grant also requires file access and a successful read.
 Direct assignments additionally require a live document-specific grant.
 `acp.request_prepared` records the prompt before dispatch. The subsequent
 `acp.request_outcome` records success or failure if a result is available.
-Text chunks from `session/update` form the answer. Only `end_turn` completes
+Only root session text chunks form the answer. The client advertises
+`subagents` and records `subagent_update` notifications from the root or a
+known child as `acp.subagent_update` events. Each event includes the parent
+ACP session ID, the ACP update and a local delegated actor. A child session
+keeps its actor UUID within one run, including across title changes.
+Child sessions cannot invoke tools or contribute to the root answer. Only `end_turn` completes
 the run. `session/request_permission` returns a cancelled outcome.
 `fs/read_text_file` accepts the full captured path. After reading it,
-`fs/write_text_file` stages one full replacement for review. The optional
+`_teammates/propose_edit` accepts `{sessionId,path,content}` and stages one
+full replacement for review. The reply is `{"status":"draft","applied":false}`.
+Agents previously using `fs/write_text_file` for drafts must migrate to this
+extension. Direct file writes are disabled. The optional
 `_teammates/context` request accepts `{sessionId,name,arguments}` for
 `query_threads`, `read_thread`, `find_symbols`, `read_context_region` and
 `expand_symbol` at the captured version.

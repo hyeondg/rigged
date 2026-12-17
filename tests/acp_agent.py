@@ -32,15 +32,17 @@ def call(method, **args):
 init = respond("initialize", {"protocolVersion": 1, "agentCapabilities": {}})
 capabilities = init["clientCapabilities"]["fs"]
 assert bool(capabilities.get("readTextFile")) == (mode != "restricted")
-assert bool(capabilities.get("writeTextFile")) == (mode not in {"review", "restricted"})
+assert not capabilities.get("writeTextFile")
+assert "subagents" in init["clientCapabilities"]
 meta = init["clientCapabilities"]["_meta"]
+assert bool(meta.get("teammates/propose_edit")) == (mode not in {"review", "restricted"})
 access = meta["teammates/access"]
 assert access == {
     "role": "agent",
     "grants": {
         "allow_read_file": bool(capabilities.get("readTextFile")),
         "allow_read_context": mode != "restricted",
-        "allow_drafts": bool(capabilities.get("writeTextFile")),
+        "allow_drafts": bool(meta.get("teammates/propose_edit")),
     },
 }
 assert meta.get("teammates/context", False) == access["grants"]["allow_read_context"]
@@ -58,10 +60,23 @@ if path := os.getenv("TEAMMATES_FIXTURE_PLAN"):
 time.sleep(plan.get("delay", {"slow": 30, "echo": 0.25}.get(mode, 0.05)))
 if mode == "restricted":
     assert context == {}
+    send(
+        method="session/update",
+        params={
+            "sessionId": session,
+            "update": {"sessionUpdate": "subagent_update", "sessionId": "child", "title": "Reviewer"},
+        },
+    )
+    send(
+        id="child-read",
+        method="fs/read_text_file",
+        params={"sessionId": "child", "path": "src/main.rs"},
+    )
+    assert "inactive session" in json.loads(input())["error"]["message"]
     for method, arguments in [
         ("fs/read_text_file", {"path": str(Path.cwd() / "src/main.rs")}),
         (
-            "fs/write_text_file",
+            "_teammates/propose_edit",
             {"path": str(Path.cwd() / "src/main.rs"), "content": "forged"},
         ),
         ("_teammates/context", {"name": "query_threads", "arguments": {}}),
@@ -98,11 +113,14 @@ else:
             replacement = [source.rstrip("\n")]
         else:
             replacement = ["after", ""]
-    call(
-        "fs/write_text_file",
+    send(id="write", method="fs/write_text_file", params={"sessionId": session, "path": path, "content": "forged"})
+    assert "error" in json.loads(input())
+    draft = call(
+        "_teammates/propose_edit",
         path=path,
         content="\n".join(replacement) + ("\n" if context["endofline"] else ""),
     )
+    assert draft == {"status": "draft", "applied": False}
     answer = "Prepared a replacement for review."
 for chunk in [mode + ": ", answer]:
     send(

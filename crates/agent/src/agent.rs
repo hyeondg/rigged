@@ -1,6 +1,7 @@
 //! ACP v1 client with snapshot-scoped file requests and review-only drafts.
 mod registry;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -10,11 +11,11 @@ use agent_client_protocol::v1::schema::{
     CLIENT_METHOD_NAMES, ClientCapabilities, ContentBlock, FileSystemCapabilities,
     InitializeRequest, InitializeResponse, Meta, NewSessionRequest, NewSessionResponse,
     PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionResponse, StopReason,
-    TextContent,
+    SubagentCapabilities, SubagentUpdate, TextContent,
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use protocol::{Access, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Permission, Snapshot};
+use protocol::{Access, Actor, ActorId, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Permission, Snapshot};
 pub use registry::{Command, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 #[derive(Debug)]
 pub struct AgentInput {
+    pub actor_id: ActorId,
     pub snapshot: Snapshot,
     pub prompt: String,
     pub agent_id: String,
@@ -309,7 +311,7 @@ struct ProposeArgs {
 }
 
 const READ_FILE: &str = CLIENT_METHOD_NAMES.fs_read_text_file;
-const WRITE_FILE: &str = CLIENT_METHOD_NAMES.fs_write_text_file;
+const PROPOSE_EDIT: &str = "_teammates/propose_edit";
 const REQUEST_PERMISSION: &str = CLIENT_METHOD_NAMES.session_request_permission;
 
 const CONTEXT: &str = "_teammates/context";
@@ -317,7 +319,7 @@ const CONTEXT: &str = "_teammates/context";
 fn callback_permission(method: &str) -> Option<Permission> {
     match method {
         READ_FILE => Some(Permission::ReadFile),
-        WRITE_FILE => Some(Permission::ProposeEdit),
+        PROPOSE_EDIT => Some(Permission::ProposeEdit),
         CONTEXT => Some(Permission::ReadContext),
         _ => None,
     }
@@ -333,14 +335,64 @@ fn client_capabilities(access: Access) -> ClientCapabilities {
     if supports(access, CONTEXT) {
         meta.insert("teammates/context".into(), json!(true));
     }
+    if supports(access, PROPOSE_EDIT) {
+        meta.insert("teammates/propose_edit".into(), json!(true));
+    }
     ClientCapabilities::new()
+        .subagents(SubagentCapabilities::default())
         .fs(FileSystemCapabilities::default()
             .read_text_file(supports(access, READ_FILE))
-            .write_text_file(supports(access, WRITE_FILE)))
+            .write_text_file(false))
         .meta(meta)
 }
 
+// Session IDs are opaque and scoped to one agent process. Only the root
+// session can issue tool requests or contribute text to the answer.
+#[derive(Default)]
+struct Subagents(HashMap<String, Actor>);
+
+impl Subagents {
+    fn update(
+        &mut self,
+        root: &str,
+        root_actor: ActorId,
+        parent: &str,
+        update: &SubagentUpdate,
+    ) -> Result<&Actor> {
+        let parent_id = if parent == root {
+            root_actor
+        } else {
+            self.0.get(parent).context("unknown ACP parent session")?.id
+        };
+        let child = update.session_id.0.as_ref();
+        ensure!(
+            child != root && !child.is_empty() && child.len() <= 1024,
+            "invalid ACP child session"
+        );
+        let actor = self
+            .0
+            .entry(child.to_owned())
+            .or_insert_with(|| Actor::delegated_agent("Subagent", parent_id));
+        ensure!(
+            actor.kind
+                == protocol::ActorKind::Agent {
+                    parent_id: Some(parent_id)
+                },
+            "ACP child changed parents"
+        );
+        if let Some(title) = update.title.as_opt_deref() {
+            actor.name = title
+                .filter(|name| Actor::valid_name(name))
+                .unwrap_or("Subagent")
+                .to_owned();
+        }
+        Ok(actor)
+    }
+}
+
 struct Connection {
+    root_actor: ActorId,
+    subagents: Subagents,
     writer: ChildStdin,
     reader: FramedRead<ChildStdout, LinesCodec>,
     session: Option<Value>,
@@ -391,6 +443,24 @@ impl Connection {
                         }
                     };
                     self.send(result).await?;
+                } else if name == "session/update"
+                    && args["update"]["sessionUpdate"] == "subagent_update"
+                    && let Some(root) = self.session.as_ref().and_then(Value::as_str)
+                    && let Some(parent) = args["sessionId"].as_str()
+                    && (active || self.subagents.0.contains_key(parent))
+                {
+                    let update: SubagentUpdate = serde_json::from_value(args["update"].clone())?;
+                    let actor = self
+                        .subagents
+                        .update(root, self.root_actor, parent, &update)?;
+                    record(
+                        &self.tools.events,
+                        "acp.subagent_update",
+                        json!({
+                            "parent_session_id":parent, "actor":actor, "update": update
+                        }),
+                    )
+                    .await?;
                 } else if active
                     && name == "session/update"
                     && args["update"]["sessionUpdate"] == "agent_message_chunk"
@@ -475,7 +545,7 @@ impl Connection {
                         .called("propose_edit", serde_json::to_value(&args)?)
                         .await?;
                     tools.finished("propose_edit", tools.propose(args)).await?;
-                    Ok(json!({}))
+                    Ok(json!({"status":"draft","applied":false}))
                 }
             }
             Permission::ReadContext => {
@@ -537,6 +607,8 @@ pub async fn run(
         context["workspace"] = input.workspace_context.clone();
     }
     let mut connection = Connection {
+        root_actor: input.actor_id,
+        subagents: Subagents::default(),
         writer: child.stdin.take().context("agent stdin unavailable")?,
         reader: FramedRead::new(
             child.stdout.take().context("agent stdout unavailable")?,
@@ -580,9 +652,9 @@ pub async fn run(
     if supports(access, READ_FILE) {
         instructions.push_str(" Read the complete captured path with fs/read_text_file.");
     }
-    if supports(access, WRITE_FILE) {
+    if supports(access, PROPOSE_EDIT) {
         instructions
-            .push_str(" After reading, you may request one full replacement with fs/write_text_file for review.");
+            .push_str(" After reading, you may request one full replacement for review with _teammates/propose_edit using sessionId, path and content.");
     }
     let blocks = vec![
         ContentBlock::Text(TextContent::new(instructions)),
@@ -639,6 +711,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn child_sessions_preserve_identity_and_parentage() -> Result<()> {
+        let mut children = Subagents::default();
+        let root = ActorId::random();
+        let child = SubagentUpdate::new("child").title("Reviewer");
+        let id = children.update("root", root, "root", &child)?.id;
+        let updated = children.update("root", root, "root", &SubagentUpdate::new("child"))?;
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.name, "Reviewer");
+        let nested = children.update("root", root, "child", &SubagentUpdate::new("nested"))?;
+        assert_eq!(
+            nested.kind,
+            protocol::ActorKind::Agent {
+                parent_id: Some(id)
+            }
+        );
+        assert!(children.update("root", root, "nested", &child).is_err());
+        assert!(
+            children
+                .update("root", root, "child", &SubagentUpdate::new("root"))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn capabilities_match_effective_agent_access() -> Result<()> {
         for flags in 0..8 {
             let grants = Grants {
@@ -651,9 +748,12 @@ mod tests {
             let meta = capabilities.meta.context("missing access metadata")?;
             assert!(!access.allows(Permission::Control));
             assert!(!capabilities.terminal);
+            assert!(!capabilities.fs.write_text_file);
+            assert!(!supports(access, CLIENT_METHOD_NAMES.fs_write_text_file));
+            assert!(capabilities.subagents.is_some());
             assert_eq!(capabilities.fs.read_text_file, grants.allow_read_file);
             assert_eq!(
-                capabilities.fs.write_text_file,
+                meta.contains_key("teammates/propose_edit"),
                 grants.allow_read_file && grants.allow_drafts
             );
             assert_eq!(
@@ -667,7 +767,7 @@ mod tests {
                     "grants":{
                         "allow_read_file":capabilities.fs.read_text_file,
                         "allow_read_context":grants.allow_read_context,
-                        "allow_drafts":capabilities.fs.write_text_file,
+                        "allow_drafts":meta.contains_key("teammates/propose_edit"),
                     }
                 })
             );
