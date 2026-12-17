@@ -148,9 +148,12 @@ struct CursorRange {
 pub enum Resolution {
     /// Required insertion or fallback history is unavailable.
     Unavailable,
+    /// A valid span or caret, including a selection collapsed by deletion.
     Located(Projection),
 }
 
+/// A resolved selection. Counts refer to original Unicode scalars, excluding
+/// subsequent insertions even when they lie inside the current byte range.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Projection {
     /// Current half-open UTF-8 byte range.
@@ -162,14 +165,12 @@ pub struct Projection {
 }
 
 impl Projection {
-    pub fn is_original_caret(&self) -> bool {
-        self.original_count == 0
-    }
-
+    /// All originally selected identities disappeared. An original caret is never deleted.
     pub fn is_deleted(&self) -> bool {
-        !self.is_original_caret() && self.surviving_count == 0
+        self.original_count > 0 && self.surviving_count == 0
     }
 
+    /// Some original identities survive and some were deleted.
     pub fn is_partially_deleted(&self) -> bool {
         self.surviving_count > 0 && self.surviving_count < self.original_count
     }
@@ -301,7 +302,8 @@ impl Anchors {
         Ok(())
     }
 
-    /// The caller must supply the text at the authored frontier.
+    /// Compare the quote, fallback and ordered insertion identities at the
+    /// authored frontier. The caller must supply that exact checkout.
     pub fn verify_at_origin(&self, text: &LoroText, range: ByteRange, quote: &str) -> Result<()> {
         self.validate(text, quote)?;
         let positions = Self::scalar_range(text, range)?;
@@ -322,7 +324,9 @@ impl Anchors {
         Ok(())
     }
 
-    /// Resolve against the supplied document at its current checkout.
+    /// Project onto the supplied checkout. Missing history yields
+    /// [Resolution::Unavailable]. Invalid evidence or bounds return an error.
+    /// Validate imported evidence before calling this method.
     pub fn resolve(&self, doc: &LoroDoc, root: &str) -> Result<Resolution> {
         let text = doc.get_text(root);
         self.validate_container(&text)?;

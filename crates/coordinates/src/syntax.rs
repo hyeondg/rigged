@@ -12,16 +12,6 @@ pub fn input(text: &str, offset: usize) -> &[u8] {
     text.as_bytes().get(offset..).unwrap_or_default()
 }
 
-/// Map a selection to Tree-sitter rows and byte columns on a Zed projection.
-pub fn points(rope: &text::Rope, bytes: ByteRange) -> anyhow::Result<std::ops::Range<Point>> {
-    crate::validate(rope, &bytes)?;
-    let point = |offset| {
-        let position = rope.offset_to_point(offset);
-        Point::new(position.row as usize, position.column as usize)
-    };
-    Ok(point(bytes.start)..point(bytes.end))
-}
-
 /// Edit a copy so a failed reparse leaves the cached source tree usable.
 pub fn edited(tree: &Tree, before: &str, after: &str) -> Tree {
     let mut copy = tree.clone();

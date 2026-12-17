@@ -6,6 +6,21 @@
 //! Zed anchor timestamps belong to a local buffer history. Rebuilding that
 //! buffer from a projection does not preserve those timestamps.
 //!
+//! # Public API
+//!
+//! - Decode [selection], then [validate] against the owning rope. Read with
+//!   [text_in] or [slice()]. Use [line_count], [lines] and [matches_text] for snapshots.
+//! - [encloses] admits a caret at the end. [overlaps] and [search_end] use
+//!   half-open index bounds, so the same caret falls outside a nonempty span.
+//! - [Anchors] tracks a selection across revisions. [Resolution] distinguishes
+//!   missing history from a [Projection], which can include a deleted selection.
+//! - [EditBatch] validates [Edit] values before projection and application.
+//!   [initialize] seeds empty text. [replace] diffs a full replacement.
+//! - [lsp] converts negotiated wire positions. [syntax] adapts Tree-sitter
+//!   byte input, node ranges and edits to a cached tree.
+//!
+//! # Example
+//!
 //!     use coordinates::lsp::{Encoding, Lines};
 //!     use serde_json::json;
 //!     let mirror = Lines::new("a🙂b".into());
@@ -81,7 +96,8 @@ pub fn search_end(range: &ByteRange) -> usize {
     }
 }
 
-/// Test intersection in a caret-aware interval index.
+/// Test intersection of validated ranges. Two carets intersect at equal offsets.
+/// A caret intersects a nonempty span at its start but not at its end.
 pub fn overlaps(a: &ByteRange, b: &ByteRange) -> bool {
     a.start < search_end(b) && b.start < search_end(a)
 }
@@ -105,33 +121,4 @@ pub fn lines(rope: &Rope) -> Vec<String> {
         lines.push(line.to_owned());
     }
     lines
-}
-
-/// Convert a range to Zed anchors inside this buffer history. Use [Anchors]
-/// instead when a selection must survive rebuilding or replicating the buffer.
-pub fn local_anchors(
-    buffer: &text::BufferSnapshot,
-    bytes: ByteRange,
-) -> Result<Range<text::Anchor>> {
-    validate(buffer.as_rope(), &bytes)?;
-    if bytes.is_empty() {
-        let caret = buffer.anchor_after(bytes.start);
-        return Ok(caret..caret);
-    }
-    Ok(buffer.anchor_range_inside(bytes))
-}
-
-/// Resolve local anchors only in a descendant of their original Zed snapshot.
-/// The caller must not reuse them after reconstructing a buffer from Loro.
-pub fn local_bytes(
-    buffer: &text::BufferSnapshot,
-    anchors: Range<text::Anchor>,
-) -> Result<ByteRange> {
-    ensure!(
-        buffer.can_resolve(&anchors.start) && buffer.can_resolve(&anchors.end),
-        "unavailable local anchor"
-    );
-    let bytes = buffer.offset_for_anchor(&anchors.start)..buffer.offset_for_anchor(&anchors.end);
-    validate(buffer.as_rope(), &bytes)?;
-    Ok(bytes)
 }

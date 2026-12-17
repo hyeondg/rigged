@@ -48,17 +48,12 @@ impl Lines {
         Self { rope }
     }
 
-    /// Encode byte endpoints in the negotiated units.
-    pub fn encode_range(&self, range: ByteRange, encoding: Encoding) -> Result<Value> {
-        crate::validate(&self.rope, &range)?;
-        Ok(
-            json!({"start":self.position(range.start,encoding)?, "end":self.position(range.end,encoding)?}),
-        )
-    }
-
     /// Cover the entire mirrored document for incremental replacement.
     pub fn full_range(&self, encoding: Encoding) -> Result<Value> {
-        self.encode_range(0..self.rope.len(), encoding)
+        Ok(json!({
+            "start": self.position(0, encoding)?,
+            "end": self.position(self.rope.len(), encoding)?,
+        }))
     }
 
     fn splits_crlf(&self, offset: usize) -> bool {
@@ -84,7 +79,7 @@ impl Lines {
     }
 
     /// Decode one position without silently clipping invalid columns.
-    pub fn offset(&self, position: &Value, encoding: Encoding) -> Option<usize> {
+    fn offset(&self, position: &Value, encoding: Encoding) -> Option<usize> {
         let row = u32::try_from(position["line"].as_u64()?).ok()?;
         let column = u32::try_from(position["character"].as_u64()?).ok()?;
         if row > self.rope.max_point().row || column > self.rope.line_len(row) {

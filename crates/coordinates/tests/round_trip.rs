@@ -1,15 +1,15 @@
 use anyhow::{Context, Result};
 use coordinates::{
-    Anchors, Edit, EditBatch, Projection, Resolution, initialize, local_anchors, local_bytes,
+    Anchors, Edit, EditBatch, Projection, Resolution, initialize,
     lsp::{Encoding, Lines},
-    syntax, text_in,
+    syntax, text_in, validate,
 };
 use loro::LoroDoc;
 use text::{Buffer, BufferId, BufferSnapshot, ReplicaId};
 use tree_sitter::Parser;
 
-fn snapshot(id: u64, source: &str) -> Result<BufferSnapshot> {
-    Ok(Buffer::new(ReplicaId::LOCAL, BufferId::new(id)?, source).into_snapshot())
+fn snapshot(source: &str) -> Result<BufferSnapshot> {
+    Ok(Buffer::new(ReplicaId::LOCAL, BufferId::new(1)?, source).into_snapshot())
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn one_selection_crosses_replicated_history_rope_lsp_and_syntax() -> Result<()> 
     initialize(&text, before)?;
     doc.commit();
     let pinned = doc.fork();
-    let buffer = snapshot(1, before)?;
+    let buffer = snapshot(before)?;
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
     let tree = parser.parse(before, None).context("parse")?;
@@ -31,20 +31,19 @@ fn one_selection_crosses_replicated_history_rope_lsp_and_syntax() -> Result<()> 
         .context("name")?;
     let bytes = syntax::range(name);
     assert_eq!(text_in(buffer.as_rope(), bytes.clone())?, "café");
-    assert_eq!(
-        syntax::points(buffer.as_rope(), bytes.clone())?,
-        name.start_position()..name.end_position()
-    );
-    let local = local_anchors(&buffer, bytes.clone())?;
-    assert!(local_bytes(&snapshot(2, before)?, local.clone()).is_err());
-    let anchors = Anchors::capture(&text, local_bytes(&buffer, local)?)?;
+    assert_eq!(name.start_position().column, bytes.start);
+    assert_eq!(name.end_position().column, bytes.end);
+    let anchors = Anchors::capture(&text, bytes.clone())?;
     let mirror = Lines::new(buffer.as_rope().clone());
     for (encoding, column) in [
         (Encoding::Utf8, 12),
         (Encoding::Utf16, 10),
         (Encoding::Utf32, 9),
     ] {
-        let wire = mirror.encode_range(bytes.clone(), encoding)?;
+        let wire = serde_json::json!({
+            "start": mirror.position(bytes.start, encoding)?,
+            "end": mirror.position(bytes.end, encoding)?,
+        });
         assert_eq!(wire["start"]["character"], column);
         assert_eq!(mirror.range(&wire, encoding), Some(bytes.clone()));
     }
@@ -98,15 +97,14 @@ fn one_selection_crosses_replicated_history_rope_lsp_and_syntax() -> Result<()> 
 
 #[test]
 fn invalid_boundaries_never_become_edits() -> Result<()> {
-    let buffer = snapshot(1, "🙂a")?;
+    let buffer = snapshot("🙂a")?;
     let source = LoroDoc::new();
     let text = source.get_text("file");
     initialize(&text, "🙂a")?;
     source.commit();
     assert!(Anchors::capture(&text, 1..4).is_err());
     for range in [1..4, 0..6, usize::MAX..usize::MAX] {
-        assert!(local_anchors(&buffer, range.clone()).is_err());
-        assert!(syntax::points(buffer.as_rope(), range.clone()).is_err());
+        assert!(validate(buffer.as_rope(), &range).is_err());
         let mut edits = [Edit {
             range,
             replacement: "x",
@@ -126,8 +124,15 @@ fn invalid_boundaries_never_become_edits() -> Result<()> {
     assert!(EditBatch::new(&buffer, &mut edits, 100).is_err());
     assert_eq!(text.to_string(), "🙂a");
     for caret in [0, 4, 5] {
-        let anchors = local_anchors(&buffer, caret..caret)?;
-        assert_eq!(local_bytes(&buffer, anchors)?, caret..caret);
+        let anchors = Anchors::capture(&text, caret..caret)?;
+        assert_eq!(
+            anchors.resolve(&source, "file")?,
+            Resolution::Located(Projection {
+                bytes: caret..caret,
+                original_count: 0,
+                surviving_count: 0,
+            })
+        );
     }
     Ok(())
 }
@@ -242,5 +247,55 @@ fn unused_cursor_history_does_not_block_survivors() -> Result<()> {
             selection.resolve(&doc, "file")?
         );
     }
+    Ok(())
+}
+
+#[test]
+fn wire_bounds_require_a_snapshot_and_index_bounds_never_extend_text() -> Result<()> {
+    use coordinates::{
+        encloses, line_count, lines, matches_text, overlaps, search_end, selection, slice,
+    };
+    use serde_json::json;
+
+    let source = "a🙂\n";
+    let rope = text::Rope::from(source);
+    let split = selection(&json!({"start":2, "end":5}))?;
+    assert!(validate(&rope, &split).is_err());
+    assert!(slice(source, &split).is_none());
+    assert!(selection(&json!({"start":5, "end":1})).is_err());
+    let span = 0..source.len();
+    let eof = span.end..span.end;
+    assert!(encloses(&span, &eof));
+    assert!(!overlaps(&span, &eof));
+    assert!(overlaps(&span, &(0..0)));
+    assert!(overlaps(&eof, &eof));
+    assert_eq!(text_in(&rope, eof.clone())?, "");
+    assert!(text_in(&rope, eof.start..search_end(&eof)).is_err());
+    assert_eq!(line_count(&rope), 2);
+    assert_eq!(lines(&rope), ["a🙂", ""]);
+    assert!(matches_text(&rope, source));
+    assert!(!matches_text(&rope, "a🙂"));
+    Ok(())
+}
+
+#[test]
+fn replacement_range_uses_the_old_mirror_and_negotiated_units() -> Result<()> {
+    use serde_json::json;
+    let source = "x\r\n한🙂";
+    let lines = Lines::new(source.into());
+    for (name, column) in [("utf-8", 7), ("utf-16", 3), ("utf-32", 2)] {
+        let encoding = Encoding::parse(&json!(name))?;
+        assert_eq!(encoding.name(), name);
+        let full = lines.full_range(encoding)?;
+        assert_eq!(full["start"], json!({"line":0,"character":0}));
+        assert_eq!(full["end"], json!({"line":1,"character":column}));
+        assert_eq!(lines.range(&full, encoding), Some(0..source.len()));
+        let reversed = json!({"start":full["end"],"end":full["start"]});
+        assert_eq!(lines.range(&reversed, encoding), None);
+    }
+    assert_eq!(Encoding::parse(&json!(null))?.name(), "utf-16");
+    assert!(Encoding::parse(&json!("unknown")).is_err());
+    assert_eq!(syntax::input(source, 4), &source.as_bytes()[4..]);
+    assert!(syntax::input(source, source.len()).is_empty());
     Ok(())
 }

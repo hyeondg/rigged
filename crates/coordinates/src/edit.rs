@@ -1,13 +1,13 @@
+use crate::ByteRange;
 use anyhow::{Result, anyhow, ensure};
 use loro::LoroText;
-use std::ops::Range;
 use text::{Buffer, BufferSnapshot, LineEnding, ReplicaId};
 
 /// A UTF-8 byte range in the original document and the text that replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit<'a> {
     /// Half-open byte offsets before any edits in the batch. An empty range inserts text.
-    pub range: Range<usize>,
+    pub range: ByteRange,
     /// Text to insert in place of the range. An empty string deletes the selection.
     pub replacement: &'a str,
 }
@@ -21,7 +21,9 @@ pub struct EditBatch<'a, 'text> {
 }
 
 impl<'a, 'text> EditBatch<'a, 'text> {
-    /// Sort in place and check bounds, code points, overlap and the final byte budget.
+    /// Sort 1–1024 edits in place. Reject invalid UTF-8 boundaries, overlap,
+    /// equal starts, NUL in replacements and results above the byte limit.
+    /// A failed validation may leave the input sorted.
     pub fn new(
         buffer: &'a BufferSnapshot,
         edits: &'a mut [Edit<'text>],
@@ -33,7 +35,7 @@ impl<'a, 'text> EditBatch<'a, 'text> {
         );
         edits.sort_by_key(|Edit { range, .. }| (range.start, range.end));
         let mut length = buffer.len();
-        let mut previous: Option<&Range<usize>> = None;
+        let mut previous: Option<&ByteRange> = None;
         for Edit { range, replacement } in edits.iter() {
             crate::validate(buffer.as_rope(), range)?;
             ensure!(
@@ -102,7 +104,8 @@ impl<'a, 'text> EditBatch<'a, 'text> {
     }
 
     /// Apply in descending order so every offset addresses the original text.
-    /// The owner supplies the matching checkout and handles commit or rollback.
+    /// The caller must supply the same document and revision. Only the byte
+    /// length is checked here. The caller owns commit and rollback on failure.
     pub fn apply(&self, text: &LoroText) -> Result<()> {
         ensure!(
             text.len_utf8() == self.buffer.len(),
