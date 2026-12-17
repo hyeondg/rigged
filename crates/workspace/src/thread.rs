@@ -1,15 +1,34 @@
 use std::cmp::Ordering;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use protocol::Method;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::{
-    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId, Thread,
-    checked, parse_uuid, require_record, stable_uuid, string, version_frontiers,
+    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId,
+    ThreadSnapshot, branch, checked, crdt, parse_uuid, require_record, stable_uuid, string,
+    version_frontiers,
 };
+
+/// A branch of project history with its own Loro state and document projections.
+///
+/// A thread can contain many files and discussions. A [`crate::ThreadSpan`] locates
+/// one discussion within a file. Keep version tokens with their originating thread.
+pub struct Thread {
+    pub(super) branch: Option<branch::Branch>,
+    pub(super) connection: Connection,
+    pub(super) root: PathBuf,
+    pub(super) workspace_id: Uuid,
+    pub(super) local_name: String,
+    pub(super) replica_id: Uuid,
+    pub(super) doc: LoroDoc,
+    pub(super) snapshot: ThreadSnapshot,
+    pub(super) undo: crdt::UndoState,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

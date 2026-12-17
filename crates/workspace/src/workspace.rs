@@ -62,12 +62,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-pub use document::{Document, DocumentView, Edit};
-use loro::cursor::{Cursor, PosType, Side};
-use loro::{CommitOptions, ContainerTrait, ExportMode, Frontiers, LoroDoc, UndoManager};
+use loro::{CommitOptions, ExportMode, Frontiers, LoroDoc};
 use protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, parse_uuid, stable_uuid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -75,6 +72,8 @@ use uuid::Uuid;
 use self::projection::ThreadSnapshot;
 
 mod actor;
+mod anchor;
+mod annotation;
 mod branch;
 mod context;
 mod crdt;
@@ -82,15 +81,20 @@ mod document;
 mod integration;
 mod memory;
 mod mutation;
-use document::DocumentRecord;
-use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 mod projection;
 mod thread;
 mod thread_index;
+
+use anchor::{AnchoredRange, validate_anchored_range};
+use annotation::AnnotationRecord;
+use document::DocumentRecord;
+pub use document::{Document, DocumentView, Edit};
+use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
     Actor, ActorId, AnnotationId, ClientId, DeltaId, DocumentId, RunId, TaskId, ThreadId,
     ThreadVersion, Version, WorkspaceId,
 };
+pub use thread::Thread;
 pub use thread_index::{Attachment, ThreadSpan};
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
@@ -111,43 +115,6 @@ const MAPS: &[&str] = &[
     "task_events",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OriginalRange {
-    document_id: Uuid,
-    path: PathBuf,
-    version: String,
-    #[serde(flatten)]
-    bytes: Range<usize>,
-    quote: String,
-    start_cursor: String,
-    end_cursor: String,
-    #[serde(default = "default_range_policy")]
-    range_policy: String,
-    // Compressed original insertion identities, not parser/rope node IDs.
-    origins: Vec<OriginSpan>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OriginSpan {
-    peer: String,
-    start: i32,
-    end: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AnnotationRecord {
-    annotation_id: Uuid,
-    body: String,
-    author: String,
-    original: OriginalRange,
-    semantic: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    git_index: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    git_head: Option<String>,
-    created_at: String,
-}
-
 /// Owns a project's primary [thread](Thread), lazily loaded branches, and memory index.
 ///
 /// Use [`Self::request`] for protocol dispatch or [`Self::primary`] for typed reads.
@@ -155,23 +122,6 @@ pub struct Workspace {
     memory: memory::Memory,
     primary: Thread,
     branches: BTreeMap<ThreadId, Thread>,
-}
-
-/// A branch of project history with its own Loro state and document projections.
-///
-/// A thread can contain many files and discussions. A [`ThreadSpan`] locates
-/// one discussion within a file. Keep version tokens with their originating thread.
-pub struct Thread {
-    branch: Option<branch::Branch>,
-    ledgers: BTreeMap<(ClientId, DocumentId), crdt::ClientUndoHistory>,
-    connection: Connection,
-    root: PathBuf,
-    workspace_id: Uuid,
-    local_name: String,
-    replica_id: Uuid,
-    doc: LoroDoc,
-    snapshot: ThreadSnapshot,
-    undo: BTreeMap<Uuid, UndoManager>,
 }
 
 impl Workspace {
@@ -287,8 +237,7 @@ impl Workspace {
             replica_id: parse_uuid(&replica_id, "replica_id")?,
             doc,
             snapshot: ThreadSnapshot::default(),
-            undo: BTreeMap::new(),
-            ledgers: BTreeMap::new(),
+            undo: Default::default(),
         };
         validate_stored_ids(&this.doc)?;
         this.snapshot =
@@ -983,14 +932,13 @@ impl Thread {
                     || self.doc.is_detached()
                     || self.doc.oplog_vv() != before_vv
                 {
-                    self.ledgers.clear();
                     let restored = LoroDoc::new();
                     restored
                         .import(&before)
                         .context("storage: could not restore workspace checkpoint")?;
                     self.doc = restored;
                     self.workspace_id = before_workspace;
-                    self.undo.clear();
+                    self.undo = Default::default();
                 }
                 Err(error)
             }
@@ -1048,7 +996,7 @@ impl Thread {
                     bail!("invalid_params: annotation body must not be empty");
                 }
                 let annotation = AnnotationRecord {
-                    annotation_id: Uuid::new_v4(),
+                    annotation_id: Uuid::new_v4().into(),
                     body: body.into(),
                     author,
                     original: capture.resolve(self)?,
@@ -1261,7 +1209,7 @@ impl Thread {
         if adopting {
             self.doc = candidate;
             self.workspace_id = remote_key;
-            self.undo.clear();
+            self.undo = Default::default();
         } else {
             self.doc.import_with(&bytes, "teammates/import")?;
         }
@@ -1271,126 +1219,11 @@ impl Thread {
         )
     }
 
-    fn create_annotation(&mut self, annotation: AnnotationRecord) -> Result<Value> {
-        let id = annotation.annotation_id;
-        let value = checked(serde_json::to_value(annotation)?)?;
-        insert_record(&self.doc, "annotations", &id.to_string(), &value)?;
-        self.doc
-            .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, &id.to_string())
-    }
-
-    fn reply(
-        &mut self,
-        annotation: AnnotationId,
-        operation: &str,
-        author: String,
-        body: &str,
-    ) -> Result<Value> {
-        let id = annotation.to_string();
-        let id = id.as_str();
-        require_record(&self.doc, "annotations", id)?;
-        validate_text(body, MAX_BODY, "reply body")?;
-        if body.trim().is_empty() {
-            bail!("invalid_params: reply body must not be empty");
-        }
-        insert_record(
-            &self.doc,
-            "replies",
-            operation,
-            &json!({
-                "reply_id":operation,"annotation_id":id,"body":body,
-                "author":author,"created_at":now(),
-            }),
-        )?;
-        self.doc
-            .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, id)
-    }
-
     fn observed_version(&self, version: Option<&str>) -> Result<LoroDoc> {
         match version {
             Some(v) => self.at_version(v),
             None => Ok(self.doc.clone()),
         }
-    }
-
-    fn rebind(
-        &mut self,
-        claim: Claim<'_>,
-        capture: mutation::Capture<'_>,
-        supersedes: Vec<Uuid>,
-        evidence: Option<&Value>,
-    ) -> Result<Value> {
-        let id = claim.annotation.to_string();
-        let id = id.as_str();
-        require_record(&self.doc, "annotations", id)?;
-        let observed = self.observed_version(claim.observed)?;
-        require_record(&observed, "annotations", id)?;
-        validate_supersedes(&observed, "bindings", id, &supersedes)?;
-        let target = capture.resolve(self)?;
-        let Claim {
-            operation, author, ..
-        } = claim;
-        insert_record(
-            &self.doc,
-            "bindings",
-            operation,
-            &json!({
-                "claim_id":operation,"annotation_id":id,"target":target,
-                "supersedes":supersedes,"evidence":evidence.cloned().unwrap_or(json!({"kind":"explicit"})),
-                "author":author,"created_at":now(),
-            }),
-        )?;
-        self.doc
-            .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, id)
-    }
-
-    fn set_status(
-        &mut self,
-        claim: Claim<'_>,
-        status: &str,
-        supersedes: Option<Vec<Uuid>>,
-    ) -> Result<Value> {
-        let id = claim.annotation.to_string();
-        let id = id.as_str();
-        let Claim {
-            operation, author, ..
-        } = claim;
-        require_record(&self.doc, "annotations", id)?;
-        if !matches!(status, "open" | "resolved") {
-            bail!("invalid_params: status must be open or resolved");
-        }
-        let observed = self.observed_version(claim.observed)?;
-        require_record(&observed, "annotations", id)?;
-        let supersedes = if let Some(ids) = supersedes {
-            ids
-        } else {
-            active_claims(&observed, "statuses", id)?
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect()
-        };
-        validate_supersedes(&observed, "statuses", id, &supersedes)?;
-        let observed_reply_ids: Vec<Uuid> = read_map(&observed, "replies")?
-            .into_iter()
-            .filter(|(_, reply)| reply["annotation_id"].as_str() == Some(id))
-            .map(|(id, _)| id)
-            .collect();
-        insert_record(
-            &self.doc,
-            "statuses",
-            operation,
-            &json!({
-                "claim_id":operation,"annotation_id":id,"status":status,
-                "supersedes":supersedes,"observed_reply_ids":observed_reply_ids,
-                "author":author,"created_at":now(),
-            }),
-        )?;
-        self.doc
-            .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, id)
     }
 
     fn validate_project_at(
@@ -1425,15 +1258,15 @@ impl Thread {
         for (id, record) in read_map(doc, "annotations")? {
             let annotation: AnnotationRecord = serde_json::from_value(record)
                 .context("invalid_params: invalid replicated annotation")?;
-            if annotation.annotation_id != id {
+            if annotation.annotation_id.into_uuid() != id {
                 bail!("invalid_params: annotation identity mismatch");
             }
             let document = documents
-                .get(&annotation.original.document_id)
+                .get(&annotation.original.document_id.into_uuid())
                 .context("invalid_params: annotation references a missing document")?;
             validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
-            validate_original_range(doc, workspace_id, &annotation.original)?;
-            attachments.original(document.id, annotation.annotation_id);
+            validate_anchored_range(doc, workspace_id, &annotation.original)?;
+            attachments.original(document.id, annotation.annotation_id.into_uuid());
         }
         for namespace in ["bindings", "statuses", "replies"] {
             let records = read_map(doc, namespace)?;
@@ -1451,9 +1284,9 @@ impl Thread {
                 if namespace != "replies" {
                     validate_supersedes(doc, namespace, id, &claim_ids(record, "supersedes")?)?;
                     if namespace == "bindings" {
-                        let target: OriginalRange =
+                        let target: AnchoredRange =
                             serde_json::from_value(record["target"].clone())?;
-                        validate_original_range(doc, workspace_id, &target)?;
+                        validate_anchored_range(doc, workspace_id, &target)?;
                     } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
                         bail!("invalid_params: invalid replicated annotation status");
                     }
@@ -1483,9 +1316,6 @@ impl Thread {
 
 fn text_root(id: &str) -> String {
     format!("text:{id}")
-}
-fn default_range_policy() -> String {
-    "surviving-origin-span-excluding-outer-insertions".into()
 }
 fn map_root(namespace: &str) -> String {
     format!("teammates.{namespace}")
@@ -1830,251 +1660,6 @@ impl Thread {
 
     fn document_view(&self, doc: &LoroDoc, id: &str) -> Result<DocumentView> {
         Ok(self.projected(doc, id)?.view(version_of(self.scope(), doc)))
-    }
-
-    fn original_range(
-        &self,
-        doc: &LoroDoc,
-        id: &str,
-        range: Range<usize>,
-    ) -> Result<OriginalRange> {
-        let view = self.projected(doc, id)?;
-        if range.len() > MAX_SELECTION {
-            bail!("invalid_params: annotation selection exceeds 64 KiB");
-        }
-        let quote = view.text_in(range.clone())?;
-        let text = doc.get_text(text_root(id));
-        let scalar = |byte| {
-            text.convert_pos(byte, PosType::Bytes, PosType::Unicode)
-                .context("invalid_params: invalid Loro text offset")
-        };
-        let first = scalar(range.start)?;
-        let last = scalar(range.end)?;
-        let start_cursor = text
-            .get_cursor(first, Side::Right)
-            .context("invalid_params: cannot anchor selection start")?;
-        let end_cursor = text
-            .get_cursor(last, Side::Left)
-            .context("invalid_params: cannot anchor selection end")?;
-        let mut origins: Vec<OriginSpan> = Vec::new();
-        for position in first..last {
-            if let Some(id) = text.get_cursor(position, Side::Middle).and_then(|c| c.id) {
-                let peer = id.peer.to_string();
-                if let Some(previous) = origins.last_mut()
-                    && previous.peer == peer
-                    && previous.end == id.counter
-                {
-                    previous.end += 1;
-                    continue;
-                }
-                origins.push(OriginSpan {
-                    peer,
-                    start: id.counter,
-                    end: id.counter + 1,
-                });
-            }
-        }
-        Ok(OriginalRange {
-            document_id: view.id,
-            path: view.path.clone(),
-            version: version_of(self.scope(), doc),
-            bytes: range,
-            quote,
-            start_cursor: BASE64.encode(start_cursor.encode()),
-            end_cursor: BASE64.encode(end_cursor.encode()),
-            range_policy: default_range_policy(),
-            origins,
-        })
-    }
-}
-
-fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange) -> Result<()> {
-    require_record(doc, "documents", &range.document_id.to_string())?;
-    validate_text(&range.quote, MAX_SELECTION, "original quote")?;
-    if range.bytes.start > range.bytes.end
-        || range.bytes.len() != range.quote.len()
-        || range.range_policy != default_range_policy()
-    {
-        bail!("invalid_params: invalid original annotation range");
-    }
-    let id = Version::parse(&range.version)?.scope().to_string();
-    if id != workspace && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
-    {
-        bail!("workspace_mismatch: annotation version belongs to another workspace");
-    }
-    let container = doc.get_text(text_root(&range.document_id.to_string())).id();
-    for encoded in [&range.start_cursor, &range.end_cursor] {
-        let cursor = Cursor::decode(&BASE64.decode(encoded)?)?;
-        if cursor.container != container {
-            bail!("invalid_params: annotation cursor belongs to another document");
-        }
-    }
-    let mut count = 0usize;
-    for span in &range.origins {
-        span.peer
-            .parse::<u64>()
-            .context("invalid_params: invalid insertion peer")?;
-        if span.start < 0 || span.end < span.start {
-            bail!("invalid_params: invalid insertion identity span");
-        }
-        count = count
-            .checked_add((span.end - span.start) as usize)
-            .context("invalid_params: oversized origin span")?;
-        if count > MAX_SELECTION {
-            bail!("invalid_params: oversized origin spans");
-        }
-    }
-    if count != range.quote.chars().count() {
-        bail!("invalid_params: original insertion identities do not match quote length");
-    }
-    Ok(())
-}
-
-impl Thread {
-    fn resolve_range(&self, doc: &LoroDoc, range: &OriginalRange) -> Result<Value> {
-        let view = self.projected(doc, &range.document_id.to_string())?;
-        self.resolve_in(doc, range, &view)
-    }
-
-    fn resolve_in(&self, doc: &LoroDoc, range: &OriginalRange, view: &Document) -> Result<Value> {
-        let start = Cursor::decode(&BASE64.decode(&range.start_cursor)?)?;
-        let end = Cursor::decode(&BASE64.decode(&range.end_cursor)?)?;
-        let positions = match (doc.get_cursor_pos(&start), doc.get_cursor_pos(&end)) {
-            (Ok(start), Ok(end)) => start.current.pos..end.current.pos,
-            _ => {
-                return Ok(
-                    json!({"status":"unavailable_history","document_id":range.document_id,"path":view.path}),
-                );
-            }
-        };
-        let text = doc.get_text(text_root(&range.document_id.to_string()));
-        let mut surviving = 0usize;
-        let mut total = 0usize;
-        let mut first_surviving = usize::MAX;
-        let mut last_surviving = 0usize;
-        for span in &range.origins {
-            let peer = span
-                .peer
-                .parse::<u64>()
-                .context("invalid_params: invalid origin peer")?;
-            for counter in span.start..span.end {
-                total += 1;
-                let cursor =
-                    Cursor::new(Some(loro::ID { peer, counter }), text.id(), Side::Middle, 0);
-                if let Ok(position) = doc.get_cursor_pos(&cursor)
-                    && position.update.is_none()
-                {
-                    surviving += 1;
-                    first_surviving = first_surviving.min(position.current.pos);
-                    last_surviving = last_surviving.max(position.current.pos);
-                }
-            }
-        }
-        // Native cursors refer to characters, not universal left/right boundary
-        // affinities. Bound a nonempty selection by its surviving origin IDs so an
-        // insertion immediately after its last character does not enter the span.
-        let positions = if surviving > 0 {
-            first_surviving..last_surviving + 1
-        } else if total > 0 {
-            positions.start..positions.start
-        } else {
-            positions
-        };
-        if positions.start > positions.end || positions.end > text.len_unicode() {
-            return Ok(
-                json!({"status":"ambiguous","document_id":range.document_id,"path":view.path}),
-            );
-        }
-        let byte = |position| {
-            text.convert_pos(position, PosType::Unicode, PosType::Bytes)
-                .context("invalid_params: invalid Loro cursor offset")
-        };
-        let bytes = byte(positions.start)?..byte(positions.end)?;
-        let quote = view.text_in(bytes.clone())?;
-        let status = if total > 0 && surviving == 0 {
-            "deleted"
-        } else if surviving < total {
-            "partially_deleted"
-        } else if quote == range.quote {
-            "present_unchanged"
-        } else {
-            "present_modified"
-        };
-        Ok(
-            json!({"status":status,"document_id":range.document_id,"path":view.path,
-        "version":version_of(self.scope(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
-        "original_characters":total,"surviving_original_characters":surviving}),
-        )
-    }
-
-    fn annotation_view(&self, doc: &LoroDoc, id: &str) -> Result<Value> {
-        let annotation: AnnotationRecord =
-            serde_json::from_value(require_record(doc, "annotations", id)?)?;
-        let active = active_claims(doc, "bindings", id)?;
-        let mut targets = Vec::new();
-        if active.is_empty() {
-            targets.push(self.resolve_range(doc, &annotation.original)?);
-        } else {
-            for (_, claim) in &active {
-                let target: OriginalRange = serde_json::from_value(claim["target"].clone())?;
-                targets.push(self.resolve_range(doc, &target)?);
-            }
-        }
-        let status = if active.len() > 1 {
-            "ambiguous".to_owned()
-        } else {
-            targets
-                .first()
-                .and_then(|t| t["status"].as_str())
-                .unwrap_or("unavailable_history")
-                .to_owned()
-        };
-        let statuses = active_claims(doc, "statuses", id)?;
-        let status_values: BTreeSet<_> = statuses
-            .iter()
-            .filter_map(|(_, v)| v["status"].as_str())
-            .collect();
-        let mut workflow = if status_values.len() > 1 {
-            "conflicted"
-        } else {
-            status_values.first().copied().unwrap_or("open")
-        };
-        let claims: Vec<_> = read_map(doc, "bindings")?
-            .into_values()
-            .filter(|v| v["annotation_id"].as_str() == Some(id))
-            .collect();
-        let replies: Vec<_> = read_map(doc, "replies")?
-            .into_values()
-            .filter(|v| v["annotation_id"].as_str() == Some(id))
-            .collect();
-        let mut reopened_by_reply_ids = BTreeSet::new();
-        if workflow == "resolved" {
-            for (_, decision) in &statuses {
-                let observed: BTreeSet<Uuid> = claim_ids(decision, "observed_reply_ids")?
-                    .into_iter()
-                    .collect();
-                for reply in &replies {
-                    let reply_id = parse_uuid(string(reply, "reply_id")?, "reply_id")?;
-                    if !observed.contains(&reply_id) {
-                        reopened_by_reply_ids.insert(reply_id);
-                    }
-                }
-            }
-            if !reopened_by_reply_ids.is_empty() {
-                workflow = "open";
-            }
-        }
-        let mut value = serde_json::to_value(annotation)?;
-        value["claims"] = claims.into();
-        value["replies"] = replies.into();
-        value["status"] = workflow.into();
-        value["reopened_by_reply_ids"] = serde_json::to_value(reopened_by_reply_ids)?;
-        value["status_claims"] =
-            serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
-        value["version"] = version_of(self.scope(), doc).into();
-        value["resolution"] = json!({"status":status,"targets":targets,
-        "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
-        Ok(value)
     }
 }
 

@@ -38,7 +38,7 @@ impl<'a> Capture<'a> {
         })
     }
 
-    pub(super) fn resolve(self, thread: &Thread) -> Result<OriginalRange> {
+    pub(super) fn resolve(self, thread: &Thread) -> Result<AnchoredRange> {
         let historical = thread.at_version(self.version)?;
         let id = self.document.to_string();
         let original = thread.original_range(&historical, &id, self.range)?;

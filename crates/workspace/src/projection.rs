@@ -69,7 +69,7 @@ impl Document {
             return Ok(Arc::new(document));
         }
         Ok(Arc::new(Self::new(
-            record.document_id,
+            record.document_id.into_uuid(),
             path,
             paths,
             retired,

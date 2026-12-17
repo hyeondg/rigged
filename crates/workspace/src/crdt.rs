@@ -1,12 +1,35 @@
+use std::collections::VecDeque;
+
+use loro::UndoManager;
 use protocol::Method;
 
 use super::mutation::{EditBase, LocalEdit};
 use super::*;
 
 #[derive(Default)]
-pub(super) struct ClientUndoHistory {
-    undo: Vec<(Frontiers, Frontiers)>,
-    redo: Vec<(Frontiers, Frontiers)>,
+struct ClientUndoHistory {
+    undo: VecDeque<(Frontiers, Frontiers)>,
+    redo: VecDeque<(Frontiers, Frontiers)>,
+}
+
+#[derive(Default)]
+pub(super) struct UndoState {
+    clients: BTreeMap<(ClientId, DocumentId), ClientUndoHistory>,
+    documents: BTreeMap<DocumentId, UndoManager>,
+}
+
+impl UndoState {
+    fn record(&mut self, key: (ClientId, DocumentId), before: Frontiers, after: Frontiers) {
+        if self.clients.len() >= 128 && !self.clients.contains_key(&key) {
+            self.clients.pop_first();
+        }
+        let ledger = self.clients.entry(key).or_default();
+        ledger.redo.clear();
+        if ledger.undo.len() >= 100 {
+            ledger.undo.pop_front();
+        }
+        ledger.undo.push_back((before, after));
+    }
 }
 
 impl Thread {
@@ -56,7 +79,7 @@ impl Thread {
         )?);
         let id = document.id.to_string();
         let record = DocumentRecord {
-            document_id: document.id,
+            document_id: document.id.into(),
             path: path.into(),
             created_at: now(),
         };
@@ -135,15 +158,7 @@ impl Thread {
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
         let key = (edit.client, DocumentId::parse(id, "document_id")?);
-        if self.ledgers.len() >= 128 && !self.ledgers.contains_key(&key) {
-            self.ledgers.pop_first();
-        }
-        let ledger = self.ledgers.entry(key).or_default();
-        ledger.redo.clear();
-        if ledger.undo.len() >= 100 {
-            ledger.undo.remove(0);
-        }
-        ledger.undo.push((before, after));
+        self.undo.record(key, before, after);
         // Detached edits may merge with newer work when returning to head.
         let merged = Document::project(&self.doc, id, staged.as_ref())?;
         let mut view = serde_json::to_value(merged.view(self.version()))?;
@@ -323,7 +338,7 @@ impl Thread {
 
     fn enable_text_undo(&mut self, id: Uuid) {
         self.pause_undo();
-        let manager = self.undo.entry(id).or_insert_with(|| {
+        let manager = self.undo.documents.entry(id.into()).or_insert_with(|| {
             let mut manager = UndoManager::new(&self.doc);
             manager.set_merge_interval(0);
             manager.set_max_undo_steps(100);
@@ -334,7 +349,7 @@ impl Thread {
     }
 
     fn pause_undo(&self) {
-        for manager in self.undo.values() {
+        for manager in self.undo.documents.values() {
             manager.pause();
         }
     }
@@ -349,7 +364,8 @@ impl Thread {
         self.pause_undo();
         if let Some(client) = client {
             let ledger = self
-                .ledgers
+                .undo
+                .clients
                 .get_mut(&(client, key.into()))
                 .context("undo_unavailable: history resets on server restart")?;
             let (from, to) = if redo {
@@ -357,7 +373,7 @@ impl Thread {
             } else {
                 (&mut ledger.undo, &mut ledger.redo)
             };
-            let (a, b) = from.last().context("undo_unavailable: empty stack")?;
+            let (a, b) = from.back().context("undo_unavailable: empty stack")?;
             let head = self.doc.state_frontiers();
             // The recorded interval contains only the merged text effect, never metadata.
             let mut inverse = self.doc.inner().diff(b, a)?;
@@ -365,13 +381,14 @@ impl Thread {
             self.doc.inner().apply_diff(inverse)?;
             self.doc
                 .commit_with(CommitOptions::new().origin("teammates/text"));
-            from.pop();
-            to.push((head, self.doc.state_frontiers()));
+            from.pop_back();
+            to.push_back((head, self.doc.state_frontiers()));
             return Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?);
         }
         let manager = self
             .undo
-            .get_mut(&key)
+            .documents
+            .get_mut(&key.into())
             .context("undo_unavailable: no local text history in this service session")?;
         if (redo && !manager.can_redo()) || (!redo && !manager.can_undo()) {
             bail!("undo_unavailable: no local text step is available");

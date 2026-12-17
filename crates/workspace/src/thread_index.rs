@@ -10,7 +10,7 @@ use sum_tree::{ContextLessSummary, Item, SumTree};
 use uuid::Uuid;
 
 use super::{
-    Document, OriginalRange, Thread, integer, read_map, require_record, string, unsuperseded,
+    AnchoredRange, Document, Thread, integer, read_map, require_record, string, unsuperseded,
 };
 
 /// One native attachment at a requested frontier. A concurrent rebind can
@@ -206,7 +206,7 @@ impl Thread {
                 Some(key) => require_record(doc, "bindings", &key.to_string())?["target"].take(),
                 None => require_record(doc, "annotations", &entry.annotation_id.to_string())?["original"].take(),
             };
-            let range: OriginalRange = serde_json::from_value(value)?;
+            let range: AnchoredRange = serde_json::from_value(value)?;
             let target = self.resolve_in(doc, &range, document)?;
             if matches!(
                 target["status"].as_str(),

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -144,8 +143,7 @@ impl Thread {
             replica_id: self.replica_id,
             doc,
             snapshot: ThreadSnapshot::default(),
-            undo: BTreeMap::new(),
-            ledgers: BTreeMap::new(),
+            undo: Default::default(),
         };
         child.check_lineage(&child.doc)?;
         super::validate_stored_ids(&child.doc)?;

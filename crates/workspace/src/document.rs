@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::MAX_BUFFER_BYTES;
+use protocol::{DocumentId, MAX_BUFFER_BYTES};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ use super::{hash, validate_text};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct DocumentRecord {
-    pub(super) document_id: Uuid,
+    pub(super) document_id: DocumentId,
     pub(super) path: PathBuf,
     pub(super) created_at: String,
 }
