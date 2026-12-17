@@ -188,12 +188,12 @@ impl Workspace {
         let source = string(input, "source_thread_id")?;
         let file = string(input, "file_id")?;
         let child = self.branch_mut(source)?;
-        let link = child.parent().context("missing child")?;
+        let (parent_id, parent_version) = child.parent().context("missing child")?;
         ensure!(
-            link.thread_id.to_string() == target,
+            parent_id.to_string() == target,
             "thread_mismatch: select a direct child of this target"
         );
-        let fork = link.version.clone();
+        let fork = parent_version.clone();
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {

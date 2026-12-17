@@ -197,18 +197,6 @@ impl fmt::Display for Version {
     }
 }
 
-/// A thread routing key paired with a pinned checkout for fork links and memory queries.
-/// Deserialization validates each field separately. The workspace checks the pair
-/// against the selected thread when opening the checkout.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ThreadVersion {
-    /// Selects the thread whose history contains the checkout.
-    pub thread_id: ThreadId,
-    /// Identifies the checkout in that thread's version namespace.
-    pub version: Version,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

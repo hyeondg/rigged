@@ -122,7 +122,7 @@ scope check alone.
 | Priority | Invariant and change | Risk |
 | --- | --- | --- |
 | P0 | Keep the child UUID. `stage_fork` generates it, `persist` keys the head by it and `Thread::id` routes later operations. [Publication](../../crates/workspace/src/workspace.rs) matches both the child ID and previous head version. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
-| P0 | Keep the pinned `parent: ThreadVersion`. Staging writes the parent ID and version into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
+| P0 | Keep `parent_id` and `parent_version` together on the fork. Staging writes the parent ID and version into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
 | P0 | Keep `initial_version` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads and imports check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. Version scope alone admits relabelled frontiers. |
 | P0 | Keep the history boundary separate from version tokens. `history_bound` selects an admitted checkpoint, then [persistence](../../crates/store/src/fork.rs) copies references through the selected sequence. `inherited_through` reports that fixed prefix. | A later parent edit must stay out of a child. One publication can carry several Deltas, so publication and history sequence numbers cannot be interchanged. |
 | P1 | Consolidate edge decoding in `fork_point`. Parent ordinals decrease toward the primary. On first load, `validate_fork_path` checks every native marker against the stored edge and rejects missing or extra markers before caching. | A cold load reads one edge per generation. It opens no ancestor snapshots. Previously tolerated inconsistent snapshots can now fail to open. |
@@ -137,7 +137,7 @@ scope check alone.
 | Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `Thread::cursor` is for workspace change delivery, a separate sequence. |
 | Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally a published `version`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
 | Open state | `Workspace::primary` and `primary_mut` select the primary. `scoped_thread` accepts either kind. `branch_mut` requires a child. `is_child_request` classifies a selector without checking existence. `Thread::branch_request` dispatches a supported operation on an already bound child. |
-| Inspect identity | `Thread::id() -> ThreadId` identifies the selected thread. `parent() -> Option<&ThreadVersion>` borrows the direct fork base. `default_thread_id() -> String` always names the primary. Primary version tokens use the workspace UUID as their scope. Child tokens use the child UUID. Preserve the complete token returned by `head_version()`. |
+| Inspect identity | `Thread::id() -> ThreadId` identifies the selected thread. `parent() -> Option<(ThreadId, &Version)>` returns the direct parent ID and borrows its pinned version. `default_thread_id() -> String` always names the primary. Primary version tokens use the workspace UUID as their scope. Child tokens use the child UUID. Preserve the complete token returned by `head_version()`. |
 | Read text | `Thread::document(id, version)` returns a [DocumentView](../../crates/workspace/src/document.rs) with the shared document and observed version. Use `None` for the head and `text_in` for UTF-8 byte ranges. Native anchor capture stays internal to the annotation implementation. |
 
 ### Authority and authorship
@@ -155,16 +155,11 @@ Effective permissions are the intersection of Workspace policy, Thread membershi
 Every admitted text edit, file creation, rename, retirement, message, reply, correction, assignment, proposal, approval, integration and revert produces an immutable Delta. The following sketch describes domain types. It deliberately excludes the provider SDK and transport.
 
 ```rust
-struct ThreadVersion {
-    workspace: WorkspaceId,
-    thread: ThreadId,
-    frontier: EncodedLoroFrontiers,
-}
-
 struct Delta {
     id: DeltaId,
     author: ActorId,
-    base: ThreadVersion,
+    thread_id: ThreadId,
+    base_version: Version,
     cause: Option<DeltaId>,
     run: Option<RunId>,
     evidence: Vec<EvidenceRef>,
@@ -177,7 +172,13 @@ enum Change {
     Discuss(DiscussionOperation),
     Message(Message),
     Decision(ReviewDecision),
-    Integrate { source: ThreadVersion, base: ThreadVersion, patch: PatchId },
+    Integrate {
+        source_thread_id: ThreadId,
+        source_version: Version,
+        base_thread_id: ThreadId,
+        base_version: Version,
+        patch: PatchId,
+    },
     Revert { target: DeltaId, inverse: PatchId },
     Task(TaskFact),
 }
@@ -277,7 +278,8 @@ Use a hash map for the active view. Keep a secondary multimap for discovery and 
 
 ```rust
 struct MemoryView {
-    active: ThreadVersion,
+    thread_id: ThreadId,
+    version: Version,
     by_file: HashMap<FileId, ThreadRef>,
     related: HashMap<FileId, BTreeSet<ThreadId>>,
     by_thread: HashMap<ThreadId, BTreeSet<FileId>>,
@@ -286,7 +288,7 @@ struct MemoryView {
 
 `by_file` returns the active branch binding, including an inherited, unchanged file. `related` records meaningful associations such as edits, anchored Discussions, citations and integrations. It need not index every untouched file of every fork. `by_thread` reverses those associations. Enumerate the entire file tree from the Worktree catalog. Keep the reason, version interval and supporting Delta IDs in persistent rows behind the maps.
 
-1. Resolve a path in `(Workspace, ThreadVersion, RootId)` to a File ID. If identity is ambiguous, return candidates. A query by ID bypasses path resolution. An old path can be searched historically but must never select a newly created file by accident.
+1. Resolve a path in `(WorkspaceId, ThreadId, Version, RootId)` to a File ID. If identity is ambiguous, return candidates. A query by ID bypasses path resolution. An old path can be searched historically but must never select a newly created file by accident.
 2. Return the active Thread, visible Discussion spans, last relevant edits, original evidence, other permitted associations and a continuation token. With no active Thread, return the sole authorized match or ask the client to select among matches. Never pick a branch by latest activity.
 3. Expected hash lookup cost is constant after resolution. Listing `k` related associations costs at least `O(k)`. Construct maps lazily per pinned view, bound them by memory and authorize each dereference, including cached results.
 

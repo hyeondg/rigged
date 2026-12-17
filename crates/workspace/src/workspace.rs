@@ -100,8 +100,7 @@ pub use document::{Document, DocumentView, Edit};
 use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, OperationId,
-    ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, ThreadVersion, Version, VersionScope,
-    WorkspaceId,
+    ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, VersionScope, WorkspaceId,
 };
 pub use thread::Thread;
 pub use thread_index::{Attachment, ThreadSpan};

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use super::{ActorId, DocumentId, ThreadId, ThreadVersion, WorkspaceId};
+use super::{ActorId, DocumentId, ThreadId, WorkspaceId};
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::{AnnotationId, ClaimId, DeltaId, Method, ReplyId, RootId, Version};
@@ -48,7 +48,7 @@ struct WireRequest {
     #[serde(default)]
     scope: MemoryScope,
     #[serde(default)]
-    threads: Vec<ThreadVersion>,
+    threads: Vec<Value>,
     file_id: Option<DocumentId>,
     path: Option<PathBuf>,
     query: Option<String>,
@@ -64,8 +64,11 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    fn take(&mut self, pin: &ThreadVersion) -> Option<View> {
-        let index = self.views.iter().position(|view| view.pin == *pin)?;
+    fn take(&mut self, thread_id: ThreadId, version: &Version) -> Option<View> {
+        let index = self
+            .views
+            .iter()
+            .position(|view| view.thread_id == thread_id && view.version == *version)?;
         self.views.remove(index)
     }
 
@@ -81,13 +84,14 @@ impl Memory {
         self.views
             .iter()
             .rev()
-            .find(|view| view.pin.thread_id == thread)
+            .find(|view| view.thread_id == thread)
             .context("missing Memory view")
     }
 }
 
 struct View {
-    pin: ThreadVersion,
+    thread_id: ThreadId,
+    version: Version,
     through: i64,
     files: HashMap<DocumentId, File>,
     paths: HashMap<PathBuf, BTreeSet<DocumentId>>,
@@ -170,9 +174,6 @@ impl Workspace {
             input.clone()
         };
         super::validate_ids(&input)?;
-        for pin in input["threads"].as_array().into_iter().flatten() {
-            super::validate_ids(pin)?;
-        }
         let request: WireRequest =
             serde_json::from_value(input).context("invalid_params: malformed Memory request")?;
         ensure!(
@@ -227,24 +228,33 @@ impl Workspace {
             request.index_revision.is_none_or(|value| value == revision),
             "resnapshot: parser configuration changed"
         );
-        let primary = ThreadVersion {
-            thread_id: active,
-            version: version.clone(),
-        };
+        let mut threads = Vec::with_capacity(1 + request.threads.len());
+        threads.push((active, version.clone()));
+        for entry in request.threads {
+            ensure!(
+                entry.as_object().is_some_and(|fields| fields.len() == 2),
+                "invalid_params: expected only thread_id and version"
+            );
+            let thread_id = ThreadId::parse(string(&entry, "thread_id")?, "thread_id")?;
+            let version = Version::parse(string(&entry, "version")?)?;
+            threads.push((thread_id, version));
+        }
         let mut selected = BTreeSet::new();
         let mut results = Vec::new();
         let mut coverage = Vec::new();
         let mut ambiguous = false;
-        for pin in std::iter::once(primary).chain(request.threads) {
+        for (thread_id, version) in threads {
             ensure!(
-                selected.insert(pin.thread_id),
+                selected.insert(thread_id),
                 "invalid_params: duplicate Thread"
             );
             let view = self.memory_view(
-                pin,
+                thread_id,
+                version,
                 matches!(query, MemoryQuery::Related(_)).then_some((semantics, &revision)),
             )?;
-            let mut report = json!({"thread_id":view.pin.thread_id, "version":view.pin.version,"through":view.through});
+            let mut report =
+                json!({"thread_id":view.thread_id, "version":view.version,"through":view.through});
             let hits = match &query {
                 MemoryQuery::Thread => view
                     .files
@@ -263,7 +273,7 @@ impl Workspace {
             }
             coverage.push(report);
             for (id, hit) in hits {
-                results.push((view.pin.thread_id, id, hit));
+                results.push((view.thread_id, id, hit));
             }
         }
         if matches!(query, MemoryQuery::Path(_))
@@ -302,12 +312,12 @@ impl Workspace {
     fn memory_item(&mut self, thread: ThreadId, id: DocumentId, hit: Hit) -> Result<Value> {
         let view = self.memory.most_recent(thread)?;
         let file = view.files.get(&id).context("missing Memory file")?;
-        let mut item = json!({"thread_id":thread,"version":view.pin.version,"file_id":id,
+        let mut item = json!({"thread_id":thread,"version":view.version,"file_id":id,
                 "path":file.paths.first(),"path_candidates":file.paths,"retired":file.retired,
                 "match":hit.reasons,"score":hit.score,"excerpt":hit.excerpt,"symbol":hit.symbol,
                 "discussion_ids":file.discussions.iter().take(MAX_SOURCES).collect::<Vec<_>>(),
                 "more_discussions":file.discussions.len()>MAX_SOURCES});
-        let version = view.pin.version.clone();
+        let version = view.version.clone();
         let message = hit.excerpt.as_ref().and_then(|excerpt| {
             if let Some(reply) = excerpt.reply_id {
                 view.reply_origins.get(&reply)
@@ -345,15 +355,16 @@ impl Workspace {
 
     fn memory_view(
         &mut self,
-        pin: ThreadVersion,
+        thread_id: ThreadId,
+        version: Version,
         search: Option<(&SemanticIndex, &str)>,
     ) -> Result<&View> {
-        let mut view = match self.memory.take(&pin) {
+        let mut view = match self.memory.take(thread_id, &version) {
             Some(view) => view,
             None => {
-                let branch = self.thread_by_id(pin.thread_id)?;
-                let through = branch.history_bound(&pin.version)?;
-                View::replay(branch, pin, through)?
+                let branch = self.thread_by_id(thread_id)?;
+                let through = branch.history_bound(&version)?;
+                View::replay(branch, version, through)?
             }
         };
         if let Some((semantics, revision)) = search
@@ -362,7 +373,7 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|index| index.revision != revision)
         {
-            let branch = self.thread_by_id(view.pin.thread_id)?;
+            let branch = self.thread_by_id(view.thread_id)?;
             view.search = Some(Search::build(branch, &view, semantics, revision)?);
         }
         self.memory.insert(view)
@@ -399,10 +410,11 @@ impl super::Thread {
 }
 
 impl View {
-    fn replay(workspace: &super::Thread, pin: ThreadVersion, through: i64) -> Result<Self> {
-        let doc = workspace.checkout(&pin.version)?;
+    fn replay(workspace: &super::Thread, version: Version, through: i64) -> Result<Self> {
+        let doc = workspace.checkout(&version)?;
         let mut view = Self {
-            pin,
+            thread_id: workspace.id(),
+            version,
             through,
             files: HashMap::new(),
             paths: HashMap::new(),
@@ -474,7 +486,7 @@ impl View {
              FROM thread_history_entries e JOIN thread_deltas d USING(delta_id) LEFT JOIN integrations i USING(delta_id)
              WHERE e.thread_id=? AND e.sequence<=? ORDER BY e.sequence",
         )?;
-        let mut rows = statement.query(params![view.pin.thread_id.to_string(), through])?;
+        let mut rows = statement.query(params![view.thread_id.to_string(), through])?;
         while let Some(row) = rows.next()? {
             let Some(id) = row.get::<_, Option<String>>(2)? else {
                 continue;
@@ -633,8 +645,8 @@ impl Search {
             "CREATE VIRTUAL TABLE evidence USING fts5(file_id UNINDEXED, discussion_id UNINDEXED,
                 reply_id UNINDEXED, path, body, tokenize='unicode61');",
         )?;
-        let version = view.pin.version.to_string();
-        let doc = workspace.checkout(&view.pin.version)?;
+        let version = view.version.to_string();
+        let doc = workspace.checkout(&view.version)?;
         let mut budget = MAX_SEARCH_BYTES;
         let transaction = search.corpus.transaction()?;
         {
@@ -668,7 +680,7 @@ impl Search {
                 // Child syntax uses startup grammar rules without inheriting a
                 // live editor's per-document language override or LSP state.
                 let key = if workspace.child_id().is_some() {
-                    protocol::stable_uuid("semantic-file", format!("{}/{}", view.pin.thread_id, id))
+                    protocol::stable_uuid("semantic-file", format!("{}/{}", view.thread_id, id))
                         .to_string()
                 } else {
                     id.to_string()
@@ -948,6 +960,39 @@ mod tests {
     }
 
     #[test]
+    fn selected_threads_require_exact_fields_and_their_own_version() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        instance.create("a.rs", "base");
+        let root = instance.request(Method::ThreadRead, json!({}));
+        let child = instance.request(Method::ThreadFork, json!({}));
+        let id = &child["thread_id"];
+        let version = &child["version"];
+        let mut query = |entry: Value| {
+            lookup(
+                &mut instance,
+                Method::MemoryForThread,
+                json!({"scope":"selected","threads":[entry]}),
+            )
+        };
+        let valid = json!({"thread_id":id,"version":version});
+        let result = query(valid.clone())?;
+        assert_eq!(result["coverage"][1]["thread_id"], *id);
+        assert_eq!(result["coverage"][1]["version"], *version);
+        for malformed in [
+            json!({"thread_id":id}),
+            json!({"version":version}),
+            json!({"thread_id":id,"version":version,"extra":true}),
+            json!({"thread_id":id,"version":root["version"]}),
+            json!({"thread_id":id,"version":"invalid"}),
+            json!([id, version]),
+        ] {
+            assert!(query(malformed).is_err());
+        }
+        assert_eq!(query(valid)?, result);
+        Ok(())
+    }
+
+    #[test]
     fn revisiting_a_pin_refreshes_its_eviction_order() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let file = instance.create("a.rs", "abc");
@@ -976,12 +1021,12 @@ mod tests {
         assert!(
             views
                 .iter()
-                .any(|view| view.pin.version.to_string() == versions[0])
+                .any(|view| view.version.to_string() == versions[0])
         );
         assert!(
             !views
                 .iter()
-                .any(|view| view.pin.version.to_string() == versions[1])
+                .any(|view| view.version.to_string() == versions[1])
         );
         Ok(())
     }

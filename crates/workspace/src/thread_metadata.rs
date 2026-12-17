@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use protocol::{Method, RootId, ThreadId, ThreadVersion, WorkspaceId};
+use protocol::{Method, RootId, ThreadId, Version, WorkspaceId};
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,8 +14,8 @@ const LIST_THREADS_QUERY: &str =
 
 #[derive(Serialize)]
 struct ThreadMetadata {
-    #[serde(flatten)]
-    checkout: ThreadVersion,
+    thread_id: ThreadId,
+    version: Version,
     parent_id: Option<ThreadId>,
     kind: String,
     created_at: i64,
@@ -27,9 +27,9 @@ struct ThreadMetadata {
 struct ThreadHead {
     workspace_id: WorkspaceId,
     root_id: RootId,
-    #[serde(flatten)]
-    checkout: ThreadVersion,
-    parent: Option<ThreadVersion>,
+    thread_id: ThreadId,
+    version: Version,
+    parent: Option<Value>,
     stream_id: String,
     through: i64,
     inherited_through: i64,
@@ -66,7 +66,7 @@ impl Thread {
             None => (None, 0),
             Some(id) => {
                 let point = self.fork_point(id)?;
-                (Some(point.parent), point.inherited_through)
+                (Some(point.parent_json()), point.inherited_through)
             }
         };
         if method == Method::ThreadChildren {
@@ -85,7 +85,8 @@ impl Thread {
         let head = ThreadHead {
             workspace_id: self.context.workspace_id,
             root_id: self.root_id(),
-            checkout: self.stored_checkout(selected, row.get_ref(0)?.as_str()?)?,
+            thread_id: selected,
+            version: self.checked_version(selected, row.get_ref(0)?.as_str()?)?,
             parent,
             stream_id: self.stream_for(branch),
             inherited_through,
@@ -98,7 +99,7 @@ impl Thread {
     }
 
     fn thread_history(&self, input: &Value, head: &ThreadHead) -> Result<Value> {
-        let thread = head.checkout.thread_id.to_string();
+        let thread = head.thread_id.to_string();
         ensure!(
             string(input, "stream_id")? == head.stream_id,
             "resnapshot: wrong history stream"
@@ -196,7 +197,8 @@ impl Thread {
                 .transpose()?;
             let thread_id = branch.unwrap_or_else(|| self.primary_thread_id());
             items.push(ThreadMetadata {
-                checkout: self.stored_checkout(thread_id, row.get_ref(3)?.as_str()?)?,
+                thread_id,
+                version: self.checked_version(thread_id, row.get_ref(3)?.as_str()?)?,
                 parent_id: row
                     .get::<_, Option<String>>(1)?
                     .map(|id| ThreadId::parse(&id, "parent_id"))
@@ -223,8 +225,13 @@ impl Thread {
         let mut current = selected;
         while current != root && items.len() < limit {
             let point = self.fork_point(current)?;
-            current = point.parent.thread_id;
-            items.push(point);
+            items.push(json!({
+                "thread_id": current,
+                "parent": point.parent_json(),
+                "initial_version": point.initial_version,
+                "inherited_through": point.inherited_through,
+            }));
+            current = point.parent_id;
         }
         let next = (current != root).then_some(current);
         checked(

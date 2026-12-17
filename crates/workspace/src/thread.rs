@@ -4,8 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
 use protocol::{
-    DocumentId, Method, OperationId, RootId, ThreadId, ThreadVersion, Version, VersionScope,
-    WorkspaceId,
+    DocumentId, Method, OperationId, RootId, ThreadId, Version, VersionScope, WorkspaceId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -32,15 +31,19 @@ pub struct Thread {
     pub(super) undo: crdt::UndoState,
 }
 
-#[derive(Serialize)]
 pub(super) struct ForkPoint {
     thread_id: ThreadId,
-    pub(super) parent: ThreadVersion,
-    initial_version: Version,
+    pub(super) parent_id: ThreadId,
+    parent_version: Version,
+    pub(super) initial_version: Version,
     pub(super) inherited_through: i64,
 }
 
 impl ForkPoint {
+    pub(super) fn parent_json(&self) -> Value {
+        json!({"thread_id": self.parent_id, "version": self.parent_version})
+    }
+
     fn check_initial(&self, doc: &LoroDoc, through: &loro::Frontiers) -> Result<()> {
         ensure!(
             matches!(
@@ -216,8 +219,10 @@ impl Thread {
 
     /// The immutable direct parent and its checkout at fork time. The primary
     /// thread has no parent. This operation never opens the parent.
-    pub fn parent(&self) -> Option<&ThreadVersion> {
-        self.fork.as_ref().map(|fork| &fork.parent)
+    pub fn parent(&self) -> Option<(ThreadId, &Version)> {
+        self.fork
+            .as_ref()
+            .map(|fork| (fork.parent_id, &fork.parent_version))
     }
 
     /// Returns the workspace's root thread UUID, even when called on a child.
@@ -256,14 +261,10 @@ impl Thread {
         }
     }
 
-    pub(super) fn stored_checkout(
-        &self,
-        thread_id: ThreadId,
-        token: &str,
-    ) -> Result<ThreadVersion> {
+    pub(super) fn checked_version(&self, thread_id: ThreadId, token: &str) -> Result<Version> {
         let version = Version::parse(token)?;
         version.checked_frontiers(self.scope_for_thread(thread_id))?;
-        Ok(ThreadVersion { thread_id, version })
+        Ok(version)
     }
 
     pub(super) fn scope(&self) -> VersionScope {
@@ -373,10 +374,7 @@ impl Thread {
             self.context.workspace_id.to_string()
         ])?;
         let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
-        let parent = self.stored_checkout(
-            ThreadId::parse(row.get_ref("parent_id")?.as_str()?, "parent_id")?,
-            row.get_ref("parent_version")?.as_str()?,
-        )?;
+        let parent_id = ThreadId::parse(row.get_ref("parent_id")?.as_str()?, "parent_id")?;
         ensure!(
             row.get::<_, bool>("same_parent")?,
             "storage: inconsistent fork parent"
@@ -388,16 +386,17 @@ impl Thread {
         let ordinal: i64 = row.get("ordinal")?;
         let parent_ordinal: Option<i64> = row.get("parent_ordinal")?;
         ensure!(
-            parent.thread_id == self.primary_thread_id()
+            parent_id == self.primary_thread_id()
                 || parent_ordinal.is_some_and(|ancestor| ancestor < ordinal),
             "storage: invalid fork ancestry"
         );
         Ok(ForkPoint {
             thread_id,
+            parent_id,
+            parent_version: self
+                .checked_version(parent_id, row.get_ref("parent_version")?.as_str()?)?,
             initial_version: self
-                .stored_checkout(thread_id, row.get_ref("initial_version")?.as_str()?)?
-                .version,
-            parent,
+                .checked_version(thread_id, row.get_ref("initial_version")?.as_str()?)?,
             inherited_through: row.get("inherited_through")?,
         })
     }
@@ -449,23 +448,23 @@ impl Thread {
                 .remove(&key)
                 .context("storage: missing fork marker")?;
             ensure!(
-                marker["thread_id"] == key && marker["parent"] == json!(point.parent),
+                marker["thread_id"] == key && marker["parent"] == point.parent_json(),
                 "storage: inconsistent fork marker"
             );
             point.check_initial(doc, &through)?;
             let initial = point.initial_version.frontiers();
             ensure!(
                 matches!(
-                    doc.cmp_frontiers(point.parent.version.frontiers(), initial),
+                    doc.cmp_frontiers(point.parent_version.frontiers(), initial),
                     Ok(Some(Ordering::Less))
                 ),
                 "storage: invalid fork checkpoint"
             );
-            if point.parent.thread_id == self.primary_thread_id() {
+            if point.parent_id == self.primary_thread_id() {
                 break;
             }
-            through = point.parent.version.frontiers().clone();
-            ancestor = self.fork_point(point.parent.thread_id)?;
+            through = point.parent_version.frontiers().clone();
+            ancestor = self.fork_point(point.parent_id)?;
             point = &ancestor;
         }
         ensure!(
@@ -661,10 +660,7 @@ impl Thread {
             .context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
         let id = ThreadId::from(Uuid::new_v4());
-        let link = ThreadVersion {
-            thread_id: self.id(),
-            version: base,
-        };
+        let link = json!({"thread_id": self.id(), "version": base});
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
@@ -1246,7 +1242,13 @@ mod tests {
         let selected = owner.scoped_thread(child_id)?;
         assert_eq!(selected.id().to_string(), child_id);
         assert_eq!(selected.default_thread_id(), primary_id);
-        assert_eq!(json!(selected.parent()), child["parent"]);
+        let (parent_id, parent_version) = selected.parent().context("missing parent")?;
+        assert_eq!(parent_id.to_string(), primary_id);
+        assert_eq!(parent_version.to_string(), string(&root, "version")?);
+        assert_eq!(
+            child["parent"],
+            json!({"thread_id": parent_id, "version": parent_version})
+        );
         assert!(selected.check_thread_scope(&root).is_err());
         assert!(
             selected
