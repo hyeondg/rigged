@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 mod cache;
 mod index;
 mod registry;
-pub use index::{SelectedReference, Selection};
+pub use index::{SelectedReference, Selection, Symbol, SymbolKind};
 pub use registry::SemanticIndex;
 
 pub use coordinates::ByteRange;
@@ -69,6 +69,27 @@ pub struct ParsedDocument {
     pub coverage: Value,
     #[serde(skip)]
     pub text: String,
+}
+
+/// Language queries and text coordinates for one immutable buffer.
+pub struct BufferSnapshot<'a> {
+    text: &'a text::BufferSnapshot,
+    syntax: std::sync::Arc<ParsedDocument>,
+}
+
+impl std::ops::Deref for BufferSnapshot<'_> {
+    type Target = text::BufferSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.text
+    }
+}
+
+impl BufferSnapshot<'_> {
+    /// Parsed evidence at the requested checkout.
+    pub fn syntax(&self) -> &ParsedDocument {
+        &self.syntax
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

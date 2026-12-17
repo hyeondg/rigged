@@ -35,8 +35,8 @@ tree nodes, parser handles, language server responses or derived offsets as
 CRDT identities.
 
 Teammates uses the [vendored Zed text and rope crates](../../vendor/zed/README.md).
-Each immutable buffer shares a Rope with the language-server mirror and
-Tree-sitter selection cache. The [GPUI SumTree](https://crates.io/crates/gpui_sum_tree)
+The workspace and language-server mirrors share an immutable `Arc<Document>`.
+Its text snapshot supplies byte offsets and line coordinates. The [GPUI SumTree](https://crates.io/crates/gpui_sum_tree)
 indexes the rope’s chunks and the separate discussion and symbol intervals.
 Teammates supplies the interval summaries and attachment rules.
 
@@ -116,6 +116,24 @@ separate point rules. Looking only at spans that start inside the selection
 loses enclosing discussions. Measure dense overlap separately.
 
 ### Syntax and language intelligence
+
+The split follows Zed's [language snapshot](https://github.com/zed-industries/zed/blob/7de85334f17d1260bd7b1ab88657028a2973f9d9/crates/language/src/buffer.rs#L195),
+[coordinate conversions](https://github.com/zed-industries/zed/blob/7de85334f17d1260bd7b1ab88657028a2973f9d9/crates/language/src/language.rs#L1756)
+and [project commands](https://github.com/zed-industries/zed/blob/7de85334f17d1260bd7b1ab88657028a2973f9d9/crates/project/src/lsp_command.rs#L380).
+
+- `Document::snapshot()` borrows the vendored `text::BufferSnapshot`.
+  The [LSP adapter](../../crates/coordinates/src/lsp.rs) takes this snapshot
+  and the server's negotiated encoding.
+- `Document::language_snapshot` pairs the same text with cached Tree-sitter
+  evidence. [semantic::BufferSnapshot](../../crates/semantic/src/semantic.rs)
+  dereferences to the text snapshot and offers [selection, declaration_at
+  and symbols](../../crates/semantic/src/index.rs). Memory indexes names from
+  complete parses, including qualified definitions and candidate references.
+  A name match alone cannot establish a language-server resolution.
+- [LSP requests](../../crates/service/src/lsp_query.rs) run in the service.
+  A server mirror pins the document and its LSP version. The request also
+  pins the thread version. Only a current reply can expand a target name
+  into its declaration using that document's syntax.
 
 Each loaded grammar owns its syntax cache. It retains at most 16 documents,
 4 MiB of source and 50,000 indexed definitions and references. Trees drop

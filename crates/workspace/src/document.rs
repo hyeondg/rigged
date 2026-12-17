@@ -114,8 +114,24 @@ impl Document {
         })
     }
 
-    pub(crate) fn snapshot(&self) -> &BufferSnapshot {
+    /// Borrows the immutable text used for edits, syntax and LSP coordinates.
+    pub fn snapshot(&self) -> &BufferSnapshot {
         &self.buffer
+    }
+
+    /// Attach syntax for this document using its active language binding.
+    pub fn language_snapshot(
+        &self,
+        index: &semantic::SemanticIndex,
+        version: &str,
+    ) -> Result<semantic::BufferSnapshot<'_>> {
+        index.snapshot(
+            &self.id.to_string(),
+            self.path_str()?,
+            version,
+            self.snapshot(),
+            &self.content_hash,
+        )
     }
 
     /// Borrows the projected path as UTF-8.

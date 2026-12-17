@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use coordinates::{ByteRange, encloses as contains, overlaps};
@@ -60,11 +61,12 @@ impl Server {
         };
         // Returned URIs are opaque keys. Never resolve a provider's path on disk.
         let mirror = self.mirrors.get(uri)?;
-        let range = mirror.lines.range(range, self.encoding)?;
+        let range = self
+            .encoding
+            .range_from_lsp(mirror.document.snapshot(), range)?;
         let selection = if linked {
-            mirror
-                .lines
-                .range(&item["targetSelectionRange"], self.encoding)?
+            self.encoding
+                .range_from_lsp(mirror.document.snapshot(), &item["targetSelectionRange"])?
         } else {
             range.clone()
         };
@@ -73,10 +75,8 @@ impl Server {
         }
         let origin = match item.get("originSelectionRange") {
             Some(value) if !value.is_null() => Some(
-                self.mirrors
-                    .get(source)?
-                    .lines
-                    .range(value, self.encoding)?,
+                self.encoding
+                    .range_from_lsp(self.mirrors.get(source)?.document.snapshot(), value)?,
             ),
             _ => None,
         };
@@ -132,12 +132,15 @@ impl Server {
             } else {
                 &item["range"]
             };
-            let Some(range) = mirror.lines.range(range, self.encoding) else {
+            let Some(range) = self
+                .encoding
+                .range_from_lsp(mirror.document.snapshot(), range)
+            else {
                 continue;
             };
-            let selection = mirror
-                .lines
-                .range(&item["selectionRange"], self.encoding)
+            let selection = self
+                .encoding
+                .range_from_lsp(mirror.document.snapshot(), &item["selectionRange"])
                 .unwrap_or_else(|| range.clone());
             if contains(&range, &selection)
                 && let Some(name) = text(&item["name"])
@@ -172,11 +175,10 @@ impl Server {
                 .min_by_key(|symbol| symbol.range.end - symbol.range.start)
         });
         for lens in lenses {
-            let Some(range) = self
-                .mirrors
-                .get(uri)
-                .and_then(|mirror| mirror.lines.range(&lens["range"], self.encoding))
-            else {
+            let Some(range) = self.mirrors.get(uri).and_then(|mirror| {
+                self.encoding
+                    .range_from_lsp(mirror.document.snapshot(), &lens["range"])
+            }) else {
                 report.partial = true;
                 continue;
             };
@@ -210,20 +212,16 @@ impl Server {
         let source = self.mirrors.get(uri).context("source not mirrored")?;
         let mut report = Report {
             provider: json!({"language_id":config.language_id,"generation":self.generation,"encoding":self.encoding.name(),
-                "source_document_id":source.id,"source_hash":source.hash,"source_version":source.version}),
+                "source_document_id":source.document.id,"source_hash":source.document.content_hash,"source_version":source.version}),
             links: Vec::new(),
             symbols: BTreeMap::new(),
             hover: Vec::new(),
             lenses: Vec::new(),
             partial: snapshot.positions.len() > MAX_POSITIONS,
         };
+        let source = Arc::clone(&source.document);
         for &position in snapshot.positions.iter().take(MAX_POSITIONS) {
-            let point = self
-                .mirrors
-                .get(uri)
-                .context("source not mirrored")?
-                .lines
-                .position(position, self.encoding)?;
+            let point = self.encoding.point_to_lsp(source.snapshot(), position)?;
             let params = json!({"textDocument":{"uri":uri},"position":point});
             for (capability, method) in [
                 ("definitionProvider", "textDocument/definition"),
@@ -334,15 +332,8 @@ impl Report {
                         .min_by_key(|symbol| symbol.range.end - symbol.range.start)
                 }) {
                     range = symbol.range.clone();
-                } else if let Some(declaration) = service
-                    .semantics
-                    .for_selection(
-                        &document.id,
-                        &document.path,
-                        &snapshot.version,
-                        &document.rope,
-                        &document.hash,
-                    )?
+                } else if let Some(declaration) = document
+                    .language_snapshot(&service.semantics, &snapshot.version)?
                     .declaration_at(&link.selection)
                 {
                     range = declaration;
@@ -357,7 +348,7 @@ impl Report {
                     break;
                 }
                 let seed = json!({"document_id":document.id,"version":snapshot.version,"start":range.start,"end":range.end,"max_depth":0});
-                let mut region = json!({"document_id":document.id,"path":document.path,"document_hash":document.hash,
+                let mut region = json!({"document_id":document.id,"path":document.path,"document_hash":document.content_hash,
                     "document_version":link.version,"range":range,"seed":seed});
                 if range.end - range.start <= remaining {
                     let mut preview = service

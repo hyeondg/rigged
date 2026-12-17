@@ -3243,7 +3243,6 @@ dependencies = [
  "sha2 0.10.9",
  "store",
  "tempfile",
- "text",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",

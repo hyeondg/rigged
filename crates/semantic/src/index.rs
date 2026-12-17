@@ -1,23 +1,31 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 use sum_tree::{Bias, ContextLessSummary, Dimension, Item, SumTree};
 
-use super::{ByteRange, Occurrence, ParsedDocument};
+use super::{BufferSnapshot, ByteRange, Occurrence, ParsedDocument};
 
 const MAX_REGIONS: usize = 48;
 const MAX_REFERENCES: usize = 24;
 
+/// A syntax capture describes a potential reference without claiming LSP resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Definition,
+    Reference,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Symbol {
-    Definition(usize),
-    Reference(usize),
+pub struct Symbol {
+    pub range: ByteRange,
+    pub kind: SymbolKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
-    range: ByteRange,
     symbol: Symbol,
+    index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +58,7 @@ impl Item for Span {
     fn summary(&self, (): ()) -> Bounds {
         Bounds {
             count: 1,
-            range: self.range.clone(),
+            range: self.symbol.range.clone(),
         }
     }
 }
@@ -157,18 +165,24 @@ impl SymbolIndex {
                 continue;
             }
             spans.push(Span {
-                range: symbol.range.clone(),
-                symbol: Symbol::Definition(index),
+                symbol: Symbol {
+                    range: symbol.range.clone(),
+                    kind: SymbolKind::Definition,
+                },
+                index,
             });
             names.entry(symbol.name.clone()).or_default().push(index);
         }
         for (index, reference) in doc.references.iter().enumerate() {
             spans.push(Span {
-                range: reference.range.clone(),
-                symbol: Symbol::Reference(index),
+                symbol: Symbol {
+                    range: reference.range.clone(),
+                    kind: SymbolKind::Reference,
+                },
+                index,
             });
         }
-        spans.sort_by_key(|span| (span.range.start, span.range.end));
+        spans.sort_by_key(|span| (span.symbol.range.start, span.symbol.range.end));
         let spans = match previous {
             Some(index) => index.splice(spans),
             None => SumTree::from_iter(spans, ()),
@@ -177,7 +191,52 @@ impl SymbolIndex {
     }
 }
 
-impl ParsedDocument {
+impl BufferSnapshot<'_> {
+    /// Complete definitions precede references so a name lookup can retain the
+    /// first match in a file even when a call precedes its declaration.
+    /// Returns `None` when the parse is incomplete.
+    pub fn symbols(&self) -> Option<impl Iterator<Item = (Cow<'_, str>, Symbol)>> {
+        let syntax = self.syntax();
+        if syntax.coverage["complete"] != true {
+            return None;
+        }
+        let definitions = syntax
+            .occurrences
+            .iter()
+            .filter_map(|item| {
+                let range = item.name_range.as_ref()?;
+                (item.parse_quality == "complete").then_some((item, range))
+            })
+            .flat_map(|(item, range)| {
+                let name = Cow::Borrowed(item.name.as_str());
+                let qualified = item
+                    .parent_name
+                    .as_ref()
+                    .map(|parent| Cow::Owned(format!("{parent}::{}", item.name)));
+                std::iter::once(name).chain(qualified).map(move |name| {
+                    (
+                        name,
+                        Symbol {
+                            kind: SymbolKind::Definition,
+                            range: range.clone(),
+                        },
+                    )
+                })
+            });
+        let references = syntax.references.iter().filter_map(|reference| {
+            let name = coordinates::slice(&syntax.text, &reference.range)?;
+            Some((
+                Cow::Borrowed(name),
+                Symbol {
+                    kind: SymbolKind::Reference,
+                    range: reference.range.clone(),
+                },
+            ))
+        });
+        Some(definitions.chain(references))
+    }
+
+    /// Expands a name range to its smallest enclosing declaration.
     pub fn declaration_at(&self, range: &ByteRange) -> Option<ByteRange> {
         self.selection(range)
             .regions
@@ -192,22 +251,25 @@ impl ParsedDocument {
             .map(|symbol| symbol.range.clone())
     }
 
+    /// Queries syntax spans in the byte coordinates of this snapshot.
     pub fn selection(&self, range: &ByteRange) -> Selection<'_> {
+        let syntax = self.syntax();
         let start = range.start;
         let end = coordinates::search_end(range);
         let intersects = |item: &ByteRange| item.start < end && item.end > start;
         let mut output = Selection::default();
         let mut enclosing: Option<&Occurrence> = None;
         let mut references = Vec::new();
-        for span in self.symbols.spans.filter::<_, ()>((), |bounds| {
+        for span in syntax.symbols.spans.filter::<_, ()>((), |bounds| {
             bounds.range.start < end && bounds.range.end > start
         }) {
-            if !intersects(&span.range) {
+            if !intersects(&span.symbol.range) {
                 continue;
             }
-            match span.symbol {
-                Symbol::Definition(index) => {
-                    let Some(symbol) = self.occurrences.get(index) else {
+            let index = span.index;
+            match span.symbol.kind {
+                SymbolKind::Definition => {
+                    let Some(symbol) = syntax.occurrences.get(index) else {
                         continue;
                     };
                     if super::encloses(&symbol.range, range)
@@ -222,7 +284,7 @@ impl ParsedDocument {
                         output.include(symbol);
                     }
                 }
-                Symbol::Reference(index) => {
+                SymbolKind::Reference => {
                     if references.len() < MAX_REFERENCES {
                         references.push(index);
                     } else {
@@ -235,23 +297,23 @@ impl ParsedDocument {
             output.enclosing = output.include(symbol);
         }
         for index in references {
-            let Some(reference) = self.references.get(index) else {
+            let Some(reference) = syntax.references.get(index) else {
                 continue;
             };
-            let Some(name) = coordinates::slice(&self.text, &reference.range) else {
+            let Some(name) = coordinates::slice(&syntax.text, &reference.range) else {
                 continue;
             };
             let mut targets = Vec::new();
             // An incomplete parse can hide another declaration with the same name.
-            let candidates = self
+            let candidates = syntax
                 .symbols
                 .names
                 .get(name)
-                .filter(|_| self.coverage["complete"] == true);
+                .filter(|_| syntax.coverage["complete"] == true);
             if let Some(matches) = candidates {
                 for symbol in matches
                     .iter()
-                    .filter_map(|index| self.occurrences.get(*index))
+                    .filter_map(|index| syntax.occurrences.get(*index))
                 {
                     let Some(position) = output.include(symbol) else {
                         break;
@@ -284,16 +346,17 @@ mod tests {
 
     use super::*;
     use crate::SemanticIndex;
+    use text::{Buffer, BufferId, ReplicaId};
 
     #[test]
     fn incremental_span_splices_match_a_fresh_tree() {
         let spans = (0..128)
             .map(|start| Span {
-                range: ByteRange {
-                    start,
-                    end: start + 2,
+                symbol: Symbol {
+                    range: start..start + 2,
+                    kind: SymbolKind::Reference,
                 },
-                symbol: Symbol::Reference(start),
+                index: start,
             })
             .collect::<Vec<_>>();
         let index = SymbolIndex {
@@ -307,11 +370,11 @@ mod tests {
                 next.splice(
                     range.clone(),
                     (0..length).map(|i| Span {
-                        range: ByteRange {
-                            start,
-                            end: start + 1,
+                        symbol: Symbol {
+                            range: start..start + 1,
+                            kind: SymbolKind::Definition,
                         },
-                        symbol: Symbol::Definition(i),
+                        index: i,
                     }),
                 );
                 let updated = index.splice(next.clone());
@@ -335,8 +398,15 @@ mod tests {
             "// α\nfn x(){} fn b() { a(); }",
             "fn b() { a(); } fn a(){}",
         ] {
-            let parsed = index.extract("id", "test.rs", "v", source)?;
-            assert_eq!(parsed.references.len(), 1);
+            let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1)?, source).into_snapshot();
+            let parsed = index.snapshot(
+                "id",
+                "test.rs",
+                "v",
+                &buffer,
+                &crate::hash(source.as_bytes()),
+            )?;
+            assert_eq!(parsed.syntax().references.len(), 1);
             let start = source.find("a();").context("missing reference")?;
             let hit = parsed.selection(&ByteRange {
                 start,
@@ -362,6 +432,53 @@ mod tests {
     }
 
     #[test]
+    fn cached_symbols_and_lsp_positions_share_the_pinned_text() -> Result<()> {
+        use coordinates::lsp::Encoding;
+        use serde_json::json;
+
+        let query = "(function_item name: (identifier) @name) @definition.function
+            (call_expression function: (identifier) @reference.call)";
+        let index = SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(query))?;
+        let source = "/*🙂*/ fn f(){ café(); } fn café(){}";
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1)?, source).into_snapshot();
+        let hash = crate::hash(source.as_bytes());
+        let first = index.snapshot("id", "test.rs", "v1", &buffer, &hash)?;
+        let next = index.snapshot("id", "test.rs", "v2", &buffer, &hash)?;
+        let repeated = index.snapshot("id", "test.rs", "v2", &buffer, &hash)?;
+        assert!(std::ptr::eq(next.syntax(), repeated.syntax()));
+        let symbols = next
+            .symbols()
+            .context("incomplete syntax")?
+            .filter(|(name, _)| name == "café")
+            .map(|(_, symbol)| symbol)
+            .collect::<Vec<_>>();
+        let [definition, reference] = symbols.as_slice() else {
+            anyhow::bail!("expected definition and reference")
+        };
+        assert_eq!(definition.kind, SymbolKind::Definition);
+        assert_eq!(reference.kind, SymbolKind::Reference);
+        assert!(reference.range.start < definition.range.start);
+        let wire = json!({"start": {"line":0,"character":15}, "end":{"line":0,"character":19}});
+        assert_eq!(
+            Encoding::Utf16.range_from_lsp(&next, &wire),
+            Some(reference.range.clone())
+        );
+        let declaration = next
+            .declaration_at(&definition.range)
+            .context("declaration")?;
+        assert_eq!(
+            coordinates::text_in(next.as_rope(), declaration)?,
+            "fn café(){}"
+        );
+        let before = first.syntax().occurrences.first().context("old syntax")?;
+        let after = next.syntax().occurrences.first().context("new syntax")?;
+        assert_eq!(before.version, "v1");
+        assert_eq!(after.version, "v2");
+        assert_ne!(before.occurrence_id, after.occurrence_id);
+        Ok(())
+    }
+
+    #[test]
     fn malformed_syntax_and_missing_reference_queries_never_imply_resolution() -> Result<()> {
         let query = "(function_item name: (identifier) @name) @definition.function";
         let declarations =
@@ -379,8 +496,15 @@ mod tests {
             start,
             end: start + 1,
         };
-        let parsed = calls.extract("id", "test.rs", "v", source)?;
-        assert_eq!(parsed.index_status, "parse_error");
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1)?, source).into_snapshot();
+        let parsed = calls.snapshot(
+            "id",
+            "test.rs",
+            "v",
+            &buffer,
+            &crate::hash(source.as_bytes()),
+        )?;
+        assert_eq!(parsed.syntax().index_status, "parse_error");
         assert_eq!(
             parsed
                 .selection(&range)
@@ -390,8 +514,15 @@ mod tests {
                 .confidence,
             "unresolved"
         );
-        let parsed = declarations.extract("id", "test.rs", "v", source)?;
-        assert_eq!(parsed.coverage["references_configured"], false);
+        assert!(parsed.symbols().is_none());
+        let parsed = declarations.snapshot(
+            "id",
+            "test.rs",
+            "v",
+            &buffer,
+            &crate::hash(source.as_bytes()),
+        )?;
+        assert_eq!(parsed.syntax().coverage["references_configured"], false);
         assert!(parsed.selection(&range).references.is_empty());
         Ok(())
     }

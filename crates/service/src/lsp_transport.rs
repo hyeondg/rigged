@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use coordinates::lsp::Encoding;
 use futures_util::StreamExt;
 use protocol::MAX_FRAME_BYTES;
 use serde_json::{Value, json};
@@ -12,9 +14,9 @@ use tokio::sync::mpsc;
 use tokio_util::bytes::{Buf, BytesMut};
 use tokio_util::codec::{Decoder, FramedRead};
 use url::Url;
+use workspace::Document;
 
 use super::{Config, Snapshot};
-use coordinates::lsp::{Encoding, Lines};
 
 struct Frames;
 
@@ -49,9 +51,7 @@ impl Decoder for Frames {
 }
 
 pub(super) struct Mirror {
-    pub id: String,
-    pub hash: String,
-    pub lines: Lines,
+    pub document: Arc<Document>,
     pub version: i32,
 }
 
@@ -208,7 +208,7 @@ impl Server {
                 snapshot
                     .documents
                     .get(*uri)
-                    .is_none_or(|new| new.id != old.id)
+                    .is_none_or(|new| new.id != old.document.id)
             })
             .map(|(uri, _)| uri.clone())
             .collect();
@@ -218,19 +218,18 @@ impl Server {
             self.mirrors.remove(&uri);
         }
         for (uri, doc) in &snapshot.documents {
-            let old = self.mirrors.get(uri);
-            if old.is_some_and(|old| old.hash == doc.hash) {
-                continue;
-            }
-            let text = doc.rope.to_string();
-            let version = if let Some(old) = old {
+            let version = if let Some(old) = self.mirrors.get_mut(uri) {
+                if old.document.content_hash == doc.content_hash {
+                    Arc::clone_from(&mut old.document, doc);
+                    continue;
+                }
                 let version = old
                     .version
                     .checked_add(1)
                     .context("LSP version exhausted")?;
-                let mut change = json!({"text":text});
+                let mut change = json!({"text":doc.text()});
                 if mode == Some(2) {
-                    change["range"] = old.lines.full_range(self.encoding)?;
+                    change["range"] = self.encoding.full_range(old.document.snapshot())?;
                 }
                 self.notify(
                     "textDocument/didChange",
@@ -241,7 +240,7 @@ impl Server {
             } else {
                 self.notify(
                     "textDocument/didOpen",
-                    json!({"textDocument":{"uri":uri,"languageId":config.language_id,"version":1,"text":text}}),
+                    json!({"textDocument":{"uri":uri,"languageId":config.language_id,"version":1,"text":doc.text()}}),
                 )
                 .await?;
                 1
@@ -249,9 +248,7 @@ impl Server {
             self.mirrors.insert(
                 uri.clone(),
                 Mirror {
-                    id: doc.id.clone(),
-                    hash: doc.hash.clone(),
-                    lines: Lines::new(doc.rope.clone()),
+                    document: Arc::clone(doc),
                     version,
                 },
             );

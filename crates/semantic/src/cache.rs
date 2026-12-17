@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use tree_sitter::Tree;
 
-use super::ParsedDocument;
 use super::index::SymbolIndex;
+use super::{ParsedDocument, SemanticIndex};
 
 const MAX_DOCUMENTS: usize = 16;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -25,11 +25,18 @@ pub(super) enum Lookup {
 }
 
 impl SyntaxCache {
-    pub fn hit(&mut self, id: &str, path: &str, content_hash: &str) -> Option<Arc<ParsedDocument>> {
+    pub fn hit(
+        &mut self,
+        id: &str,
+        path: &str,
+        content_hash: &str,
+        version: &str,
+    ) -> Option<Arc<ParsedDocument>> {
         let position = self.entries.iter().position(|(doc, _)| {
             doc.document_id == id && doc.path == path && doc.content_hash == content_hash
         })?;
-        let entry = self.entries.remove(position)?;
+        let mut entry = self.entries.remove(position)?;
+        SemanticIndex::retag(&mut entry.0, version);
         let parsed = Arc::clone(&entry.0);
         self.entries.push_front(entry);
         Some(parsed)

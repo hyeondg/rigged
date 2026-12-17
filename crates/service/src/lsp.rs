@@ -17,10 +17,10 @@ use protocol::MAX_FRAME_BYTES;
 use query::Report;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use text::Rope;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use transport::Server;
 use url::Url;
+use workspace::Document;
 
 use super::{Service, validate_source_path};
 
@@ -54,17 +54,10 @@ pub struct Manager {
     by_extension: BTreeMap<String, Arc<Provider>>,
 }
 
-struct Document {
-    id: String,
-    hash: String,
-    path: String,
-    rope: Rope,
-}
-
 struct Snapshot {
     root: PathBuf,
     version: String,
-    documents: BTreeMap<String, Document>,
+    documents: BTreeMap<String, Arc<Document>>,
     uri: String,
     selection: ByteRange,
     positions: BTreeSet<usize>,
@@ -163,9 +156,8 @@ impl Manager {
         let mut documents = BTreeMap::new();
         let mut source_uri = None;
         let mut bytes = 0;
-        for (id, path, hash, rope) in service.workspace.primary().unambiguous_documents() {
-            let path = path.to_str()?;
-            let id = id.to_string();
+        for document in service.workspace.primary().unambiguous_documents() {
+            let path = document.path.to_str()?;
             if !self
                 .provider(path)
                 .is_some_and(|other| Arc::ptr_eq(other, provider))
@@ -173,7 +165,7 @@ impl Manager {
             {
                 continue;
             }
-            bytes += rope.len();
+            bytes += document.byte_length();
             if documents.len() >= 256 || bytes > 16 * 1024 * 1024 {
                 page["coverage"]["lsp"] = "mirror_limit".into();
                 return None;
@@ -181,22 +173,14 @@ impl Manager {
             let uri = Url::from_file_path(service.root.join(path))
                 .ok()?
                 .to_string();
-            if source["document_id"] == id {
+            if source["document_id"] == document.id.to_string() {
                 source_uri = Some(uri.clone());
             }
             if documents.contains_key(&uri) {
                 page["coverage"]["lsp"] = "unavailable_path".into();
                 return None;
             }
-            documents.insert(
-                uri,
-                Document {
-                    id,
-                    path: path.into(),
-                    hash: hash.into(),
-                    rope: rope.clone(),
-                },
-            );
+            documents.insert(uri, Arc::clone(document));
         }
         let Some(uri) = source_uri else {
             page["coverage"]["lsp"] = "unavailable_path".into();
@@ -279,11 +263,11 @@ impl Completion {
     pub(super) fn finish(mut self, service: &mut Service) -> Value {
         let snapshot = &self.snapshot;
         let status = if snapshot.version != service.workspace.primary().head_version()
-            || snapshot
-                .documents
-                .values()
-                .any(|doc| validate_source_path(&service.root, &doc.path).is_err())
-        {
+            || snapshot.documents.values().any(|doc| {
+                doc.path_str()
+                    .and_then(|path| validate_source_path(&service.root, path))
+                    .is_err()
+            }) {
             "stale"
         } else {
             match self.report {

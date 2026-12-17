@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use coordinates::{
-    Anchors, Edit, EditBatch, Projection, Resolution, initialize,
-    lsp::{Encoding, Lines},
-    syntax, text_in, validate,
+    Anchors, Edit, EditBatch, Projection, Resolution, initialize, lsp::Encoding, syntax, text_in,
+    validate,
 };
 use loro::LoroDoc;
 use text::{Buffer, BufferId, BufferSnapshot, ReplicaId};
@@ -34,18 +33,17 @@ fn one_selection_crosses_replicated_history_rope_lsp_and_syntax() -> Result<()> 
     assert_eq!(name.start_position().column, bytes.start);
     assert_eq!(name.end_position().column, bytes.end);
     let anchors = Anchors::capture(&text, bytes.clone())?;
-    let mirror = Lines::new(buffer.as_rope().clone());
     for (encoding, column) in [
         (Encoding::Utf8, 12),
         (Encoding::Utf16, 10),
         (Encoding::Utf32, 9),
     ] {
         let wire = serde_json::json!({
-            "start": mirror.position(bytes.start, encoding)?,
-            "end": mirror.position(bytes.end, encoding)?,
+            "start": encoding.point_to_lsp(&buffer, bytes.start)?,
+            "end": encoding.point_to_lsp(&buffer, bytes.end)?,
         });
         assert_eq!(wire["start"]["character"], column);
-        assert_eq!(mirror.range(&wire, encoding), Some(bytes.clone()));
+        assert_eq!(encoding.range_from_lsp(&buffer, &wire), Some(bytes.clone()));
     }
     let prefix = "// 한\n";
     let mut edits = [
@@ -279,16 +277,25 @@ fn wire_bounds_require_a_snapshot_and_index_bounds_never_extend_text() -> Result
 fn replacement_range_uses_the_old_mirror_and_negotiated_units() -> Result<()> {
     use serde_json::json;
     let source = "x\r\n한🙂";
-    let lines = Lines::new(source.into());
+    let buffer = text::Buffer::new_normalized(
+        ReplicaId::LOCAL,
+        BufferId::new(1)?,
+        text::LineEnding::Unix,
+        source.into(),
+    )
+    .into_snapshot();
     for (name, column) in [("utf-8", 7), ("utf-16", 3), ("utf-32", 2)] {
         let encoding = Encoding::parse(&json!(name))?;
         assert_eq!(encoding.name(), name);
-        let full = lines.full_range(encoding)?;
+        let full = encoding.full_range(&buffer)?;
         assert_eq!(full["start"], json!({"line":0,"character":0}));
         assert_eq!(full["end"], json!({"line":1,"character":column}));
-        assert_eq!(lines.range(&full, encoding), Some(0..source.len()));
+        assert_eq!(
+            encoding.range_from_lsp(&buffer, &full),
+            Some(0..source.len())
+        );
         let reversed = json!({"start":full["end"],"end":full["start"]});
-        assert_eq!(lines.range(&reversed, encoding), None);
+        assert_eq!(encoding.range_from_lsp(&buffer, &reversed), None);
     }
     assert_eq!(Encoding::parse(&json!(null))?.name(), "utf-16");
     assert!(Encoding::parse(&json!("unknown")).is_err());

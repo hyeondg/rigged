@@ -20,7 +20,6 @@ protocol.workspace = true
 reqwest.workspace = true
 rig.workspace = true
 rig-reqwest.workspace = true
-text.workspace = true
 rustix.workspace = true
 rustls.workspace = true
 semantic.workspace = true

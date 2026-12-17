@@ -74,9 +74,10 @@ without extending the corresponding text slice.
    old tree using the common UTF-8 prefix and suffix of the two snapshots.
    This covers disjoint edits, imports and backward history reads. Grammar
    selection, query execution and symbol classification stay in semantic.
-5. [LSP transport](../../crates/service/src/lsp_transport.rs) maintains a
-   rope per mirrored document. Incoming links use the destination mirror
-   for target ranges and the source mirror for origin ranges.
+5. [LSP transport](../../crates/service/src/lsp_transport.rs) retains the
+   shared immutable document and server version for each URI. Incremental
+   replacements use the previous snapshot. Incoming links use the destination
+   snapshot for target ranges and the source snapshot for origin ranges.
 
 The VS Code and Neovim clients still translate native editor selections
 at the protocol boundary. The Rust owner checks received byte ranges.
@@ -108,10 +109,10 @@ are private. Their public types and functions are re-exported at the root.
 |---|---|---|
 | Decode and read | `ByteRange`, `selection`, `validate`, `text_in`, `slice` | Supply the snapshot named by the request. Check raw ranges before indexing. |
 | Compare intervals | `encloses`, `overlaps`, `search_end` | Use ordered ranges in the same snapshot. Never slice at an artificial search end. |
-| Inspect a rope | `line_count`, `lines`, `matches_text` | Compare text separately from document identity and history. |
+| Inspect a rope | `line_count`, `matches_text` | Compare text separately from document identity and history. |
 | Track a selection | `Anchors::{capture, validate, verify_at_origin, resolve}`, `Resolution`, `Projection::{is_deleted, is_partially_deleted}` | Supply the correct Loro root and checkout. Validate imported records before resolution. |
 | Change text | `Edit`, `EditBatch::{new, snapshot, apply}`, `initialize`, `replace` | Pin the preimage, enforce permissions and commit or roll back the transaction. |
-| Exchange LSP positions | `lsp::Encoding::{parse, name}`, `lsp::Lines::{new, position, full_range, range}` | Use the encoding negotiated by this server and the mirror for the relevant URI and version. |
+| Exchange LSP positions | `lsp::Encoding::{parse, name, point_to_lsp, full_range, range_from_lsp}` | Use the encoding negotiated by this server and the mirror for the relevant URI and version. |
 | Parse source | `syntax::{input, range, edited}` | Pair the old tree with its source. Reparse after editing the copy. |
 
 ### Surface changes and migration
@@ -120,8 +121,8 @@ are private. Their public types and functions are re-exported at the root.
 |---|---|---|
 | P1 | Removed `local_anchors` and `local_bytes`. Their only caller was the round-trip test. Read the rope directly for one revision. Use `Anchors` for cross-revision selection identity. | Low within the repository. The old test also checked a foreign Zed buffer, a contract the crate no longer offers. |
 | P1 | Removed `syntax::points`. Only the integration test requested an arbitrary rope range as two Tree-sitter points. Nodes already expose their positions. | Low. Keep the private point calculation for incremental edits. |
-| P1 | Inlined `Lines::encode_range` into its only production caller, `full_range`. To send another interval, validate it and encode its endpoints with `position`. | Low. The transport sends complete replacements. |
-| P1 | Made `Lines::offset` private. Incoming links, symbols and lenses decode ordered pairs through `range`. | Low. External users of an isolated position would need a zero-width range. |
+| P1 | Use `Encoding::full_range` for a replacement. To send another interval, validate it and encode its endpoints with `point_to_lsp`. | Low. The transport sends complete replacements. |
+| P1 | Keep `Encoding::offset` private. Incoming links, symbols and lenses decode ordered pairs through `range_from_lsp`. | Low. External users of an isolated position would need a zero-width range. |
 | P1 | Folded `Projection::is_original_caret` into `is_deleted`. The direct predicate is `original_count == 0`. | Low. Checking only `bytes.is_empty()` would misclassify deletions. |
 
 These are Rust source changes. Stored anchors and editor protocol fields are
@@ -143,7 +144,7 @@ Trace [mutation input](../../crates/workspace/src/mutation.rs) through
 | P2 | Keep `slice` for now. Consider direct `str::get` if consolidating semantic readers. | Low. It adds no validation beyond `get`, but semantic selectors, registry, index and memory all use its borrowed, fallible result. |
 | P0 | Keep `encloses` distinct from `overlaps`. | High. A symbol spanning `2..5` encloses `5..5` yet does not intersect it. Link validation and interval queries answer different questions. |
 | P0 | Keep `search_end` shared by summary construction, pruning and overlap tests. | High. A caret at byte 5 occupies `5..6` for search only. Two equal carets must meet, including at EOF. Applying this expansion to text would select an extra byte. |
-| P1 | Keep `line_count` and `lines`. | Medium. Document metadata uses the last LF row plus one. Service snapshot capture needs actual strings, preserving a trailing empty line. Replacing this with `str::lines` loses that line. |
+| P1 | Keep `line_count`. | Medium. Document metadata uses the last LF row plus one. Service snapshot capture needs actual strings, preserving a trailing empty line. Replacing this with `str::lines` loses that line. |
 | P1 | Keep `matches_text` as a chunk comparison. | Medium. Projection reuse, integration checks and service selection compare full content without another flat copy. Equal text alone never proves equal CRDT history. |
 
 ### Persistent selection evidence
@@ -201,10 +202,10 @@ See [LSP transport](../../crates/service/src/lsp_transport.rs),
 | Priority | Entity and change | Invariant and risk |
 |---|---|---|
 | P0 | Keep `Encoding::{Utf8, Utf16, Utf32}`, `parse` and `name`. | High. Missing negotiation defaults to UTF-16. Reject unsupported encodings. Report the negotiated name in provider metadata. |
-| P0 | Keep `Lines { rope }` and `new`. | High. Each mirror belongs to one version and URI. Origin and destination ranges may require different ropes. |
-| P0 | Keep `position` and private `splits_crlf`. | High. Reject invalid UTF-8 boundaries and the interior of CRLF. Use byte columns, UTF-16 units or scalar counts since LF. |
+| P0 | Borrow `Document::snapshot()` from the shared document. | High. Each mirror belongs to one version and URI. Origin and destination ranges may require different ropes. |
+| P0 | Keep `point_to_lsp` and private `splits_crlf`. | High. Reject invalid UTF-8 boundaries and the interior of CRLF. Use byte columns, UTF-16 units or scalar counts since LF. |
 | P0 | Keep `full_range`. | High. Incremental replacement covers the old mirror from byte zero to its EOF, even when the new text is shorter. |
-| P0 | Keep private `offset` and public `range`. | High. Reject invalid rows, clipped columns, split surrogates, split characters, CRLF interiors and reversed pairs. UTF-16 must round-trip exactly. UTF-32 scanning must stop at LF. |
+| P0 | Keep private `offset` and public `range_from_lsp`. | High. Reject invalid rows, clipped columns, split surrogates, split characters, CRLF interiors and reversed pairs. UTF-16 must round-trip exactly. UTF-32 scanning must stop at LF. |
 | P2 | Consider using `Node::byte_range` directly in the registry instead of `syntax::range`. | Low. It is a pass-through with many production calls via the alias `node_range`. Preserve half-open offsets from the parsed snapshot. |
 | P0 | Keep `syntax::input`. | High. Parser callbacks may resume inside a multibyte scalar. Return the byte suffix or empty input at EOF. A string slice would reject valid parser requests. |
 | P0 | Keep `syntax::edited`, private `replacement` and `point`. | High. Edit a clone so a failed parse leaves the cache intact. Strip a common scalar prefix and a nonoverlapping suffix. Compute LF rows and UTF-8 byte columns for all three splice points. Reparse the copy before reading nodes. |

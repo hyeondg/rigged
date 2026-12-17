@@ -9,7 +9,7 @@
 //! # Public API
 //!
 //! - Decode [selection], then [validate] against the owning rope. Read with
-//!   [text_in] or [slice()]. Use [line_count], [lines] and [matches_text] for snapshots.
+//!   [text_in] or [slice()]. Use [line_count] and [matches_text] for snapshots.
 //! - [encloses] admits a caret at the end. [overlaps] and [search_end] use
 //!   half-open index bounds, so the same caret falls outside a nonempty span.
 //! - [Anchors] tracks a selection across revisions. [Resolution] distinguishes
@@ -21,11 +21,13 @@
 //!
 //! # Example
 //!
-//!     use coordinates::lsp::{Encoding, Lines};
+//!     use coordinates::lsp::Encoding;
 //!     use serde_json::json;
-//!     let mirror = Lines::new("a🙂b".into());
+//!     use text::{Buffer, BufferId, ReplicaId};
+//!     let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1)?, "a🙂b").into_snapshot();
 //!     let selection = json!({"start":{"line":0,"character":1},"end":{"line":0,"character":3}});
-//!     assert_eq!(mirror.range(&selection, Encoding::Utf16), Some(1..5));
+//!     assert_eq!(Encoding::Utf16.range_from_lsp(&buffer, &selection), Some(1..5));
+//!     # Ok::<(), anyhow::Error>(())
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;

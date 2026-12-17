@@ -20,7 +20,7 @@ use tree_sitter::{
 
 use super::cache::{Lookup, SyntaxCache};
 use super::index::SymbolIndex;
-use super::{ByteRange, Occurrence, ParsedDocument, Reference, hash};
+use super::{BufferSnapshot, ByteRange, Occurrence, ParsedDocument, Reference, hash};
 
 const ADAPTER: &str = "teammates-semantic-v2;tree-sitter-0.27.2";
 const MAX_NODES: usize = 200_000;
@@ -222,14 +222,20 @@ impl SemanticIndex {
         version: &str,
         text: &str,
     ) -> Result<ParsedDocument> {
-        let parsed = self.indexed(document_id, path, version, text)?;
-        let mut output = Arc::unwrap_or_clone(parsed);
-        if output.version != version {
+        let mut parsed = self.indexed(document_id, path, version, text)?;
+        Self::retag(&mut parsed, version);
+        Ok(Arc::unwrap_or_clone(parsed))
+    }
+
+    // A syntax cache hit can come from another checkout with identical bytes.
+    pub(super) fn retag(parsed: &mut Arc<ParsedDocument>, version: &str) {
+        if parsed.version != version {
+            let output = Arc::make_mut(parsed);
             output.version = version.into();
             for symbol in &mut output.occurrences {
                 symbol.version = version.into();
                 symbol.occurrence_id = occurrence_id(
-                    document_id,
+                    &output.document_id,
                     version,
                     output.parser_fingerprint.as_deref().unwrap_or_default(),
                     &symbol.kind,
@@ -237,21 +243,18 @@ impl SemanticIndex {
                 );
             }
         }
-        Ok(output)
     }
 
-    // The cache records the frontier at which a syntax tree was built. Only
-    // extract() exports versioned occurrences, retagging all IDs on a hit.
-    pub fn for_selection(
+    /// Bind syntax to the given text snapshot. Supply the SHA-256 digest of
+    /// these exact bytes so a cache hit can avoid scanning the rope.
+    pub fn snapshot<'a>(
         &self,
         id: &str,
         path: &str,
         version: &str,
-        text: &text::Rope,
+        text: &'a text::BufferSnapshot,
         content_hash: &str,
-    ) -> Result<Arc<ParsedDocument>> {
-        // The owner has already hashed this immutable Rope. Avoid flattening it
-        // again on a warm query. This shortcut never supplies discussion spans.
+    ) -> Result<BufferSnapshot<'a>> {
         if let Ok(Some(language)) = self.selected_language(id, path)
             && let Some(grammar) = self
                 .entries
@@ -261,11 +264,16 @@ impl SemanticIndex {
                 .cache
                 .lock()
                 .map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?
-                .hit(id, path, content_hash)
+                .hit(id, path, content_hash, version)
         {
-            return Ok(parsed);
+            return Ok(BufferSnapshot {
+                text,
+                syntax: parsed,
+            });
         }
-        self.indexed(id, path, version, &text.to_string())
+        let mut syntax = self.indexed(id, path, version, &text.text())?;
+        Self::retag(&mut syntax, version);
+        Ok(BufferSnapshot { text, syntax })
     }
 
     pub(super) fn indexed(

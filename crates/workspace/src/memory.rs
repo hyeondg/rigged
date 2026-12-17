@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::{AnnotationId, ClaimId, DeltaId, Method, ReplyId, RootId, Version};
 use rusqlite::{Connection, params};
-use semantic::{ByteRange, SemanticIndex};
+use semantic::{ByteRange, SemanticIndex, Symbol, SymbolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -597,29 +597,12 @@ impl Hit {
 struct Search {
     revision: String,
     corpus: Connection,
-    symbols: BTreeMap<String, BTreeMap<DocumentId, SymbolOccurrence>>,
+    symbols: BTreeMap<String, BTreeMap<DocumentId, Symbol>>,
     by_file: BTreeMap<DocumentId, BTreeSet<String>>,
     indexed: usize,
     definitions: usize,
     references: usize,
     truncated: bool,
-}
-
-enum SymbolOccurrence {
-    Definition(ByteRange),
-    Reference(ByteRange),
-}
-
-impl SymbolOccurrence {
-    fn range(&self) -> &ByteRange {
-        match self {
-            Self::Definition(range) | Self::Reference(range) => range,
-        }
-    }
-
-    fn is_definition(&self) -> bool {
-        matches!(self, Self::Definition(_))
-    }
 }
 
 impl Search {
@@ -665,16 +648,18 @@ impl Search {
                     continue;
                 }
                 budget -= size;
-                let text = file.snapshot().text();
-                insert.execute(params![
-                    id.to_string(),
-                    None::<String>,
-                    None::<String>,
-                    path,
-                    text
-                ])?;
                 search.indexed += 1;
+                let mut index_text = |text: &str| {
+                    insert.execute(params![
+                        id.to_string(),
+                        None::<String>,
+                        None::<String>,
+                        path,
+                        text
+                    ])
+                };
                 if file.path_candidates.len() != 1 {
+                    index_text(&file.text())?;
                     continue;
                 }
                 // Child syntax uses startup grammar rules without inheriting a
@@ -685,42 +670,32 @@ impl Search {
                 } else {
                     id.to_string()
                 };
-                let parsed = semantics.extract(&key, path, &version, &text)?;
-                if parsed.coverage["complete"] != true {
+                let snapshot = semantics.snapshot(
+                    &key,
+                    path,
+                    &version,
+                    file.snapshot(),
+                    &file.content_hash,
+                )?;
+                let parsed = snapshot.syntax();
+                index_text(&parsed.text)?;
+                let Some(symbols) = snapshot.symbols() else {
                     continue;
-                }
+                };
                 search.definitions += 1;
                 search.references += usize::from(parsed.coverage["references_configured"] == true);
-                let mut record = |name: &str, occurrence: SymbolOccurrence| {
+                for (name, symbol) in symbols {
                     if name.is_empty() || name.len() > 512 {
-                        return;
+                        continue;
                     }
-                    search.by_file.entry(*id).or_default().insert(name.into());
+                    let name = name.into_owned();
+                    search.by_file.entry(*id).or_default().insert(name.clone());
                     search
                         .symbols
-                        .entry(name.into())
+                        .entry(name)
                         .or_default()
                         .entry(*id)
-                        .or_insert(occurrence);
-                };
-                for symbol in &parsed.occurrences {
-                    if symbol.parse_quality == "complete"
-                        && let Some(range) = &symbol.name_range
-                    {
-                        record(&symbol.name, SymbolOccurrence::Definition(range.clone()));
-                        if let Some(parent) = &symbol.parent_name {
-                            record(
-                                &format!("{parent}::{}", symbol.name),
-                                SymbolOccurrence::Definition(range.clone()),
-                            );
-                        }
-                    }
-                }
-                for reference in &parsed.references {
-                    let range = &reference.range;
-                    if let Some(name) = coordinates::slice(&text, range) {
-                        record(name, SymbolOccurrence::Reference(range.clone()));
-                    }
+                        .or_insert(symbol);
                 }
             }
             for namespace in ["annotations", "replies"] {
@@ -839,7 +814,7 @@ impl Search {
                     if visited > MAX_EXPANSION {
                         return true;
                     }
-                    if target.is_definition() == source.is_definition() || hits.contains_key(id) {
+                    if target.kind == source.kind || hits.contains_key(id) {
                         continue;
                     }
                     let candidate = Hit {
@@ -848,10 +823,10 @@ impl Search {
                         symbol: Some(SymbolEvidence::Via {
                             name: name.clone(),
                             via_file_id: *seed,
-                            via_range: source.range().clone(),
-                            range: target.range().clone(),
+                            via_range: source.range.clone(),
+                            range: target.range.clone(),
                             confidence: "name_only",
-                            definition: target.is_definition(),
+                            definition: target.kind == SymbolKind::Definition,
                         }),
                         ..Hit::default()
                     };
@@ -912,20 +887,16 @@ impl View {
             for (rank, (id, symbol)) in symbols.iter().take(MAX_SEEDS).enumerate() {
                 let hit = hits.entry(*id).or_default();
                 hit.score += 2.0 / (61 + rank) as f64;
-                hit.reasons.insert(if symbol.is_definition() {
-                    "definition"
-                } else {
-                    "reference_candidate"
-                });
+                let (reason, confidence) = match symbol.kind {
+                    SymbolKind::Definition => ("definition", "syntax"),
+                    SymbolKind::Reference => ("reference_candidate", "name_only"),
+                };
+                hit.reasons.insert(reason);
                 hit.symbol = Some(SymbolEvidence::Direct {
                     name: query.to_owned(),
-                    range: symbol.range().clone(),
-                    definition: symbol.is_definition(),
-                    confidence: if symbol.is_definition() {
-                        "syntax"
-                    } else {
-                        "name_only"
-                    },
+                    range: symbol.range.clone(),
+                    definition: symbol.kind == SymbolKind::Definition,
+                    confidence,
                 });
             }
         }

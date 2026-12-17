@@ -289,14 +289,9 @@ fn expand_semantic(
 ) -> Result<Value> {
     let id = view.id;
     let version = &view.version;
-    let parsed = provider.for_selection(
-        &id.to_string(),
-        view.path_str()?,
-        &version.to_string(),
-        view.rope(),
-        &view.content_hash,
-    )?;
-    let selection = parsed.selection(range);
+    let snapshot = view.language_snapshot(provider, &version.to_string())?;
+    let parsed = snapshot.syntax();
+    let selection = snapshot.selection(range);
     let mut regions = Vec::new();
     let mut remaining = PAGE_BYTES;
     let mut truncated = selection.truncated;
@@ -322,7 +317,8 @@ fn expand_semantic(
             let mut discussions = Discussions::default();
             discussions.extend(threads.intersecting(symbol.range.clone()))?;
             let mut preview = discussions.page(doc, &handle, 0)?;
-            preview["text"] = view.text_in(symbol.range.clone())?.into();
+            preview["text"] =
+                coordinates::text_in(snapshot.as_rope(), symbol.range.clone())?.into();
             let size = serde_json::to_vec(&preview)?.len();
             if size <= remaining {
                 remaining -= size;

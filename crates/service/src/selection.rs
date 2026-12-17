@@ -107,19 +107,19 @@ impl Service {
             );
             (id, version)
         } else {
-            let Some((id, ..)) =
+            let Some(document) =
                 self.workspace
                     .primary()
                     .unambiguous_documents()
-                    .find(|(_, path, _, rope)| {
-                        path.to_str() == Some(snapshot.path.as_str())
-                            && coordinates::matches_text(rope, text)
+                    .find(|document| {
+                        document.path.to_str() == Some(snapshot.path.as_str())
+                            && coordinates::matches_text(document.rope(), text)
                     })
             else {
                 return Ok(None);
             };
             (
-                id.to_string(),
+                document.id.to_string(),
                 self.workspace.primary().head_version().to_owned(),
             )
         };

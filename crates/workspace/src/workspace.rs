@@ -340,13 +340,11 @@ impl Thread {
         self.snapshot.token()
     }
 
-    /// Yields `(id, path, content_hash, rope)` for active documents with a unique path.
+    /// Borrows the shared snapshots of active documents with a unique path.
     ///
     /// Excludes documents with multiple candidates and paths claimed by another
     /// active document. Use [`Self::documents`] to inspect conflicts.
-    pub fn unambiguous_documents(
-        &self,
-    ) -> impl Iterator<Item = (DocumentId, &Path, &str, &text::Rope)> {
+    pub fn unambiguous_documents(&self) -> impl Iterator<Item = &Arc<Document>> {
         let mut claimed = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
         for document in self.snapshot.documents.values().filter(|doc| !doc.retired) {
@@ -356,14 +354,8 @@ impl Thread {
                 }
             }
         }
-        self.snapshot.documents.iter().filter_map(move |(id, doc)| {
-            (!doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path))
-                .then_some((
-                    *id,
-                    doc.path.as_path(),
-                    doc.content_hash.as_str(),
-                    doc.rope(),
-                ))
+        self.snapshot.documents.values().filter(move |doc| {
+            !doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)
         })
     }
 
