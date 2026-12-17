@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use protocol::{Access, Actor, Grants};
+use protocol::{Actor, Grants};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,8 +18,12 @@ pub struct Command {
 }
 
 impl Command {
-    pub fn access(&self) -> Access {
-        Access::Agent(self.grants)
+    pub fn actor(&self, replica: &str, id: &str) -> Actor {
+        Actor::agent(replica, id, self.name.as_deref()).with_grants(self.grants)
+    }
+
+    pub fn grants(&self) -> Grants {
+        self.grants.effective()
     }
 }
 
@@ -95,12 +99,11 @@ impl Registry {
         let actors = self
             .agents
             .iter()
-            .map(|(id, command)| (id, Actor::agent(replica, id, command.name.as_deref())))
+            .map(|(id, command)| (id, command.actor(replica, id)))
             .collect::<BTreeMap<_, _>>();
-        let access = self
-            .agents
+        let access = actors
             .iter()
-            .map(|(id, command)| (id, command.access()))
+            .map(|(id, actor)| (id, actor.access_metadata()))
             .collect::<BTreeMap<_, _>>();
         let mut info = self.info();
         info["access"] = json!(access);

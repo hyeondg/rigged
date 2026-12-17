@@ -6,7 +6,7 @@ mod permission;
 pub use actor::{Actor, ActorKind};
 pub use identity::*;
 pub use method::Method;
-pub use permission::{Access, Grants, Permission};
+pub use permission::{Grants, Permission};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -57,13 +57,50 @@ pub struct Run {
     pub snapshot_id: SnapshotId,
     pub prompt: String,
     pub agent_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(flatten, with = "run_actor")]
     pub actor: Option<Actor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<Access>,
     pub status: String,
     pub generation: String,
     pub answer: Option<String>,
+}
+
+impl Run {
+    /// Missing historical attribution and human identities cannot authorize agent tools.
+    pub fn agent(&self) -> anyhow::Result<&Actor> {
+        self.actor
+            .as_ref()
+            .filter(|actor| matches!(actor.kind, ActorKind::Agent { .. }))
+            .ok_or_else(|| anyhow::anyhow!("permission_denied: missing agent identity"))
+    }
+}
+
+// Keep the v1 access projection at the wire boundary. A second role is never authoritative.
+mod run_actor {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        actor: &Option<Actor>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut fields = serializer.serialize_map(None)?;
+        if let Some(actor) = actor {
+            fields.serialize_entry("actor", actor)?;
+            fields.serialize_entry("access", &actor.access_metadata())?;
+        }
+        fields.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Actor>, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            actor: Option<Actor>,
+        }
+        Ok(Fields::deserialize(deserializer)?.actor)
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -358,11 +358,12 @@ impl Service {
         let actor = self
             .workspace
             .primary()
-            .agent_actor(&input.actor_id, profile.name.as_deref());
+            .agent_actor(&input.actor_id, profile.name.as_deref())
+            .with_grants(profile.grants);
         let context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
-            "grants":profile.grants,"allow_subagent_drafts":allow_subagent_drafts,
+            "allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
         let capture = Self::workspace_capture(&document, &document.version)?;
         let (run, receipt) = self.store.start_native(
@@ -510,19 +511,19 @@ impl Service {
         let version = context["version"]
             .as_str()
             .context("missing native version")?;
-        let grants: Grants = serde_json::from_value(context["grants"].clone())?;
+        let actor = run.agent()?;
         match input {
             Input::Read(id) | Input::Memory(id) if id != file => {
                 Ok(Outcome::Denied("permission_denied"))
             }
-            Input::Read(_) if grants.allows(Permission::ReadFile) => {
+            Input::Read(_) if actor.allows(Permission::ReadFile) => {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
                     json!({"thread_id":thread,"version":version,"file_id":file,
                     "path":snapshot.path,"content_hash":snapshot.text_hash(),"text":snapshot.text()}),
                 ))
             }
-            Input::Memory(_) if grants.allows(Permission::ReadContext) => {
+            Input::Memory(_) if actor.allows(Permission::ReadContext) => {
                 let page = self.workspace.memory(
                     Method::MemoryForFile,
                     &json!({"thread_id":thread,"file_id":file,"version":version}),
@@ -543,7 +544,7 @@ impl Service {
                     "evidence":evidence,"discussion_ids":item["discussion_ids"]}),
                 ))
             }
-            Input::Propose(patch) if grants.allows(Permission::ProposeEdit) => {
+            Input::Propose(patch) if actor.allows(Permission::ProposeEdit) => {
                 let branch = self.workspace.scoped_thread(thread)?;
                 let current = branch.document(file, None)?;
                 if current.retired
@@ -627,7 +628,8 @@ impl Service {
             return deny(&mut self.store, "unavailable");
         };
         let profile_revision = profile.revision()?;
-        let mut source: Grants = serde_json::from_value(context["grants"].clone())?;
+        let author = parent.agent()?;
+        let mut source = author.grants;
         source.allow_drafts = spawn && context["allow_subagent_drafts"] == true;
         profile.restrict_to(source);
         let thread = string(context, "thread_id")?;
@@ -639,13 +641,12 @@ impl Service {
         let document = branch.document(&file, Some(version))?;
         let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
         let (identity, child_actor, fork) = if spawn {
-            let author: Actor = serde_json::from_value(context["actor"].clone())?;
             let child =
                 Actor::delegated_agent(name.as_deref().unwrap_or(&profile_actor.name), author.id);
             (
                 format!("native:subagent:{}", child.id),
                 child,
-                Some(branch.stage_fork(version, author)?),
+                Some(branch.stage_fork(version, author.clone())?),
             )
         } else {
             (actor.clone(), profile_actor, None)
@@ -664,7 +665,7 @@ impl Service {
             "task_id":task,"revision":if spawn {json!(0)} else {context["revision"].clone()},
             "thread_id":scope["thread_id"],"version":scope["version"],"file_id":file,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":profile_revision,
-            "actor":child_actor,"profile_actor_id":actor,"model":profile.model,"grants":profile.grants,
+            "actor":child_actor.with_grants(profile.grants),"profile_actor_id":actor,"model":profile.model,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":0},
             "parent":{"task_id":context["task_id"],"run_id":parent.id,"generation":parent.generation,"actor_id":parent.agent_id,
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
@@ -787,7 +788,7 @@ impl Service {
         let key = profile
             .credential()
             .context("unavailable: missing native provider credential")?;
-        profile.restrict_to(serde_json::from_value(context["grants"].clone())?);
+        profile.restrict_to(run.agent()?.grants);
         let file = string(context, "file_id")?.to_owned();
         let version = context["version"]
             .as_str()
@@ -807,10 +808,13 @@ impl Service {
             self.workspace
                 .primary()
                 .agent_actor(actor, profile.name.as_deref())
+                .with_grants(profile.grants)
         );
         next["profile_revision"] = profile_revision.into();
         next["model"] = json!(profile.model);
-        next["grants"] = json!(profile.grants);
+        next.as_object_mut()
+            .context("invalid handoff context")?
+            .remove("grants");
         next["allow_subagent_drafts"] = false.into();
         next["peers"] = json!([]);
         next["subagents"] = json!([]);

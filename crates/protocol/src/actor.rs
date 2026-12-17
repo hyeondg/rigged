@@ -1,4 +1,4 @@
-use crate::{ActorId, stable_uuid};
+use crate::{ActorId, Grants, Permission, stable_uuid};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +19,36 @@ pub struct Actor {
     pub kind: ActorKind,
     pub id: ActorId,
     pub name: String,
+    /// Effective permissions for this observation. Only owner-resolved actors authorize work.
+    pub grants: Grants,
 }
 
 impl Actor {
+    /// Applies the owner-selected profile after delegation and run-specific restrictions.
+    pub fn with_grants(mut self, grants: Grants) -> Self {
+        if matches!(self.kind, ActorKind::Agent { .. }) {
+            self.grants = grants.effective();
+        }
+        self
+    }
+
+    pub fn allows(&self, permission: Permission) -> bool {
+        match self.kind {
+            ActorKind::Human => true,
+            ActorKind::Agent { .. } => self.grants.allows(permission),
+        }
+    }
+
+    /// Protocol v1 still advertises a separate access object to existing clients.
+    pub fn access_metadata(&self) -> serde_json::Value {
+        match self.kind {
+            ActorKind::Human => serde_json::json!({"role":"human","grants":Grants::HUMAN}),
+            ActorKind::Agent { .. } => {
+                serde_json::json!({"role":"agent","grants":self.grants.effective()})
+            }
+        }
+    }
+
     pub fn valid_name(name: &str) -> bool {
         !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
     }
@@ -35,6 +62,7 @@ impl Actor {
         };
         Self {
             kind: ActorKind::Human,
+            grants: Grants::HUMAN,
             id: stable_uuid("teammates:actor:human", key).into(),
             name: name.trim().to_owned(),
         }
@@ -43,6 +71,7 @@ impl Actor {
     pub fn agent(replica: &str, agent: &str, name: Option<&str>) -> Self {
         let name = name.unwrap_or_else(|| agent.strip_prefix("native:").unwrap_or(agent));
         Self {
+            grants: Grants::default(),
             kind: ActorKind::Agent { parent_id: None },
             // Preserve the original namespace so a profile keeps its previously assigned UUID.
             id: stable_uuid(
@@ -56,6 +85,7 @@ impl Actor {
 
     pub fn delegated_agent(name: &str, parent_id: ActorId) -> Self {
         Self {
+            grants: Grants::default(),
             kind: ActorKind::Agent {
                 parent_id: Some(parent_id),
             },
@@ -72,6 +102,8 @@ struct WireActor {
     id: ActorId,
     name: String,
     parent_id: Option<ActorId>,
+    #[serde(default)]
+    grants: Grants,
 }
 
 impl TryFrom<WireActor> for Actor {
@@ -82,6 +114,7 @@ impl TryFrom<WireActor> for Actor {
             id,
             name,
             parent_id,
+            grants,
         } = value;
         ensure!(Self::valid_name(&name), "invalid Actor name");
         ensure!(parent_id != Some(id), "an Actor cannot be its own parent");
@@ -93,7 +126,16 @@ impl TryFrom<WireActor> for Actor {
             "agent" => ActorKind::Agent { parent_id },
             _ => anyhow::bail!("invalid Actor kind"),
         };
-        Ok(Self { kind, id, name })
+        let grants = match kind {
+            ActorKind::Human => Grants::HUMAN,
+            ActorKind::Agent { .. } => grants.effective(),
+        };
+        Ok(Self {
+            kind,
+            id,
+            name,
+            grants,
+        })
     }
 }
 
@@ -137,14 +179,14 @@ mod tests {
         let parent = Actor::agent("owner", "native:lead", Some("Lead"));
         assert_eq!(
             json!(parent),
-            json!({"kind":"agent","id":parent.id,"name":"Lead"})
+            json!({"kind":"agent","id":parent.id,"name":"Lead","grants":Grants::default()})
         );
         let parent_id: ActorId = parent.id;
         let child = Actor::delegated_agent("Reviewer", parent_id);
         let value = json!(child);
         assert_eq!(
             value,
-            json!({"kind":"agent","id":child.id.to_string(),"name":"Reviewer","parent_id":parent_id.to_string()})
+            json!({"kind":"agent","id":child.id.to_string(),"name":"Reviewer","parent_id":parent_id.to_string(),"grants":Grants::default()})
         );
         let restored: Actor = serde_json::from_value(value)?;
         assert_eq!(restored.id, child.id);
@@ -153,7 +195,28 @@ mod tests {
     }
 
     #[test]
-    fn malformed_identity_and_embedded_grants_are_rejected() {
+    fn grants_round_trip_without_changing_identity_or_parentage() -> Result<()> {
+        let parent = Actor::agent("owner", "lead", None);
+        let child = Actor::delegated_agent("writer", parent.id).with_grants(Grants::HUMAN);
+        let mut wire = json!(child);
+        let restored: Actor = serde_json::from_value(wire.clone())?;
+        assert_eq!(restored.kind, child.kind);
+        assert_eq!(restored.id, child.id);
+        assert!(restored.allows(Permission::ProposeEdit));
+        assert!(!restored.allows(Permission::Control));
+        wire.as_object_mut().unwrap().remove("grants");
+        let legacy: Actor = serde_json::from_value(wire.clone())?;
+        assert_eq!(legacy.grants, Grants::default());
+        wire["grants"] = json!({"allow_drafts":true});
+        let restricted: Actor = serde_json::from_value(wire.clone())?;
+        assert!(!restricted.grants.allow_drafts);
+        wire["grants"]["control"] = true.into();
+        assert!(serde_json::from_value::<Actor>(wire).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_identity_and_unscoped_grants_are_rejected() {
         let id = Uuid::new_v4();
         for value in [
             json!({"kind":"human","id":id,"name":"Sam","parent_id":Uuid::new_v4()}),

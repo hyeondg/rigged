@@ -369,8 +369,10 @@ impl Service {
         if validate_source_path(&self.root, document.path_str()?).is_err() {
             return Ok(Err("path_unavailable"));
         }
-        let actor = branch.agent_actor(&plan.actor_id, profile.name.as_deref());
-        let fork = if profile.grants.allows(Permission::ProposeEdit) {
+        let actor = branch
+            .agent_actor(&plan.actor_id, profile.name.as_deref())
+            .with_grants(profile.grants);
+        let fork = if actor.allows(Permission::ProposeEdit) {
             Some(branch.stage_fork(&occurrence.source_version, actor.clone())?)
         } else {
             None
@@ -386,7 +388,7 @@ impl Service {
         };
         let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"version":version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":plan.profile_revision,
-            "model":profile.model,"grants":profile.grants,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
+            "model":profile.model,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
                 "occurrence_id":occurrence.id,"source_version":occurrence.source_version,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});

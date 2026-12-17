@@ -7,7 +7,7 @@ pub enum Permission {
     ProposeEdit,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Grants {
     pub allow_read_file: bool,
@@ -15,53 +15,20 @@ pub struct Grants {
     pub allow_drafts: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(from = "WireAccess", into = "WireAccess")]
-pub enum Access {
-    Human,
-    Agent(Grants),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
-enum WireAccess {
-    Human { grants: Grants },
-    Agent { grants: Grants },
-}
-
-impl From<WireAccess> for Access {
-    fn from(value: WireAccess) -> Self {
-        match value {
-            WireAccess::Human { .. } => Self::Human,
-            WireAccess::Agent { grants } => Self::Agent(grants),
-        }
-    }
-}
-
-impl From<Access> for WireAccess {
-    fn from(access: Access) -> Self {
-        let grants = Grants {
-            allow_read_file: access.allows(Permission::ReadFile),
-            allow_read_context: access.allows(Permission::ReadContext),
-            allow_drafts: access.allows(Permission::ProposeEdit),
-        };
-        match access {
-            Access::Human => Self::Human { grants },
-            Access::Agent(_) => Self::Agent { grants },
-        }
-    }
-}
-
-impl Access {
-    pub fn allows(self, permission: Permission) -> bool {
-        match self {
-            Self::Human => true,
-            Self::Agent(grants) => grants.allows(permission),
-        }
-    }
-}
-
 impl Grants {
+    pub const HUMAN: Self = Self {
+        allow_read_file: true,
+        allow_read_context: true,
+        allow_drafts: true,
+    };
+
+    pub fn effective(self) -> Self {
+        Self {
+            allow_drafts: self.allows(Permission::ProposeEdit),
+            ..self
+        }
+    }
+
     pub fn intersect(self, other: Self) -> Self {
         Self {
             allow_read_file: self.allow_read_file && other.allow_read_file,
@@ -83,27 +50,6 @@ impl Grants {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    #[test]
-    fn access_preserves_wire_format() -> anyhow::Result<()> {
-        let human = json!({"role":"human","grants":{"allow_read_file":true,"allow_read_context":true,"allow_drafts":true}});
-        assert_eq!(json!(Access::Human), human);
-        assert!(matches!(
-            serde_json::from_value::<Access>(human)?,
-            Access::Human
-        ));
-        let agent: Access =
-            serde_json::from_value(json!({"role":"agent","grants":{"allow_drafts":true}}))?;
-        assert_eq!(
-            json!(agent),
-            json!({"role":"agent","grants":{"allow_read_file":false,"allow_read_context":false,"allow_drafts":false}})
-        );
-        assert!(
-            serde_json::from_value::<Access>(json!({"role":"agent","grants":{},"control":true}))
-                .is_err()
-        );
-        Ok(())
-    }
     #[test]
     fn delegation_never_expands_either_set_of_grants() {
         let grants = |bits: u8| Grants {
@@ -132,8 +78,8 @@ mod tests {
     fn role_defaults_and_grants() {
         use Permission::*;
         for permission in [Control, ReadFile, ReadContext, ProposeEdit] {
-            assert!(Access::Human.allows(permission));
-            assert!(!Access::Agent(Grants::default()).allows(permission));
+            assert!(crate::Actor::human("owner", "local", "human").allows(permission));
+            assert!(!crate::Actor::agent("owner", "agent", None).allows(permission));
         }
         let grants = Grants {
             allow_read_file: true,

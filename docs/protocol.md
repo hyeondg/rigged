@@ -142,7 +142,7 @@ discussion grants and cannot enumerate the owner's history.
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
-| `actor` | An identity with `kind` (role), `id` (UUID) and `name`. A spawned agent also has `parent_id` (the delegating actor’s UUID). Unknown authorship and server status events use null. |
+| `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s UUID). Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
@@ -156,7 +156,7 @@ identities and historical records cannot confer local authority.
 
 The private human owner has all permissions. Shared connections retain
 their resource scopes. The owner configures [agent grants](../README.md#actor-permissions)
-per native profile or ACP command. All grants default to false. The owner
+per native profile or ACP command. Missing agent grants default to false. Human actors carry all three grants. The owner
 checks tool requests independently of advertised capabilities. A forwarded
 task, peer question or spawned run can use only the read grants common to
 the source and destination profiles.
@@ -757,7 +757,8 @@ document and version, or `lease()` for an editor attachment. The store validates
 paths against the root at capture time. Loading a capture never rereads the file.
 
 `Session = {id,title,root,created_at}`.
-`Access = {role,grants:{allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}}`.
+`Grants = {allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}`.
+The v1 `access` object is derived from `actor.kind` and `actor.grants` as `{role,grants}`.
 `Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,access?,status,generation,answer}`.
 `generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
 base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
@@ -812,8 +813,10 @@ page of direct thread summaries. Additional tool results are available in
 
 Private clients receive the same registry through `hello.acp` and `agent.list`.
 The `actors` map associates each configured agent key with its display name,
-role and UUID. The `access` map reports the effective grants for each key.
-The owner pins both values in the ACP run manifest at admission. Later changes
+role, UUID and effective grants. The `access` map mirrors those permissions.
+At admission the owner pins the actor in the manifest and run context.
+For older records the store recovers missing actor grants from the ACP
+manifest’s `access.grants` or the native context’s `grants`. Later changes
 to names or grants leave the run's attribution and recorded permissions intact.
 Older runs may omit `access`. Historical values confer no authority.
 Only the owner loads [executable names and arguments](../README.md#agent-review).
@@ -822,7 +825,7 @@ registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
 
 Each run opens one ACP v1 stdio process, initializes it, creates a session and
-sends the user's prompt. The owner supplies the same `Access` value in
+sends the user's prompt. The owner supplies the same `access` value in
 `initialize.params.clientCapabilities._meta["teammates/access"]` and
 `session/prompt.params._meta.teammates.access`. Teammates uses ACP v1 metadata
 for these extensions. Agents can ignore them.

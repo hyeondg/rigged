@@ -556,7 +556,10 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertEqual(uuid.UUID(child["actor"]["id"]).version, 4)
         self.assertEqual(child["actor"]["parent_id"], self.handle["actor"]["id"])
         self.assertEqual(child["actor"]["kind"], "agent")
-        self.assertEqual(set(child["actor"]), {"kind", "id", "parent_id", "name"})
+        self.assertEqual(
+            set(child["actor"]), {"kind", "id", "parent_id", "name", "grants"}
+        )
+        self.assertTrue(child["actor"]["grants"]["allow_drafts"])
         self.assertEqual(
             self.client.request("thread.children")["items"][0]["actor"],
             self.handle["actor"],
@@ -2044,6 +2047,7 @@ class ProtocolTests(unittest.TestCase):
                 "allow_drafts": False,
             },
         )
+        self.assertEqual(run["actor"]["grants"], run["access"]["grants"])
         self.assertEqual(run["actor"], reviewer)
         self.assertEqual(result["actor"], reviewer)
         self.assertEqual(result["access"], run["access"])

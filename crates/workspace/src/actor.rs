@@ -68,6 +68,7 @@ impl Thread {
                 },
                 id: ActorId::parse(id, "id")?,
                 name: "Subagent".into(),
+                grants: protocol::Grants::default(),
             });
         }
         Ok(self.agent_actor(agent, None))

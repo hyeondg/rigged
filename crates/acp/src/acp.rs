@@ -60,7 +60,6 @@ struct Turn {
     selection: Option<protocol::RunSelection>,
     run_id: Option<String>,
     actor: Option<protocol::Actor>,
-    access: Option<protocol::Access>,
     stage: Stage,
     cancelled: bool,
     completed: bool,
@@ -622,7 +621,6 @@ impl Adapter {
                 prompt,
                 run_id: None,
                 actor: None,
-                access: None,
                 stage: Stage::Reading,
                 cancelled: false,
                 completed: false,
@@ -832,7 +830,6 @@ impl Adapter {
                 };
                 let run = result["id"].as_str().context("run id missing")?.to_owned();
                 turn.actor = serde_json::from_value(result["actor"].clone())?;
-                turn.access = serde_json::from_value(result["access"].clone())?;
                 turn.run_id = Some(run.clone());
                 turn.stage = Stage::Running;
                 if turn.cancelled {
@@ -984,7 +981,7 @@ impl Adapter {
         meta.insert(
             "teammates".into(),
             json!({"proposal_id":proposal["id"],"canonical_document":canonical,
-            "actor":turn.actor,"access":turn.access,"application":"_teammates/proposal.commit"}),
+            "actor":turn.actor,"access":turn.actor.as_ref().map(protocol::Actor::access_metadata),"application":"_teammates/proposal.commit"}),
         );
         let tool = ToolCall::new(tool, title)
             .kind(ToolKind::Edit)
@@ -1197,7 +1194,7 @@ impl Adapter {
             let mut meta = schema::Meta::new();
             meta.insert(
                 "teammates".into(),
-                json!({"actor":actor,"access":turn.access}),
+                json!({"actor":actor,"access":actor.access_metadata()}),
             );
             response = response.meta(meta);
         }
@@ -1292,7 +1289,7 @@ fn initialize_result() -> schema::InitializeResponse {
     let mut meta = schema::Meta::new();
     meta.insert(
         "teammates/editorAccess".into(),
-        json!(protocol::Access::Human),
+        json!({"role":"human","grants":protocol::Grants::HUMAN}),
     );
     meta.insert("teammates/workspace".into(), json!(true));
     meta.insert("teammates/selectionContext".into(), json!(true));

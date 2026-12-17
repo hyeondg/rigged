@@ -441,7 +441,7 @@ impl Store {
             json!({
                 "schema_version": 1,
                 "prompt": input.prompt, "history_hash": history_hash,
-                "agent_id": input.agent_id, "actor":context["actor"], "access":context["access"],
+                "agent_id": input.agent_id, "actor":context["actor"],
                 "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
                 "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
             }),
@@ -454,7 +454,6 @@ impl Store {
             prompt: input.prompt.clone(),
             agent_id: input.agent_id.clone(),
             actor: serde_json::from_value(context["actor"].clone())?,
-            access: serde_json::from_value(context["access"].clone())?,
             status: "running".to_owned(),
             generation: "0".to_owned(),
             answer: None,
@@ -498,7 +497,7 @@ impl Store {
             &json!({
                 "generation": run.generation, "request_manifest_hash": manifest_hash, "context_hash":context_hash,
                 "snapshot_id": snapshot.id, "prompt": input.prompt,
-                "agent_id": input.agent_id, "actor":run.actor, "access":run.access, "history_hash": history_hash
+                "agent_id": input.agent_id, "actor":run.actor, "access":run.actor.as_ref().map(protocol::Actor::access_metadata), "history_hash": history_hash
             }),
             &parents,
         )?;
@@ -1066,7 +1065,11 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
     let mut statement = db.prepare_cached(
         "SELECT r.id,r.session_id,r.snapshot_id,r.prompt,r.agent_id,r.status,r.generation,r.answer,
                 json_extract(CAST(m.bytes AS TEXT),'$.actor'),
-                json_extract(CAST(m.bytes AS TEXT),'$.access')
+                CASE WHEN json_type(CAST(m.bytes AS TEXT),'$.actor.grants') IS NULL THEN
+                    coalesce(json_extract(CAST(m.bytes AS TEXT),'$.access.grants'),
+                        (SELECT json_extract(CAST(c.bytes AS TEXT),'$.grants') FROM blobs c
+                         WHERE c.hash=json_extract(CAST(m.bytes AS TEXT),'$.context_hash')))
+                END
          FROM runs r JOIN blobs m ON m.hash=r.request_manifest_hash WHERE r.id=?",
     )?;
     let mut rows = statement.query([id])?;
@@ -1082,16 +1085,17 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
         status: row.get(5)?,
         generation: row.get::<_, i64>(6)?.to_string(),
         answer: row.get(7)?,
-        access: row
-            .get_ref(9)?
-            .as_str_or_null()?
-            .map(serde_json::from_str)
-            .transpose()?,
-        actor: row
-            .get_ref(8)?
-            .as_str_or_null()?
-            .map(serde_json::from_str)
-            .transpose()?,
+        actor: match row.get_ref(8)?.as_str_or_null()? {
+            None => None,
+            Some(encoded) => {
+                let actor: protocol::Actor = serde_json::from_str(encoded)?;
+                // Old ACP manifests and native contexts stored grants outside the actor.
+                Some(match row.get_ref(9)?.as_str_or_null()? {
+                    Some(grants) => actor.with_grants(serde_json::from_str(grants)?),
+                    None => actor,
+                })
+            }
+        },
     })
 }
 
@@ -1701,6 +1705,49 @@ mod tests {
         assert!(late.to_string().starts_with("stale_generation:"));
         assert!(store.proposals(&run.session_id)?.is_empty());
         assert_eq!(store.events(&run.session_id)?.len(), count + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_run_grants_are_recovered_only_when_absent_from_the_actor() -> Result<()> {
+        use protocol::{Actor, Grants, Permission};
+
+        let project = Project::new();
+        let mut store = project.open();
+        let (session, snapshot) = setup(&mut store);
+        let run = start(&mut store, &session, &snapshot, "legacy");
+        // Substitute historical manifests in this isolated fixture.
+        store
+            .connection
+            .execute_batch("DROP TRIGGER run_identity_immutable")?;
+        let actor = Actor::agent("owner", "fixture", None);
+        let legacy = json!({"kind":"agent","id":actor.id,"name":actor.name});
+        let grants = json!({"allow_read_file":true});
+        let context_hash = put_blob(
+            &store.connection,
+            &serde_json::to_vec(&json!({"grants":grants}))?,
+        )?;
+        for (manifest, can_read) in [
+            (
+                json!({"actor":legacy,"access":{"role":"agent","grants":grants}}),
+                true,
+            ),
+            (json!({"actor":legacy,"context_hash":context_hash}), true),
+            (json!({"actor":actor,"context_hash":context_hash}), false),
+        ] {
+            let hash = put_blob(&store.connection, &serde_json::to_vec(&manifest)?)?;
+            store.connection.execute(
+                "UPDATE runs SET request_manifest_hash=? WHERE id=?",
+                params![hash, run.id],
+            )?;
+            let restored = store.get_run(&run.id)?;
+            assert_eq!(restored.agent()?.allows(Permission::ReadFile), can_read);
+            let mut wire = json!(restored);
+            wire["access"] = json!({"role":"human","grants":Grants::HUMAN});
+            let decoded: Run = serde_json::from_value(wire)?;
+            assert_eq!(decoded.agent()?.grants, restored.agent()?.grants);
+            assert!(!decoded.agent()?.allows(Permission::Control));
+        }
         Ok(())
     }
 

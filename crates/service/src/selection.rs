@@ -29,7 +29,7 @@ impl Service {
             Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
                 let (_, command) = self.agents.resolve(&input.agent_id)?;
-                if !command.access().allows(Permission::ReadContext) {
+                if !command.grants().allows(Permission::ReadContext) {
                     return Ok(Preparation::Ready(None));
                 }
                 let Some(seed) = self.run_seed(&input)? else {

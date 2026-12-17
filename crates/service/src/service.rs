@@ -195,7 +195,7 @@ impl Service {
         ensure!(
             remote_actor
                 .as_ref()
-                .is_none_or(|actor| actor.kind == protocol::ActorKind::Human),
+                .is_none_or(|actor| actor.allows(Permission::Control)),
             "permission_denied: human access required"
         );
         if request.method.is_responsibility() {
@@ -595,8 +595,8 @@ impl Service {
             snapshot.session_id == p.session_id,
             "invalid_params: snapshot belongs to another session"
         );
-        let access = command.access();
-        let (history, mut workspace_context) = if access.allows(Permission::ReadContext) {
+        let actor = command.actor(&self.workspace.primary().replica_id(), &p.agent_id);
+        let (history, mut workspace_context) = if actor.allows(Permission::ReadContext) {
             (
                 self.store.history(&p.session_id)?,
                 self.pinned_context(&snapshot, page)?,
@@ -607,18 +607,13 @@ impl Service {
                 json!({"available":false, "reason":"permission_denied"}),
             )
         };
-        let actor = self
-            .workspace
-            .primary()
-            .agent_actor(&p.agent_id, command.name.as_deref());
         workspace_context["actor"] = json!(actor);
-        workspace_context["access"] = json!(access);
         let run = self.store.start_with_context(&p, &workspace_context)?;
         let run_id = run.id.clone();
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
         let input = AgentInput {
-            actor_id: actor.id,
+            actor,
             snapshot,
             prompt: p.prompt.clone(),
             agent_id: p.agent_id,
@@ -822,13 +817,13 @@ impl Service {
             matches!(mode, "review" | "direct"),
             "invalid_params: mode must be review or direct"
         );
-        let access = command.access();
+        let actor = command.actor(&self.workspace.primary().replica_id(), &agent_id);
         ensure!(
-            access.allows(Permission::ReadContext),
+            actor.allows(Permission::ReadContext),
             "permission_denied: annotation assignment requires context access"
         );
         ensure!(
-            mode != "direct" || access.allows(Permission::ProposeEdit),
+            mode != "direct" || actor.allows(Permission::ProposeEdit),
             "permission_denied: direct assignment requires file and draft access"
         );
         let mut annotation = self
@@ -903,11 +898,7 @@ impl Service {
             id: uuid::Uuid::new_v4().to_string(),
             op_id: op_id.into(),
             annotation_id: string(input, "annotation_id")?.into(),
-            assignee: Some(
-                self.workspace
-                    .primary()
-                    .agent_actor(&agent_id, command.name.as_deref()),
-            ),
+            assignee: Some(actor),
             agent_id,
             executor_replica: self.workspace.primary().replica_id(),
             document_id: document_id.to_owned(),
