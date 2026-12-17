@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
-use protocol::Method;
+use protocol::{DocumentId, Method, OperationId, RootId, VersionScope, WorkspaceId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use store::StagedFork;
@@ -8,21 +8,24 @@ use uuid::Uuid;
 
 use super::{
     Thread, ThreadId, ThreadSnapshot, Workspace, checked, hash, insert_record, integer,
-    optional_string, parse_uuid, read_map, require_record, stable_uuid, string, version_frontiers,
-    version_of,
+    optional_string, read_map, require_record, stable_uuid, string, version_frontiers, version_of,
 };
 
 pub(super) struct Branch {
-    pub(super) id: Uuid,
+    pub(super) id: ThreadId,
     pub(super) parent: super::ThreadVersion,
     initial: String,
 }
 
 impl Thread {
-    pub(super) fn scope(&self) -> Uuid {
+    pub(super) fn scope(&self) -> VersionScope {
+        self.scope_for(self.context.workspace_id)
+    }
+
+    pub(super) fn scope_for(&self, workspace: WorkspaceId) -> VersionScope {
         self.branch
             .as_ref()
-            .map_or(self.context.workspace_id.into_uuid(), |branch| branch.id)
+            .map_or_else(|| workspace.into(), |branch| branch.id.into())
     }
 
     pub(super) fn thread_id(&self) -> String {
@@ -31,8 +34,8 @@ impl Thread {
             .map_or_else(|| self.default_thread_id(), |branch| branch.id.to_string())
     }
 
-    pub(super) fn root_id(&self) -> String {
-        stable_uuid("root", self.context.workspace_id.into_uuid()).to_string()
+    pub(super) fn root_id(&self) -> RootId {
+        stable_uuid("root", self.context.workspace_id.into_uuid()).into()
     }
 
     pub(super) fn stream_id(&self) -> String {
@@ -60,9 +63,8 @@ impl Workspace {
         if input.get("thread_id").is_none() {
             return Ok(false);
         }
-        let id = string(input, "thread_id")?;
-        parse_uuid(id, "thread_id")?;
-        Ok(id != self.primary.default_thread_id())
+        let id = ThreadId::parse(string(input, "thread_id")?, "thread_id")?;
+        Ok(id != self.primary.primary_thread_id())
     }
 
     /// Borrows the primary thread or loads a child by UUID.
@@ -71,10 +73,14 @@ impl Workspace {
     ///
     /// Fails if the ID is invalid or the requested branch cannot be restored.
     pub fn scoped_thread(&mut self, id: &str) -> Result<&mut Thread> {
-        if id == self.primary.default_thread_id() {
+        self.thread_by_id(ThreadId::parse(id, "thread_id")?)
+    }
+
+    pub(super) fn thread_by_id(&mut self, id: ThreadId) -> Result<&mut Thread> {
+        if id == self.primary.primary_thread_id() {
             Ok(&mut self.primary)
         } else {
-            self.branch_mut(id)
+            self.load_child(id)
         }
     }
 
@@ -84,11 +90,14 @@ impl Workspace {
     ///
     /// Fails if the UUID is malformed or does not identify a loadable child.
     pub fn branch_mut(&mut self, id: &str) -> Result<&mut Thread> {
-        let key = ThreadId::parse(id, "thread_id")?;
+        self.load_child(ThreadId::parse(id, "thread_id")?)
+    }
+
+    fn load_child(&mut self, key: ThreadId) -> Result<&mut Thread> {
         Ok(match self.branches.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(self.primary.load_branch(key.into_uuid())?)
+                entry.insert(self.primary.load_branch(key)?)
             }
         })
     }
@@ -100,7 +109,7 @@ impl Workspace {
 }
 
 impl Thread {
-    fn load_branch(&self, key: Uuid) -> Result<Self> {
+    fn load_branch(&self, key: ThreadId) -> Result<Self> {
         let id = key.to_string();
         let (parent, base, initial, head, snapshot): (String, String, String, String, Vec<u8>) = self
             .connection
@@ -122,7 +131,7 @@ impl Thread {
         ensure!(
             marker["parent"] == json!(parent)
                 && marker["thread_id"] == id
-                && version_of(key, &doc) == head,
+                && version_of(key.into(), &doc) == head,
             "storage: inconsistent child checkpoint"
         );
         let connection = super::open_connection(std::path::Path::new(
@@ -144,12 +153,8 @@ impl Thread {
         };
         child.check_lineage(&child.doc)?;
         super::validate_stored_ids(&child.doc)?;
-        child.snapshot = child.validate_project_at(
-            &child.doc,
-            &child.context.workspace_id.to_string(),
-            None,
-            |_| true,
-        )?;
+        child.snapshot =
+            child.validate_project_at(&child.doc, child.context.workspace_id, None, |_| true)?;
         Ok(child)
     }
 
@@ -203,17 +208,19 @@ impl Thread {
         self.request_with_receipt(method, input, author, self.local_actor(), |_| Ok(()))
     }
 
-    pub(super) fn qualified_operation_id(&self, input: &Value) -> Result<Uuid> {
-        parse_uuid(string(input, "op_id")?, "op_id").map(|operation| match &self.branch {
+    pub(super) fn qualified_operation_id(&self, input: &Value) -> Result<OperationId> {
+        OperationId::parse(string(input, "op_id")?, "op_id").map(|operation| match &self.branch {
             None => operation,
-            Some(branch) => stable_uuid("branch-operation", format!("{}/{operation}", branch.id)),
+            Some(branch) => {
+                stable_uuid("branch-operation", format!("{}/{operation}", branch.id)).into()
+            }
         })
     }
 
-    pub(super) fn check_packet_scope(&self, packet: &Value, workspace: &str) -> Result<()> {
+    pub(super) fn check_packet_scope(&self, packet: &Value, workspace: WorkspaceId) -> Result<()> {
         if let Some(branch) = &self.branch {
             ensure!(
-                workspace == self.context.workspace_id.to_string()
+                workspace == self.context.workspace_id
                     && packet["thread_id"] == branch.id.to_string(),
                 "thread_mismatch: foreign branch packet"
             );
@@ -235,7 +242,7 @@ impl Thread {
                 identities == super::read_raw_map(&self.doc, "identity")?,
                 "thread_mismatch: different fork ancestry"
             );
-            let initial = version_frontiers(branch.id, &branch.initial)?;
+            let initial = version_frontiers(branch.id.into(), &branch.initial)?;
             ensure!(
                 matches!(
                     document.cmp_frontiers(&initial, &document.state_frontiers()),
@@ -334,12 +341,12 @@ impl Thread {
             .fork_at(&frontier)
             .context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = ThreadId::from(Uuid::new_v4());
         let link = json!({"thread_id":parent,"version":base});
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
-        insert_record(&child, "identity", &id, &marker)?;
+        insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
-        let initial = version_of(parse_uuid(&id, "thread_id")?, &child);
+        let initial = version_of(id.into(), &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         let receipt = checked(
             json!({"thread_id":id,"parent":link,"workspace_id":self.context.workspace_id,
@@ -383,7 +390,10 @@ impl Thread {
     pub(super) fn worktree_list(&self, input: &Value) -> Result<Value> {
         let root = self.root_id();
         if let Some(requested) = input.get("root_id") {
-            ensure!(requested == &root, "root_mismatch: unknown root");
+            ensure!(
+                requested == &root.to_string(),
+                "root_mismatch: unknown root"
+            );
         }
         let offset = page_index(input, "offset")? as usize;
         let version = optional_string(input, "version")?;
@@ -392,7 +402,7 @@ impl Thread {
             "invalid_params: pin the Worktree version before paging"
         );
         let doc = self.observed_version(version)?;
-        let ids = read_map(&doc, "documents")?;
+        let ids = read_map::<DocumentId>(&doc, "documents")?;
         ensure!(
             offset <= ids.len(),
             "invalid_params: invalid Worktree offset"

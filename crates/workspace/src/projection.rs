@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use loro::LoroDoc;
-use protocol::{DocumentId, MAX_BUFFER_BYTES};
+use protocol::{ClaimId, DocumentId, MAX_BUFFER_BYTES};
 
 use super::{
     Document, DocumentRecord, read_map, read_record, require_record, string, text_root,
@@ -29,7 +29,7 @@ impl Document {
         if record.document_id.to_string() != id {
             bail!("invalid_params: document identity mismatch");
         }
-        let renames: Vec<_> = read_map(doc, "renames")?
+        let renames: Vec<_> = read_map::<ClaimId>(doc, "renames")?
             .into_iter()
             .filter(|(_, r)| r["document_id"].as_str() == Some(id))
             .collect();

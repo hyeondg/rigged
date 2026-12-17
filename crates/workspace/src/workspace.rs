@@ -91,8 +91,9 @@ use document::DocumentRecord;
 pub use document::{Document, DocumentView, Edit};
 use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
-    Actor, ActorId, AnnotationId, ClientId, DeltaId, DocumentId, RunId, TaskId, ThreadId,
-    ThreadVersion, Version, WorkspaceId,
+    Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, OperationId,
+    ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, ThreadVersion, Version, VersionScope,
+    WorkspaceId,
 };
 pub use thread::Thread;
 pub use thread_index::{Attachment, ThreadSpan};
@@ -119,7 +120,7 @@ const MAPS: &[&str] = &[
 struct WorkspaceContext {
     root: PathBuf,
     workspace_id: WorkspaceId,
-    replica_id: Uuid,
+    replica_id: ReplicaId,
     local_name: String,
 }
 
@@ -185,10 +186,13 @@ impl Workspace {
             )
             .optional()?
         {
-            Some(id) => id,
+            Some(id) => ReplicaId::parse(&id, "replica_id")?,
             None => {
-                let id = Uuid::new_v4().to_string();
-                tx.execute("INSERT INTO workspace_meta VALUES ('replica_id',?)", [&id])?;
+                let id = ReplicaId::from(Uuid::new_v4());
+                tx.execute(
+                    "INSERT INTO workspace_meta VALUES ('replica_id',?)",
+                    [id.to_string()],
+                )?;
                 id
             }
         };
@@ -208,10 +212,10 @@ impl Workspace {
                         "unsupported_format: this workspace predates UUID keys. Open a new database and retain the original for export"
                     );
                 }
-                id
+                WorkspaceId::parse(&id, "workspace_id")?
             }
             None => {
-                let id = Uuid::new_v4().to_string();
+                let id = WorkspaceId::from(Uuid::new_v4());
                 insert_record(
                     &doc,
                     "identity",
@@ -222,16 +226,16 @@ impl Workspace {
                 tx.execute(
                     "INSERT INTO workspace_state VALUES (1,?,?,?)",
                     params![
-                        id,
+                        id.to_string(),
                         doc.export(ExportMode::Snapshot)?,
-                        version_of(parse_uuid(&id, "workspace_id")?, &doc),
+                        version_of(id.into(), &doc),
                     ],
                 )?;
                 id
             }
         };
         if schema == "1" {
-            thread::upgrade(&tx, &workspace_id)?;
+            thread::upgrade(&tx, workspace_id)?;
         }
         if schema != protocol::WORKSPACE_SCHEMA {
             tx.execute_batch(include_str!("../../../migrations/008_thread_tree.sql"))?;
@@ -246,21 +250,17 @@ impl Workspace {
             connection,
             context: Arc::new(WorkspaceContext {
                 root,
-                workspace_id: WorkspaceId::parse(&workspace_id, "workspace_id")?,
+                workspace_id,
                 local_name: format!("uid:{}", rustix::process::geteuid().as_raw()),
-                replica_id: parse_uuid(&replica_id, "replica_id")?,
+                replica_id,
             }),
             doc,
             snapshot: ThreadSnapshot::default(),
             undo: Default::default(),
         };
         validate_stored_ids(&this.doc)?;
-        this.snapshot = this.validate_project_at(
-            &this.doc,
-            &this.context.workspace_id.to_string(),
-            None,
-            |_| true,
-        )?;
+        this.snapshot =
+            this.validate_project_at(&this.doc, this.context.workspace_id, None, |_| true)?;
         Ok(Self {
             primary: this,
             branches: BTreeMap::new(),
@@ -396,7 +396,7 @@ impl Thread {
         mut visit: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
         let doc = self.at_version(version)?;
-        for id in read_map(&doc, "annotations")?.keys() {
+        for id in read_map::<AnnotationId>(&doc, "annotations")?.keys() {
             visit(self.annotation_view(&doc, &id.to_string())?)?;
         }
         Ok(())
@@ -408,7 +408,7 @@ impl Thread {
     ///
     /// Fails if the ID, version, or stored annotation cannot be resolved.
     pub fn annotation(&self, id: &str, version: Option<&str>) -> Result<Value> {
-        parse_uuid(id, "annotation_id")?;
+        AnnotationId::parse(id, "annotation_id")?;
         let doc = self.observed_version(version)?;
         self.annotation_view(&doc, id)
     }
@@ -461,7 +461,7 @@ impl Thread {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
         }
-        Ok(read_map(&self.doc, namespace)?.into_values().collect())
+        Ok(read_wire_map(&self.doc, namespace)?.into_values().collect())
     }
 
     /// Returns a subscription checkpoint containing the stream, sequence, and version.
@@ -649,7 +649,7 @@ impl Thread {
                 if !matches!(key, "documents" | "annotations") {
                     bail!("invalid_params: unknown page")
                 }
-                let ids: Vec<_> = read_map(&doc, key)?
+                let ids: Vec<_> = read_wire_map(&doc, key)?
                     .into_keys()
                     .skip(integer(&input, "offset")?)
                     .take(128)
@@ -678,7 +678,7 @@ impl Thread {
                 let filter = optional_string(&input, "document_id")?;
                 let mut annotations = Vec::new();
                 let doc = self.observed_version(optional_string(&input, "version")?)?;
-                for (id, record) in read_map(&doc, "annotations")? {
+                for (id, record) in read_map::<AnnotationId>(&doc, "annotations")? {
                     let annotation = self.annotation_view(&doc, &id.to_string())?;
                     let live_match =
                         annotation["resolution"]["targets"]
@@ -825,7 +825,7 @@ impl Thread {
             // Imports can change arbitrary text and path claims, even on bootstrap.
             let projection = self.validate_project_at(
                 &self.doc,
-                &self.context.workspace_id.to_string(),
+                self.context.workspace_id,
                 staged.as_ref(),
                 |id| match method {
                     Method::WorkspaceImport => true,
@@ -1090,7 +1090,7 @@ impl Thread {
     }
 
     fn documents_at(&self, doc: &LoroDoc) -> Result<Vec<DocumentView>> {
-        read_map(doc, "documents")?
+        read_map::<DocumentId>(doc, "documents")?
             .keys()
             .map(|id| self.document_view(doc, &id.to_string()))
             .collect()
@@ -1113,8 +1113,8 @@ impl Thread {
         Ok(
             json!({"workspace_id":self.context.workspace_id,"thread_id":self.thread_id(),"replica_id":self.context.replica_id,
             "version":self.version(),"engine":"loro-1.20.0","index":"zed-rope","tree":"gpui_sum_tree",
-            "documents":read_map(&self.doc,"documents")?.len(),
-            "annotations":read_map(&self.doc,"annotations")?.len(),
+            "documents":read_map::<DocumentId>(&self.doc,"documents")?.len(),
+            "annotations":read_map::<AnnotationId>(&self.doc,"annotations")?.len(),
             "history":"full","undo_scope":"local-document-current-service-session",
             "sync":"explicit-export-import","import_executes_assignments":false}),
         )
@@ -1135,8 +1135,8 @@ impl Thread {
             bail!("invalid_params: unsupported sync envelope");
         }
         let remote_id = string(envelope, "workspace_id")?;
-        self.check_packet_scope(envelope, remote_id)?;
-        let remote_key = parse_uuid(remote_id, "workspace_id")?;
+        let remote_key = WorkspaceId::parse(remote_id, "workspace_id")?;
+        self.check_packet_scope(envelope, remote_key)?;
         let bytes = BASE64
             .decode(string(envelope, "data")?)
             .context("invalid_params: invalid sync base64")?;
@@ -1151,8 +1151,8 @@ impl Thread {
             bail!("invalid_params: sync envelope is not causally complete");
         }
         self.check_lineage(&remote)?;
-        self.validate_project_at(&remote, remote_id, None, |_| true)?;
-        let adopting = remote_key != self.context.workspace_id.into_uuid();
+        self.validate_project_at(&remote, remote_key, None, |_| true)?;
+        let adopting = remote_key != self.context.workspace_id;
         if adopting {
             if self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM thread_forks)",
@@ -1208,13 +1208,8 @@ impl Thread {
                     {
                         bail!("thread_mismatch: operation outside the selected Thread");
                     }
-                    let scope = self.branch.as_ref().map_or(remote_key, |branch| branch.id);
-                    deltas.push(thread::Delta::from_record(
-                        &remote,
-                        &scope.to_string(),
-                        &id,
-                        &value,
-                    )?);
+                    let scope = self.scope_for(remote_key);
+                    deltas.push(thread::Delta::from_record(&remote, scope, &id, &value)?);
                 }
                 expected.insert(id, value);
             }
@@ -1234,12 +1229,12 @@ impl Thread {
                 );
             }
         }
-        self.validate_project_at(&candidate, remote_id, None, |_| true)?;
+        self.validate_project_at(&candidate, remote_key, None, |_| true)?;
         // Validation uses an isolated fork so malformed imports cannot destroy
         // the live service's ephemeral undo stacks before SQLite admission.
         if adopting {
             self.doc = candidate;
-            Arc::make_mut(&mut self.context).workspace_id = remote_key.into();
+            Arc::make_mut(&mut self.context).workspace_id = remote_key;
             self.undo = Default::default();
         } else {
             self.doc.import_with(&bytes, "teammates/import")?;
@@ -1260,20 +1255,19 @@ impl Thread {
     fn validate_project_at(
         &self,
         doc: &LoroDoc,
-        workspace_id: &str,
+        workspace_id: WorkspaceId,
         staged: Option<&Arc<Document>>,
         refresh: impl Fn(&str) -> bool,
     ) -> Result<ThreadSnapshot> {
         let identity = require_record(doc, "identity", "workspace")?;
-        if identity["workspace_id"].as_str() != Some(workspace_id)
+        if identity["workspace_id"] != workspace_id.to_string()
             || identity["format"].as_str() != Some(FORMAT)
         {
             bail!("workspace_mismatch: envelope identity does not match the replicated workspace");
         }
         let mut documents = BTreeMap::new();
         let staged_id = staged.map(|candidate| candidate.id);
-        for key in read_map(doc, "documents")?.into_keys() {
-            let key = DocumentId::from(key);
+        for key in read_map::<DocumentId>(doc, "documents")?.into_keys() {
             let id = key.to_string();
             let previous = if staged_id == Some(key) {
                 staged
@@ -1287,10 +1281,10 @@ impl Thread {
             documents.insert(key, document);
         }
         let mut attachments = thread_index::ThreadDirectory::default();
-        for (id, record) in read_map(doc, "annotations")? {
+        for (id, record) in read_map::<AnnotationId>(doc, "annotations")? {
             let annotation: AnnotationRecord = serde_json::from_value(record)
                 .context("invalid_params: invalid replicated annotation")?;
-            if annotation.annotation_id.into_uuid() != id {
+            if annotation.annotation_id != id {
                 bail!("invalid_params: annotation identity mismatch");
             }
             let document = documents
@@ -1298,47 +1292,39 @@ impl Thread {
                 .context("invalid_params: annotation references a missing document")?;
             validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
             validate_anchored_range(doc, workspace_id, &annotation.original)?;
-            attachments.original(document.id, annotation.annotation_id.into_uuid());
+            attachments.original(document.id, annotation.annotation_id);
         }
-        for namespace in ["bindings", "statuses", "replies"] {
-            let records = read_map(doc, namespace)?;
+        for (key, reply) in read_map::<ReplyId>(doc, "replies")? {
+            if ReplyId::parse(string(&reply, "reply_id")?, "reply_id")? != key {
+                bail!("invalid_params: mismatched reply_id");
+            }
+            require_record(doc, "annotations", string(&reply, "annotation_id")?)?;
+            validate_text(string(&reply, "body")?, MAX_BODY, "replicated reply")?;
+        }
+        for namespace in ["bindings", "statuses"] {
+            let records = read_map::<ClaimId>(doc, namespace)?;
             for (key, record) in &records {
-                let field = if namespace == "replies" {
-                    "reply_id"
-                } else {
-                    "claim_id"
-                };
-                if parse_uuid(string(record, field)?, field)? != *key {
-                    bail!("invalid_params: mismatched {field}");
+                if ClaimId::parse(string(record, "claim_id")?, "claim_id")? != *key {
+                    bail!("invalid_params: mismatched claim_id");
                 }
                 let id = string(record, "annotation_id")?;
                 require_record(doc, "annotations", id)?;
-                if namespace != "replies" {
-                    validate_supersedes(doc, namespace, id, &claim_ids(record, "supersedes")?)?;
-                    if namespace == "bindings" {
-                        let target: AnchoredRange =
-                            serde_json::from_value(record["target"].clone())?;
-                        validate_anchored_range(doc, workspace_id, &target)?;
-                    } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
-                        bail!("invalid_params: invalid replicated annotation status");
-                    }
-                } else {
-                    validate_text(string(record, "body")?, MAX_BODY, "replicated reply")?;
+                validate_supersedes(doc, namespace, id, &record_ids(record, "supersedes")?)?;
+                if namespace == "bindings" {
+                    let target: AnchoredRange = serde_json::from_value(record["target"].clone())?;
+                    validate_anchored_range(doc, workspace_id, &target)?;
+                } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
+                    bail!("invalid_params: invalid replicated annotation status");
                 }
             }
-            if namespace != "replies" {
-                validate_claim_dag(&records, namespace)?;
-            }
+            validate_claim_dag(&records, namespace)?;
             if namespace == "bindings" {
                 attachments.bind(records)?;
             }
         }
-        let scope = self
-            .branch
-            .as_ref()
-            .map_or_else(|| workspace_id.to_string(), |branch| branch.id.to_string());
+        let scope = self.scope_for(workspace_id);
         Ok(ThreadSnapshot {
-            version: version_of(parse_uuid(&scope, "version scope")?, doc),
+            version: version_of(scope, doc),
             documents,
             attachments,
             thread_indexes: BTreeMap::new(),
@@ -1352,11 +1338,11 @@ fn text_root(id: &str) -> String {
 fn map_root(namespace: &str) -> String {
     format!("teammates.{namespace}")
 }
-fn version_frontiers(expected: Uuid, version: &str) -> Result<Frontiers> {
+fn version_frontiers(expected: VersionScope, version: &str) -> Result<Frontiers> {
     Version::parse(version)?.checked(expected)
 }
 
-fn version_of(scope: Uuid, doc: &LoroDoc) -> String {
+fn version_of(scope: VersionScope, doc: &LoroDoc) -> String {
     Version::current(scope, doc).to_string()
 }
 #[cfg(test)]
@@ -1433,7 +1419,7 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
         "annotations" => validate_ids(&value["original"])?,
         "bindings" => validate_ids(&value["target"])?,
         "operations" => {
-            parse_uuid(string(value, "scope")?, "scope")?;
+            VersionScope::parse(string(value, "scope")?, "scope")?;
             validate_ids(&value["delta"])?;
         }
         "assignments" | "task_events" => {
@@ -1547,8 +1533,18 @@ fn validate_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<Uuid, Value>> {
-    decode_map(doc, namespace, |key| parse_uuid(key, namespace))
+fn read_map<K: From<Uuid> + Ord>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
+    decode_map(doc, namespace, |key| {
+        parse_uuid(key, namespace).map(K::from)
+    })
+}
+
+// Mixed-namespace pages and search rows pass canonical keys straight to the wire.
+fn read_wire_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
+    decode_map(doc, namespace, |key| {
+        parse_uuid(key, namespace)?;
+        Ok(key.to_owned())
+    })
 }
 
 // Replication also compares named Loro roots, including the workspace singleton.
@@ -1615,18 +1611,18 @@ fn insert_record(doc: &LoroDoc, namespace: &str, id: &str, value: &Value) -> Res
         .insert(id, serde_json::to_string(value)?)?;
     Ok(())
 }
-fn claim_ids(value: &Value, key: &str) -> Result<Vec<Uuid>> {
+fn record_ids<K: serde::de::DeserializeOwned>(value: &Value, key: &str) -> Result<Vec<K>> {
     match value.get(key) {
         None => Ok(vec![]),
         Some(value) => serde_json::from_value(value.clone())
-            .context("invalid_params: supersedes must be a list of claim ids"),
+            .with_context(|| format!("invalid_params: {key} must be a list of IDs")),
     }
 }
 fn validate_supersedes(
     doc: &LoroDoc,
     namespace: &str,
     annotation: &str,
-    ids: &[Uuid],
+    ids: &[ClaimId],
 ) -> Result<()> {
     for id in ids {
         let claim = require_record(doc, namespace, &id.to_string())?;
@@ -1636,13 +1632,13 @@ fn validate_supersedes(
     }
     Ok(())
 }
-fn validate_claim_dag(records: &BTreeMap<Uuid, Value>, namespace: &str) -> Result<()> {
-    let mut remaining: BTreeMap<Uuid, BTreeSet<Uuid>> = records
+fn validate_claim_dag(records: &BTreeMap<ClaimId, Value>, namespace: &str) -> Result<()> {
+    let mut remaining: BTreeMap<ClaimId, BTreeSet<ClaimId>> = records
         .iter()
-        .map(|(id, record)| Ok((*id, claim_ids(record, "supersedes")?.into_iter().collect())))
+        .map(|(id, record)| Ok((*id, record_ids(record, "supersedes")?.into_iter().collect())))
         .collect::<Result<_>>()?;
     while !remaining.is_empty() {
-        let ready: BTreeSet<Uuid> = remaining
+        let ready: BTreeSet<ClaimId> = remaining
             .iter()
             .filter(|(_, parents)| parents.is_empty())
             .map(|(id, _)| *id)
@@ -1657,18 +1653,22 @@ fn validate_claim_dag(records: &BTreeMap<Uuid, Value>, namespace: &str) -> Resul
     }
     Ok(())
 }
-fn active_claims(doc: &LoroDoc, namespace: &str, annotation: &str) -> Result<Vec<(Uuid, Value)>> {
-    let claims: Vec<_> = read_map(doc, namespace)?
+fn active_claims(
+    doc: &LoroDoc,
+    namespace: &str,
+    annotation: &str,
+) -> Result<Vec<(ClaimId, Value)>> {
+    let claims: Vec<_> = read_map::<ClaimId>(doc, namespace)?
         .into_iter()
         .filter(|(_, v)| v["annotation_id"].as_str() == Some(annotation))
         .collect();
     unsuperseded(claims)
 }
 
-fn unsuperseded(claims: Vec<(Uuid, Value)>) -> Result<Vec<(Uuid, Value)>> {
-    let superseded: BTreeSet<Uuid> = claims
+fn unsuperseded(claims: Vec<(ClaimId, Value)>) -> Result<Vec<(ClaimId, Value)>> {
+    let superseded: BTreeSet<ClaimId> = claims
         .iter()
-        .map(|(_, v)| claim_ids(v, "supersedes"))
+        .map(|(_, v)| record_ids(v, "supersedes"))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()

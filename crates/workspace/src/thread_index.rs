@@ -4,10 +4,11 @@ use std::ops::Range;
 use anyhow::Result;
 use coordinates::search_end;
 use loro::LoroDoc;
-use protocol::{DocumentId, Method};
+use protocol::{AnnotationId, ClaimId, DocumentId, Method};
 use serde::Serialize;
 use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
+#[cfg(test)]
 use uuid::Uuid;
 
 use super::{AnchoredRange, Document, Thread, read_map, require_record, string, unsuperseded};
@@ -28,9 +29,9 @@ pub struct ThreadSpan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Attachment {
     /// UUID shared by all candidates for the same discussion.
-    pub annotation_id: Uuid,
+    pub annotation_id: AnnotationId,
     /// Explicit binding UUID, or `None` for the original anchor.
-    pub claim_id: Option<Uuid>,
+    pub claim_id: Option<ClaimId>,
     /// Whether multiple active bindings exist, including bindings in other documents.
     pub ambiguous: bool,
 }
@@ -112,7 +113,7 @@ impl ThreadIndex {
 pub(super) struct ThreadDirectory(BTreeMap<DocumentId, Vec<Attachment>>);
 
 impl ThreadDirectory {
-    pub(super) fn original(&mut self, document: DocumentId, annotation_id: Uuid) {
+    pub(super) fn original(&mut self, document: DocumentId, annotation_id: AnnotationId) {
         self.0.entry(document).or_default().push(Attachment {
             annotation_id,
             claim_id: None,
@@ -120,14 +121,14 @@ impl ThreadDirectory {
         });
     }
 
-    pub(super) fn bind(&mut self, records: BTreeMap<Uuid, Value>) -> Result<()> {
+    pub(super) fn bind(&mut self, records: BTreeMap<ClaimId, Value>) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
-        let mut bindings = BTreeMap::<Uuid, Vec<_>>::new();
+        let mut bindings = BTreeMap::<AnnotationId, Vec<_>>::new();
         for (key, claim) in records {
             bindings
-                .entry(protocol::parse_uuid(
+                .entry(AnnotationId::parse(
                     string(&claim, "annotation_id")?,
                     "annotation_id",
                 )?)
@@ -154,7 +155,7 @@ impl ThreadDirectory {
         Ok(())
     }
 
-    pub(super) fn associations(&self) -> impl Iterator<Item = (DocumentId, Uuid)> {
+    pub(super) fn associations(&self) -> impl Iterator<Item = (DocumentId, AnnotationId)> {
         self.0.iter().flat_map(|(file, entries)| {
             entries
                 .iter()
@@ -164,7 +165,7 @@ impl ThreadDirectory {
 
     pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
         let mut directory = Self::default();
-        for (id, annotation) in read_map(doc, "annotations")? {
+        for (id, annotation) in read_map::<AnnotationId>(doc, "annotations")? {
             directory.original(
                 DocumentId::parse(
                     string(&annotation["original"], "document_id")?,
@@ -173,7 +174,7 @@ impl ThreadDirectory {
                 id,
             );
         }
-        directory.bind(read_map(doc, "bindings")?)?;
+        directory.bind(read_map::<ClaimId>(doc, "bindings")?)?;
         Ok(directory)
     }
 }
@@ -287,8 +288,8 @@ mod tests {
 
     #[test]
     fn resolved_spans_keep_flat_wire_fields() -> Result<()> {
-        let annotation_id = Uuid::new_v4();
-        for claim_id in [None, Some(Uuid::new_v4())] {
+        let annotation_id = AnnotationId::from(Uuid::new_v4());
+        for claim_id in [None, Some(ClaimId::from(Uuid::new_v4()))] {
             let ambiguous = claim_id.is_some();
             let span = ThreadSpan {
                 range: 3..8,
@@ -317,7 +318,7 @@ mod tests {
                 ThreadSpan {
                     range: start..start + (i * 17) % 49,
                     attachment: Attachment {
-                        annotation_id: Uuid::from_u128(i as u128 + 1),
+                        annotation_id: AnnotationId::from(Uuid::from_u128(i as u128 + 1)),
                         claim_id: None,
                         ambiguous: false,
                     },
@@ -428,11 +429,14 @@ mod history_tests {
                 }
                 spans.push(ThreadSpan {
                     attachment: Attachment {
-                        annotation_id: Uuid::parse_str(string(note, "annotation_id")?)?,
+                        annotation_id: AnnotationId::parse(
+                            string(note, "annotation_id")?,
+                            "annotation_id",
+                        )?,
                         claim_id: claims
                             .get(position)
                             .and_then(Value::as_str)
-                            .map(Uuid::parse_str)
+                            .map(|id| ClaimId::parse(id, "claim_id"))
                             .transpose()?,
                         ambiguous: resolution["status"] == "ambiguous",
                     },

@@ -16,13 +16,13 @@ pub(super) struct AnchoredRange {
 
 impl AnchoredRange {
     pub(super) fn verify_import(&self, history: &LoroDoc) -> Result<()> {
-        let frontier = self.version.clone().checked(self.version.scope())?;
+        let frontier = self.version.frontiers();
         // A replica may lack the authored checkout. Structural validation
         // still applies, and resolution can report unavailable history.
-        if history.try_frontiers_to_vv(&frontier)?.is_none() {
+        if history.try_frontiers_to_vv(frontier)?.is_none() {
             return Ok(());
         }
-        match history.checkout(&frontier) {
+        match history.checkout(frontier) {
             Ok(()) => {}
             Err(loro::LoroError::SwitchToVersionBeforeShallowRoot) => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -60,7 +60,7 @@ impl Thread {
 
 pub(super) fn validate_anchored_range(
     doc: &LoroDoc,
-    workspace: &str,
+    workspace: WorkspaceId,
     range: &AnchoredRange,
 ) -> Result<()> {
     require_record(doc, "documents", &range.document_id.to_string())?;
@@ -69,7 +69,8 @@ pub(super) fn validate_anchored_range(
         bail!("invalid_params: invalid original annotation range");
     }
     let id = range.version.scope().to_string();
-    if id != workspace && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
+    if range.version.scope() != VersionScope::from(workspace)
+        && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
     {
         bail!("workspace_mismatch: annotation version belongs to another workspace");
     }

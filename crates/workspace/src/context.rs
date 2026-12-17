@@ -6,11 +6,10 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
-use protocol::{DocumentId, Method};
+use protocol::{AnnotationId, ContextId, DocumentId, Method};
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::thread_index::ThreadIndex;
 use super::{DocumentView, Thread, ThreadSpan, checked, integer, require_record, string};
@@ -29,7 +28,7 @@ enum Seed {
     },
     Thread {
         version: String,
-        annotation_id: Uuid,
+        annotation_id: AnnotationId,
     },
 }
 
@@ -40,20 +39,20 @@ impl Seed {
         }
     }
 
-    fn digest(&self) -> Result<Uuid> {
-        Ok(protocol::stable_uuid("context", serde_json::to_vec(self)?))
+    fn digest(&self) -> Result<ContextId> {
+        Ok(protocol::stable_uuid("context", serde_json::to_vec(self)?).into())
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Handle {
-    context_id: Uuid,
+    context_id: ContextId,
     seed: Seed,
 }
 
 struct Discussion {
-    id: Uuid,
+    id: AnnotationId,
     matches: Vec<ThreadSpan>,
 }
 
@@ -84,11 +83,11 @@ impl Handle {
 #[derive(Default)]
 struct Discussions {
     items: Vec<Discussion>,
-    grouped: BTreeMap<Uuid, usize>,
+    grouped: BTreeMap<AnnotationId, usize>,
 }
 
 impl Discussions {
-    fn group(&mut self, id: Uuid) -> Result<&mut Discussion> {
+    fn group(&mut self, id: AnnotationId) -> Result<&mut Discussion> {
         let index = *self.grouped.entry(id).or_insert_with(|| {
             self.items.push(Discussion {
                 id,
@@ -220,11 +219,9 @@ impl Thread {
 
         if method == Method::ContextRead {
             let id = string(input, "annotation_id")?;
+            let annotation = AnnotationId::parse(id, "annotation_id")?;
             ensure!(
-                discussions
-                    .items
-                    .iter()
-                    .any(|item| item.id.to_string() == id),
+                discussions.items.iter().any(|item| item.id == annotation),
                 "not_found: thread outside the pinned context"
             );
             return checked(self.annotation_view(&doc, id)?);
@@ -357,7 +354,10 @@ mod tests {
         let wire = format!(r#"{{"version":"v","document_id":"{id}","start":3,"end":3}}"#);
         let seed: super::Seed = serde_json::from_str(&wire)?;
         assert_eq!(serde_json::to_string(&seed)?, wire);
-        assert_eq!(seed.digest()?, stable_uuid("context", wire.as_bytes()));
+        assert_eq!(
+            seed.digest()?,
+            ContextId::from(stable_uuid("context", wire.as_bytes()))
+        );
 
         let selection: protocol::RunSelection = serde_json::from_str(&wire)?;
         assert_eq!(selection.range, 3..3);
@@ -708,7 +708,7 @@ mod benchmark {
         workspace.primary.doc.commit();
         workspace.primary.snapshot = workspace.primary.validate_project_at(
             &workspace.primary.doc,
-            &workspace.primary.context.workspace_id.to_string(),
+            workspace.primary.context.workspace_id,
             None,
             |_| true,
         )?;
@@ -757,7 +757,7 @@ mod benchmark {
         let started = Instant::now();
         workspace.primary.snapshot = workspace.primary.validate_project_at(
             &workspace.primary.doc,
-            &workspace.primary.context.workspace_id.to_string(),
+            workspace.primary.context.workspace_id,
             None,
             |_| true,
         )?;
@@ -826,7 +826,7 @@ mod benchmark {
             loop {
                 let threads = page["threads"].as_array().context("missing page")?;
                 for thread in threads {
-                    seen.push(protocol::parse_uuid(
+                    seen.push(AnnotationId::parse(
                         string(thread, "annotation_id")?,
                         "annotation_id",
                     )?);

@@ -2,15 +2,14 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::Method;
+use protocol::{Method, OperationId, ThreadId, VersionScope, WorkspaceId};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
     Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId,
-    ThreadSnapshot, branch, checked, crdt, parse_uuid, require_record, stable_uuid, string,
-    version_frontiers,
+    ThreadSnapshot, branch, checked, crdt, require_record, stable_uuid, string, version_frontiers,
 };
 
 /// A branch of project history with its own Loro state and document projections.
@@ -40,23 +39,23 @@ pub(super) struct Delta {
     authored_version: Option<String>,
 }
 
-fn root_thread(workspace: &str) -> String {
-    stable_uuid("thread", workspace).to_string()
+fn root_thread(workspace: WorkspaceId) -> ThreadId {
+    stable_uuid("thread", workspace.to_string()).into()
 }
 
-fn delta_id(workspace: &str, operation: &str) -> DeltaId {
-    stable_uuid("delta", format!("{workspace}/{operation}")).into()
+fn delta_id(scope: VersionScope, operation: &str) -> DeltaId {
+    stable_uuid("delta", format!("{scope}/{operation}")).into()
 }
 
 impl Delta {
     pub(super) fn from_record(
         remote: &LoroDoc,
-        workspace: &str,
+        scope: VersionScope,
         operation: &str,
         record: &Value,
     ) -> Result<Self> {
-        parse_uuid(operation, "op_id")?;
-        let id = delta_id(workspace, operation);
+        OperationId::parse(operation, "op_id")?;
+        let id = delta_id(scope, operation);
         let method = Method::from_wire(string(record, "method")?);
         ensure!(
             method.is_workspace_mutation() && method != Method::WorkspaceImport,
@@ -78,14 +77,14 @@ impl Delta {
             require_record(remote, "annotations", &discussion.to_string())?;
         }
         let base = version_frontiers(
-            parse_uuid(workspace, "version scope")?,
+            scope,
             delta
                 .base_version
                 .as_deref()
                 .context("invalid_params: missing Delta base")?,
         )?;
         let authored = version_frontiers(
-            parse_uuid(workspace, "version scope")?,
+            scope,
             delta
                 .authored_version
                 .as_deref()
@@ -130,9 +129,9 @@ impl Delta {
     }
 }
 
-pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
+pub(super) fn upgrade(tx: &Transaction<'_>, workspace: WorkspaceId) -> Result<()> {
     tx.execute_batch(include_str!("../../../migrations/007_thread_deltas.sql"))?;
-    let thread = root_thread(workspace);
+    let thread = root_thread(workspace).to_string();
     // Legacy receipts identify what the owner admitted. They cannot prove who
     // authored text or whether an offline writer had observed the owner head.
     let mut statement = tx.prepare(
@@ -146,7 +145,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     while let Some(row) = rows.next()? {
         let operation: String = row.get(1)?;
         let delta = Delta {
-            delta_id: delta_id(workspace, &operation),
+            delta_id: delta_id(workspace.into(), &operation),
             method: Method::from_wire(row.get_ref(2)?.as_str()?),
             actor: None,
             run_id: None,
@@ -172,7 +171,11 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
 impl Thread {
     /// Returns the workspace's root thread UUID, even when called on a child.
     pub fn default_thread_id(&self) -> String {
-        root_thread(&self.context.workspace_id.to_string())
+        self.primary_thread_id().to_string()
+    }
+
+    pub(super) fn primary_thread_id(&self) -> ThreadId {
+        root_thread(self.context.workspace_id)
     }
 
     /// Accepts a missing `thread_id` or one matching this thread.
@@ -235,7 +238,7 @@ impl Thread {
             file
         };
         let mut delta = Delta {
-            delta_id: delta_id(&self.scope().to_string(), string(input, "op_id")?),
+            delta_id: delta_id(self.scope(), string(input, "op_id")?),
             method,
             actor,
             run_id: run,

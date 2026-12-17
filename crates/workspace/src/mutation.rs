@@ -136,13 +136,13 @@ pub(super) enum Mutation<'a> {
     Rebind {
         claim: Claim<'a>,
         capture: Capture<'a>,
-        supersedes: Vec<Uuid>,
+        supersedes: Vec<ClaimId>,
         evidence: Option<&'a Value>,
     },
     Status {
         claim: Claim<'a>,
         status: &'a str,
-        supersedes: Option<Vec<Uuid>>,
+        supersedes: Option<Vec<ClaimId>>,
     },
     Record {
         namespace: &'a str,
@@ -217,7 +217,7 @@ impl<'a> Mutation<'a> {
             Method::AnnotationRebind => Self::Rebind {
                 claim: claim()?,
                 capture: Capture::parse(input)?,
-                supersedes: claim_ids(input, "supersedes")?,
+                supersedes: record_ids(input, "supersedes")?,
                 evidence: input.get("evidence"),
             },
             Method::AnnotationSetStatus => Self::Status {
@@ -225,7 +225,7 @@ impl<'a> Mutation<'a> {
                 status: string(input, "status")?,
                 supersedes: input
                     .get("supersedes")
-                    .map(|_| claim_ids(input, "supersedes"))
+                    .map(|_| record_ids(input, "supersedes"))
                     .transpose()?,
             },
             Method::WorkspaceRecord => Self::Record {

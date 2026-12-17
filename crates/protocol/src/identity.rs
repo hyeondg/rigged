@@ -53,8 +53,28 @@ identifier!(
     DeltaId,
     RunId,
     TaskId,
-    ClientId
+    ClientId,
+    ClaimId,
+    ReplyId,
+    ContextId,
+    OperationId,
+    ReplicaId,
+    RootId,
+    VersionScope
 );
+
+// The primary thread uses the workspace namespace. A fork uses its own thread ID.
+impl From<WorkspaceId> for VersionScope {
+    fn from(id: WorkspaceId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl From<ThreadId> for VersionScope {
+    fn from(id: ThreadId) -> Self {
+        Self(id.0)
+    }
+}
 
 impl ActorId {
     pub fn random() -> Self {
@@ -65,7 +85,7 @@ impl ActorId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Version {
-    scope: Uuid,
+    scope: VersionScope,
     frontiers: Frontiers,
 }
 
@@ -74,7 +94,7 @@ impl Version {
         let (scope, encoded) = token
             .split_once(':')
             .context("invalid_params: invalid version token")?;
-        let scope = parse_uuid(scope, "version scope")?;
+        let scope = VersionScope::parse(scope, "version scope")?;
         let frontiers = Frontiers::decode(
             &BASE64
                 .decode(encoded)
@@ -84,20 +104,24 @@ impl Version {
         Ok(Self { scope, frontiers })
     }
 
-    pub fn current(scope: Uuid, doc: &LoroDoc) -> Self {
+    pub fn current(scope: impl Into<VersionScope>, doc: &LoroDoc) -> Self {
         Self {
-            scope,
+            scope: scope.into(),
             frontiers: doc.state_frontiers(),
         }
     }
 
-    pub fn scope(&self) -> Uuid {
+    pub fn scope(&self) -> VersionScope {
         self.scope
     }
 
-    pub fn checked(self, expected: Uuid) -> Result<Frontiers> {
+    pub fn frontiers(&self) -> &Frontiers {
+        &self.frontiers
+    }
+
+    pub fn checked(self, expected: impl Into<VersionScope>) -> Result<Frontiers> {
         ensure!(
-            self.scope == expected,
+            self.scope == expected.into(),
             "invalid_params: version belongs to another workspace"
         );
         Ok(self.frontiers)
@@ -151,11 +175,17 @@ mod tests {
         assert!(serde_json::from_value::<ThreadId>(serde_json::json!(Uuid::nil())).is_err());
         let doc = LoroDoc::new();
         doc.get_text("test").insert(0, "ok")?;
-        let version = Version::current(scope, &doc);
+        let workspace = WorkspaceId::from(scope);
+        let thread = ThreadId::from(Uuid::new_v4());
+        let version = Version::current(workspace, &doc);
+        let child = Version::current(thread, &doc);
+        assert_eq!(child.frontiers(), version.frontiers());
+        assert!(child.checked(workspace).is_err());
         let token = version.to_string();
         let parsed: Version = serde_json::from_value(serde_json::json!(token))?;
         assert_eq!(parsed, version);
-        assert!(parsed.checked(Uuid::new_v4()).is_err());
+        assert!(token.starts_with(&format!("{workspace}:")));
+        assert!(parsed.checked(thread).is_err());
         assert!(Version::parse(&format!("{scope}:!")).is_err());
         Ok(())
     }

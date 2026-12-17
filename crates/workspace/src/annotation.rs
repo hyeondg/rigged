@@ -57,7 +57,7 @@ impl Thread {
         &mut self,
         claim: Claim<'_>,
         capture: mutation::Capture<'_>,
-        supersedes: Vec<Uuid>,
+        supersedes: Vec<ClaimId>,
         evidence: Option<&Value>,
     ) -> Result<Value> {
         let id = claim.annotation.to_string();
@@ -89,7 +89,7 @@ impl Thread {
         &mut self,
         claim: Claim<'_>,
         status: &str,
-        supersedes: Option<Vec<Uuid>>,
+        supersedes: Option<Vec<ClaimId>>,
     ) -> Result<Value> {
         let id = claim.annotation.to_string();
         let id = id.as_str();
@@ -111,7 +111,7 @@ impl Thread {
                 .collect()
         };
         validate_supersedes(&observed, "statuses", id, &supersedes)?;
-        let observed_reply_ids: Vec<Uuid> = read_map(&observed, "replies")?
+        let observed_reply_ids: Vec<ReplyId> = read_map::<ReplyId>(&observed, "replies")?
             .into_iter()
             .filter(|(_, reply)| reply["annotation_id"].as_str() == Some(id))
             .map(|(id, _)| id)
@@ -163,22 +163,22 @@ impl Thread {
         } else {
             status_values.first().copied().unwrap_or("open")
         };
-        let claims: Vec<_> = read_map(doc, "bindings")?
+        let claims: Vec<_> = read_map::<ClaimId>(doc, "bindings")?
             .into_values()
             .filter(|v| v["annotation_id"].as_str() == Some(id))
             .collect();
-        let replies: Vec<_> = read_map(doc, "replies")?
+        let replies: Vec<_> = read_map::<ReplyId>(doc, "replies")?
             .into_values()
             .filter(|v| v["annotation_id"].as_str() == Some(id))
             .collect();
         let mut reopened_by_reply_ids = BTreeSet::new();
         if workflow == "resolved" {
             for (_, decision) in &statuses {
-                let observed: BTreeSet<Uuid> = claim_ids(decision, "observed_reply_ids")?
+                let observed: BTreeSet<ReplyId> = record_ids(decision, "observed_reply_ids")?
                     .into_iter()
                     .collect();
                 for reply in &replies {
-                    let reply_id = parse_uuid(string(reply, "reply_id")?, "reply_id")?;
+                    let reply_id = ReplyId::parse(string(reply, "reply_id")?, "reply_id")?;
                     if !observed.contains(&reply_id) {
                         reopened_by_reply_ids.insert(reply_id);
                     }
