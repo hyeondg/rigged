@@ -99,7 +99,7 @@ impl Thread {
         &mut self,
         id: &str,
         edit: LocalEdit<'_>,
-        detached: &mut Option<thread::DeltaVersions>,
+        delta: &mut thread::Delta,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
         let client = edit.client.to_string();
@@ -165,10 +165,7 @@ impl Thread {
         let mut view = serde_json::to_value(merged.view(self.current_version()))?;
         *staged = Some(merged);
         view["authored_version"] = json!(authored);
-        *detached = Some(thread::DeltaVersions {
-            base: authored_base,
-            authored,
-        });
+        delta.record_edit(authored_base, authored);
         Ok(view)
     }
 

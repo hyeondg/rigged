@@ -56,12 +56,6 @@ impl ForkPoint {
     }
 }
 
-/// A detached edit's base and result can both differ from the published heads.
-pub(super) struct DeltaVersions {
-    pub base: Version,
-    pub authored: Version,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Delta {
@@ -85,6 +79,87 @@ fn delta_id(scope: VersionScope, operation: &str) -> DeltaId {
 }
 
 impl Delta {
+    pub(super) fn local(
+        scope: VersionScope,
+        operation: &str,
+        method: Method,
+        actor: Option<Actor>,
+        run_id: Option<RunId>,
+        base_version: Option<Version>,
+    ) -> Self {
+        Self {
+            delta_id: delta_id(scope, operation),
+            method,
+            actor,
+            run_id,
+            task_id: None,
+            file_id: None,
+            discussion_id: None,
+            base_version,
+            authored_version: None,
+        }
+    }
+
+    pub(super) fn record_edit(&mut self, base: Version, authored: Version) {
+        self.base_version = Some(base);
+        self.authored_version = Some(authored);
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        thread: &Thread,
+        before: &Version,
+        input: &Value,
+        result: &Value,
+    ) -> Result<()> {
+        // A detached edit already captured its own base and result before merging.
+        self.base_version.get_or_insert_with(|| before.clone());
+        self.authored_version
+            .get_or_insert_with(|| thread.current_version());
+
+        let record = &input["value"];
+        let (file, discussion) = match self.method {
+            Method::WorkspaceRecord if input["namespace"] == "assignments" => {
+                self.task_id = input["record_id"]
+                    .as_str()
+                    .map(|id| TaskId::parse(id, "record_id"))
+                    .transpose()?;
+                (
+                    record["document_id"].as_str(),
+                    record["annotation_id"].as_str(),
+                )
+            }
+            Method::WorkspaceRecord => {
+                self.task_id = record["task_id"]
+                    .as_str()
+                    .map(|id| TaskId::parse(id, "task_id"))
+                    .transpose()?;
+                self.run_id = record["run_id"]
+                    .as_str()
+                    .map(|id| RunId::parse(id, "run_id"))
+                    .transpose()?;
+                (None, None)
+            }
+            Method::AnnotationRebind => (
+                input["document_id"].as_str(),
+                result["annotation_id"].as_str(),
+            ),
+            _ => (
+                result["document_id"]
+                    .as_str()
+                    .or_else(|| result["original"]["document_id"].as_str()),
+                result["annotation_id"].as_str(),
+            ),
+        };
+        self.file_id = file
+            .map(|id| DocumentId::parse(id, "file_id"))
+            .transpose()?;
+        self.discussion_id = discussion
+            .map(|id| AnnotationId::parse(id, "annotation_id"))
+            .transpose()?;
+        Ok(())
+    }
+
     pub(super) fn from_record(
         remote: &LoroDoc,
         scope: VersionScope,
@@ -572,32 +647,37 @@ impl Thread {
 
     pub(super) fn history_bound(&self, version: &Version) -> Result<i64> {
         version.checked_frontiers(self.scope())?;
+        let inherited = match &self.fork {
+            Some(fork) if version == &fork.initial_version => return Ok(fork.inherited_through),
+            Some(fork) => fork.inherited_through,
+            None => 0,
+        };
         let base = version.to_string();
+        let child = self.child_id().map(|id| id.to_string());
         // A detached edit can lack its operation metadata. Use only published
         // checkpoints so the inherited prefix always includes its provenance.
         let retained = version == self.snapshot.version()
-            || self.fork.as_ref().is_some_and(|fork| &fork.initial_version == version)
             || self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ? AND (after_version=? OR before_version=?))",
-                params![self.child_id().map(|id| id.to_string()), base,base],
+                "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ?1 AND (after_version=?2 OR before_version=?2))",
+                params![child, base],
                 |row| row.get::<_, bool>(0),
             )?;
         ensure!(
             retained,
             "unavailable_history: expected an admitted Thread version"
         );
-        // One integration can account for several imported Deltas. Select a
-        // prefix by the owner's published checkpoint, never by wall-clock time.
-        let parent = self.id().to_string();
-        let inherited: i64 = self.connection.query_row(
-            "SELECT coalesce(max(e.sequence),0) FROM thread_history_entries e
-             JOIN thread_deltas d USING(delta_id) JOIN workspace_changes c ON c.sequence=d.change_sequence
-             WHERE e.thread_id=? AND (d.thread_id<>? OR c.sequence<=coalesce(
-                (SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ? AND after_version=?),0))",
-            params![parent, parent, self.child_id().map(|id| id.to_string()), base],
+        // Only the local suffix varies with the checkpoint. A single import
+        // can publish multiple Deltas at the same change sequence.
+        let through = self.connection.query_row(
+            "SELECT coalesce(max(e.sequence),?2) FROM thread_history_entries e
+             JOIN thread_deltas d USING(delta_id)
+             WHERE e.thread_id=?1 AND e.sequence>?2 AND d.change_sequence<=(
+                 SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ?3 AND after_version=?4
+             )",
+            params![self.id().to_string(), inherited, child, base],
             |row| row.get(0),
         )?;
-        Ok(inherited)
+        Ok(through)
     }
 
     pub(super) fn fork_thread(&mut self, input: &Value) -> Result<Value> {
@@ -771,68 +851,6 @@ impl Thread {
             |_| Ok(()),
         )
     }
-
-    pub(super) fn delta(
-        &self,
-        method: Method,
-        input: &Value,
-        result: &Value,
-        versions: DeltaVersions,
-        actor: Option<Actor>,
-        run: Option<RunId>,
-    ) -> Result<Delta> {
-        let file = result["document_id"]
-            .as_str()
-            .or_else(|| result["original"]["document_id"].as_str());
-        let file = if method == Method::AnnotationRebind {
-            input["document_id"].as_str()
-        } else {
-            file
-        };
-        let mut delta = Delta {
-            delta_id: delta_id(self.scope(), string(input, "op_id")?),
-            method,
-            actor,
-            run_id: run,
-            task_id: None,
-            file_id: file
-                .map(|id| DocumentId::parse(id, "file_id"))
-                .transpose()?,
-            discussion_id: result["annotation_id"]
-                .as_str()
-                .map(|id| AnnotationId::parse(id, "annotation_id"))
-                .transpose()?,
-            base_version: Some(versions.base),
-            authored_version: Some(versions.authored),
-        };
-        if method == Method::WorkspaceRecord {
-            let record = &input["value"];
-            if input["namespace"] == "assignments" {
-                delta.task_id = input["record_id"]
-                    .as_str()
-                    .map(|id| TaskId::parse(id, "record_id"))
-                    .transpose()?;
-                delta.file_id = record["document_id"]
-                    .as_str()
-                    .map(|id| DocumentId::parse(id, "document_id"))
-                    .transpose()?;
-                delta.discussion_id = record["annotation_id"]
-                    .as_str()
-                    .map(|id| AnnotationId::parse(id, "annotation_id"))
-                    .transpose()?;
-            } else {
-                delta.task_id = record["task_id"]
-                    .as_str()
-                    .map(|id| TaskId::parse(id, "task_id"))
-                    .transpose()?;
-                delta.run_id = record["run_id"]
-                    .as_str()
-                    .map(|id| RunId::parse(id, "run_id"))
-                    .transpose()?;
-            }
-        }
-        Ok(delta)
-    }
 }
 
 pub(super) fn page_index(input: &Value, field: &str) -> Result<i64> {
@@ -908,7 +926,10 @@ mod tests {
         assert_ne!(items[1]["delta_id"], items[2]["delta_id"]);
         assert_eq!(items[2]["before_version"], nvim["version"]);
         assert_eq!(items[2]["base_version"], file["version"]);
+        assert_eq!(items[2]["authored_version"], vscode["authored_version"]);
+        assert_ne!(items[2]["authored_version"], items[2]["after_version"]);
         assert_eq!(items[3]["base_version"], vscode["authored_version"]);
+        assert_eq!(items[3]["authored_version"], next["authored_version"]);
         assert_eq!(items[3]["after_version"], next["version"]);
         assert_eq!(
             instance
@@ -1489,6 +1510,38 @@ mod tests {
         assert_eq!(items[3]["inherited"], false);
         assert_eq!(latest["through"], 3);
         assert!(!instance.root.join("b.rs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn historical_forks_keep_the_inherited_prefix_and_only_the_selected_local_edits() -> Result<()>
+    {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("demo", "base");
+        let owner = &mut instance.workspace;
+        let root = owner.request(Method::ThreadRead, json!({}))?;
+        let child = fork(owner, &root, "child")?;
+        let edit = replace(owner, &child, &file, "first")?;
+        let checkpoint =
+            owner.request(Method::ThreadRead, json!({"thread_id":child["thread_id"]}))?;
+        owner.request(Method::DocumentReplace, json!({
+            "thread_id":child["thread_id"],"document_id":file["document_id"],
+            "op_id":stable_uuid("test", "later-edit"),"base_version":checkpoint["version"],"text":"later"
+        }))?;
+        instance.restart();
+        let owner = &mut instance.workspace;
+        for (base, text, count) in [(&child, "base", 1), (&checkpoint, "first", 2)] {
+            let leaf = fork(owner, base, text)?;
+            let head = owner.request(Method::ThreadRead, json!({"thread_id":leaf["thread_id"]}))?;
+            assert_eq!(head["inherited_through"], count);
+            assert_eq!(head["through"], count);
+            assert_eq!(read(owner, &leaf, &file)?["text"], text);
+            let history = owner.request(Method::ThreadHistory, head)?;
+            assert_eq!(history["items"][0]["delta_id"], file["delta_id"]);
+            if count == 2 {
+                assert_eq!(history["items"][1]["delta_id"], edit["delta_id"]);
+            }
+        }
         Ok(())
     }
 

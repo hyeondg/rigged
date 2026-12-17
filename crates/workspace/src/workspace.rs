@@ -757,37 +757,45 @@ impl Thread {
         let before_context = Arc::clone(&self.context);
         let outcome = (|| -> Result<Value> {
             let mut deltas = Vec::new();
-            let command = Mutation::parse(method, &input, &before_version)?;
-            let base = command.base().unwrap_or(&before_version).clone();
-            let mut detached = None;
             let mut staged = None;
-            let mut result = self.mutate(command, &mut detached, &mut staged, &mut deltas)?;
-            if let Some(approval) = approval {
-                if result["path"] != approval.candidate["path"] {
-                    result = self.rename_document(Rename {
-                        document: DocumentId::parse(string(&input, "document_id")?, "document_id")?,
-                        operation: &op_id,
-                        path: Path::new(string(approval.candidate, "path")?),
-                        observed: before_version.clone(),
-                        author: author(&input)?,
-                    })?;
-                }
-                approval.validate_result(&result)?;
-            }
-            // Transport receipt IDs stay local. Replicating a new CRDT event on
-            // every import would create an endless synchronization ping-pong.
-            if method != Method::WorkspaceImport {
-                let versions = detached.unwrap_or_else(|| thread::DeltaVersions {
-                    base,
-                    authored: self.current_version(),
-                });
-                let mut delta = self.delta(method, &input, &result, versions, actor, run_id)?;
+            // Imports carry the original Deltas. Replicating a new operation on
+            // each import would create an endless synchronization loop.
+            let mut result = if method == Method::WorkspaceImport {
+                let envelope = input
+                    .get("envelope")
+                    .context("invalid_params: missing sync envelope")?;
+                self.import(envelope, &mut deltas)?
+            } else {
+                let command = Mutation::parse(method, &input, &before_version)?;
+                let mut delta = thread::Delta::local(
+                    self.scope(),
+                    &op_id,
+                    method,
+                    actor,
+                    run_id,
+                    command.base().cloned(),
+                );
+                let mut result = self.mutate(command, &mut delta, &mut staged)?;
                 if let Some(approval) = approval {
+                    if result["path"] != approval.candidate["path"] {
+                        result = self.rename_document(Rename {
+                            document: DocumentId::parse(
+                                string(&input, "document_id")?,
+                                "document_id",
+                            )?,
+                            operation: &op_id,
+                            path: Path::new(string(approval.candidate, "path")?),
+                            observed: before_version.clone(),
+                            author: author(&input)?,
+                        })?;
+                    }
+                    approval.validate_result(&result)?;
                     delta.task_id = approval.candidate["draft"]["task_id"]
                         .as_str()
                         .map(|id| TaskId::parse(id, "task_id"))
                         .transpose()?;
                 }
+                delta.finish(self, &before_version, &input, &result)?;
                 insert_record(
                     &self.doc,
                     "operations",
@@ -797,7 +805,8 @@ impl Thread {
                         "origin":optional_string(&input,"origin")?.unwrap_or("editor/unknown")}),
                 )?;
                 deltas.push(delta);
-            }
+                result
+            };
             self.doc
                 .commit_with(CommitOptions::new().origin("teammates/meta"));
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
@@ -959,12 +968,10 @@ impl Thread {
     fn mutate(
         &mut self,
         command: Mutation<'_>,
-        detached: &mut Option<thread::DeltaVersions>,
+        delta: &mut thread::Delta,
         staged: &mut Option<Arc<Document>>,
-        deltas: &mut Vec<thread::Delta>,
     ) -> Result<Value> {
         match command {
-            Mutation::Import { envelope } => self.import(envelope, deltas),
             Mutation::Open { path, seed } => self.open_document(path, seed, staged),
             Mutation::Rename(rename) => self.rename_document(rename),
             Mutation::Document { id, change } => {
@@ -982,7 +989,7 @@ impl Thread {
                             .commit_with(CommitOptions::new().origin("teammates/meta"));
                         Ok(json!({"document_id":id,"retired":true}))
                     }
-                    TextChange::Local(edit) => self.local_edit(id, edit, detached, staged),
+                    TextChange::Local(edit) => self.local_edit(id, edit, delta, staged),
                     TextChange::Edit { base, edits, agent } => {
                         let current = self.projected(&self.doc, id)?;
                         self.validate_base(id, &current, &base)?;

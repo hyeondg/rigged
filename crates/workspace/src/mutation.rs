@@ -149,9 +149,6 @@ pub(super) enum Mutation<'a> {
         id: &'a str,
         value: &'a Value,
     },
-    Import {
-        envelope: &'a Value,
-    },
 }
 
 fn edits(input: &Value) -> Result<Vec<Edit<'_>>> {
@@ -255,11 +252,6 @@ impl<'a> Mutation<'a> {
                 value: input
                     .get("value")
                     .context("invalid_params: missing record value")?,
-            },
-            Method::WorkspaceImport => Self::Import {
-                envelope: input
-                    .get("envelope")
-                    .context("invalid_params: missing sync envelope")?,
             },
             _ => Self::Document {
                 id: document()?,
