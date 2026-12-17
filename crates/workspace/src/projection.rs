@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use loro::LoroDoc;
-use protocol::MAX_BUFFER_BYTES;
-use uuid::Uuid;
+use protocol::{DocumentId, MAX_BUFFER_BYTES};
 
 use super::{
     Document, DocumentRecord, read_map, read_record, require_record, string, text_root,
@@ -15,9 +14,9 @@ use super::{
 #[derive(Default)]
 pub(super) struct ThreadSnapshot {
     pub version: String,
-    pub thread_indexes: BTreeMap<Uuid, super::thread_index::ThreadIndex>,
+    pub thread_indexes: BTreeMap<DocumentId, super::thread_index::ThreadIndex>,
     pub attachments: super::thread_index::ThreadDirectory,
-    pub documents: BTreeMap<Uuid, Arc<Document>>,
+    pub documents: BTreeMap<DocumentId, Arc<Document>>,
 }
 
 impl Document {
@@ -69,7 +68,7 @@ impl Document {
             return Ok(Arc::new(document));
         }
         Ok(Arc::new(Self::new(
-            record.document_id.into_uuid(),
+            record.document_id,
             path,
             paths,
             retired,

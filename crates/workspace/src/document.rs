@@ -9,7 +9,6 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use text::{Buffer, BufferId, BufferSnapshot, LineEnding, ReplicaId, Rope};
-use uuid::Uuid;
 
 use super::{hash, validate_text};
 
@@ -75,7 +74,7 @@ impl Serialize for DocumentView {
 #[derive(Clone)]
 pub struct Document {
     /// Stable document identity, independent of the path and text.
-    pub id: Uuid,
+    pub id: DocumentId,
     /// Projected project-relative path. Check [`Self::path_candidates`] for conflicts.
     pub path: PathBuf,
     /// Competing path claims for this document. Other documents can claim the same path.
@@ -89,7 +88,7 @@ pub struct Document {
 
 impl Document {
     pub(super) fn new(
-        id: Uuid,
+        id: DocumentId,
         path: PathBuf,
         paths: Vec<PathBuf>,
         retired: bool,
@@ -98,7 +97,7 @@ impl Document {
         validate_text(text, MAX_BUFFER_BYTES, "document text")?;
         // Zed requires a nonzero u64 for local anchors. The full UUID remains
         // the only key used for persistence, replication and external requests.
-        let local_id = BufferId::new(id.as_u64_pair().1.max(1))?;
+        let local_id = BufferId::new(id.into_uuid().as_u64_pair().1.max(1))?;
         let buffer = Buffer::new_normalized(
             ReplicaId::LOCAL,
             local_id,
@@ -195,6 +194,7 @@ mod tests {
     use protocol::Method;
     use serde_json::json;
     use text::{Point, PointUtf16};
+    use uuid::Uuid;
 
     use super::*;
     use crate::string;
@@ -234,7 +234,7 @@ mod tests {
         let file = replica.create("demo.txt", &input);
         let id = string(&file, "document_id")?;
         let initial = replica.workspace.primary.document_snapshot(id, None)?;
-        assert_eq!(initial.id, Uuid::parse_str(id)?);
+        assert_eq!(initial.id, DocumentId::parse(id, "document_id")?);
         assert!(initial.rope().chunks().count() > 1);
         assert_eq!(
             initial.rope().offset_to_point(prefix.len()),

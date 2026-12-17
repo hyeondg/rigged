@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
-use protocol::Method;
+use protocol::{DocumentId, Method};
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ const PAGE_SIZE: usize = 64;
 enum Seed {
     Selection {
         version: String,
-        document_id: Uuid,
+        document_id: DocumentId,
         #[serde(flatten)]
         range: Range<usize>,
     },

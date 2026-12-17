@@ -48,7 +48,7 @@ impl Thread {
         let text = doc.get_text(text_root(id));
         let anchors = Anchors::capture(&text, range.clone())?;
         Ok(AnchoredRange {
-            document_id: view.id.into(),
+            document_id: view.id,
             path: view.path.clone(),
             version: Version::current(self.scope(), doc),
             bytes: range,

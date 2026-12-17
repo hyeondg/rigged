@@ -514,7 +514,7 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("file.txt", "한글");
         let id = string(&file, "document_id")?;
-        let key = Uuid::parse_str(id)?;
+        let key = protocol::DocumentId::parse(id, "document_id")?;
         let owner = &mut instance.workspace;
         let parent = owner.request(Method::ThreadRead, json!({}))?;
         let child = fork(owner, &parent, "independent")?;

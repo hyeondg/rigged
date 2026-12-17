@@ -71,7 +71,7 @@ impl Thread {
         };
         let text = text.replace("\r\n", "\n");
         let document = Arc::new(Document::new(
-            Uuid::new_v4(),
+            DocumentId::from(Uuid::new_v4()),
             path.into(),
             vec![path.into()],
             false,
@@ -79,7 +79,7 @@ impl Thread {
         )?);
         let id = document.id.to_string();
         let record = DocumentRecord {
-            document_id: document.id.into(),
+            document_id: document.id,
             path: path.into(),
             created_at: now(),
         };
@@ -326,9 +326,9 @@ impl Thread {
         )
     }
 
-    fn enable_text_undo(&mut self, id: Uuid) {
+    fn enable_text_undo(&mut self, id: DocumentId) {
         self.pause_undo();
-        let manager = self.undo.documents.entry(id.into()).or_insert_with(|| {
+        let manager = self.undo.documents.entry(id).or_insert_with(|| {
             let mut manager = UndoManager::new(&self.doc);
             manager.set_merge_interval(0);
             manager.set_max_undo_steps(100);
@@ -356,7 +356,7 @@ impl Thread {
             let ledger = self
                 .undo
                 .clients
-                .get_mut(&(client, key.into()))
+                .get_mut(&(client, key))
                 .context("undo_unavailable: history resets on server restart")?;
             let (from, to) = if redo {
                 (&mut ledger.redo, &mut ledger.undo)
@@ -378,7 +378,7 @@ impl Thread {
         let manager = self
             .undo
             .documents
-            .get_mut(&key.into())
+            .get_mut(&key)
             .context("undo_unavailable: no local text history in this service session")?;
         if (redo && !manager.can_redo()) || (!redo && !manager.can_undo()) {
             bail!("undo_unavailable: no local text step is available");

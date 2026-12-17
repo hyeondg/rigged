@@ -322,7 +322,9 @@ impl Thread {
     ///
     /// Excludes documents with multiple candidates and paths claimed by another
     /// active document. Use [`Self::documents`] to inspect conflicts.
-    pub fn unambiguous_documents(&self) -> impl Iterator<Item = (Uuid, &Path, &str, &text::Rope)> {
+    pub fn unambiguous_documents(
+        &self,
+    ) -> impl Iterator<Item = (DocumentId, &Path, &str, &text::Rope)> {
         let mut claimed = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
         for document in self.snapshot.documents.values().filter(|doc| !doc.retired) {
@@ -1271,6 +1273,7 @@ impl Thread {
         let mut documents = BTreeMap::new();
         let staged_id = staged.map(|candidate| candidate.id);
         for key in read_map(doc, "documents")?.into_keys() {
+            let key = DocumentId::from(key);
             let id = key.to_string();
             let previous = if staged_id == Some(key) {
                 staged
@@ -1291,7 +1294,7 @@ impl Thread {
                 bail!("invalid_params: annotation identity mismatch");
             }
             let document = documents
-                .get(&annotation.original.document_id.into_uuid())
+                .get(&annotation.original.document_id)
                 .context("invalid_params: annotation references a missing document")?;
             validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
             validate_anchored_range(doc, workspace_id, &annotation.original)?;
@@ -1678,7 +1681,10 @@ fn unsuperseded(claims: Vec<(Uuid, Value)>) -> Result<Vec<(Uuid, Value)>> {
 
 impl Thread {
     fn projected(&self, doc: &LoroDoc, id: &str) -> Result<Arc<Document>> {
-        let previous = self.snapshot.documents.get(&parse_uuid(id, "document_id")?);
+        let previous = self
+            .snapshot
+            .documents
+            .get(&DocumentId::parse(id, "document_id")?);
         if self.snapshot.version == version_of(self.scope(), doc) {
             return previous
                 .cloned()
@@ -2155,7 +2161,7 @@ mod tests {
                 .primary
                 .snapshot
                 .thread_indexes
-                .contains_key(&Uuid::parse_str(id)?)
+                .contains_key(&DocumentId::parse(id, "document_id")?)
         );
         instance.edit(id, 0..0, "한");
         let shifted = instance.workspace.primary.threads_in(

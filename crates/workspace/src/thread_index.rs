@@ -4,7 +4,7 @@ use std::ops::Range;
 use anyhow::Result;
 use coordinates::search_end;
 use loro::LoroDoc;
-use protocol::Method;
+use protocol::{DocumentId, Method};
 use serde::Serialize;
 use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
@@ -109,10 +109,10 @@ impl ThreadIndex {
 // Keep only keys at the published frontier. Quotes, origins and cursors
 // remain in Loro until a document actually needs an interval index.
 #[derive(Default)]
-pub(super) struct ThreadDirectory(BTreeMap<Uuid, Vec<Attachment>>);
+pub(super) struct ThreadDirectory(BTreeMap<DocumentId, Vec<Attachment>>);
 
 impl ThreadDirectory {
-    pub(super) fn original(&mut self, document: Uuid, annotation_id: Uuid) {
+    pub(super) fn original(&mut self, document: DocumentId, annotation_id: Uuid) {
         self.0.entry(document).or_default().push(Attachment {
             annotation_id,
             claim_id: None,
@@ -142,7 +142,8 @@ impl ThreadDirectory {
             // Count candidates before partitioning by document.
             let ambiguous = active.len() > 1;
             for (key, claim) in active {
-                let document = Uuid::parse_str(string(&claim["target"], "document_id")?)?;
+                let document =
+                    DocumentId::parse(string(&claim["target"], "document_id")?, "document_id")?;
                 self.0.entry(document).or_default().push(Attachment {
                     annotation_id,
                     claim_id: Some(key),
@@ -153,7 +154,7 @@ impl ThreadDirectory {
         Ok(())
     }
 
-    pub(super) fn associations(&self) -> impl Iterator<Item = (Uuid, Uuid)> {
+    pub(super) fn associations(&self) -> impl Iterator<Item = (DocumentId, Uuid)> {
         self.0.iter().flat_map(|(file, entries)| {
             entries
                 .iter()
@@ -165,7 +166,10 @@ impl ThreadDirectory {
         let mut directory = Self::default();
         for (id, annotation) in read_map(doc, "annotations")? {
             directory.original(
-                Uuid::parse_str(string(&annotation["original"], "document_id")?)?,
+                DocumentId::parse(
+                    string(&annotation["original"], "document_id")?,
+                    "document_id",
+                )?,
                 id,
             );
         }
@@ -264,7 +268,9 @@ impl super::ThreadSnapshot {
             // A rebind can supersede any number of claims in different documents.
             Method::WorkspaceImport | Method::AnnotationRebind => next.thread_indexes.clear(),
             _ => {
-                if let Some(id) = document_id.and_then(|id| Uuid::parse_str(id).ok()) {
+                if let Some(id) =
+                    document_id.and_then(|id| DocumentId::parse(id, "document_id").ok())
+                {
                     next.thread_indexes.remove(&id);
                 } else {
                     next.thread_indexes.clear();

@@ -478,7 +478,7 @@ impl View {
             )?;
         }
         for (file, discussion) in ThreadDirectory::historical(&doc)?.associations() {
-            view.link_discussion(file, discussion)?;
+            view.link_discussion(file.into_uuid(), discussion)?;
         }
         let mut statement = workspace.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
