@@ -1,6 +1,7 @@
 use crate::{ActorId, Grants, Permission, ToolPermissionMode, stable_uuid};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -12,8 +13,7 @@ pub enum ActorKind {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "WireActor")]
+#[derive(Clone, Debug, Serialize)]
 pub struct Actor {
     #[serde(flatten)]
     pub kind: ActorKind,
@@ -113,47 +113,67 @@ impl Actor {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireActor {
-    kind: String,
-    id: ActorId,
-    name: String,
-    parent_id: Option<ActorId>,
-    #[serde(default)]
-    grants: Grants,
-}
+impl<'de> Deserialize<'de> for Actor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ActorVisitor;
 
-impl TryFrom<WireActor> for Actor {
-    type Error = anyhow::Error;
-    fn try_from(value: WireActor) -> Result<Self> {
-        let WireActor {
-            kind,
-            id,
-            name,
-            parent_id,
-            grants,
-        } = value;
-        ensure!(Self::valid_name(&name), "invalid Actor name");
-        ensure!(parent_id != Some(id), "an Actor cannot be its own parent");
-        let kind = match kind.as_str() {
-            "human" => {
-                ensure!(parent_id.is_none(), "a human Actor cannot have a parent");
-                ActorKind::Human
+        impl<'de> Visitor<'de> for ActorVisitor {
+            type Value = Actor;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an actor")
             }
-            "agent" => ActorKind::Agent { parent_id },
-            _ => anyhow::bail!("invalid Actor kind"),
-        };
-        let grants = match kind {
-            ActorKind::Human => Grants::HUMAN,
-            ActorKind::Agent { .. } => grants.effective(),
-        };
-        Ok(Self {
-            kind,
-            id,
-            name,
-            grants,
-        })
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Actor, M::Error> {
+                let (mut kind, mut id, mut name, mut parent_id, mut grants) =
+                    (None, None, None, None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" if kind.is_none() => kind = Some(map.next_value::<String>()?),
+                        "id" if id.is_none() => id = Some(map.next_value()?),
+                        "name" if name.is_none() => name = Some(map.next_value::<String>()?),
+                        "parent_id" if parent_id.is_none() => {
+                            parent_id = Some(map.next_value::<Option<ActorId>>()?)
+                        }
+                        "grants" if grants.is_none() => grants = Some(map.next_value::<Grants>()?),
+                        _ => {
+                            return Err(M::Error::custom(format_args!(
+                                "unknown or duplicate actor field {key}"
+                            )));
+                        }
+                    }
+                }
+                let id = id.ok_or_else(|| M::Error::missing_field("id"))?;
+                let name = name.ok_or_else(|| M::Error::missing_field("name"))?;
+                if !Actor::valid_name(&name) {
+                    return Err(M::Error::custom("invalid Actor name"));
+                }
+                let parent_id = parent_id.flatten();
+                let (kind, grants) = match kind.as_deref() {
+                    Some("human") if parent_id.is_none() => (ActorKind::Human, Grants::HUMAN),
+                    Some("human") => {
+                        return Err(M::Error::custom("a human Actor cannot have a parent"));
+                    }
+                    Some("agent") if parent_id == Some(id) => {
+                        return Err(M::Error::custom("an Actor cannot be its own parent"));
+                    }
+                    Some("agent") => (
+                        ActorKind::Agent { parent_id },
+                        grants.unwrap_or_default().effective(),
+                    ),
+                    Some(_) => return Err(M::Error::custom("invalid Actor kind")),
+                    None => return Err(M::Error::missing_field("kind")),
+                };
+                Ok(Actor {
+                    kind,
+                    id,
+                    name,
+                    grants,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ActorVisitor)
     }
 }
 
@@ -271,6 +291,19 @@ mod tests {
         wire["grants"]["control"] = true.into();
         assert!(serde_json::from_value::<Actor>(wire).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn duplicate_actor_fields_are_rejected_before_map_conversion() {
+        let id = Uuid::new_v4();
+        for duplicate in [
+            r#""kind":"agent","kind":"human""#,
+            r#""kind":"agent","parent_id":null,"parent_id":null"#,
+            r#""kind":"agent","grants":{},"grants":{"allow_read_file":true}"#,
+        ] {
+            let input = format!(r#"{{"id":"{id}","name":"Sam",{duplicate}}}"#);
+            assert!(serde_json::from_str::<Actor>(&input).is_err());
+        }
     }
 
     #[test]
