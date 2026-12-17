@@ -5,23 +5,22 @@ use protocol::Method;
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::{
-    Actor, LoroDoc, Workspace, checked, parse_uuid, require_record, stable_uuid, string,
-    version_frontiers,
+    Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId, Workspace,
+    checked, parse_uuid, require_record, stable_uuid, string, version_frontiers,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Delta {
-    pub(super) delta_id: Uuid,
+    pub(super) delta_id: DeltaId,
     method: Method,
     actor: Option<Actor>,
-    run_id: Option<Uuid>,
-    pub(super) task_id: Option<Uuid>,
-    file_id: Option<Uuid>,
-    discussion_id: Option<Uuid>,
+    run_id: Option<RunId>,
+    pub(super) task_id: Option<TaskId>,
+    file_id: Option<DocumentId>,
+    discussion_id: Option<AnnotationId>,
     base_version: Option<String>,
     authored_version: Option<String>,
 }
@@ -30,8 +29,8 @@ fn root_thread(workspace: &str) -> String {
     stable_uuid("thread", workspace).to_string()
 }
 
-fn delta_id(workspace: &str, operation: &str) -> Uuid {
-    stable_uuid("delta", format!("{workspace}/{operation}"))
+fn delta_id(workspace: &str, operation: &str) -> DeltaId {
+    stable_uuid("delta", format!("{workspace}/{operation}")).into()
 }
 
 impl Delta {
@@ -64,14 +63,14 @@ impl Delta {
             require_record(remote, "annotations", &discussion.to_string())?;
         }
         let base = version_frontiers(
-            workspace,
+            parse_uuid(workspace, "version scope")?,
             delta
                 .base_version
                 .as_deref()
                 .context("invalid_params: missing Delta base")?,
         )?;
         let authored = version_frontiers(
-            workspace,
+            parse_uuid(workspace, "version scope")?,
             delta
                 .authored_version
                 .as_deref()
@@ -140,12 +139,12 @@ pub(super) fn upgrade(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
             file_id: row
                 .get::<_, Option<String>>(3)?
                 .as_deref()
-                .map(|id| parse_uuid(id, "file_id"))
+                .map(|id| DocumentId::parse(id, "file_id"))
                 .transpose()?,
             discussion_id: row
                 .get::<_, Option<String>>(4)?
                 .as_deref()
-                .map(|id| parse_uuid(id, "discussion_id"))
+                .map(|id| AnnotationId::parse(id, "discussion_id"))
                 .transpose()?,
             base_version: None,
             authored_version: row.get(5)?,
@@ -180,12 +179,13 @@ impl Workspace {
             .actor
             .clone()
             .unwrap_or_else(|| self.agent_actor(&run.agent_id, name));
-        self.request_with_receipt(
+        self.admit(
             Method::DocumentReplace,
             edit,
-            None,
-            Some(actor),
-            Some(&run.id),
+            MutationOrigin::Agent {
+                actor,
+                run_id: RunId::parse(&run.id, "run_id")?,
+            },
             |_| Ok(()),
         )
     }
@@ -197,7 +197,7 @@ impl Workspace {
         result: &Value,
         base: String,
         actor: Option<Actor>,
-        run: Option<&str>,
+        run: Option<RunId>,
     ) -> Result<Delta> {
         let file = result["document_id"]
             .as_str()
@@ -211,12 +211,14 @@ impl Workspace {
             delta_id: delta_id(&self.scope().to_string(), string(input, "op_id")?),
             method,
             actor,
-            run_id: run.map(|id| parse_uuid(id, "run_id")).transpose()?,
+            run_id: run,
             task_id: None,
-            file_id: file.map(|id| parse_uuid(id, "file_id")).transpose()?,
+            file_id: file
+                .map(|id| DocumentId::parse(id, "file_id"))
+                .transpose()?,
             discussion_id: result["annotation_id"]
                 .as_str()
-                .map(|id| parse_uuid(id, "annotation_id"))
+                .map(|id| AnnotationId::parse(id, "annotation_id"))
                 .transpose()?,
             base_version: Some(base),
             authored_version: Some(
@@ -231,24 +233,24 @@ impl Workspace {
             if input["namespace"] == "assignments" {
                 delta.task_id = input["record_id"]
                     .as_str()
-                    .map(|id| parse_uuid(id, "record_id"))
+                    .map(|id| TaskId::parse(id, "record_id"))
                     .transpose()?;
                 delta.file_id = record["document_id"]
                     .as_str()
-                    .map(|id| parse_uuid(id, "document_id"))
+                    .map(|id| DocumentId::parse(id, "document_id"))
                     .transpose()?;
                 delta.discussion_id = record["annotation_id"]
                     .as_str()
-                    .map(|id| parse_uuid(id, "annotation_id"))
+                    .map(|id| AnnotationId::parse(id, "annotation_id"))
                     .transpose()?;
             } else {
                 delta.task_id = record["task_id"]
                     .as_str()
-                    .map(|id| parse_uuid(id, "task_id"))
+                    .map(|id| TaskId::parse(id, "task_id"))
                     .transpose()?;
                 delta.run_id = record["run_id"]
                     .as_str()
-                    .map(|id| parse_uuid(id, "run_id"))
+                    .map(|id| RunId::parse(id, "run_id"))
                     .transpose()?;
             }
         }

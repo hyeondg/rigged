@@ -37,6 +37,8 @@ mod branch;
 mod context;
 mod crdt;
 mod document;
+mod identity;
+pub use identity::*;
 mod integration;
 mod memory;
 mod projection;
@@ -117,7 +119,7 @@ pub struct Workspace {
     memory: memory::Memory,
     branch: Option<branch::Branch>,
     branches: BTreeMap<Uuid, Workspace>,
-    ledgers: BTreeMap<(Uuid, Uuid), Ledger>,
+    ledgers: BTreeMap<(ClientId, DocumentId), Ledger>,
     connection: Connection,
     root: PathBuf,
     workspace_id: Uuid,
@@ -129,11 +131,21 @@ pub struct Workspace {
     undo: BTreeMap<Uuid, UndoManager>,
 }
 
-struct Admission<'a> {
-    display_author: Option<&'a str>,
-    actor: Option<Actor>,
-    run_id: Option<&'a str>,
-    approval: Option<&'a integration::Approval<'a>>,
+enum MutationOrigin<'a> {
+    System,
+    Actor {
+        actor: Actor,
+        display_author: Option<&'a str>,
+    },
+    Agent {
+        actor: Actor,
+        run_id: RunId,
+    },
+    Integration {
+        actor: Actor,
+        run_id: Option<RunId>,
+        approval: &'a integration::Approval<'a>,
+    },
 }
 
 impl Workspace {
@@ -211,7 +223,11 @@ impl Workspace {
                 doc.commit_with(CommitOptions::new().origin("teammates/meta"));
                 tx.execute(
                     "INSERT INTO workspace_state VALUES (1,?,?,?)",
-                    params![id, doc.export(ExportMode::Snapshot)?, version_of(&id, &doc),],
+                    params![
+                        id,
+                        doc.export(ExportMode::Snapshot)?,
+                        version_of(parse_uuid(&id, "workspace_id")?, &doc),
+                    ],
                 )?;
                 id
             }
@@ -439,9 +455,15 @@ impl Workspace {
         if self.is_child_request(&input)? {
             return self.with_branch(method, input);
         }
-        let actor = (method != Method::WorkspaceRecord || input["namespace"] == "assignments")
-            .then(|| self.local_actor());
-        self.request_with_receipt(method, input, None, actor, None, |_| Ok(()))
+        let origin = if method == Method::WorkspaceRecord && input["namespace"] != "assignments" {
+            MutationOrigin::System
+        } else {
+            MutationOrigin::Actor {
+                actor: self.local_actor(),
+                display_author: None,
+            }
+        };
+        self.admit(method, input, origin, |_| Ok(()))
     }
 
     pub fn request_with_receipt(
@@ -449,18 +471,15 @@ impl Workspace {
         method: Method,
         input: Value,
         display_author: Option<&str>,
-        actor: Option<Actor>,
-        run_id: Option<&str>,
+        actor: Actor,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
         self.admit(
             method,
             input,
-            Admission {
-                display_author,
+            MutationOrigin::Actor {
                 actor,
-                run_id,
-                approval: None,
+                display_author,
             },
             enrich,
         )
@@ -470,15 +489,27 @@ impl Workspace {
         &mut self,
         method: Method,
         input: Value,
-        admission: Admission<'_>,
+        origin: MutationOrigin<'_>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
-        let Admission {
-            display_author,
-            actor,
-            run_id,
-            approval,
-        } = admission;
+        let (actor, display_author, run_id, approval) = match origin {
+            MutationOrigin::System => (None, None, None, None),
+            MutationOrigin::Actor {
+                actor,
+                display_author,
+            } => (Some(actor), display_author, None, None),
+            MutationOrigin::Agent { actor, run_id } => (Some(actor), None, Some(run_id), None),
+            MutationOrigin::Integration {
+                actor,
+                run_id,
+                approval,
+            } => (
+                Some(actor),
+                Some(approval.approver.name.as_str()),
+                run_id,
+                Some(approval),
+            ),
+        };
         let input = if input.is_null() { json!({}) } else { input };
         if !input.is_object() {
             bail!("invalid_params: params must be an object");
@@ -644,7 +675,7 @@ impl Workspace {
                 if let Some(approval) = approval {
                     delta.task_id = approval.candidate["draft"]["task_id"]
                         .as_str()
-                        .map(|id| parse_uuid(id, "task_id"))
+                        .map(|id| TaskId::parse(id, "task_id"))
                         .transpose()?;
                 }
                 insert_record(
@@ -1289,7 +1320,7 @@ impl Workspace {
             .as_ref()
             .map_or_else(|| workspace_id.to_string(), |branch| branch.id.to_string());
         Ok(WorkspaceSnapshot {
-            version: version_of(scope, doc),
+            version: version_of(parse_uuid(&scope, "version scope")?, doc),
             documents,
             attachments,
         })
@@ -1305,26 +1336,12 @@ fn default_range_policy() -> String {
 fn map_root(namespace: &str) -> String {
     format!("teammates.{namespace}")
 }
-fn version_frontiers(expected: impl std::fmt::Display, version: &str) -> Result<Frontiers> {
-    let (workspace, encoded) = version
-        .split_once(':')
-        .context("invalid_params: invalid version token")?;
-    if workspace != expected.to_string() {
-        bail!("invalid_params: version belongs to another workspace");
-    }
-    Frontiers::decode(
-        &BASE64
-            .decode(encoded)
-            .context("invalid_params: invalid version encoding")?,
-    )
-    .context("invalid_params: invalid version frontiers")
+fn version_frontiers(expected: Uuid, version: &str) -> Result<Frontiers> {
+    Version::parse(version)?.checked(expected)
 }
 
-fn version_of(workspace: impl std::fmt::Display, doc: &LoroDoc) -> String {
-    format!(
-        "{workspace}:{}",
-        BASE64.encode(doc.state_frontiers().encode())
-    )
+fn version_of(scope: Uuid, doc: &LoroDoc) -> String {
+    Version::current(scope, doc).to_string()
 }
 #[cfg(test)]
 fn uuid() -> String {
@@ -1709,14 +1726,11 @@ fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange
     {
         bail!("invalid_params: invalid original annotation range");
     }
-    let (id, encoded) = range
-        .version
-        .split_once(':')
-        .context("invalid_params: invalid annotation version")?;
-    if id != workspace && !read_record(doc, "identity", id)?.is_some_and(|v| v["thread_id"] == id) {
+    let id = Version::parse(&range.version)?.scope().to_string();
+    if id != workspace && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
+    {
         bail!("workspace_mismatch: annotation version belongs to another workspace");
     }
-    Frontiers::decode(&BASE64.decode(encoded)?)?;
     let container = doc.get_text(text_root(&range.document_id.to_string())).id();
     for encoded in [&range.start_cursor, &range.end_cursor] {
         let cursor = Cursor::decode(&BASE64.decode(encoded)?)?;

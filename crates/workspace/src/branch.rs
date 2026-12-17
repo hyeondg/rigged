@@ -16,7 +16,7 @@ use super::{
 
 pub(super) struct Branch {
     pub(super) id: Uuid,
-    pub(super) parent: Value,
+    pub(super) parent: super::ThreadVersion,
     initial: String,
 }
 
@@ -88,10 +88,15 @@ impl Workspace {
             .context("thread_mismatch: unknown Thread")?;
         let doc = LoroDoc::new();
         doc.import(&snapshot)?;
-        let parent = json!({"thread_id":parent,"version":base});
+        let parent = super::ThreadVersion {
+            thread_id: super::ThreadId::parse(&parent, "thread_id")?,
+            version: super::Version::parse(&base)?,
+        };
         let marker = require_record(&doc, "identity", &id)?;
         ensure!(
-            marker["parent"] == parent && marker["thread_id"] == id && version_of(id, &doc) == head,
+            marker["parent"] == json!(parent)
+                && marker["thread_id"] == id
+                && version_of(key, &doc) == head,
             "storage: inconsistent child checkpoint"
         );
         let connection = Connection::open(
@@ -174,14 +179,7 @@ impl Workspace {
                 .context("invalid_params: object required")?
                 .remove("semantic");
         }
-        self.request_with_receipt(
-            method,
-            input,
-            author,
-            Some(self.local_actor()),
-            None,
-            |_| Ok(()),
-        )
+        self.request_with_receipt(method, input, author, self.local_actor(), |_| Ok(()))
     }
 
     pub(super) fn qualified_operation_id(&self, input: &Value) -> Result<Uuid> {
@@ -313,7 +311,7 @@ impl Workspace {
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id, &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
-        let initial = version_of(&id, &child);
+        let initial = version_of(parse_uuid(&id, "thread_id")?, &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         let receipt = checked(
             json!({"thread_id":id,"parent":link,"workspace_id":self.workspace_id,

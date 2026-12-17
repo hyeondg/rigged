@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use super::{ActorId, DocumentId, ThreadId, ThreadVersion, WorkspaceId};
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::Method;
 use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -23,24 +24,33 @@ const MAX_EXPANSION: usize = 100;
 const MAX_SOURCES: usize = 16;
 const MAX_SEARCH_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Pin {
-    thread_id: Uuid,
-    version: String,
+enum MemoryQuery {
+    File(DocumentId),
+    Path(PathBuf),
+    Thread,
+    Related(String),
+}
+
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum MemoryScope {
+    #[default]
+    Active,
+    Selected,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    workspace_id: Option<Uuid>,
+struct WireRequest {
+    workspace_id: Option<WorkspaceId>,
     root_id: Option<Uuid>,
-    thread_id: Option<Uuid>,
+    thread_id: Option<ThreadId>,
     version: Option<String>,
-    scope: Option<String>,
     #[serde(default)]
-    threads: Vec<Pin>,
-    file_id: Option<Uuid>,
+    scope: MemoryScope,
+    #[serde(default)]
+    threads: Vec<ThreadVersion>,
+    file_id: Option<DocumentId>,
     path: Option<PathBuf>,
     query: Option<String>,
     #[serde(default)]
@@ -55,7 +65,7 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    fn take(&mut self, pin: &Pin) -> Option<View> {
+    fn take(&mut self, pin: &ThreadVersion) -> Option<View> {
         let index = self.views.iter().position(|view| view.pin == *pin)?;
         self.views.remove(index)
     }
@@ -68,7 +78,7 @@ impl Memory {
         self.views.back().context("missing Memory view")
     }
 
-    fn most_recent(&self, thread: Uuid) -> Result<&View> {
+    fn most_recent(&self, thread: ThreadId) -> Result<&View> {
         self.views
             .iter()
             .rev()
@@ -78,13 +88,13 @@ impl Memory {
 }
 
 struct View {
-    pin: Pin,
+    pin: ThreadVersion,
     through: i64,
     files: HashMap<Uuid, File>,
     paths: HashMap<PathBuf, BTreeSet<Uuid>>,
     names: HashMap<OsString, BTreeSet<PathBuf>>,
     discussions: HashMap<Uuid, BTreeSet<Uuid>>,
-    actors: HashMap<Uuid, BTreeMap<Uuid, Uuid>>,
+    actors: HashMap<ActorId, BTreeMap<Uuid, Uuid>>,
     discussion_origins: HashMap<Uuid, Uuid>,
     reply_origins: HashMap<Uuid, Uuid>,
     search: Option<Search>,
@@ -102,12 +112,38 @@ struct File {
     last_delta: Option<Uuid>,
 }
 
+#[derive(Serialize)]
+struct Excerpt {
+    discussion_id: Option<Uuid>,
+    reply_id: Option<Uuid>,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SymbolEvidence {
+    Direct {
+        name: String,
+        range: ByteRange,
+        definition: bool,
+        confidence: &'static str,
+    },
+    Via {
+        name: String,
+        range: ByteRange,
+        definition: bool,
+        confidence: &'static str,
+        via_file_id: DocumentId,
+        via_range: ByteRange,
+    },
+}
+
 #[derive(Default)]
 struct Hit {
     score: f64,
     reasons: BTreeSet<&'static str>,
-    excerpt: Option<Value>,
-    symbol: Option<Value>,
+    excerpt: Option<Excerpt>,
+    symbol: Option<SymbolEvidence>,
     delta: Option<Uuid>,
 }
 
@@ -129,13 +165,13 @@ impl Workspace {
         for pin in input["threads"].as_array().into_iter().flatten() {
             super::validate_ids(pin)?;
         }
-        let request: Request =
+        let request: WireRequest =
             serde_json::from_value(input).context("invalid_params: malformed Memory request")?;
         ensure!(
             request
                 .workspace_id
                 .as_ref()
-                .is_none_or(|id| id == &self.workspace_id),
+                .is_none_or(|id| id.into_uuid() == self.workspace_id),
             "workspace_mismatch: wrong Workspace"
         );
         ensure!(
@@ -145,20 +181,23 @@ impl Workspace {
                 .is_none_or(|id| id.to_string() == self.root_id()),
             "root_mismatch: unknown root"
         );
-        let scope = request.scope.as_deref().unwrap_or("active");
+        let scope = request.scope;
         ensure!(
-            (scope == "active" && request.threads.is_empty())
-                || (scope == "selected" && (1..MAX_VIEWS).contains(&request.threads.len())),
+            (scope == MemoryScope::Active && request.threads.is_empty())
+                || (scope == MemoryScope::Selected
+                    && (1..MAX_VIEWS).contains(&request.threads.len())),
             "invalid_params: select active or supply 1-3 additional pinned Threads with selected"
         );
-        match (method, &request.file_id, &request.path, &request.query) {
-            (Method::MemoryForFile, Some(_), None, None) => {}
+        let query = match (method, request.file_id, request.path, request.query) {
+            (Method::MemoryForFile, Some(id), None, None) => MemoryQuery::File(id),
             (Method::MemoryForFile, None, Some(path), None) => {
-                validate_path(path)?;
+                validate_path(&path)?;
+                MemoryQuery::Path(path)
             }
-            (Method::MemoryForThread, None, None, None) => {}
+            (Method::MemoryForThread, None, None, None) => MemoryQuery::Thread,
             (Method::MemoryRelated, None, None, Some(text)) if !text.trim().is_empty() => {
-                validate_text(text, 4096, "query")?;
+                validate_text(&text, 4096, "query")?;
+                MemoryQuery::Related(text)
             }
             _ => bail!(
                 "invalid_params: expected file_id or path for file lookup, query for related search"
@@ -170,7 +209,7 @@ impl Workspace {
         );
         let active = request
             .thread_id
-            .unwrap_or(parse_uuid(&self.default_thread_id(), "thread_id")?);
+            .unwrap_or(ThreadId::parse(&self.default_thread_id(), "thread_id")?);
         let version = match request.version {
             Some(version) => version,
             None => self.scoped_thread(&active.to_string())?.version(),
@@ -180,9 +219,9 @@ impl Workspace {
             request.index_revision.is_none_or(|value| value == revision),
             "resnapshot: parser configuration changed"
         );
-        let primary = Pin {
+        let primary = ThreadVersion {
             thread_id: active,
-            version: version.clone(),
+            version: super::Version::parse(&version)?,
         };
         let mut selected = BTreeSet::new();
         let mut results = Vec::new();
@@ -195,26 +234,20 @@ impl Workspace {
             );
             let view = self.memory_view(
                 pin,
-                (method == Method::MemoryRelated).then_some((semantics, &revision)),
+                matches!(query, MemoryQuery::Related(_)).then_some((semantics, &revision)),
             )?;
             let mut report = json!({"thread_id":view.pin.thread_id, "version":view.pin.version,"through":view.through});
-            let hits = match method {
-                Method::MemoryForThread => view
+            let hits = match &query {
+                MemoryQuery::Thread => view
                     .files
                     .keys()
                     .map(|id| (*id, Hit::exact("binding")))
                     .collect(),
-                Method::MemoryForFile => view.exact(request.file_id, request.path.as_deref()),
-                _ => view.related(
-                    request
-                        .query
-                        .as_deref()
-                        .context("missing search query")?
-                        .trim(),
-                    &mut report,
-                )?,
+                MemoryQuery::File(id) => view.exact(Some(id.into_uuid()), None),
+                MemoryQuery::Path(path) => view.exact(None, Some(path)),
+                MemoryQuery::Related(text) => view.related(text.trim(), &mut report)?,
             };
-            if method == Method::MemoryForFile {
+            if matches!(query, MemoryQuery::File(_) | MemoryQuery::Path(_)) {
                 ambiguous |= hits.len() > 1
                     || hits
                         .keys()
@@ -225,7 +258,7 @@ impl Workspace {
                 results.push((view.pin.thread_id, id, hit));
             }
         }
-        if request.path.is_some()
+        if matches!(query, MemoryQuery::Path(_))
             && let Some((_, first, _)) = results.first()
         {
             ambiguous |= results.iter().any(|(_, id, _)| id != first);
@@ -258,7 +291,7 @@ impl Workspace {
         )
     }
 
-    fn memory_item(&mut self, thread: Uuid, id: Uuid, hit: Hit) -> Result<Value> {
+    fn memory_item(&mut self, thread: ThreadId, id: Uuid, hit: Hit) -> Result<Value> {
         let view = self.memory.most_recent(thread)?;
         let file = view.files.get(&id).context("missing Memory file")?;
         let mut item = json!({"thread_id":thread,"version":view.pin.version,"file_id":id,
@@ -266,13 +299,12 @@ impl Workspace {
                 "match":hit.reasons,"score":hit.score,"excerpt":hit.excerpt,"symbol":hit.symbol,
                 "discussion_ids":file.discussions.iter().take(MAX_SOURCES).collect::<Vec<_>>(),
                 "more_discussions":file.discussions.len()>MAX_SOURCES});
-        let version = view.pin.version.clone();
+        let version = view.pin.version.to_string();
         let message = hit.excerpt.as_ref().and_then(|excerpt| {
-            if let Some(reply) = excerpt["reply_id"].as_str() {
-                view.reply_origins.get(&Uuid::parse_str(reply).ok()?)
+            if let Some(reply) = excerpt.reply_id {
+                view.reply_origins.get(&reply)
             } else {
-                view.discussion_origins
-                    .get(&Uuid::parse_str(excerpt["discussion_id"].as_str()?).ok()?)
+                view.discussion_origins.get(&excerpt.discussion_id?)
             }
         });
         let through = view.through;
@@ -303,13 +335,20 @@ impl Workspace {
         Ok(item)
     }
 
-    fn memory_view(&mut self, pin: Pin, search: Option<(&SemanticIndex, &str)>) -> Result<&View> {
+    fn memory_view(
+        &mut self,
+        pin: ThreadVersion,
+        search: Option<(&SemanticIndex, &str)>,
+    ) -> Result<&View> {
         let mut view = match self.memory.take(&pin) {
             Some(view) => view,
             None => {
                 let branch = self.scoped_thread(&pin.thread_id.to_string())?;
-                version_frontiers(branch.scope(), &pin.version)?;
-                let through = branch.history_bound(&pin.version)?;
+                ensure!(
+                    branch.scope() == pin.version.scope(),
+                    "invalid_params: version belongs to another workspace"
+                );
+                let through = branch.history_bound(&pin.version.to_string())?;
                 View::replay(branch, pin, through)?
             }
         };
@@ -342,7 +381,10 @@ impl Workspace {
         } else {
             origin.clone()
         };
-        let checkpoint = doc.fork_at(&version_frontiers(scope, &version)?)?;
+        let checkpoint = doc.fork_at(&version_frontiers(
+            parse_uuid(&scope, "version scope")?,
+            &version,
+        )?)?;
         let mut metadata: Value = serde_json::from_str(&metadata)?;
         super::actor::upgrade(&mut metadata)?;
         let file = string(&metadata, "file_id")?;
@@ -357,8 +399,8 @@ impl Workspace {
 }
 
 impl View {
-    fn replay(workspace: &Workspace, pin: Pin, through: i64) -> Result<Self> {
-        let doc = workspace.at_version(&pin.version)?;
+    fn replay(workspace: &Workspace, pin: ThreadVersion, through: i64) -> Result<Self> {
+        let doc = workspace.at_version(&pin.version.to_string())?;
         let mut view = Self {
             pin,
             through,
@@ -467,7 +509,10 @@ impl View {
             }
             if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
                 let actor: super::Actor = serde_json::from_str(record)?;
-                view.actors.entry(actor.id).or_default().insert(id, delta);
+                view.actors
+                    .entry(actor.id.into())
+                    .or_default()
+                    .insert(id, delta);
             }
             if row.get_ref(5)?.as_str_or_null()?.is_some() {
                 file.last_integration = Some(delta);
@@ -591,7 +636,8 @@ impl Search {
             "CREATE VIRTUAL TABLE evidence USING fts5(file_id UNINDEXED, discussion_id UNINDEXED,
                 reply_id UNINDEXED, path, body, tokenize='unicode61');",
         )?;
-        let doc = workspace.at_version(&view.pin.version)?;
+        let version = view.pin.version.to_string();
+        let doc = workspace.at_version(&version)?;
         let mut budget = MAX_SEARCH_BYTES;
         let transaction = search.corpus.transaction()?;
         {
@@ -630,7 +676,7 @@ impl Search {
                 } else {
                     id.to_string()
                 };
-                let parsed = semantics.extract(&key, path, &view.pin.version, &text)?;
+                let parsed = semantics.extract(&key, path, &version, &text)?;
                 if parsed.coverage["complete"] != true {
                     continue;
                 }
@@ -755,7 +801,11 @@ impl Search {
             } else {
                 "text"
             });
-            hit.excerpt = Some(json!({"discussion_id":discussion,"reply_id":reply,"text":body}));
+            hit.excerpt = Some(Excerpt {
+                discussion_id: discussion.as_deref().map(Uuid::parse_str).transpose()?,
+                reply_id: reply.as_deref().map(Uuid::parse_str).transpose()?,
+                text: body,
+            });
         }
         Ok(terms.len() > 32)
     }
@@ -786,10 +836,14 @@ impl Search {
                     let candidate = Hit {
                         score: score * 0.5,
                         reasons: BTreeSet::from(["symbol_candidate"]),
-                        symbol: Some(
-                            json!({"name":name,"via_file_id":seed,"via_range":source.range(),
-                            "range":target.range(),"confidence":"name_only","definition":target.is_definition()}),
-                        ),
+                        symbol: Some(SymbolEvidence::Via {
+                            name: name.clone(),
+                            via_file_id: (*seed).into(),
+                            via_range: source.range().clone(),
+                            range: target.range().clone(),
+                            confidence: "name_only",
+                            definition: target.is_definition(),
+                        }),
                         ..Hit::default()
                     };
                     hits.insert(*id, candidate);
@@ -825,7 +879,7 @@ impl View {
             };
             hits.insert(*id, hit);
         }
-        if let Some(files) = query_id.and_then(|id| self.actors.get(&id)) {
+        if let Some(files) = query_id.and_then(|id| self.actors.get(&id.into())) {
             for (id, delta) in files {
                 hits.insert(
                     *id,
@@ -847,10 +901,16 @@ impl View {
                 } else {
                     "reference_candidate"
                 });
-                hit.symbol = Some(
-                    json!({"name":query,"range":symbol.range(),"definition":symbol.is_definition(),
-                    "confidence":if symbol.is_definition() {"syntax"} else {"name_only"}}),
-                );
+                hit.symbol = Some(SymbolEvidence::Direct {
+                    name: query.to_owned(),
+                    range: symbol.range().clone(),
+                    definition: symbol.is_definition(),
+                    confidence: if symbol.is_definition() {
+                        "syntax"
+                    } else {
+                        "name_only"
+                    },
+                });
             }
         }
         limited |= search.expand(&mut hits);
@@ -909,8 +969,16 @@ mod tests {
         visit(&versions[super::MAX_VIEWS])?;
         let views = &instance.workspace.memory.views;
         assert_eq!(views.len(), super::MAX_VIEWS);
-        assert!(views.iter().any(|view| view.pin.version == versions[0]));
-        assert!(!views.iter().any(|view| view.pin.version == versions[1]));
+        assert!(
+            views
+                .iter()
+                .any(|view| view.pin.version.to_string() == versions[0])
+        );
+        assert!(
+            !views
+                .iter()
+                .any(|view| view.pin.version.to_string() == versions[1])
+        );
         Ok(())
     }
 

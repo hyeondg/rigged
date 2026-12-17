@@ -84,7 +84,7 @@ impl Workspace {
         } else {
             string(input, "base_version")?.to_owned()
         };
-        version_frontiers(self.scope(), &base)?;
+        let base_frontiers = version_frontiers(self.scope(), &base)?;
         let retained: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
             [&base],
@@ -111,12 +111,8 @@ impl Workspace {
         // Checkout changes the native peer when detached editing is enabled.
         // Only the text delta is authored there. Metadata is committed at head.
         if base != self.version() {
-            let encoded = base
-                .strip_prefix(&format!("{}:", self.scope()))
-                .context("workspace_mismatch: wrong base")?;
             self.doc.set_detached_editing(true);
-            self.doc
-                .checkout(&Frontiers::decode(&BASE64.decode(encoded)?)?)?;
+            self.doc.checkout(&base_frontiers)?;
         }
         let current = self.projected(&self.doc, id)?;
         if current.content_hash != string(input, "before_hash")? {
@@ -127,8 +123,8 @@ impl Workspace {
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
         let key = (
-            parse_uuid(client, "client")?,
-            parse_uuid(id, "document_id")?,
+            ClientId::parse(client, "client")?,
+            DocumentId::parse(id, "document_id")?,
         );
         if self.ledgers.len() >= 128 && !self.ledgers.contains_key(&key) {
             self.ledgers.pop_first();
@@ -362,7 +358,7 @@ impl Workspace {
         if let Some(client) = input["_client"].as_str() {
             let ledger = self
                 .ledgers
-                .get_mut(&(parse_uuid(client, "client")?, key))
+                .get_mut(&(ClientId::parse(client, "client")?, key.into()))
                 .context("undo_unavailable: history resets on server restart")?;
             let (from, to) = if redo {
                 (&mut ledger.redo, &mut ledger.undo)

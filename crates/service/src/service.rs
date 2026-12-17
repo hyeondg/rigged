@@ -509,28 +509,16 @@ impl Service {
                     } else {
                         self.parsed_documents()?
                     };
-                    self.workspace.request_with_receipt(
-                        method,
-                        input,
-                        author,
-                        Some(actor),
-                        None,
-                        |value| {
+                    self.workspace
+                        .request_with_receipt(method, input, author, actor, |value| {
                             for d in &mut documents {
                                 d.version = string(value, "version")?.to_owned();
                             }
                             Self::enrich_with_documents(value, &documents)
-                        },
-                    )?
+                        })?
                 } else {
-                    self.workspace.request_with_receipt(
-                        method,
-                        input,
-                        author,
-                        Some(actor),
-                        None,
-                        |_| Ok(()),
-                    )?
+                    self.workspace
+                        .request_with_receipt(method, input, author, actor, |_| Ok(()))?
                 };
                 if matches!(
                     method,

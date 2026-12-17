@@ -13,7 +13,7 @@ const MAX_FILE: usize = 256 * 1024;
 pub(super) struct Approval<'a> {
     pub candidate: &'a Value,
     verification: &'a str,
-    approver: Actor,
+    pub(super) approver: Actor,
 }
 
 impl Approval<'_> {
@@ -173,10 +173,10 @@ impl Workspace {
         let child = self.branch_mut(source)?;
         let link = &child.branch.as_ref().context("missing child")?.parent;
         ensure!(
-            link["thread_id"] == target,
+            link.thread_id.to_string() == target,
             "thread_mismatch: select a direct child of this target"
         );
-        let fork = string(link, "version")?.to_owned();
+        let fork = link.version.to_string();
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
@@ -520,11 +520,10 @@ impl Workspace {
         self.admit(
             Method::DocumentReplace,
             edit,
-            Admission {
-                display_author: Some(&approval.approver.name),
-                actor: Some(actor),
-                run_id: run,
-                approval: Some(&approval),
+            MutationOrigin::Integration {
+                actor,
+                run_id: run.map(|id| RunId::parse(id, "run_id")).transpose()?,
+                approval: &approval,
             },
             |_| Ok(()),
         )?;
