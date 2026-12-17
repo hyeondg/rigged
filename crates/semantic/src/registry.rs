@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use coordinates::syntax::range as node_range;
 use libloading::Library;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -350,7 +351,7 @@ impl SemanticIndex {
             }
         };
         let tree = parser.parse_with_options(
-            &mut |offset, _| &text.as_bytes()[offset..],
+            &mut |offset, _| coordinates::syntax::input(text, offset),
             previous.as_ref(),
             Some(ParseOptions::new().progress_callback(&mut progress)),
         );
@@ -389,21 +390,22 @@ impl SemanticIndex {
         };
         let mut candidates: Vec<_> = candidates;
         candidates.sort_by_key(|candidate| {
+            let range = node_range(candidate.node);
             (
-                candidate.node.start_byte(),
-                std::cmp::Reverse(candidate.node.end_byte()),
+                range.start,
+                std::cmp::Reverse(range.end),
                 candidate.kind.clone(),
             )
         });
         candidates.dedup_by(|a, b| {
-            a.node.byte_range() == b.node.byte_range()
+            node_range(a.node) == node_range(b.node)
                 && a.kind == b.kind
-                && a.name.byte_range() == b.name.byte_range()
+                && node_range(a.name) == node_range(b.name)
         });
         let mut ancestors: Vec<(ByteRange, String)> = Vec::new();
         let mut hash_budget = MAX_NODES * 5;
         for candidate in candidates {
-            let range = candidate.node.byte_range();
+            let range = node_range(candidate.node);
             while ancestors
                 .last()
                 .is_some_and(|(parent, _)| !super::encloses(parent, &range) || parent == &range)
@@ -694,7 +696,7 @@ struct Candidate<'tree> {
     kind: String,
 }
 fn contains(parent: Node<'_>, child: Node<'_>) -> bool {
-    parent.start_byte() <= child.start_byte() && child.end_byte() <= parent.end_byte()
+    coordinates::encloses(&node_range(parent), &node_range(child))
 }
 fn bounded_nodes(root: Node<'_>) -> (Vec<Node<'_>>, bool) {
     let mut nodes = Vec::new();
@@ -762,19 +764,20 @@ fn query_candidates<'tree>(
                         && contains(capture.node, other.node)
                 });
                 let node = names.next().map_or(capture.node, |name| name.node);
+                let range = node_range(node);
                 if names.next().is_some()
                     || kind.is_empty()
                     || node.has_error()
                     || node.is_missing()
-                    || node.start_byte() >= node.end_byte()
-                    || node.end_byte() - node.start_byte() > 1024
+                    || range.is_empty()
+                    || range.len() > 1024
                 {
                     skipped += 1;
                     continue;
                 }
                 references.push(Reference {
                     kind: kind.into(),
-                    range: node.byte_range(),
+                    range,
                 });
             }
             for definition in found.captures().iter().filter(|capture| {
@@ -849,17 +852,14 @@ fn occurrence(
     budget: &mut usize,
 ) -> Option<Occurrence> {
     let node = candidate.node;
-    let range = node.byte_range();
-    let name_range = candidate.name.byte_range();
-    let name = output.text.get(candidate.name.byte_range())?.to_owned();
+    let range = node_range(node);
+    let name_range = node_range(candidate.name);
+    let name = coordinates::slice(&output.text, &name_range)?.to_owned();
     let signature_end = candidate
         .body
-        .map(|body| body.start_byte())
-        .unwrap_or(node.end_byte());
-    let mut signature = output
-        .text
-        .get(node.start_byte()..signature_end)?
-        .to_owned();
+        .map(|body| node_range(body).start)
+        .unwrap_or(range.end);
+    let mut signature = coordinates::slice(&output.text, &(range.start..signature_end))?.to_owned();
     if name_range.start >= range.start && name_range.end <= signature_end {
         signature.replace_range(
             name_range.start - range.start..name_range.end - range.start,
@@ -891,7 +891,7 @@ fn occurrence(
         parent_name: parent,
         range,
         name_range: Some(name_range),
-        body_range: candidate.body.map(|body| body.byte_range()),
+        body_range: candidate.body.map(node_range),
         signature_hash: hash(signature.as_bytes()),
         body_hash,
         tokens_hash: tokens_hash.unwrap_or_default(),
@@ -910,7 +910,7 @@ fn token_hash(root: Node<'_>, text: &str, budget: &mut usize) -> Option<String> 
             continue;
         }
         if node.child_count() == 0 {
-            let token = text.get(node.byte_range())?;
+            let token = coordinates::slice(text, &node_range(node))?;
             hasher.update(node.kind().as_bytes());
             hasher.update([0]);
             hasher.update((token.len() as u64).to_le_bytes());

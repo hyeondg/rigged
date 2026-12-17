@@ -718,7 +718,7 @@ impl Search {
                 }
                 for reference in &parsed.references {
                     let range = &reference.range;
-                    if let Some(name) = text.get(range.start..range.end) {
+                    if let Some(name) = coordinates::slice(&text, range) {
                         record(name, SymbolOccurrence::Reference(range.clone()));
                     }
                 }

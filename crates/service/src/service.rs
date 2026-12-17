@@ -679,17 +679,10 @@ impl Service {
             Some(string(input, "version")?),
         )?;
         let parsed = self.parse_document(&document)?;
-        let start = input["start"]
-            .as_u64()
-            .context("invalid_params: start must be a UTF-8 byte offset")?
-            as usize;
-        let end = input["end"]
-            .as_u64()
-            .context("invalid_params: end must be a UTF-8 byte offset")? as usize;
         let selector = semantic::selector(
             &parsed,
             string(input, "op_id")?,
-            start..end,
+            coordinates::selection(input)?,
             input["intent"].as_str().unwrap_or("fragment"),
             input["part"].as_str().unwrap_or("declaration"),
         )?;
@@ -744,11 +737,7 @@ impl Service {
         session_id: String,
         document: &workspace::DocumentView,
     ) -> Result<CaptureParams> {
-        let mut lines = Vec::with_capacity(document.line_count());
-        let mut source = document.rope().chunks().lines();
-        while let Some(line) = source.next() {
-            lines.push(line.to_owned());
-        }
+        let lines = coordinates::lines(document.rope());
         Ok(CaptureParams {
             path: document.path_str()?.to_owned(),
             lines,
@@ -1049,8 +1038,8 @@ impl Service {
                 .validate_text_base(document_id, expected_version)?;
             let preimage = materialized_text(&proposal.base, &proposal.base.lines);
             ensure!(
-                base.rope().chunks().equals_str(&preimage)
-                    && current.rope().chunks().equals_str(&preimage)
+                coordinates::matches_text(base.rope(), &preimage)
+                    && coordinates::matches_text(current.rope(), &preimage)
                     && current.path_str()? == proposal.base.path,
                 "stale_version: proposal preimage no longer matches the shared document"
             );

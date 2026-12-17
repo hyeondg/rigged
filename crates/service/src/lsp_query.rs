@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use semantic::ByteRange;
+use coordinates::{ByteRange, encloses as contains, overlaps};
 use serde_json::{Value, json};
 
 use super::transport::Server;
@@ -37,14 +37,6 @@ pub(super) struct Report {
     hover: Vec<Value>,
     lenses: Vec<Value>,
     partial: bool,
-}
-
-fn overlaps(a: &ByteRange, b: &ByteRange) -> bool {
-    a.start < b.end.max(b.start + 1) && b.start < a.end.max(a.start + 1)
-}
-
-fn contains(outer: &ByteRange, inner: &ByteRange) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -90,7 +82,7 @@ impl Server {
         };
         if origin
             .as_ref()
-            .is_some_and(|range| position < range.start || position > range.end)
+            .is_some_and(|range| !contains(range, &(position..position)))
         {
             return None;
         }

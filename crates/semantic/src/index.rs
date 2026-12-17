@@ -194,7 +194,7 @@ impl ParsedDocument {
 
     pub fn selection(&self, range: &ByteRange) -> Selection<'_> {
         let start = range.start;
-        let end = range.end.max(start.saturating_add(1));
+        let end = coordinates::search_end(range);
         let intersects = |item: &ByteRange| item.start < end && item.end > start;
         let mut output = Selection::default();
         let mut enclosing: Option<&Occurrence> = None;
@@ -238,7 +238,7 @@ impl ParsedDocument {
             let Some(reference) = self.references.get(index) else {
                 continue;
             };
-            let Some(name) = self.text.get(reference.range.start..reference.range.end) else {
+            let Some(name) = coordinates::slice(&self.text, &reference.range) else {
                 continue;
             };
             let mut targets = Vec::new();

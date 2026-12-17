@@ -181,7 +181,7 @@ impl Thread {
                         focus = Some(json!({"annotation_id":annotation_id,"status":"retired"}));
                         None
                     } else {
-                        Some((view, integer(target, "start")?..integer(target, "end")?))
+                        Some((view, coordinates::selection(target)?))
                     }
                 } else {
                     None

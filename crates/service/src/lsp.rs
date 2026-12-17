@@ -1,8 +1,6 @@
 //! Opt-in language servers for the private owner. Only immutable document
 //! mirrors cross the async boundary. The owner assembles any source evidence.
 
-#[path = "lsp_coordinates.rs"]
-mod coordinates;
 #[path = "lsp_query.rs"]
 mod query;
 #[path = "lsp_transport.rs"]
@@ -14,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use coordinates::ByteRange;
 use protocol::MAX_FRAME_BYTES;
 use query::Report;
-use semantic::ByteRange;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use text::Rope;
@@ -204,25 +202,21 @@ impl Manager {
             page["coverage"]["lsp"] = "unavailable_path".into();
             return None;
         };
-        let selection = ByteRange {
-            start: source["start"].as_u64()? as usize,
-            end: source["end"].as_u64()? as usize,
-        };
+        let selection = coordinates::selection(source).ok()?;
         let mut positions = BTreeSet::new();
         if let Some(references) = page["semantic"]["references"].as_array() {
             for reference in references {
-                if let Some(start) = reference["range"]["start"].as_u64() {
-                    positions.insert(start as usize);
+                if let Ok(range) = coordinates::selection(&reference["range"]) {
+                    positions.insert(range.start);
                 }
             }
         }
         if let Some(regions) = page["semantic"]["regions"].as_array() {
             for region in regions {
-                if let Some(start) = region["name_range"]["start"].as_u64().map(|n| n as usize)
-                    && start >= selection.start
-                    && start < selection.end
+                if let Ok(range) = coordinates::selection(&region["name_range"])
+                    && selection.contains(&range.start)
                 {
-                    positions.insert(start);
+                    positions.insert(range.start);
                 }
             }
         }

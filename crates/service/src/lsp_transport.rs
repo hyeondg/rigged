@@ -13,8 +13,8 @@ use tokio_util::bytes::{Buf, BytesMut};
 use tokio_util::codec::{Decoder, FramedRead};
 use url::Url;
 
-use super::coordinates::{Encoding, Lines};
 use super::{Config, Snapshot};
+use coordinates::lsp::{Encoding, Lines};
 
 struct Frames;
 
@@ -230,7 +230,7 @@ impl Server {
                     .context("LSP version exhausted")?;
                 let mut change = json!({"text":text});
                 if mode == Some(2) {
-                    change["range"] = json!({"start":{"line":0,"character":0},"end":old.lines.end(self.encoding)?});
+                    change["range"] = old.lines.full_range(self.encoding)?;
                 }
                 self.notify(
                     "textDocument/didChange",

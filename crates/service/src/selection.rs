@@ -89,15 +89,18 @@ impl Service {
                 .primary()
                 .document(&selection.document_id, Some(&selection.version))?;
             ensure!(
-                document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
+                document.path_str()? == snapshot.path
+                    && coordinates::matches_text(document.rope(), &text),
                 "source_mismatch: selection does not match captured buffer"
             );
+            coordinates::validate(document.rope(), &selection.range)?;
             return Ok(Some(serde_json::to_value(selection)?));
         }
         let (id, version) = if let Some((id, version)) = binding {
             let document = self.workspace.primary().document(&id, Some(&version))?;
             ensure!(
-                document.path_str()? == snapshot.path && document.rope().chunks().equals_str(&text),
+                document.path_str()? == snapshot.path
+                    && coordinates::matches_text(document.rope(), &text),
                 "source_mismatch: snapshot does not match retained document"
             );
             (id, version)
@@ -108,7 +111,7 @@ impl Service {
                     .unambiguous_documents()
                     .find(|(_, path, _, rope)| {
                         path.to_str() == Some(snapshot.path.as_str())
-                            && rope.chunks().equals_str(&text)
+                            && coordinates::matches_text(rope, &text)
                     })
             else {
                 return Ok(None);

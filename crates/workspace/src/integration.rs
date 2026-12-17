@@ -213,10 +213,7 @@ impl Workspace {
             child.validate_text_base(file, string(&context, "version")?)?;
             ensure!(
                 proposal.base.path == incoming.path_str()?
-                    && incoming
-                        .rope()
-                        .chunks()
-                        .equals_str(&proposal.base.lines.join("\n")),
+                    && coordinates::matches_text(incoming.rope(), &proposal.base.lines.join("\n")),
                 "stale_version: draft no longer matches the child"
             );
             draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
@@ -425,16 +422,11 @@ impl Thread {
         let path = Path::new(string(candidate, "path")?);
         self.check_destination(file, path)?;
         let staged = self.doc.fork();
-        staged
-            .get_text(text_root(file))
-            .update(
-                string(candidate, "text")?,
-                loro::UpdateOptions {
-                    timeout_ms: Some(2000.0),
-                    use_refined_diff: true,
-                },
-            )
-            .map_err(|_| anyhow!("verification_failed: candidate cannot be applied"))?;
+        coordinates::replace(
+            &staged.get_text(text_root(file)),
+            string(candidate, "text")?,
+        )
+        .map_err(|_| anyhow!("verification_failed: candidate cannot be applied"))?;
         if candidate["target_path"] != candidate["path"] {
             self.write_rename(
                 &staged,

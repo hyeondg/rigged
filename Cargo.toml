@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["vendor/zed"]
 members = [
     "crates/acp",
+    "crates/coordinates",
     "crates/agent",
     "crates/assignment",
     "crates/protocol",
@@ -22,6 +23,7 @@ publish = false
 repository = "https://github.com/hyeondg/rigged"
 
 [workspace.dependencies]
+coordinates = { path = "crates/coordinates" }
 acp = { path = "crates/acp" }
 agent = { path = "crates/agent" }
 assignment = { path = "crates/assignment" }

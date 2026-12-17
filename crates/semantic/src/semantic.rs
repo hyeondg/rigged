@@ -14,11 +14,8 @@ mod registry;
 pub use index::{SelectedReference, Selection};
 pub use registry::SemanticIndex;
 
-pub type ByteRange = std::ops::Range<usize>;
-
-fn encloses(outer: &ByteRange, inner: &ByteRange) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
-}
+pub use coordinates::ByteRange;
+use coordinates::encloses;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Occurrence {
@@ -95,14 +92,9 @@ pub fn selector(
     intent: &str,
     part: &str,
 ) -> Result<Option<SemanticSelector>> {
-    let ByteRange { start, end } = requested;
-    ensure!(
-        start <= end
-            && end <= parsed.text.len()
-            && parsed.text.is_char_boundary(start)
-            && parsed.text.is_char_boundary(end),
-        "invalid_range: semantic range is not on UTF-8 boundaries"
-    );
+    let quote = coordinates::slice(&parsed.text, &requested).ok_or_else(|| {
+        anyhow::anyhow!("invalid_range: semantic range is not on UTF-8 boundaries")
+    })?;
     ensure!(
         matches!(intent, "fragment" | "symbol" | "historical"),
         "invalid_params: attachment intent must be fragment, symbol, or historical"
@@ -133,7 +125,7 @@ pub fn selector(
         part: part.into(),
         owner: owner.clone(),
         original_range: requested,
-        quote: parsed.text[start..end].into(),
+        quote: quote.into(),
         syntax_kind: None,
         parser_fingerprint: parsed.parser_fingerprint.clone().unwrap_or_default(),
     }))
@@ -203,13 +195,10 @@ pub fn resolve(
             Some("deleted" | "ambiguous" | "unavailable_history")
         )
         && target["document_id"].as_str() == Some(doc.document_id.as_str())
-        && let (Some(start), Some(end)) = (target["start"].as_u64(), target["end"].as_u64())
-        && start < end
+        && let Ok(range) = coordinates::selection(target)
+        && !range.is_empty()
+        && coordinates::slice(&doc.text, &range).is_some()
     {
-        let range = ByteRange {
-            start: start as usize,
-            end: end as usize,
-        };
         let owners = doc
             .occurrences
             .iter()
@@ -231,7 +220,7 @@ pub fn resolve(
             // A replacement at the same boundary may create an unrelated
             // declaration. Exact quote or a surviving named owner is required.
             let quote_unchanged =
-                doc.text.get(range.start..range.end) == Some(selector.quote.as_str());
+                coordinates::slice(&doc.text, &range) == Some(selector.quote.as_str());
             if quote_unchanged
                 || owner.name == selector.owner.name
                 || (owner.body_hash.is_some() && owner.body_hash == selector.owner.body_hash)
@@ -310,7 +299,7 @@ pub fn resolve(
         if selector.intent == "symbol" {
             let range = part_range(owner, &selector.part);
             let original_evidence_unchanged =
-                doc.text.get(range.start..range.end) == Some(selector.quote.as_str());
+                coordinates::slice(&doc.text, &range) == Some(selector.quote.as_str());
             return result(
                 "present",
                 "structural_match",
@@ -437,7 +426,7 @@ fn part_range(owner: &Occurrence, part: &str) -> ByteRange {
 
 fn target_for(owner: &Occurrence, range: &ByteRange, doc: &ParsedDocument) -> Value {
     json!({ "document_id": doc.document_id, "path": doc.path, "version": doc.version,
-        "start": range.start, "end": range.end, "quote": doc.text.get(range.start..range.end).unwrap_or(""),
+        "start": range.start, "end": range.end, "quote": coordinates::slice(&doc.text, range).unwrap_or(""),
         "occurrence_id": owner.occurrence_id, "owner_name": owner.name })
 }
 
@@ -445,7 +434,7 @@ fn quote_ranges(text: &str, scope: &ByteRange, quote: &str) -> Vec<ByteRange> {
     if quote.is_empty() {
         return vec![];
     }
-    text.get(scope.start..scope.end)
+    coordinates::slice(text, scope)
         .unwrap_or("")
         .match_indices(quote)
         .map(|(offset, _)| ByteRange {

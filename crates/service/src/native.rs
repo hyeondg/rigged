@@ -559,7 +559,7 @@ impl Service {
                     || patch.reason.trim().is_empty()
                     || patch.text.contains(['\r', '\0'])
                     || patch.reason.contains('\0')
-                    || current.rope().chunks().equals_str(&patch.text)
+                    || coordinates::matches_text(current.rope(), &patch.text)
                 {
                     return Ok(Outcome::Denied("invalid_patch"));
                 }

@@ -31,7 +31,7 @@ impl<'a> Capture<'a> {
         Ok(Self {
             document: DocumentId::parse(string(input, "document_id")?, "document_id")?,
             version: string(input, "version")?,
-            range: integer(input, "start")?..integer(input, "end")?,
+            range: coordinates::selection(input)?,
             client: input.get("_client").is_some(),
             hash: optional_string(input, "source_hash")?,
             quote: optional_string(input, "quote")?,
@@ -163,7 +163,7 @@ fn edits(input: &Value) -> Result<Vec<Edit<'_>>> {
         .iter()
         .map(|edit| {
             Ok(Edit {
-                range: integer(edit, "start")?..integer(edit, "end")?,
+                range: coordinates::selection(edit)?,
                 replacement: string(edit, "text")?,
             })
         })

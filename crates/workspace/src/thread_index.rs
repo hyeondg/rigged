@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use anyhow::Result;
+use coordinates::search_end;
 use loro::LoroDoc;
 use protocol::Method;
 use serde::Serialize;
@@ -9,9 +10,7 @@ use serde_json::Value;
 use sum_tree::{ContextLessSummary, Item, SumTree};
 use uuid::Uuid;
 
-use super::{
-    AnchoredRange, Document, Thread, integer, read_map, require_record, string, unsuperseded,
-};
+use super::{AnchoredRange, Document, Thread, read_map, require_record, string, unsuperseded};
 
 /// One native attachment at a requested frontier. A concurrent rebind can
 /// yield several candidates for one discussion, even across documents.
@@ -53,17 +52,6 @@ impl ContextLessSummary for Bounds {
     fn add_summary(&mut self, other: &Self) {
         self.min_start = self.min_start.min(other.min_start);
         self.max_end = self.max_end.max(other.max_end);
-    }
-}
-
-// A genuine point occupies one search coordinate, including at EOF.
-// No Rope slice is taken with this synthetic end.
-fn search_end(range: &Range<usize>) -> usize {
-    let Range { start, end } = *range;
-    if start == end {
-        start.saturating_add(1)
-    } else {
-        end
     }
 }
 
@@ -112,7 +100,7 @@ impl ThreadIndex {
             .filter::<_, ()>((), |bounds| {
                 bounds.min_start < end && bounds.max_end > start
             })
-            .filter(|span| span.range.start < end && search_end(&span.range) > start)
+            .filter(|span| coordinates::overlaps(&span.range, &range))
             .cloned()
             .collect()
     }
@@ -214,7 +202,7 @@ impl Thread {
             ) {
                 spans.push(ThreadSpan {
                     attachment: *entry,
-                    range: integer(&target, "start")?..integer(&target, "end")?,
+                    range: coordinates::selection(&target)?,
                 });
             }
         }

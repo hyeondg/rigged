@@ -1,17 +1,22 @@
 //! LSP columns count negotiated code units. Teammates uses UTF-8 byte offsets.
+use crate::ByteRange;
 use anyhow::{Result, ensure};
-use semantic::ByteRange;
 use serde_json::{Value, json};
 use text::{Point, PointUtf16, Rope, Unclipped};
 
+/// Negotiated LSP position encoding.
 #[derive(Clone, Copy)]
-pub(super) enum Encoding {
+pub enum Encoding {
+    /// UTF-8 bytes.
     Utf8,
+    /// UTF-16 code units (the LSP default).
     Utf16,
+    /// Unicode scalar values.
     Utf32,
 }
 
 impl Encoding {
+    /// Wire identifier sent during initialization.
     pub fn name(self) -> &'static str {
         match self {
             Self::Utf8 => "utf-8",
@@ -20,6 +25,7 @@ impl Encoding {
         }
     }
 
+    /// Decode an advertised encoding, defaulting to UTF-16 when absent.
     pub fn parse(value: &Value) -> Result<Self> {
         match value.as_str() {
             Some("utf-8") => Ok(Self::Utf8),
@@ -31,17 +37,28 @@ impl Encoding {
     }
 }
 
-pub(super) struct Lines {
+/// Immutable rope mirror for one LSP document version.
+pub struct Lines {
     rope: Rope,
 }
 
 impl Lines {
+    /// Bind conversion to one snapshot.
     pub fn new(rope: Rope) -> Self {
         Self { rope }
     }
 
-    pub fn end(&self, encoding: Encoding) -> Result<Value> {
-        self.position(self.rope.len(), encoding)
+    /// Encode byte endpoints in the negotiated units.
+    pub fn encode_range(&self, range: ByteRange, encoding: Encoding) -> Result<Value> {
+        crate::validate(&self.rope, &range)?;
+        Ok(
+            json!({"start":self.position(range.start,encoding)?, "end":self.position(range.end,encoding)?}),
+        )
+    }
+
+    /// Cover the entire mirrored document for incremental replacement.
+    pub fn full_range(&self, encoding: Encoding) -> Result<Value> {
+        self.encode_range(0..self.rope.len(), encoding)
     }
 
     fn splits_crlf(&self, offset: usize) -> bool {
@@ -49,11 +66,9 @@ impl Lines {
             && self.rope.reversed_chars_at(offset).next() == Some('\r')
     }
 
+    /// Convert a byte offset, rejecting split code points and CRLF pairs.
     pub fn position(&self, offset: usize, encoding: Encoding) -> Result<Value> {
-        ensure!(
-            offset <= self.rope.len() && self.rope.is_char_boundary(offset),
-            "invalid UTF-8 boundary"
-        );
+        crate::validate(&self.rope, &(offset..offset))?;
         ensure!(!self.splits_crlf(offset), "split CRLF");
         let point = self.rope.offset_to_point(offset);
         let column = match encoding {
@@ -68,7 +83,8 @@ impl Lines {
         Ok(json!({"line":point.row,"character":column}))
     }
 
-    fn offset(&self, position: &Value, encoding: Encoding) -> Option<usize> {
+    /// Decode one position without silently clipping invalid columns.
+    pub fn offset(&self, position: &Value, encoding: Encoding) -> Option<usize> {
         let row = u32::try_from(position["line"].as_u64()?).ok()?;
         let column = u32::try_from(position["character"].as_u64()?).ok()?;
         if row > self.rope.max_point().row || column > self.rope.line_len(row) {
@@ -101,6 +117,7 @@ impl Lines {
         (self.rope.is_char_boundary(offset) && !self.splits_crlf(offset)).then_some(offset)
     }
 
+    /// Decode a selection, rejecting invalid or reversed endpoints.
     pub fn range(&self, range: &Value, encoding: Encoding) -> Option<ByteRange> {
         let start = self.offset(&range["start"], encoding)?;
         let end = self.offset(&range["end"], encoding)?;

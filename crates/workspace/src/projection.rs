@@ -58,7 +58,7 @@ impl Document {
 
         // Sharing text is safe across identical replacements. Attachment survival
         // must still be checked against the origin IDs at the requested frontier.
-        if let Some(old) = previous.filter(|old| old.rope().chunks().equals_str(&text)) {
+        if let Some(old) = previous.filter(|old| coordinates::matches_text(old.rope(), &text)) {
             if old.path_candidates == paths && old.retired == retired {
                 return Ok(Arc::clone(old));
             }

@@ -20,14 +20,7 @@ pub(super) struct DocumentRecord {
     pub(super) created_at: String,
 }
 
-/// A UTF-8 byte range in the original document and the text that replaces it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edit<'a> {
-    /// Half-open byte offsets before any edits in the batch. An empty range inserts text.
-    pub range: Range<usize>,
-    /// Text to insert in place of the range. An empty string deletes the selection.
-    pub replacement: &'a str,
-}
+pub use coordinates::Edit;
 
 /// A shared [`Document`] paired with the thread version at which it was read.
 ///
@@ -149,7 +142,7 @@ impl Document {
 
     /// Counts lines, including the empty line after a final newline. Empty text has one line.
     pub fn line_count(&self) -> usize {
-        self.buffer.max_point().row as usize + 1
+        coordinates::line_count(self.rope())
     }
 
     /// Copies the entire snapshot into a contiguous string.
@@ -158,15 +151,7 @@ impl Document {
     }
 
     pub(super) fn validate_range(&self, range: &Range<usize>) -> Result<()> {
-        let Range { start, end } = *range;
-        ensure!(
-            start <= end
-                && end <= self.buffer.len()
-                && self.rope().is_char_boundary(start)
-                && self.rope().is_char_boundary(end),
-            "invalid_params: range must be ordered UTF-8 byte boundaries within the document"
-        );
-        Ok(())
+        coordinates::validate(self.rope(), range)
     }
 
     /// Copies a half-open UTF-8 byte range. An empty range returns an empty string.
@@ -175,62 +160,11 @@ impl Document {
     ///
     /// Fails if the range is reversed, exceeds the buffer, or splits a UTF-8 code point.
     pub fn text_in(&self, range: Range<usize>) -> Result<String> {
-        self.validate_range(&range)?;
-        Ok(self.buffer.text_for_range(range).collect())
+        coordinates::text_in(self.rope(), range)
     }
 
-    pub(super) fn edited(&self, edits: &mut [Edit<'_>]) -> Result<Arc<Self>> {
-        ensure!(
-            (1..=1024).contains(&edits.len()),
-            "invalid_params: expected between 1 and 1024 edits"
-        );
-        edits.sort_by_key(|Edit { range, .. }| (range.start, range.end));
-        let mut length = self.buffer.len();
-        let mut previous: Option<&Range<usize>> = None;
-        for Edit { range, replacement } in edits.iter() {
-            self.validate_range(range)?;
-            validate_text(replacement, MAX_BUFFER_BYTES, "edit text")?;
-            if let Some(previous) = previous {
-                ensure!(
-                    range.start >= previous.end && range.start != previous.start,
-                    "invalid_params: edit ranges overlap or share an ambiguous insertion position"
-                );
-            }
-            length = length - range.len() + replacement.len();
-            previous = Some(range);
-        }
-        ensure!(
-            length <= MAX_BUFFER_BYTES,
-            "invalid_params: resulting document exceeds 1 MiB"
-        );
-
-        // Loro owns the history. Start each edit transaction from the shared
-        // visible rope so Zed's local operation log never becomes a second replica.
-        let mut rope = self.rope().clone();
-        let local_id = self.buffer.remote_id();
-        let buffer = if edits.iter().any(|edit| edit.replacement.contains('\r')) {
-            // Zed normalizes lone CR characters, which would change
-            // the byte offsets of an existing Teammates document.
-            for Edit { range, replacement } in edits.iter().rev() {
-                rope.replace(range.clone(), replacement);
-            }
-            Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope)
-                .into_snapshot()
-        } else {
-            let mut buffer =
-                Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope);
-            buffer
-                .snapshot_with_edits(
-                    edits
-                        .iter()
-                        .map(|edit| (edit.range.clone(), edit.replacement)),
-                )
-                .snapshot
-        };
-        ensure!(
-            buffer.len() == length,
-            "postimage: unexpected document length"
-        );
+    pub(super) fn edited(&self, batch: &coordinates::EditBatch<'_, '_>) -> Result<Arc<Self>> {
+        let buffer = batch.snapshot()?;
         let mut digest = Sha256::new();
         let mut carriage_return = false;
         for chunk in buffer.as_rope().chunks() {

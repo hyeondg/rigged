@@ -514,6 +514,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "coordinates"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "loro",
+ "serde",
+ "serde_json",
+ "text",
+ "tree-sitter",
+ "tree-sitter-rust",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3044,6 +3058,7 @@ name = "semantic"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "coordinates",
  "gpui_sum_tree",
  "libloading",
  "serde",
@@ -3212,6 +3227,7 @@ dependencies = [
  "agent",
  "anyhow",
  "assignment",
+ "coordinates",
  "fs2",
  "futures-util",
  "protocol",
@@ -4437,6 +4453,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "coordinates",
  "diff",
  "gpui_sum_tree",
  "loro",

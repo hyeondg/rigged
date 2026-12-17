@@ -84,7 +84,7 @@ impl Thread {
             created_at: now(),
         };
         insert_record(&self.doc, "documents", &id, &serde_json::to_value(record)?)?;
-        self.doc.get_text(text_root(&id)).insert_utf8(0, &text)?;
+        coordinates::initialize(&self.doc.get_text(text_root(&id)), &text)?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
         let mut value = serde_json::to_value(document.view(self.version()))?;
@@ -175,17 +175,13 @@ impl Thread {
         after: Option<&str>,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let document = current.edited(&mut edits)?;
+        let batch = coordinates::EditBatch::new(current.snapshot(), &mut edits, MAX_BUFFER_BYTES)?;
+        let document = current.edited(&batch)?;
         if after.is_some_and(|hash| document.content_hash != hash) {
             bail!("postimage: invalid normalized result");
         }
         self.commit_document(agent, document, after.is_some(), staged, |text| {
-            // The request uses coordinates in a single immutable preimage.
-            for Edit { range, replacement } in edits.iter().rev() {
-                text.delete_utf8(range.start, range.len())?;
-                text.insert_utf8(range.start, replacement)?;
-            }
-            Ok(())
+            batch.apply(text)
         })
     }
 
@@ -201,20 +197,14 @@ impl Thread {
         self.validate_base(id, &current, base)?;
         let normalized = text.replace("\r\n", "\n");
         validate_text(&normalized, MAX_BUFFER_BYTES, "replacement text")?;
-        let document = current.edited(&mut [Edit {
+        let mut edits = [Edit {
             range: 0..current.byte_length(),
             replacement: &normalized,
-        }])?;
+        }];
+        let batch = coordinates::EditBatch::new(current.snapshot(), &mut edits, MAX_BUFFER_BYTES)?;
+        let document = current.edited(&batch)?;
         self.commit_document(agent, document, false, staged, |text| {
-            // A refined diff keeps unchanged insertion IDs and their annotations.
-            text.update(
-                &normalized,
-                loro::UpdateOptions {
-                    timeout_ms: Some(2000.0),
-                    use_refined_diff: true,
-                },
-            )
-            .map_err(|error| anyhow!("invalid_params: replacement diff failed: {error:?}"))
+            coordinates::replace(text, &normalized)
         })
     }
 

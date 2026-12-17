@@ -12,6 +12,7 @@ path = "src/service.rs"
 [dependencies]
 agent.workspace = true
 anyhow.workspace = true
+coordinates.workspace = true
 assignment.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
