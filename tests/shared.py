@@ -21,11 +21,31 @@ def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
 
+def connect_socket(endpoint, server=None):
+    deadline = time.monotonic() + 15
+    while True:
+        if server is not None and (status := server.poll()) is not None:
+            raise RuntimeError(f"Shared server exited with status {status} before accepting connections")
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(5)
+        try:
+            sock.connect(str(endpoint))
+            return sock
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            sock.close()
+            if server is None:
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Shared server did not accept connections on {endpoint}") from error
+            time.sleep(0.01)
+        except OSError:
+            sock.close()
+            raise
+
+
 class Client:
-    def __init__(self, endpoint, client, **scope):
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(5)
-        self.sock.connect(str(endpoint))
+    def __init__(self, endpoint, client, *, server=None, **scope):
+        self.sock = connect_socket(endpoint, server)
         self.io = self.sock.makefile("rwb")
         self.seq = 0
         self.hello = self.call(
@@ -179,14 +199,11 @@ class Shared(unittest.TestCase):
             ),
         )
         self.addCleanup(self.stop)
-        for _ in range(200):
-            if self.path.exists():
-                break
-            time.sleep(0.01)
-        self.a, self.b = self.connect("a"), self.connect("b")
+        self.a = self.connect("a", server=self.server)
+        self.b = self.connect("b")
 
-    def connect(self, name):
-        client = Client(self.path, name)
+    def connect(self, name, *, server=None):
+        client = Client(self.path, name, server=server)
         self.addCleanup(client.close)
         return client
 
