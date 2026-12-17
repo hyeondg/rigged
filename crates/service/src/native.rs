@@ -132,9 +132,9 @@ impl Profiles {
                 let actor_id = format!("native:{id}");
                 let actor = workspace.primary().agent_actor(&actor_id, profile.name.as_deref());
                 Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
-                "profile_revision":profile.revision()?,"kind":actor.role,
+                "profile_revision":profile.revision()?,"kind":"agent",
                 "allow_read_file":profile.grants.allow_read_file,"allow_read_context":profile.grants.allow_read_context,
-                "allow_drafts":Role::Agent.allows(Permission::ProposeEdit, profile.grants),"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
+                "allow_drafts":profile.grants.allows(Permission::ProposeEdit),"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
                 "accept_handoffs_from":profile.accept_handoffs_from}))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -334,8 +334,8 @@ impl Service {
         );
         let revision = profile.revision()?;
         profile.restrict(limit);
-        let allow_subagent_drafts = Role::Agent.allows(Permission::ProposeEdit, profile.grants)
-            && !profile.subagents.is_empty();
+        let allow_subagent_drafts =
+            profile.grants.allows(Permission::ProposeEdit) && !profile.subagents.is_empty();
         profile.grants.allow_drafts &= !input.delegate_drafts_only;
         let turns = input.limits.max_model_calls.unwrap_or(8);
         let tools = input.limits.max_tool_calls.unwrap_or(16);
@@ -517,14 +517,14 @@ impl Service {
             Input::Read(id) | Input::Memory(id) if id != file => {
                 Ok(Outcome::Denied("permission_denied"))
             }
-            Input::Read(_) if Role::Agent.allows(Permission::ReadFile, grants) => {
+            Input::Read(_) if grants.allows(Permission::ReadFile) => {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
                     json!({"thread_id":thread,"version":version,"file_id":file,
                     "path":snapshot.path,"content_hash":snapshot.content_hash,"text":snapshot.lines.join("\n")}),
                 ))
             }
-            Input::Memory(_) if Role::Agent.allows(Permission::ReadContext, grants) => {
+            Input::Memory(_) if grants.allows(Permission::ReadContext) => {
                 let page = self.workspace.memory(
                     Method::MemoryForFile,
                     &json!({"thread_id":thread,"file_id":file,"version":version}),
@@ -545,7 +545,7 @@ impl Service {
                     "evidence":evidence,"discussion_ids":item["discussion_ids"]}),
                 ))
             }
-            Input::Propose(patch) if Role::Agent.allows(Permission::ProposeEdit, grants) => {
+            Input::Propose(patch) if grants.allows(Permission::ProposeEdit) => {
                 let branch = self.workspace.scoped_thread(thread)?;
                 let current = branch.document(file, None)?;
                 if current.retired

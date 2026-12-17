@@ -621,7 +621,7 @@ struct RegionArgs {
 mod tests {
     use std::sync::Arc;
 
-    use protocol::{BufferLease, Grants, Role};
+    use protocol::{BufferLease, Grants};
 
     use super::*;
 
@@ -633,7 +633,7 @@ mod tests {
                 allow_read_context: flags & 2 != 0,
                 allow_drafts: flags & 4 != 0,
             };
-            let access = Role::Agent.access(grants);
+            let access = Access::Agent(grants);
             let capabilities = client_capabilities(access);
             let meta = capabilities.meta.context("missing access metadata")?;
             assert!(!access.allows(Permission::Control));
@@ -684,7 +684,7 @@ mod tests {
         let (events, receiver) = mpsc::channel(16);
         (
             Arc::new(RunTools {
-                access: Role::Agent.access(Grants {
+                access: Access::Agent(Grants {
                     allow_read_file: true,
                     allow_read_context: true,
                     allow_drafts: true,

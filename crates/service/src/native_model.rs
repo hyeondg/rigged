@@ -294,9 +294,9 @@ impl Worker {
             .with_base_url(profile.base_url)
             .connect(rig_reqwest::ReqwestClient::from(http))
             .chat(profile.model);
-        let read = Role::Agent.allows(Permission::ReadFile, profile.grants);
-        let memory = Role::Agent.allows(Permission::ReadContext, profile.grants);
-        let propose = Role::Agent.allows(Permission::ProposeEdit, profile.grants);
+        let read = profile.grants.allows(Permission::ReadFile);
+        let memory = profile.grants.allows(Permission::ReadContext);
+        let propose = profile.grants.allows(Permission::ProposeEdit);
         let mut preamble = profile.instructions;
         if read || memory {
             preamble.push_str(&format!("\nAssigned file_id is {file}."));

@@ -14,7 +14,7 @@ use assignment::{Assignment, Assignments, string};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use protocol::{
-    self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Permission, Request, Role, StartParams,
+    self, CaptureParams, MAX_FRAME_BYTES, PROTOCOL_VERSION, Permission, Request, StartParams,
 };
 use semantic::{self, ParsedDocument, SemanticIndex, SemanticSelector};
 use serde::Deserialize;
@@ -192,11 +192,10 @@ impl Service {
         }
         // Only authenticated editor channels reach this entry point. Shared sessions
         // have already been restricted to their permitted resources by the transport.
-        let role = remote_actor
-            .as_ref()
-            .map_or(Role::Human, |actor| actor.role);
         ensure!(
-            role.allows(Permission::Control, protocol::Grants::default()),
+            remote_actor
+                .as_ref()
+                .is_none_or(|actor| actor.kind == protocol::ActorKind::Human),
             "permission_denied: human access required"
         );
         if request.method.is_responsibility() {

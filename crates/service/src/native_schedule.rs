@@ -189,7 +189,7 @@ impl Service {
                 value.as_bool().context("invalid_params: expected boolean")
             })?;
             ensure!(
-                !allow_drafts || Role::Agent.allows(Permission::ProposeEdit, profile.grants),
+                !allow_drafts || profile.grants.allows(Permission::ProposeEdit),
                 "permission_denied: drafts disabled"
             );
             let file = string(input, "file_id")?;
@@ -370,7 +370,7 @@ impl Service {
             return Ok(Err("path_unavailable"));
         }
         let actor = branch.agent_actor(&plan.actor_id, profile.name.as_deref());
-        let fork = if Role::Agent.allows(Permission::ProposeEdit, profile.grants) {
+        let fork = if profile.grants.allows(Permission::ProposeEdit) {
             Some(branch.stage_fork(&occurrence.source_version, actor.clone())?)
         } else {
             None

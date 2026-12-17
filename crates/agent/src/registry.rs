@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use protocol::{Access, Actor, Grants, Role};
+use protocol::{Access, Actor, Grants};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,7 +19,7 @@ pub struct Command {
 
 impl Command {
     pub fn access(&self) -> Access {
-        Role::Agent.access(self.grants)
+        Access::Agent(self.grants)
     }
 }
 

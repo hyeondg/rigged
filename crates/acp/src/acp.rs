@@ -1292,7 +1292,7 @@ fn initialize_result() -> schema::InitializeResponse {
     let mut meta = schema::Meta::new();
     meta.insert(
         "teammates/editorAccess".into(),
-        json!(protocol::Role::Human.access(protocol::Grants::default())),
+        json!(protocol::Access::Human),
     );
     meta.insert("teammates/workspace".into(), json!(true));
     meta.insert("teammates/selectionContext".into(), json!(true));

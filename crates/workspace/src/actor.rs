@@ -53,10 +53,11 @@ impl Thread {
                 .strip_prefix("native:subagent:")
                 .ok_or_else(|| anyhow::anyhow!("invalid delegated agent route"))?;
             return Ok(Actor {
-                role: protocol::Role::Agent,
+                kind: protocol::ActorKind::Agent {
+                    parent_id: Some(self.agent_actor(parent, None).id),
+                },
                 id: ActorId::parse(id, "id")?,
                 name: "Subagent".into(),
-                parent_id: Some(self.agent_actor(parent, None).id),
             });
         }
         Ok(self.agent_actor(agent, None))
