@@ -271,7 +271,7 @@ impl Workspace {
         let doc = branch.at_version(&version)?;
         let document = branch.projected(&doc, &id.to_string())?;
         item["content_hash"] = document.content_hash.clone().into();
-        let mut spans = branch.threads_in(&id.to_string(), &version, 0, document.rope().len())?;
+        let mut spans = branch.threads_in(&id.to_string(), &version, 0..document.rope().len())?;
         item["more_spans"] = (spans.len() > MAX_SOURCES).into();
         spans.truncate(MAX_SOURCES);
         item["spans"] = serde_json::to_value(spans)?;
@@ -1195,7 +1195,7 @@ mod tests {
             Method::DocumentRename,
             json!({"document_id":file["document_id"],"path":"new"}),
         );
-        instance.edit(string(&file, "document_id")?, 0, 0, "!");
+        instance.edit(string(&file, "document_id")?, 0..0, "!");
         let hit = lookup(
             &mut instance,
             Method::MemoryForFile,

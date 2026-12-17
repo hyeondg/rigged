@@ -685,8 +685,7 @@ impl Service {
         let selector = semantic::selector(
             &parsed,
             string(input, "op_id")?,
-            start,
-            end,
+            start..end,
             input["intent"].as_str().unwrap_or("fragment"),
             input["part"].as_str().unwrap_or("declaration"),
         )?;

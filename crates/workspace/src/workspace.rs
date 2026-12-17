@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-pub use document::{Document, DocumentView};
+pub use document::{Document, DocumentView, Edit};
 use loro::cursor::{Cursor, PosType, Side};
 use loro::{CommitOptions, ContainerTrait, ExportMode, Frontiers, LoroDoc, UndoManager};
 use protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, parse_uuid, stable_uuid};
@@ -74,8 +75,8 @@ struct OriginalRange {
     document_id: Uuid,
     path: PathBuf,
     version: String,
-    start: usize,
-    end: usize,
+    #[serde(flatten)]
+    bytes: Range<usize>,
     quote: String,
     start_cursor: String,
     end_cursor: String,
@@ -319,19 +320,12 @@ impl Workspace {
     }
 
     /// Capture native anchors and an immutable quote for a semantic adapter.
-    pub fn capture_range(
-        &self,
-        id: &str,
-        version: &str,
-        start: usize,
-        end: usize,
-    ) -> Result<Value> {
+    pub fn capture_range(&self, id: &str, version: &str, range: Range<usize>) -> Result<Value> {
         let historical = self.at_version(version)?;
         Ok(serde_json::to_value(self.original_range(
             &historical,
             id,
-            start,
-            end,
+            range,
         )?)?)
     }
 
@@ -1061,7 +1055,7 @@ impl Workspace {
     }
 
     fn validate_capture(&self, input: &Value, doc: &LoroDoc, range: &OriginalRange) -> Result<()> {
-        if input.get("_client").is_some() && range.start == range.end {
+        if input.get("_client").is_some() && range.bytes.start == range.bytes.end {
             bail!("invalid_params: empty selection")
         }
         if let Some(expected) = optional_string(input, "source_hash")?
@@ -1089,8 +1083,7 @@ impl Workspace {
         let original = self.original_range(
             &historical,
             string(input, "document_id")?,
-            integer(input, "start")?,
-            integer(input, "end")?,
+            integer(input, "start")?..integer(input, "end")?,
         )?;
         self.validate_capture(input, &historical, &original)?;
         let id = Uuid::new_v4();
@@ -1160,8 +1153,7 @@ impl Workspace {
         let target = self.original_range(
             &historical,
             string(input, "document_id")?,
-            integer(input, "start")?,
-            integer(input, "end")?,
+            integer(input, "start")?..integer(input, "end")?,
         )?;
         self.validate_capture(input, &historical, &target)?;
         insert_record(
@@ -1656,21 +1648,20 @@ impl Workspace {
         &self,
         doc: &LoroDoc,
         id: &str,
-        start: usize,
-        end: usize,
+        range: Range<usize>,
     ) -> Result<OriginalRange> {
         let view = self.projected(doc, id)?;
-        if end.saturating_sub(start) > MAX_SELECTION {
+        if range.len() > MAX_SELECTION {
             bail!("invalid_params: annotation selection exceeds 64 KiB");
         }
-        let quote = view.text_in(start, end)?;
+        let quote = view.text_in(range.clone())?;
         let text = doc.get_text(text_root(id));
         let scalar = |byte| {
             text.convert_pos(byte, PosType::Bytes, PosType::Unicode)
                 .context("invalid_params: invalid Loro text offset")
         };
-        let first = scalar(start)?;
-        let last = scalar(end)?;
+        let first = scalar(range.start)?;
+        let last = scalar(range.end)?;
         let start_cursor = text
             .get_cursor(first, Side::Right)
             .context("invalid_params: cannot anchor selection start")?;
@@ -1699,8 +1690,7 @@ impl Workspace {
             document_id: view.id,
             path: view.path.clone(),
             version: version_of(self.scope(), doc),
-            start,
-            end,
+            bytes: range,
             quote,
             start_cursor: BASE64.encode(start_cursor.encode()),
             end_cursor: BASE64.encode(end_cursor.encode()),
@@ -1713,8 +1703,8 @@ impl Workspace {
 fn validate_original_range(doc: &LoroDoc, workspace: &str, range: &OriginalRange) -> Result<()> {
     require_record(doc, "documents", &range.document_id.to_string())?;
     validate_text(&range.quote, MAX_SELECTION, "original quote")?;
-    if range.start > range.end
-        || range.end - range.start != range.quote.len()
+    if range.bytes.start > range.bytes.end
+        || range.bytes.len() != range.quote.len()
         || range.range_policy != default_range_policy()
     {
         bail!("invalid_params: invalid original annotation range");
@@ -1764,8 +1754,8 @@ impl Workspace {
     fn resolve_in(&self, doc: &LoroDoc, range: &OriginalRange, view: &Document) -> Result<Value> {
         let start = Cursor::decode(&BASE64.decode(&range.start_cursor)?)?;
         let end = Cursor::decode(&BASE64.decode(&range.end_cursor)?)?;
-        let (start, end) = match (doc.get_cursor_pos(&start), doc.get_cursor_pos(&end)) {
-            (Ok(start), Ok(end)) => (start.current.pos, end.current.pos),
+        let positions = match (doc.get_cursor_pos(&start), doc.get_cursor_pos(&end)) {
+            (Ok(start), Ok(end)) => start.current.pos..end.current.pos,
             _ => {
                 return Ok(
                     json!({"status":"unavailable_history","document_id":range.document_id,"path":view.path}),
@@ -1798,14 +1788,14 @@ impl Workspace {
         // Native cursors refer to characters, not universal left/right boundary
         // affinities. Bound a nonempty selection by its surviving origin IDs so an
         // insertion immediately after its last character does not enter the span.
-        let (start, end) = if surviving > 0 {
-            (first_surviving, last_surviving + 1)
+        let positions = if surviving > 0 {
+            first_surviving..last_surviving + 1
         } else if total > 0 {
-            (start, start)
+            positions.start..positions.start
         } else {
-            (start, end)
+            positions
         };
-        if start > end || end > text.len_unicode() {
+        if positions.start > positions.end || positions.end > text.len_unicode() {
             return Ok(
                 json!({"status":"ambiguous","document_id":range.document_id,"path":view.path}),
             );
@@ -1814,9 +1804,8 @@ impl Workspace {
             text.convert_pos(position, PosType::Unicode, PosType::Bytes)
                 .context("invalid_params: invalid Loro cursor offset")
         };
-        let start = byte(start)?;
-        let end = byte(end)?;
-        let quote = view.text_in(start, end)?;
+        let bytes = byte(positions.start)?..byte(positions.end)?;
+        let quote = view.text_in(bytes.clone())?;
         let status = if total > 0 && surviving == 0 {
             "deleted"
         } else if surviving < total {
@@ -1828,7 +1817,7 @@ impl Workspace {
         };
         Ok(
             json!({"status":status,"document_id":range.document_id,"path":view.path,
-        "version":version_of(self.scope(),doc),"start":start,"end":end,"quote":quote,
+        "version":version_of(self.scope(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
         "original_characters":total,"surviving_original_characters":surviving}),
         )
     }
@@ -1956,12 +1945,12 @@ mod tests {
             self.workspace.document(id, None).unwrap()
         }
 
-        pub(super) fn edit(&mut self, id: &str, start: usize, end: usize, text: &str) -> Value {
+        pub(super) fn edit(&mut self, id: &str, range: Range<usize>, text: &str) -> Value {
             let base = self.read(id).version;
             self.request(
                 Method::DocumentEdit,
                 json!({"document_id":id,"base_version":base,
-                "edits":[{"start":start,"end":end,"text":text}]}),
+                "edits":[{"start":range.start,"end":range.end,"text":text}]}),
             )
         }
 
@@ -2025,14 +2014,14 @@ mod tests {
         );
         let annotation_id = annotation["annotation_id"].as_str().unwrap();
         assert_eq!(annotation["original"]["quote"], "한🙂");
-        a.edit(id, 0, 0, "é");
+        a.edit(id, 0..0, "é");
         a.restart();
         let attached = a.workspace.annotation(annotation_id, None).unwrap();
         assert_eq!(attached["resolution"]["status"], "present_unchanged");
         assert_eq!(attached["resolution"]["targets"][0]["start"], 4);
         assert_eq!(attached["resolution"]["targets"][0]["end"], 11);
         assert_eq!(attached["semantic"]["symbol_id"], "symbol-1");
-        a.edit(id, 4, 11, "");
+        a.edit(id, 4..11, "");
         let deleted = a.workspace.annotation(annotation_id, None).unwrap();
         assert_eq!(deleted["resolution"]["status"], "deleted");
         assert_eq!(deleted["original"]["quote"], "한🙂");
@@ -2103,7 +2092,7 @@ mod tests {
         );
         let before = a
             .workspace
-            .threads_in(id, &a.workspace.version(), 0, 13)
+            .threads_in(id, &a.workspace.version(), 0..13)
             .unwrap();
         assert!(matches!(
             before.as_slice(),
@@ -2118,14 +2107,14 @@ mod tests {
         b.import(ea);
         let candidates = a
             .workspace
-            .threads_in(id, &a.workspace.version(), 0, 13)
+            .threads_in(id, &a.workspace.version(), 0..13)
             .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().all(|span| span.ambiguous));
         assert_eq!(
             candidates,
             b.workspace
-                .threads_in(id, &b.workspace.version(), 0, 13)
+                .threads_in(id, &b.workspace.version(), 0..13)
                 .unwrap()
         );
         let page = a.workspace.request(
@@ -2169,15 +2158,15 @@ mod tests {
             "start":1,"end":8,"body":"Selected span"}),
         );
         let annotation_id = annotation["annotation_id"].as_str().unwrap();
-        a.edit(id, 8, 8, "outside-right");
-        a.edit(id, 1, 1, "outside-left");
+        a.edit(id, 8..8, "outside-right");
+        a.edit(id, 1..1, "outside-left");
         let resolved = a.workspace.annotation(annotation_id, None).unwrap();
         assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한🙂");
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");
         let start = resolved["resolution"]["targets"][0]["start"]
             .as_u64()
             .unwrap() as usize;
-        a.edit(id, start + 3, start + 3, "inside");
+        a.edit(id, start + 3..start + 3, "inside");
         let resolved = a.workspace.annotation(annotation_id, None).unwrap();
         assert_eq!(resolved["resolution"]["targets"][0]["quote"], "한inside🙂");
         assert_eq!(resolved["resolution"]["status"], "present_modified");
@@ -2381,18 +2370,18 @@ mod tests {
         );
         let thread_id = string(&note, "annotation_id")?;
         let version = instance.workspace.version();
-        let original = instance.workspace.threads_in(id, &version, 2, 3)?;
+        let original = instance.workspace.threads_in(id, &version, 2..3)?;
         assert_eq!(original.len(), 1);
         assert!(
             instance
                 .workspace
-                .threads_in(id, &version, 4, 4)?
+                .threads_in(id, &version, 4..4)?
                 .is_empty()
         );
         assert!(
             instance
                 .workspace
-                .threads_in(other, &version, 1, 2)
+                .threads_in(other, &version, 1..2)
                 .is_err()
         );
         instance.request(
@@ -2405,15 +2394,14 @@ mod tests {
                 .thread_indexes
                 .contains_key(&Uuid::parse_str(id)?)
         );
-        instance.edit(id, 0, 0, "한");
+        instance.edit(id, 0..0, "한");
         let shifted = instance
             .workspace
-            .threads_in(id, &instance.workspace.version(), 4, 5)?;
+            .threads_in(id, &instance.workspace.version(), 4..5)?;
         assert!(matches!(
             shifted.as_slice(),
             [ThreadSpan {
-                start: 4,
-                end: 7,
+                range: Range { start: 4, end: 7 },
                 ..
             }]
         ));
@@ -2421,25 +2409,25 @@ mod tests {
         assert_eq!(
             instance
                 .workspace
-                .threads_in(id, &instance.workspace.version(), 2, 3)?,
+                .threads_in(id, &instance.workspace.version(), 2..3)?,
             original
         );
         instance.request(Method::DocumentRedo, json!({"document_id":id}));
         assert_eq!(
             instance
                 .workspace
-                .threads_in(id, &instance.workspace.version(), 4, 5)?,
+                .threads_in(id, &instance.workspace.version(), 4..5)?,
             shifted
         );
-        instance.edit(id, 4, 7, "bcd");
+        instance.edit(id, 4..7, "bcd");
         assert_eq!(instance.read(id).text(), "한abcde");
         assert!(
             instance
                 .workspace
-                .threads_in(id, &instance.workspace.version(), 0, 8)?
+                .threads_in(id, &instance.workspace.version(), 0..8)?
                 .is_empty()
         );
-        assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
+        assert_eq!(instance.workspace.threads_in(id, &version, 2..3)?, original);
         instance.request(Method::DocumentUndo, json!({"document_id":id}));
         // Undo restores the bytes using new insertion IDs, not the deleted origins.
         assert_eq!(instance.read(id).text(), "한abcde");
@@ -2450,14 +2438,14 @@ mod tests {
         assert!(
             instance
                 .workspace
-                .threads_in(id, &instance.workspace.version(), 4, 5)?
+                .threads_in(id, &instance.workspace.version(), 4..5)?
                 .is_empty()
         );
         let before = instance.workspace.version();
         assert!(
             instance
                 .workspace
-                .threads_in(other, &before, 0, 7)?
+                .threads_in(other, &before, 0..7)?
                 .is_empty()
         );
         instance.request(
@@ -2468,14 +2456,14 @@ mod tests {
             }),
         );
         let after = instance.workspace.version();
-        assert!(instance.workspace.threads_in(id, &after, 0, 8)?.is_empty());
-        let rebound = instance.workspace.threads_in(other, &after, 3, 3)?;
+        assert!(instance.workspace.threads_in(id, &after, 0..8)?.is_empty());
+        let rebound = instance.workspace.threads_in(other, &after, 3..3)?;
         assert!(
             matches!(rebound.as_slice(), [ThreadSpan{claim_id:Some(claim),ambiguous:false,..}] if claim.to_string()=="5468b4f4-6091-50c7-9fa5-7776c0f54cba")
         );
         instance.restart();
-        assert_eq!(instance.workspace.threads_in(other, &after, 3, 7)?, rebound);
-        assert_eq!(instance.workspace.threads_in(id, &version, 2, 3)?, original);
+        assert_eq!(instance.workspace.threads_in(other, &after, 3..7)?, rebound);
+        assert_eq!(instance.workspace.threads_in(id, &version, 2..3)?, original);
         Ok(())
     }
 }

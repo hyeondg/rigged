@@ -12,6 +12,13 @@ use uuid::Uuid;
 
 use super::{hash, validate_text};
 
+/// A UTF-8 byte range in the original document and the text that replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit<'a> {
+    pub range: Range<usize>,
+    pub replacement: &'a str,
+}
+
 /// A document can be shared by multiple workspace versions.
 #[derive(Clone)]
 pub struct DocumentView {
@@ -117,7 +124,8 @@ impl Document {
         self.buffer.text()
     }
 
-    pub(super) fn validate_range(&self, start: usize, end: usize) -> Result<()> {
+    pub(super) fn validate_range(&self, range: &Range<usize>) -> Result<()> {
+        let Range { start, end } = *range;
         ensure!(
             start <= end
                 && end <= self.buffer.len()
@@ -128,30 +136,30 @@ impl Document {
         Ok(())
     }
 
-    pub fn text_in(&self, start: usize, end: usize) -> Result<String> {
-        self.validate_range(start, end)?;
-        Ok(self.buffer.text_for_range(start..end).collect())
+    pub fn text_in(&self, range: Range<usize>) -> Result<String> {
+        self.validate_range(&range)?;
+        Ok(self.buffer.text_for_range(range).collect())
     }
 
-    pub(super) fn edited(&self, edits: &mut [(Range<usize>, &str)]) -> Result<Arc<Self>> {
+    pub(super) fn edited(&self, edits: &mut [Edit<'_>]) -> Result<Arc<Self>> {
         ensure!(
             (1..=1024).contains(&edits.len()),
             "invalid_params: expected between 1 and 1024 edits"
         );
-        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        edits.sort_by_key(|Edit { range, .. }| (range.start, range.end));
         let mut length = self.buffer.len();
-        let mut previous = None;
-        for (range, replacement) in edits.iter() {
-            self.validate_range(range.start, range.end)?;
+        let mut previous: Option<&Range<usize>> = None;
+        for Edit { range, replacement } in edits.iter() {
+            self.validate_range(range)?;
             validate_text(replacement, MAX_BUFFER_BYTES, "edit text")?;
-            if let Some((start, end)) = previous {
+            if let Some(previous) = previous {
                 ensure!(
-                    range.start >= end && range.start != start,
+                    range.start >= previous.end && range.start != previous.start,
                     "invalid_params: edit ranges overlap or share an ambiguous insertion position"
                 );
             }
             length = length - range.len() + replacement.len();
-            previous = Some((range.start, range.end));
+            previous = Some(range);
         }
         ensure!(
             length <= MAX_BUFFER_BYTES,
@@ -162,13 +170,10 @@ impl Document {
         // visible rope so Zed's local operation log never becomes a second replica.
         let mut rope = self.rope().clone();
         let local_id = self.buffer.remote_id();
-        let buffer = if edits
-            .iter()
-            .any(|(_, replacement)| replacement.contains('\r'))
-        {
+        let buffer = if edits.iter().any(|edit| edit.replacement.contains('\r')) {
             // Zed normalizes lone CR characters, which would change
             // the byte offsets of an existing Teammates document.
-            for (range, replacement) in edits.iter().rev() {
+            for Edit { range, replacement } in edits.iter().rev() {
                 rope.replace(range.clone(), replacement);
             }
             Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope)
@@ -176,7 +181,13 @@ impl Document {
         } else {
             let mut buffer =
                 Buffer::new_normalized(ReplicaId::LOCAL, local_id, LineEnding::Unix, rope);
-            buffer.snapshot_with_edits(edits.iter().cloned()).snapshot
+            buffer
+                .snapshot_with_edits(
+                    edits
+                        .iter()
+                        .map(|edit| (edit.range.clone(), edit.replacement)),
+                )
+                .snapshot
         };
         ensure!(
             buffer.len() == length,
@@ -227,7 +238,7 @@ mod tests {
         assert!(Arc::ptr_eq(&view.document, &original));
         assert!(Arc::ptr_eq(&view.clone().document, &original));
 
-        replica.edit(id, 1, 8, "");
+        replica.edit(id, 1..8, "");
         let head = replica.workspace.document(id, None)?;
         assert!(!Arc::ptr_eq(&view.document, &head.document));
         assert_ne!(head.version, view.version);
@@ -290,7 +301,7 @@ mod tests {
         let mut replica = TestWorkspace::new();
         let file = replica.create("demo.txt", "hello");
         let id = string(&file, "document_id")?;
-        replica.edit(id, 5, 5, "\r");
+        replica.edit(id, 5..5, "\r");
         let before = replica.read(id);
         assert_eq!(before.text(), "hello\r");
         let result = replica.workspace.request(

@@ -14,16 +14,10 @@ mod registry;
 pub use index::{SelectedReference, Selection};
 pub use registry::SemanticIndex;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ByteRange {
-    pub start: usize,
-    pub end: usize,
-}
+pub type ByteRange = std::ops::Range<usize>;
 
-impl ByteRange {
-    fn contains(&self, other: &Self) -> bool {
-        self.start <= other.start && other.end <= self.end
-    }
+fn encloses(outer: &ByteRange, inner: &ByteRange) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,11 +91,11 @@ pub struct SemanticSelector {
 pub fn selector(
     parsed: &ParsedDocument,
     operation_id: &str,
-    start: usize,
-    end: usize,
+    requested: ByteRange,
     intent: &str,
     part: &str,
 ) -> Result<Option<SemanticSelector>> {
+    let ByteRange { start, end } = requested;
     ensure!(
         start <= end
             && end <= parsed.text.len()
@@ -120,11 +114,11 @@ pub fn selector(
     if intent == "historical" {
         return Ok(None);
     }
-    let requested = ByteRange { start, end };
+
     let Some(owner) = parsed
         .occurrences
         .iter()
-        .filter(|o| o.range.contains(&requested))
+        .filter(|o| encloses(&o.range, &requested))
         .min_by_key(|o| o.range.end - o.range.start)
     else {
         return Ok(None);
@@ -219,7 +213,7 @@ pub fn resolve(
         let owners = doc
             .occurrences
             .iter()
-            .filter(|o| o.kind == selector.owner.kind && o.range.contains(&range))
+            .filter(|o| o.kind == selector.owner.kind && encloses(&o.range, &range))
             .collect::<Vec<_>>();
         if let Some(owner) = owners
             .into_iter()
@@ -368,7 +362,7 @@ pub fn resolve(
                 if let Some(owner) = doc
                     .occurrences
                     .iter()
-                    .filter(|o| o.range.contains(&range))
+                    .filter(|o| encloses(&o.range, &range))
                     .min_by_key(|o| o.range.end - o.range.start)
                 {
                     matches.push(target_for(owner, &range, doc));
@@ -525,8 +519,7 @@ mod tests {
         selector(
             &doc,
             "op-1",
-            start,
-            start + quote.len(),
+            start..start + quote.len(),
             intent,
             "declaration",
         )
@@ -655,8 +648,7 @@ mod tests {
         let selected = selector(
             &before,
             "intro",
-            0,
-            before.text.len(),
+            0..before.text.len(),
             "symbol",
             "declaration",
         )
@@ -781,7 +773,7 @@ mod tests {
         let old = index
             .extract("d", "file.rs", "old", "fn exposed(){}")
             .unwrap();
-        let selected = selector(&old, "intro", 0, old.text.len(), "symbol", "declaration")
+        let selected = selector(&old, "intro", 0..old.text.len(), "symbol", "declaration")
             .unwrap()
             .unwrap();
         let current = index

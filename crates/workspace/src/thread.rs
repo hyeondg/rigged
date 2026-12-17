@@ -392,7 +392,7 @@ mod tests {
             .workspace
             .request(Method::ThreadHistory, cursor.clone())?;
         assert_eq!(page["done"], false);
-        instance.edit(doc, 0, 0, "later");
+        instance.edit(doc, 0..0, "later");
         cursor["after"] = page["next"].clone();
         let last = instance
             .workspace

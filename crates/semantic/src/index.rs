@@ -23,23 +23,24 @@ struct Span {
 #[derive(Debug, Clone)]
 struct Bounds {
     count: usize,
-    start: usize,
-    end: usize,
+    range: ByteRange,
 }
 
 impl ContextLessSummary for Bounds {
     fn zero() -> Self {
         Self {
             count: 0,
-            start: usize::MAX,
-            end: 0,
+            range: ByteRange {
+                start: usize::MAX,
+                end: 0,
+            },
         }
     }
 
     fn add_summary(&mut self, other: &Self) {
         self.count += other.count;
-        self.start = self.start.min(other.start);
-        self.end = self.end.max(other.end);
+        self.range.start = self.range.start.min(other.range.start);
+        self.range.end = self.range.end.max(other.range.end);
     }
 }
 
@@ -49,8 +50,7 @@ impl Item for Span {
     fn summary(&self, (): ()) -> Bounds {
         Bounds {
             count: 1,
-            start: self.range.start,
-            end: self.range.end,
+            range: self.range.clone(),
         }
     }
 }
@@ -186,7 +186,7 @@ impl ParsedDocument {
                 symbol
                     .name_range
                     .as_ref()
-                    .is_some_and(|name| name.contains(range) && range.start < name.end)
+                    .is_some_and(|name| super::encloses(name, range) && range.start < name.end)
             })
             .min_by_key(|symbol| symbol.range.end - symbol.range.start)
             .map(|symbol| symbol.range.clone())
@@ -199,11 +199,9 @@ impl ParsedDocument {
         let mut output = Selection::default();
         let mut enclosing: Option<&Occurrence> = None;
         let mut references = Vec::new();
-        for span in self
-            .symbols
-            .spans
-            .filter::<_, ()>((), |bounds| bounds.start < end && bounds.end > start)
-        {
+        for span in self.symbols.spans.filter::<_, ()>((), |bounds| {
+            bounds.range.start < end && bounds.range.end > start
+        }) {
             if !intersects(&span.range) {
                 continue;
             }
@@ -212,7 +210,7 @@ impl ParsedDocument {
                     let Some(symbol) = self.occurrences.get(index) else {
                         continue;
                     };
-                    if symbol.range.contains(range)
+                    if super::encloses(&symbol.range, range)
                         && enclosing.is_none_or(|other| {
                             symbol.range.end - symbol.range.start
                                 < other.range.end - other.range.start
@@ -302,19 +300,12 @@ mod tests {
             spans: SumTree::from_iter(spans.clone(), ()),
             ..Default::default()
         };
-        for (start, end) in [
-            (0, 0),
-            (0, 128),
-            (1, 4),
-            (42, 42),
-            (70, 112),
-            (127, 128),
-            (128, 128),
-        ] {
+        for range in [0..0, 0..128, 1..4, 42..42, 70..112, 127..128, 128..128] {
+            let start = range.start;
             for length in [0, 1, 30] {
                 let mut next = spans.clone();
                 next.splice(
-                    start..end,
+                    range.clone(),
                     (0..length).map(|i| Span {
                         range: ByteRange {
                             start,
@@ -327,7 +318,7 @@ mod tests {
                 assert_eq!(updated.summary().count, next.len());
                 assert!(
                     updated.iter().eq(next.iter()),
-                    "splice {start}..{end} inserting {length}"
+                    "splice {range:?} inserting {length}"
                 );
             }
         }

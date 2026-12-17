@@ -104,7 +104,7 @@ impl Lines {
     pub fn range(&self, range: &Value, encoding: Encoding) -> Option<ByteRange> {
         let start = self.offset(&range["start"], encoding)?;
         let end = self.offset(&range["end"], encoding)?;
-        (start <= end).then_some(ByteRange { start, end })
+        (start <= end).then_some(start..end)
     }
 }
 

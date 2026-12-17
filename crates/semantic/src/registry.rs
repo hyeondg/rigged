@@ -403,10 +403,10 @@ impl SemanticIndex {
         let mut ancestors: Vec<(ByteRange, String)> = Vec::new();
         let mut hash_budget = MAX_NODES * 5;
         for candidate in candidates {
-            let range = bytes(candidate.node);
+            let range = candidate.node.byte_range();
             while ancestors
                 .last()
-                .is_some_and(|(parent, _)| !parent.contains(&range) || parent == &range)
+                .is_some_and(|(parent, _)| !super::encloses(parent, &range) || parent == &range)
             {
                 ancestors.pop();
             }
@@ -693,12 +693,6 @@ struct Candidate<'tree> {
     body: Option<Node<'tree>>,
     kind: String,
 }
-fn bytes(node: Node<'_>) -> ByteRange {
-    ByteRange {
-        start: node.start_byte(),
-        end: node.end_byte(),
-    }
-}
 fn contains(parent: Node<'_>, child: Node<'_>) -> bool {
     parent.start_byte() <= child.start_byte() && child.end_byte() <= parent.end_byte()
 }
@@ -780,7 +774,7 @@ fn query_candidates<'tree>(
                 }
                 references.push(Reference {
                     kind: kind.into(),
-                    range: bytes(node),
+                    range: node.byte_range(),
                 });
             }
             for definition in found.captures().iter().filter(|capture| {
@@ -855,8 +849,8 @@ fn occurrence(
     budget: &mut usize,
 ) -> Option<Occurrence> {
     let node = candidate.node;
-    let range = bytes(node);
-    let name_range = bytes(candidate.name);
+    let range = node.byte_range();
+    let name_range = candidate.name.byte_range();
     let name = output.text.get(candidate.name.byte_range())?.to_owned();
     let signature_end = candidate
         .body
@@ -897,7 +891,7 @@ fn occurrence(
         parent_name: parent,
         range,
         name_range: Some(name_range),
-        body_range: candidate.body.map(bytes),
+        body_range: candidate.body.map(|body| body.byte_range()),
         signature_hash: hash(signature.as_bytes()),
         body_hash,
         tokens_hash: tokens_hash.unwrap_or_default(),

@@ -172,10 +172,10 @@ impl Workspace {
             .context("invalid_params: invalid edit list")?
             .iter()
             .map(|edit| {
-                Ok((
-                    integer(edit, "start")?..integer(edit, "end")?,
-                    string(edit, "text")?,
-                ))
+                Ok(Edit {
+                    range: integer(edit, "start")?..integer(edit, "end")?,
+                    replacement: string(edit, "text")?,
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let document = current.edited(&mut edits)?;
@@ -184,7 +184,7 @@ impl Workspace {
         }
         self.commit_document(input, document, local, staged, |text| {
             // The request uses coordinates in a single immutable preimage.
-            for (range, replacement) in edits.iter().rev() {
+            for Edit { range, replacement } in edits.iter().rev() {
                 text.delete_utf8(range.start, range.len())?;
                 text.insert_utf8(range.start, replacement)?;
             }
@@ -202,7 +202,10 @@ impl Workspace {
         self.validate_base(id, &current, string(input, "base_version")?)?;
         let normalized = string(input, "text")?.replace("\r\n", "\n");
         validate_text(&normalized, MAX_BUFFER_BYTES, "replacement text")?;
-        let document = current.edited(&mut [(0..current.byte_length(), normalized.as_str())])?;
+        let document = current.edited(&mut [Edit {
+            range: 0..current.byte_length(),
+            replacement: &normalized,
+        }])?;
         self.commit_document(input, document, false, staged, |text| {
             // A refined diff keeps unchanged insertion IDs and their annotations.
             text.update(
@@ -412,8 +415,8 @@ mod tests {
         let id = doc["document_id"].as_str().unwrap();
         let mut b = TestWorkspace::new();
         b.import(a.export());
-        a.edit(id, 1, 1, "α");
-        b.edit(id, 1, 1, "한");
+        a.edit(id, 1..1, "α");
+        b.edit(id, 1..1, "한");
         let from_a = a.export();
         let from_b = b.export();
         a.import(from_b.clone());
@@ -444,7 +447,7 @@ mod tests {
         );
         assert!(bad.unwrap_err().to_string().contains("UTF-8"));
         assert_eq!(before, a.export());
-        a.edit(id, 0, 1, "x");
+        a.edit(id, 0..1, "x");
         let before = a.export();
         let stale = a.workspace.request(
             Method::DocumentEdit,
@@ -454,7 +457,7 @@ mod tests {
         assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));
         assert_eq!(before, a.export());
         assert_eq!(a.read(id).text(), "x🙂b");
-        a.edit(id, 0, 1, "a");
+        a.edit(id, 0..1, "a");
         assert_eq!(a.read(id).text(), "a🙂b");
         assert!(
             a.workspace
@@ -475,14 +478,14 @@ mod tests {
         let second_id = second["document_id"].as_str().unwrap();
         let mut b = TestWorkspace::new();
         b.import(a.export());
-        a.edit(first_id, 1, 1, "local");
-        a.edit(second_id, 1, 1, "other");
+        a.edit(first_id, 1..1, "local");
+        a.edit(second_id, 1..1, "other");
         let annotation = a.request(
             Method::AnnotationCreate,
             json!({"document_id":first_id,
             "version":a.read(first_id).version,"start":0,"end":1,"body":"Keep this"}),
         );
-        b.edit(first_id, 0, 0, "remote");
+        b.edit(first_id, 0..0, "remote");
         a.import(b.export());
         a.request(Method::DocumentUndo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "remoteA");
@@ -517,7 +520,7 @@ mod tests {
             json!({"document_id":id,"version":doc["version"],
             "start":6,"end":10,"body":"Preserve identity"}),
         );
-        a.edit(id, 0, 0, "local ");
+        a.edit(id, 0..0, "local ");
         let current = a.read(id);
         a.request(
             Method::DocumentReplace,

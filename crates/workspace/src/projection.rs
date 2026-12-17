@@ -97,9 +97,9 @@ mod tests {
             .workspace
             .projected(&instance.workspace.doc, other)?;
 
-        assert_eq!(original.text_in(1, 8)?, "한🙂");
-        assert!(original.text_in(2, 8).is_err());
-        assert!(original.text_in(0, 10).is_err());
+        assert_eq!(original.text_in(1..8)?, "한🙂");
+        assert!(original.text_in(2..8).is_err());
+        assert!(original.text_in(0..10).is_err());
         assert_eq!(instance.read(id).line_count(), 2);
         let thread = instance.request(
             Method::AnnotationCreate,
@@ -115,7 +115,7 @@ mod tests {
             &original,
             &instance.workspace.projected(&instance.workspace.doc, id)?
         ));
-        instance.edit(id, 1, 8, "c");
+        instance.edit(id, 1..8, "c");
         assert!(Arc::ptr_eq(
             &unrelated,
             &instance
@@ -123,9 +123,9 @@ mod tests {
                 .projected(&instance.workspace.doc, other)?
         ));
         assert_eq!(instance.read(id).text(), "ac\n");
-        assert_eq!(original.text_in(1, 8)?, "한🙂");
+        assert_eq!(original.text_in(1..8)?, "한🙂");
         assert_eq!(
-            instance.workspace.capture_range(id, &version, 1, 8)?["quote"],
+            instance.workspace.capture_range(id, &version, 1..8)?["quote"],
             "한🙂"
         );
         instance.restart();

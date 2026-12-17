@@ -6,6 +6,7 @@ pub use method::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 use uuid::{Builder, Uuid};
 
 pub fn parse_uuid(value: &str, field: &str) -> anyhow::Result<Uuid> {
@@ -128,8 +129,8 @@ pub struct StartParams {
 pub struct RunSelection {
     pub document_id: String,
     pub version: String,
-    pub start: usize,
-    pub end: usize,
+    #[serde(flatten)]
+    pub range: Range<usize>,
 }
 
 #[derive(Debug, Deserialize)]

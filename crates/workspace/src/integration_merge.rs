@@ -1,5 +1,6 @@
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
+use std::ops::Range;
 use text::{Edit, Patch};
 
 fn edits(base: &[&str], lines: &[&str]) -> Result<Vec<Edit<usize>>> {
@@ -44,15 +45,9 @@ fn edits(base: &[&str], lines: &[&str]) -> Result<Vec<Edit<usize>>> {
     Ok(patch.into_inner())
 }
 
-fn render(
-    base: &[&str],
-    lines: &[&str],
-    start: usize,
-    end: usize,
-    changes: &[Edit<usize>],
-) -> String {
+fn render(base: &[&str], lines: &[&str], range: Range<usize>, changes: &[Edit<usize>]) -> String {
     let mut output = String::new();
-    let mut cursor = start;
+    let mut cursor = range.start;
     for edit in changes {
         output.extend(
             base.get(cursor..edit.old.start)
@@ -69,7 +64,12 @@ fn render(
         );
         cursor = edit.old.end;
     }
-    output.extend(base.get(cursor..end).unwrap_or_default().iter().copied());
+    output.extend(
+        base.get(cursor..range.end)
+            .unwrap_or_default()
+            .iter()
+            .copied(),
+    );
     output
 }
 
@@ -113,8 +113,8 @@ pub(super) fn merge(base: &str, parent: &str, child: &str) -> Result<(String, Ve
             }
         }
         output.extend(lines.get(cursor..start).unwrap_or_default().iter().copied());
-        let target = render(&lines, &parent, start, end, &local);
-        let source = render(&lines, &child, start, end, &incoming);
+        let target = render(&lines, &parent, start..end, &local);
+        let source = render(&lines, &child, start..end, &incoming);
         if local.is_empty() || target == source {
             output.push_str(&source);
         } else if incoming.is_empty() {

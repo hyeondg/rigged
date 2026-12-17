@@ -2,6 +2,7 @@
 //! request can be replayed after an edit or a service restart.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
@@ -23,8 +24,8 @@ enum Seed {
     Selection {
         version: String,
         document_id: Uuid,
-        start: usize,
-        end: usize,
+        #[serde(flatten)]
+        range: Range<usize>,
     },
     Thread {
         version: String,
@@ -53,8 +54,7 @@ struct Handle {
 
 struct Region {
     document_id: Uuid,
-    start: usize,
-    end: usize,
+    range: Range<usize>,
 }
 
 struct Discussion {
@@ -152,14 +152,10 @@ impl Workspace {
         let mut semantic = None;
         let region = match &handle.seed {
             Seed::Selection {
-                document_id,
-                start,
-                end,
-                ..
+                document_id, range, ..
             } => Some(Region {
                 document_id: *document_id,
-                start: *start,
-                end: *end,
+                range: range.clone(),
             }),
             Seed::Thread { annotation_id, .. } => {
                 let thread = self.annotation_view(&doc, &annotation_id.to_string())?;
@@ -181,8 +177,7 @@ impl Workspace {
                     } else {
                         Some(Region {
                             document_id: view.id,
-                            start: integer(target, "start")?,
-                            end: integer(target, "end")?,
+                            range: integer(target, "start")?..integer(target, "end")?,
                         })
                     }
                 } else {
@@ -197,9 +192,9 @@ impl Workspace {
                 !view.retired,
                 "retired: select a retained version before retirement"
             );
-            let text = view.text_in(region.start, region.end)?;
+            let text = view.text_in(region.range.clone())?;
             let threads = self.thread_index(&doc, &view)?;
-            discussions.extend(threads.intersecting(region.start, region.end))?;
+            discussions.extend(threads.intersecting(region.range.clone()))?;
             if let Some(provider) = provider {
                 let scope = Scope {
                     doc: &doc,
@@ -211,7 +206,7 @@ impl Workspace {
             }
             if method == Method::ContextSelection {
                 Some(
-                    json!({"document_id":id,"path":view.path,"start":region.start,"end":region.end,
+                    json!({"document_id":id,"path":view.path,"start":region.range.start,"end":region.range.end,
                     "text":text,"document_hash":view.content_hash}),
                 )
             } else {
@@ -303,10 +298,7 @@ impl Scope<'_> {
             self.view.rope(),
             &self.view.content_hash,
         )?;
-        let selection = parsed.selection(&ByteRange {
-            start: region.start,
-            end: region.end,
-        });
+        let selection = parsed.selection(&region.range);
         let mut regions = Vec::new();
         let mut remaining = PAGE_BYTES;
         let mut truncated = selection.truncated;
@@ -323,17 +315,16 @@ impl Scope<'_> {
                 let seed = Seed::Selection {
                     document_id: id,
                     version: self.version.into(),
-                    start,
-                    end,
+                    range: symbol.range.clone(),
                 };
                 let handle = Handle {
                     context_id: seed.digest()?,
                     seed,
                 };
                 let mut discussions = Discussions::default();
-                discussions.extend(self.threads.intersecting(start, end))?;
+                discussions.extend(self.threads.intersecting(symbol.range.clone()))?;
                 let mut preview = discussions.page(self.doc, &handle, 0)?;
-                preview["text"] = self.view.text_in(start, end)?.into();
+                preview["text"] = self.view.text_in(symbol.range.clone())?.into();
                 let size = serde_json::to_vec(&preview)?.len();
                 if size <= remaining {
                     remaining -= size;
@@ -359,6 +350,24 @@ impl Scope<'_> {
 mod tests {
     use crate::tests::TestWorkspace;
     use crate::*;
+
+    #[test]
+    fn selection_ranges_preserve_wire_fields_and_context_identity() -> Result<()> {
+        let id = Uuid::new_v4();
+        let wire = format!(r#"{{"version":"v","document_id":"{id}","start":3,"end":3}}"#);
+        let seed: super::Seed = serde_json::from_str(&wire)?;
+        assert_eq!(serde_json::to_string(&seed)?, wire);
+        assert_eq!(seed.digest()?, stable_uuid("context", wire.as_bytes()));
+
+        let selection: protocol::RunSelection = serde_json::from_str(&wire)?;
+        assert_eq!(selection.range, 3..3);
+        let mut fields: Value = serde_json::from_str(&wire)?;
+        assert_eq!(serde_json::to_value(selection)?, fields);
+        fields["extra"] = true.into();
+        assert!(serde_json::from_value::<super::Seed>(fields.clone()).is_err());
+        assert!(serde_json::from_value::<protocol::RunSelection>(fields).is_err());
+        Ok(())
+    }
 
     #[test]
     fn context_rejects_noncanonical_keys_even_inside_continuations() -> Result<()> {
@@ -396,7 +405,7 @@ mod tests {
         let document = instance.create("example.rs", "abc한def");
         let id = string(&document, "document_id")?;
         let mut ids = Vec::new();
-        for (start, end) in [(0, 9), (2, 6), (3, 7), (6, 9)] {
+        for Range { start, end } in [0..9, 2..6, 3..7, 6..9] {
             let note = instance.request(
                 Method::AnnotationCreate,
                 json!({
@@ -420,7 +429,7 @@ mod tests {
             Method::AnnotationReply,
             json!({"annotation_id":ids[0],"body":"later"}),
         );
-        instance.edit(id, 0, 9, "new");
+        instance.edit(id, 0..9, "new");
         instance.restart();
         let page = instance
             .workspace
@@ -471,7 +480,7 @@ mod tests {
         let doc = instance.create("main.rs", "abc");
         let id = string(&doc, "document_id")?;
         let mut thread = Value::Null;
-        for (start, end) in [(0, 3), (1, 2)] {
+        for Range { start, end } in [0..3, 1..2] {
             thread = instance.request(
                 Method::AnnotationCreate,
                 json!({
@@ -563,7 +572,7 @@ mod tests {
             Method::AnnotationReply,
             json!({"annotation_id":notes[1],"body":"later"}),
         );
-        instance.edit(id, 0, 0, "fn retry() {}\n");
+        instance.edit(id, 0..0, "fn retry() {}\n");
         let current = instance.workspace.selection_context(
             json!({"version":instance.workspace.version(),"annotation_id":notes[0]}),
             &provider,
@@ -712,7 +721,7 @@ mod benchmark {
                     _ => SOURCE.len() + index % 180,
                 };
                 if let std::collections::btree_map::Entry::Vacant(slot) = ranges.entry(start) {
-                    slot.insert(workspace.original_range(&workspace.doc, &id, start, start + 5)?);
+                    slot.insert(workspace.original_range(&workspace.doc, &id, start..start + 5)?);
                 }
                 let original = ranges.get(&start).context("missing fixture range")?;
                 let annotation_id = format!("{number:08x}-0000-4000-8000-{index:012x}");
@@ -779,7 +788,7 @@ mod benchmark {
             let mut native = seed.clone();
             native["max_depth"] = 0.into();
             let cold = Instant::now();
-            let spans = workspace.threads_in(id, &version, start, end)?;
+            let spans = workspace.threads_in(id, &version, start..end)?;
             println!(
                 "{id} cold_interval_ms={:.3} hits={}",
                 cold.elapsed().as_secs_f64() * 1000.,
@@ -787,7 +796,7 @@ mod benchmark {
             );
             assert_eq!(spans.len(), expected);
             measure(&format!("{id} interval"), samples, || {
-                workspace.threads_in(id, &version, start, end)
+                workspace.threads_in(id, &version, start..end)
             })?;
             let mut page = workspace.selection_context(native.clone(), &provider)?;
             assert_eq!(page["total"], expected);
@@ -859,7 +868,7 @@ mod benchmark {
         let id = string(&file, "document_id")?;
         let root = text_root(id);
         let base = instance.workspace.doc.state_frontiers();
-        instance.edit(id, 4, 4, " parent");
+        instance.edit(id, 4..4, " parent");
         let parent = &instance.workspace.doc;
         let child = parent.fork_at(&base)?;
         let sibling = parent.fork_at(&base)?;
@@ -904,7 +913,7 @@ mod benchmark {
         let mut count = 0;
         for edits in [1, 10, 100, 500] {
             while count < edits {
-                instance.edit(id, 0, 0, "x");
+                instance.edit(id, 0..0, "x");
                 count += 1;
             }
             let parent = &instance.workspace.doc;

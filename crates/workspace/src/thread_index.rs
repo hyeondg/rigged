@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use anyhow::Result;
 use loro::LoroDoc;
@@ -14,10 +15,10 @@ use super::{
 
 /// One native attachment at a requested frontier. A concurrent rebind can
 /// yield several candidates for one discussion, even across documents.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ThreadSpan {
-    pub start: usize,
-    pub end: usize,
+    #[serde(flatten)]
+    pub range: Range<usize>,
     pub annotation_id: Uuid,
     pub claim_id: Option<Uuid>,
     pub ambiguous: bool,
@@ -45,11 +46,36 @@ impl ContextLessSummary for Bounds {
 
 // A genuine point occupies one search coordinate, including at EOF.
 // No Rope slice is taken with this synthetic end.
-fn search_end(start: usize, end: usize) -> usize {
+fn search_end(range: &Range<usize>) -> usize {
+    let Range { start, end } = *range;
     if start == end {
         start.saturating_add(1)
     } else {
         end
+    }
+}
+
+impl ThreadSpan {
+    fn sort_key(&self) -> (usize, usize, Uuid, Option<Uuid>, bool) {
+        (
+            self.range.start,
+            self.range.end,
+            self.annotation_id,
+            self.claim_id,
+            self.ambiguous,
+        )
+    }
+}
+
+impl Ord for ThreadSpan {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for ThreadSpan {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -58,8 +84,8 @@ impl Item for ThreadSpan {
 
     fn summary(&self, (): ()) -> Bounds {
         Bounds {
-            min_start: self.start,
-            max_end: search_end(self.start, self.end),
+            min_start: self.range.start,
+            max_end: search_end(&self.range),
         }
     }
 }
@@ -73,13 +99,14 @@ impl ThreadIndex {
         Self(SumTree::from_iter(spans, ()))
     }
 
-    pub(super) fn intersecting(&self, start: usize, end: usize) -> Vec<ThreadSpan> {
-        let end = search_end(start, end);
+    pub(super) fn intersecting(&self, range: Range<usize>) -> Vec<ThreadSpan> {
+        let start = range.start;
+        let end = search_end(&range);
         self.0
             .filter::<_, ()>((), |bounds| {
                 bounds.min_start < end && bounds.max_end > start
             })
-            .filter(|span| span.start < end && search_end(span.start, span.end) > start)
+            .filter(|span| span.range.start < end && search_end(&span.range) > start)
             .cloned()
             .collect()
     }
@@ -189,8 +216,7 @@ impl Workspace {
                     annotation_id: entry.annotation_id,
                     claim_id: entry.claim_id,
                     ambiguous: entry.ambiguous,
-                    start: integer(&target, "start")?,
-                    end: integer(&target, "end")?,
+                    range: integer(&target, "start")?..integer(&target, "end")?,
                 });
             }
         }
@@ -203,16 +229,15 @@ impl Workspace {
         &mut self,
         document_id: &str,
         version: &str,
-        start: usize,
-        end: usize,
+        range: Range<usize>,
     ) -> Result<Vec<ThreadSpan>> {
         let doc = self.at_version(version)?;
         let document = self.projected(&doc, document_id)?;
-        document.validate_range(start, end)?;
+        document.validate_range(&range)?;
         if document.retired {
             return Ok(Vec::new());
         }
-        Ok(self.thread_index(&doc, &document)?.intersecting(start, end))
+        Ok(self.thread_index(&doc, &document)?.intersecting(range))
     }
 
     pub(super) fn thread_index(
@@ -260,8 +285,7 @@ mod tests {
             .map(|i| {
                 let start = (i * 43) % 101;
                 ThreadSpan {
-                    start,
-                    end: start + (i * 17) % 49,
+                    range: start..start + (i * 17) % 49,
                     annotation_id: Uuid::from_u128(i as u128 + 1),
                     claim_id: None,
                     ambiguous: false,
@@ -282,18 +306,18 @@ mod tests {
                                 start <= p && p < end
                             }
                         };
-                        if span.start == span.end {
-                            in_selection(span.start)
+                        if span.range.start == span.range.end {
+                            in_selection(span.range.start)
                         } else {
-                            (span.start..span.end).any(in_selection)
+                            (span.range.start..span.range.end).any(in_selection)
                         }
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                assert_eq!(index.intersecting(start, end), expected, "{start}..{end}");
+                assert_eq!(index.intersecting(start..end), expected, "{start}..{end}");
             }
         }
-        assert!(ThreadIndex::new(vec![]).intersecting(0, 0).is_empty());
+        assert!(ThreadIndex::new(vec![]).intersecting(0..0).is_empty());
     }
 }
 
@@ -312,7 +336,7 @@ mod history_tests {
             self.0 as usize % length
         }
 
-        fn range(&mut self, text: &str) -> (usize, usize) {
+        fn range(&mut self, text: &str) -> Range<usize> {
             let offsets = text
                 .char_indices()
                 .map(|(offset, _)| offset)
@@ -320,12 +344,12 @@ mod history_tests {
                 .collect::<Vec<_>>();
             let first = self.pick(offsets.len());
             let last = first + self.pick((offsets.len() - first).min(6));
-            (offsets[first], offsets[last])
+            offsets[first]..offsets[last]
         }
 
         fn edit(&mut self, instance: &mut TestWorkspace, id: &str, step: usize) {
             let mut expected = instance.read(id).text();
-            let (start, end) = self.range(&expected);
+            let Range { start, end } = self.range(&expected);
             let fragments = ["한", "🙂", "e\u{301}", "\n", "ab", "", "{}", "\t", "é"];
             let inserted = match step % 7 {
                 0 if end > start => &expected[start..end],
@@ -334,7 +358,7 @@ mod history_tests {
             }
             .to_owned();
             expected.replace_range(start..end, &inserted);
-            instance.edit(id, start, end, &inserted);
+            instance.edit(id, start..end, &inserted);
             assert_eq!(instance.read(id).text(), expected, "step {step}");
         }
     }
@@ -374,8 +398,7 @@ mod history_tests {
                         .map(Uuid::parse_str)
                         .transpose()?,
                     ambiguous: resolution["status"] == "ambiguous",
-                    start: integer(target, "start")?,
-                    end: integer(target, "end")?,
+                    range: integer(target, "start")?..integer(target, "end")?,
                 });
             }
         }
@@ -387,11 +410,11 @@ mod history_tests {
         workspace: &mut Workspace,
         version: &str,
         id: &str,
-        ranges: &[(usize, usize)],
+        ranges: &[Range<usize>],
     ) -> Result<()> {
         let all = exhaustive(workspace, version, id)?;
         let text = workspace.document(id, Some(version))?.text();
-        for &(start, end) in ranges {
+        for &Range { start, end } in ranges {
             let expected = all
                 .iter()
                 .filter(|span| {
@@ -402,15 +425,15 @@ mod history_tests {
                             (start..end).contains(&offset)
                         }
                     };
-                    if span.start == span.end {
-                        selected(span.start)
+                    if span.range.start == span.range.end {
+                        selected(span.range.start)
                     } else {
-                        (span.start..span.end).any(selected)
+                        (span.range.start..span.range.end).any(selected)
                     }
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let actual = workspace.threads_in(id, version, start, end)?;
+            let actual = workspace.threads_in(id, version, start..end)?;
             assert_eq!(actual, expected, "{id} {version} {start}..{end} {text:?}");
             let mut page = workspace.request(
                 Method::ContextSelection,
@@ -448,16 +471,11 @@ mod history_tests {
         Ok(())
     }
 
-    fn annotate(
-        instance: &mut TestWorkspace,
-        id: &str,
-        start: usize,
-        end: usize,
-    ) -> Result<String> {
+    fn annotate(instance: &mut TestWorkspace, id: &str, range: Range<usize>) -> Result<String> {
         let note = instance.request(
             Method::AnnotationCreate,
             json!({"document_id":id,
-            "version":instance.workspace.version(),"start":start,"end":end,"body":"reason"}),
+            "version":instance.workspace.version(),"start":range.start,"end":range.end,"body":"reason"}),
         );
         Ok(string(&note, "annotation_id")?.into())
     }
@@ -469,7 +487,7 @@ mod history_tests {
         let renamed = Path::new("lib/한글.rs");
         let first = instance.create(original, "code");
         let id = string(&first, "document_id")?;
-        let note = annotate(&mut instance, id, 0, 4)?;
+        let note = annotate(&mut instance, id, 0..4)?;
         let before = instance.workspace.version();
         instance.request(
             Method::DocumentRename,
@@ -484,7 +502,7 @@ mod history_tests {
         );
         assert_eq!(instance.read(id).path, renamed);
         for version in [&before, &after] {
-            let spans = instance.workspace.threads_in(id, version, 0, 4)?;
+            let spans = instance.workspace.threads_in(id, version, 0..4)?;
             assert_eq!(spans.len(), 1);
             assert_eq!(
                 spans
@@ -499,7 +517,7 @@ mod history_tests {
         assert!(
             instance
                 .workspace
-                .threads_in(other, &after, 0, 4)?
+                .threads_in(other, &after, 0..4)?
                 .is_empty()
         );
         Ok(())
@@ -519,8 +537,8 @@ mod history_tests {
             let mut threads = Vec::new();
             for id in ids {
                 let length = instance.read(id).byte_length();
-                for (start, end) in [(0, length), (0, 0), (1, 1), (length, length), (0, 1)] {
-                    threads.push(annotate(&mut instance, id, start, end)?);
+                for range in [0..length, 0..0, 1..1, length..length, 0..1] {
+                    threads.push(annotate(&mut instance, id, range)?);
                 }
             }
             let mut retained = Vec::new();
@@ -529,12 +547,12 @@ mod history_tests {
                 let thread = &threads[history.pick(threads.len())];
                 match step % 9 {
                     1 => {
-                        let (start, end) = history.range(&instance.read(id).text());
-                        threads.push(annotate(&mut instance, id, start, end)?);
+                        let range = history.range(&instance.read(id).text());
+                        threads.push(annotate(&mut instance, id, range)?);
                     }
                     3 => {
                         let note = instance.workspace.annotation(thread, None)?;
-                        let (start, end) = history.range(&instance.read(id).text());
+                        let Range { start, end } = history.range(&instance.read(id).text());
                         instance.request(
                             Method::AnnotationRebind,
                             json!({"document_id":id,"annotation_id":thread,"version":note["version"],
@@ -548,10 +566,15 @@ mod history_tests {
                         );
                     }
                     6 => {
-                        instance.edit(id, 0, 0, "🦀");
+                        instance.edit(id, 0..0, "🦀");
                         instance.request(Method::DocumentUndo, json!({"document_id":id}));
                         let undone = instance.workspace.version();
-                        check(&mut instance.workspace, &undone, id, &[(0, 0)])?;
+                        check(
+                            &mut instance.workspace,
+                            &undone,
+                            id,
+                            std::slice::from_ref(&(0..0)),
+                        )?;
                         instance.request(Method::DocumentRedo, json!({"document_id":id}));
                     }
                     8 => instance.restart(),
@@ -561,8 +584,8 @@ mod history_tests {
                 for document in ids {
                     let text = instance.read(document).text();
                     let end = text.len();
-                    let caret = history.range(&text).0;
-                    let ranges = [(0, end), (end, end), (caret, caret), history.range(&text)];
+                    let caret = history.range(&text).start;
+                    let ranges = [0..end, end..end, caret..caret, history.range(&text)];
                     check(&mut instance.workspace, &version, document, &ranges)?;
                     if step % 12 == 0 {
                         retained.push((document, version.clone(), ranges));
@@ -588,7 +611,7 @@ mod history_tests {
             string(&left, "document_id")?,
             string(&right, "document_id")?,
         ];
-        let focal = annotate(&mut first, ids[0], 3, 6)?;
+        let focal = annotate(&mut first, ids[0], 3..6)?;
         second.import(first.export());
         for round in 0..5 {
             let base = first.workspace.annotation(&focal, None)?;
@@ -599,12 +622,12 @@ mod history_tests {
                     &mut instance.workspace,
                     string(&base, "version")?,
                     id,
-                    &[(0, length)],
+                    std::slice::from_ref(&(0..length)),
                 )?;
                 for step in 0..3 {
                     history.edit(instance, id, step + round);
                 }
-                instance.edit(ids[0], 0, 0, if side == 0 { "α" } else { "β" });
+                instance.edit(ids[0], 0..0, if side == 0 { "α" } else { "β" });
                 let length = instance.read(id).byte_length();
                 instance.request(Method::AnnotationRebind,json!({"document_id":id,"annotation_id":focal,
                     "version":instance.workspace.version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
@@ -614,7 +637,7 @@ mod history_tests {
                 );
             }
             let pending = second.workspace.version();
-            assert!(first.workspace.threads_in(ids[0], &pending, 0, 0).is_err());
+            assert!(first.workspace.threads_in(ids[0], &pending, 0..0).is_err());
             let from_first = first.export();
             let from_second = second.export();
             first.import(from_second.clone());
@@ -635,10 +658,15 @@ mod history_tests {
             for id in ids {
                 let text = first.read(id).text();
                 assert_eq!(text, second.read(id).text());
-                let ranges = [(0, text.len()), (0, 0), history.range(&text)];
+                let ranges = [0..text.len(), 0..0, history.range(&text)];
                 for instance in [&mut first, &mut second] {
                     check(&mut instance.workspace, &version, id, &ranges)?;
-                    check(&mut instance.workspace, &pending, id, &[(0, 0)])?;
+                    check(
+                        &mut instance.workspace,
+                        &pending,
+                        id,
+                        std::slice::from_ref(&(0..0)),
+                    )?;
                 }
                 let seed = json!({"version":version,"document_id":id,"start":0,"end":text.len()});
                 assert_eq!(
