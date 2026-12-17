@@ -33,7 +33,8 @@
 //! let thread = project.primary();
 //! assert!(thread.snapshot_at(&initial)?.documents().next().is_none());
 //! let view = thread.head().documents().next().ok_or_else(|| anyhow::anyhow!("missing file"))?;
-//! assert_eq!(view.text_in(1..3)?, "λ");
+//! let pin = view.identifier();
+//! assert_eq!(thread.document_at(&pin)?.text_in(1..3)?, "λ");
 //! assert!(view.text_in(1..2).is_err());
 //! # Ok(())
 //! # }
@@ -71,7 +72,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use loro::{CommitOptions, ExportMode, Frontiers, LoroDoc};
-use protocol::{Identifier, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, stable_uuid};
+use protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, parse_uuid, stable_uuid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -86,6 +87,7 @@ mod context;
 mod crdt;
 mod document;
 mod integration;
+mod legacy;
 mod memory;
 mod mutation;
 mod projection;
@@ -98,8 +100,9 @@ use document::DocumentRecord;
 pub use document::{Document, DocumentView, Edit};
 use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
-    Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, OperationId,
-    ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, VersionScope, WorkspaceId,
+    Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, Identifier,
+    OperationId, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, VersionScope,
+    WorkspaceId,
 };
 pub use thread::Thread;
 
@@ -348,6 +351,12 @@ impl Thread {
         self.document_view(&doc, id)
     }
 
+    /// Reopens a [`DocumentView::identifier`] against this thread's retained history.
+    /// The checkout validates the version namespace and fork lineage.
+    pub fn document_at(&self, pin: &Identifier<DocumentId>) -> Result<DocumentView> {
+        self.document_view(&self.checkout(&pin.version)?, &pin.uuid.to_string())
+    }
+
     /// Visits each annotation as it appeared at `version`.
     ///
     /// # Errors
@@ -388,7 +397,7 @@ impl Thread {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
         }
-        Identifier::parse(id, "record id")?;
+        parse_uuid(id, "record id")?;
         self.request(
             Method::WorkspaceRecord,
             json!({
@@ -449,7 +458,7 @@ impl Thread {
              FROM publications c LEFT JOIN shared_operations USING(op_id)
              WHERE sequence>? ORDER BY sequence LIMIT 64",
         )?;
-        let rows = sql
+        let mut rows = sql
             .query_map([after], |r| {
                 Ok(json!({
                     "sequence":r.get::<_,i64>(0)?, "method":r.get::<_,String>(1)?,
@@ -459,6 +468,10 @@ impl Thread {
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for event in &mut rows {
+            legacy::reference(&mut event["op_id"])?;
+            legacy::reference(&mut event["client_instance_id"])?;
+        }
         head["events"] = rows.into();
         checked(head)
     }
@@ -471,12 +484,18 @@ impl Thread {
     /// Fails if the operation ID is missing, the saved input differs, or the receipt
     /// cannot be read or decoded.
     pub fn retry_annotation(&self, input: &Value) -> Result<Option<Value>> {
+        let operation = string(input, "op_id")?;
+        let original = legacy::original(
+            &self.doc.get_map(map_root("operations")),
+            "operations",
+            operation,
+        )?;
         let saved = self
             .connection
             .query_row(
                 "SELECT fingerprint,request_hash,result_json FROM workspace_receipts
              LEFT JOIN annotation_inputs USING(op_id) WHERE op_id=?",
-                [string(input, "op_id")?],
+                [original.as_deref().unwrap_or(operation)],
                 |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,
@@ -489,13 +508,17 @@ impl Thread {
         let Some((public, old, encoded)) = saved else {
             return Ok(None);
         };
-        let result: Value = serde_json::from_str(&encoded)?;
+        let result = legacy::receipt(&encoded)?;
+        let mut input = input.clone();
+        if let Some(original) = original {
+            input["op_id"] = json!(original);
+        }
         let matches = if let Some(public) = public {
-            public == hash(&serde_json::to_vec(input)?)
+            public == hash(&serde_json::to_vec(&input)?)
         } else {
             // Legacy receipts hashed host-derived evidence. Reconstruct the
             // legacy input from that receipt without consulting today's parser.
-            let mut legacy = input.clone();
+            let mut legacy = input;
             legacy["semantic"] = result["semantic"].clone();
             let candidate = json!({"method":Method::AnnotationCreate,"params":legacy});
             old == hash(&serde_json::to_vec(&candidate)?)
@@ -663,6 +686,17 @@ impl Thread {
             bail!("idempotency_conflict: operation already used for a fork");
         }
         let mut public = input.clone();
+        // Receipts and fingerprints are immutable. Reconstruct the original
+        // request only when this UUID already names a legacy operation.
+        let original = legacy::original(
+            &self.doc.get_map(map_root("operations")),
+            "operations",
+            &op_id,
+        )?;
+        if let Some(raw) = &original {
+            public["op_id"] = json!(raw);
+        }
+        let receipt_key = original.as_deref().unwrap_or(&op_id);
         if method == Method::AnnotationCreate {
             public.as_object_mut().unwrap().remove("semantic");
         }
@@ -673,7 +707,7 @@ impl Thread {
             .connection
             .query_row(
                 "SELECT request_hash,result_json FROM workspace_receipts WHERE op_id=?",
-                [&op_id],
+                [receipt_key],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
@@ -681,9 +715,9 @@ impl Thread {
             if previous != request_hash {
                 bail!("idempotency_conflict: op_id was used for different parameters");
             }
-            return Ok(serde_json::from_str(&result)?);
+            return legacy::receipt(&result);
         }
-        if let Some(previous) = read_record(&self.doc, "operations", &op_id)? {
+        if let Some(previous) = read_record(&self.doc, "operations", receipt_key)? {
             if previous["request_hash"].as_str() != Some(&request_hash) {
                 bail!("idempotency_conflict: replicated op_id has different parameters");
             }
@@ -1136,7 +1170,7 @@ impl Thread {
             };
             let mut expected = local.clone();
             for (id, value) in read_raw_map(&remote, namespace)? {
-                validate_record_ids(namespace, &id, &value)?;
+                legacy::validate(namespace, &id, &value)?;
                 if let Some(previous) = local.get(&id)
                     && previous != &value
                 {
@@ -1279,7 +1313,7 @@ fn validate_text(text: &str, limit: usize, label: &str) -> Result<()> {
 fn validate_stored_ids(doc: &LoroDoc) -> Result<()> {
     for namespace in MAPS {
         for (id, value) in read_raw_map(doc, namespace)? {
-            validate_record_ids(namespace, &id, &value)?;
+            legacy::validate(namespace, &id, &value)?;
         }
     }
     Ok(())
@@ -1288,7 +1322,7 @@ fn validate_stored_ids(doc: &LoroDoc) -> Result<()> {
 fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> {
     // The sole singleton is a named Loro root, not an entity key.
     if namespace != "identity" || key != "workspace" {
-        Identifier::parse(key, namespace)?;
+        parse_uuid(key, namespace)?;
     }
     validate_ids(value)?;
     match namespace {
@@ -1296,7 +1330,7 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
         "annotations" => validate_ids(&value["original"])?,
         "bindings" => validate_ids(&value["target"])?,
         "operations" => {
-            Identifier::parse(string(value, "scope")?, "scope")?;
+            parse_uuid(string(value, "scope")?, "scope")?;
             validate_ids(&value["delta"])?;
         }
         "assignments" | "task_events" => {
@@ -1368,7 +1402,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
             .get(field)
             .filter(|value| field == "op_id" || !value.is_null())
         {
-            Identifier::parse(
+            parse_uuid(
                 value
                     .as_str()
                     .with_context(|| format!("invalid_params: expected a UUID for {field}"))?,
@@ -1382,7 +1416,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
                 .as_array()
                 .context("invalid_params: expected UUID list")?
             {
-                Identifier::parse(
+                parse_uuid(
                     value.as_str().context("invalid_params: expected UUID")?,
                     field,
                 )?;
@@ -1410,47 +1444,54 @@ fn validate_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read_map<K: From<Identifier> + Ord>(
-    doc: &LoroDoc,
-    namespace: &str,
-) -> Result<BTreeMap<K, Value>> {
-    decode_map(doc, namespace, |key| {
-        Identifier::parse(key, namespace).map(K::from)
+fn read_map<K: From<Uuid> + Ord>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
+    decode_map(doc, namespace, |key, value| {
+        legacy::project(namespace, value)?;
+        legacy::key(namespace, key).map(K::from)
     })
 }
 
-// Mixed-namespace pages and search rows pass canonical keys straight to the wire.
 fn read_wire_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
-    decode_map(doc, namespace, |key| {
-        Identifier::parse(key, namespace)?;
-        Ok(key.to_owned())
+    decode_map(doc, namespace, |key, value| {
+        legacy::project(namespace, value)?;
+        Ok(legacy::key(namespace, key)?.to_string())
     })
 }
 
 // Replication also compares named Loro roots, including the workspace singleton.
 fn read_raw_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
-    decode_map(doc, namespace, |key| Ok(key.to_owned()))
+    let records = decode_map(doc, namespace, |key, _| Ok(key.to_owned()))?;
+    if namespace == "operations" {
+        for raw in records.keys().filter(|raw| raw.contains('@')) {
+            if records.contains_key(&legacy::key(namespace, raw)?.to_string()) {
+                bail!("idempotency_conflict: ambiguous legacy operation alias");
+            }
+        }
+    }
+    Ok(records)
 }
 
 fn decode_map<K: Ord>(
     doc: &LoroDoc,
     namespace: &str,
-    key_of: impl Fn(&str) -> Result<K>,
+    key_of: impl Fn(&str, &mut Value) -> Result<K>,
 ) -> Result<BTreeMap<K, Value>> {
     let mut result = BTreeMap::new();
     let mut error = None;
     doc.get_map(map_root(namespace)).for_each(|key, value| {
-        let record = key_of(key).and_then(|key| {
+        let record = (|| -> Result<_> {
             let encoded = value.into_value().ok().and_then(|v| v.into_string().ok()).with_context(|| {
                 format!("invalid_params: replicated {namespace} records must be immutable JSON strings")
             })?;
-            let value = serde_json::from_str(encoded.as_str())
+            let mut value = serde_json::from_str(encoded.as_str())
                 .with_context(|| format!("invalid_params: invalid replicated {namespace} JSON"))?;
-            Ok((key, value))
-        });
+            Ok((key_of(key, &mut value)?, value))
+        })();
         match record {
             Ok((key, value)) => {
-                result.insert(key, value);
+                if result.insert(key, value).is_some() {
+                    error = Some(anyhow!("idempotency_conflict: duplicate {namespace} identity"));
+                }
             }
             Err(e) => error = Some(e),
         }
@@ -1461,17 +1502,25 @@ fn decode_map<K: Ord>(
     Ok(result)
 }
 fn read_record(doc: &LoroDoc, namespace: &str, id: &str) -> Result<Option<Value>> {
-    let Some(value) = doc.get_map(map_root(namespace)).get(id) else {
-        return Ok(None);
+    let map = doc.get_map(map_root(namespace));
+    let value = match map.get(id) {
+        Some(value) => value,
+        None => {
+            let Some(raw) = legacy::original(&map, namespace, id)? else {
+                return Ok(None);
+            };
+            map.get(&raw).context("storage: missing legacy record")?
+        }
     };
     let encoded = value
         .into_value()
         .ok()
         .and_then(|v| v.into_string().ok())
         .context("invalid_params: replicated record must be a JSON string")?;
-    Ok(Some(serde_json::from_str(encoded.as_str()).context(
-        "invalid_params: invalid replicated record JSON",
-    )?))
+    let mut value = serde_json::from_str(encoded.as_str())
+        .context("invalid_params: invalid replicated record JSON")?;
+    legacy::project(namespace, &mut value)?;
+    Ok(Some(value))
 }
 fn require_record(doc: &LoroDoc, namespace: &str, id: &str) -> Result<Value> {
     read_record(doc, namespace, id)?
@@ -1611,11 +1660,11 @@ mod tests {
             .request(Method::DocumentOpen, request.clone())?;
         let head = instance.workspace.request(Method::ThreadRead, json!({}))?;
         for key in ["workspace_id", "thread_id", "root_id", "stream_id"] {
-            Identifier::parse(string(&head, key)?, key)?;
+            parse_uuid(string(&head, key)?, key)?;
         }
         let child = instance.request(Method::ThreadFork, json!({"version":head["version"]}));
-        Identifier::parse(string(&child, "thread_id")?, "thread_id")?;
-        Identifier::parse(string(&file, "delta_id")?, "delta_id")?;
+        parse_uuid(string(&child, "thread_id")?, "thread_id")?;
+        parse_uuid(string(&file, "delta_id")?, "delta_id")?;
         instance.restart();
         assert_eq!(
             instance.workspace.request(Method::DocumentOpen, request)?,

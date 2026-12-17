@@ -134,23 +134,10 @@ local function notification(event, data)
 end
 
 local function valid_thread_id(id)
-  if type(id) ~= 'string' then
-    return false
-  end
-  local uuid = id:sub(1, 36)
-  if
-    uuid == '00000000-0000-0000-0000-000000000000'
-    or uuid ~= uuid:lower()
-    or not uuid:match('^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$')
-  then
-    return false
-  end
-  if #id == 36 then
-    return true
-  end
-  -- Lua numbers cannot represent every u64 revision exactly.
-  local revision = id:match('^@([1-9]%d*)$', 37)
-  return revision and (#revision < 20 or (#revision == 20 and revision <= '18446744073709551615'))
+  return type(id) == 'string'
+    and id ~= '00000000-0000-0000-0000-000000000000'
+    and id == id:lower()
+    and id:match('^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$')
 end
 
 function M.setup(opts)

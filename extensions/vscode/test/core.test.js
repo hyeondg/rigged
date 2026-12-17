@@ -18,20 +18,16 @@ const {
 } = require("../dist/core");
 const { avatarUri } = require("../dist/avatar");
 
-test("child thread bindings retain the exact unsigned revision", () => {
+test("child thread bindings accept only stable thread UUIDs", () => {
   const id = "693d64aa-645c-5128-a17b-bc608b9546e2";
-  for (const suffix of ["", "@7", "@18446744073709551615"])
-    assert.equal(validThreadId(id + suffix), true);
-  for (const suffix of [
-    "@",
-    "@0",
-    "@07",
-    "@-2",
-    "@18446744073709551616",
-    "@2/../",
+  assert.equal(validThreadId(id), true);
+  for (const invalid of [
+    id + "@7",
+    id + ":AA==",
+    id.toUpperCase(),
+    "00000000-0000-0000-0000-000000000000",
   ])
-    assert.equal(validThreadId(id + suffix), false);
-  assert.equal(validThreadId("00000000-0000-0000-0000-000000000000@1"), false);
+    assert.equal(validThreadId(invalid), false);
 });
 
 test("round avatars are local, stable and safe for untrusted names", () => {

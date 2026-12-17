@@ -406,7 +406,9 @@ mod tests {
         owner.restart();
         let parent = owner.workspace.primary().id();
         let thread = owner.workspace.thread(child_id)?;
-        assert_eq!(thread.parent(), Some((parent, &base)));
+        let pin = thread.parent().context("missing parent")?;
+        assert_eq!(pin.uuid, parent);
+        assert_eq!(pin.version, base);
         assert_eq!(thread.head().previous_version(), Some(&initial));
         let first = thread.snapshot_at(&initial)?;
         assert!(first.previous_version().is_none());

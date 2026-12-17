@@ -8,14 +8,11 @@ import { createConnection } from "node:net";
 
 export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 export function validThreadId(value: string): boolean {
-  if (typeof value !== "string") return false;
-  const match =
-    /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(?:@([1-9][0-9]{0,19}))?$/.exec(
-      value,
-    );
-  if (!match || match[1] === "00000000-0000-0000-0000-000000000000")
-    return false;
-  return match[2] === undefined || BigInt(match[2]) <= 18446744073709551615n;
+  return (
+    typeof value === "string" &&
+    value !== "00000000-0000-0000-0000-000000000000" &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
+  );
 }
 export function normalize(text: string) {
   if (/[\uD800-\uDFFF]/u.test(text) || text.includes("\0"))

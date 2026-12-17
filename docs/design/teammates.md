@@ -149,10 +149,10 @@ scope check alone.
 | Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `Thread::cursor` is for workspace change delivery, a separate sequence. |
 | Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally a published `version`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
 | Open state | `Workspace::primary()` and `primary_mut()` select the primary. `thread(id)` loads either kind. `child(id)` requires a child. `Thread::request_child` dispatches a supported operation on a bound child. |
-| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` returns the direct parent ID and its pinned revision, or `None` for the primary. |
+| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` borrows an `Identifier<ThreadId>` containing the direct parent UUID and its pinned `Version`, or `None` for the primary. |
 | Walk snapshots | Start at `Thread::head()`. Resolve each `ThreadSnapshot::previous_version()` with `Thread::snapshot_at(&version)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
 | Inspect a node | `ThreadSnapshot::documents()` includes retired and disputed documents. `unambiguous_documents()` selects active files with unique paths. `annotation_bindings()` yields active file and annotation pairs. |
-| Read an exact revision | Use `Thread::current_version()` for replication, receipts and write preconditions. `Thread::document(id, version)` and `documents(version)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. `Thread::annotations_in` takes the view's version and a UTF-8 byte range. |
+| Read an exact revision | Use `Thread::current_version()` for replication, receipts and write preconditions. `Thread::document(id, version)` and `documents(version)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. Save `view.identifier()` and reopen it with `thread.document_at(&pin)`. `Thread::annotations_in` takes the view's version and a UTF-8 byte range. |
 
 ### Authority and authorship
 

@@ -41,10 +41,15 @@ Replicated text and annotations remain Teammates extension operations.
 
 ## Identities and versions
 
-[Protocol identifiers](../protocol.md#workspace-identifiers) pair a UUID
-with a revision. Both components participate in equality, ordering, hashing
-and version scope checks. A revision-zero ID uses the original UUID string.
-A file edit advances the Loro frontier and preserves the document ID.
+[Entity IDs](../protocol.md#workspace-identifiers) are stable UUIDs. A
+typed `Identifier` couples one entity with its observed checkout. The
+`Version` carries the owning scope and Loro state frontiers. A file edit
+advances the frontier and preserves the document ID. A metadata write may
+advance the replication version while the latest content node stays fixed.
+
+`DocumentView::identifier()` captures a pin without retaining a buffer.
+`Thread::document_at(&pin)` reopens it after scope and lineage checks.
+The original document can be shared by several views.
 
 | Value | Meaning | Persisted representation |
 | --- | --- | --- |

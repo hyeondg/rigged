@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::{DocumentId, MAX_BUFFER_BYTES, Version};
+use protocol::{DocumentId, Identifier, MAX_BUFFER_BYTES, Version};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +31,16 @@ pub struct DocumentView {
     pub document: Arc<Document>,
     /// Checkout at which selections refer to this document. Serde emits its opaque token.
     pub version: Version,
+}
+
+impl DocumentView {
+    /// Retains the exact document checkout without keeping its buffer alive.
+    pub fn identifier(&self) -> Identifier<DocumentId> {
+        Identifier {
+            uuid: self.id,
+            version: self.version.clone(),
+        }
+    }
 }
 
 impl Deref for DocumentView {
@@ -95,10 +105,8 @@ impl Document {
         text: &str,
     ) -> Result<Self> {
         validate_text(text, MAX_BUFFER_BYTES, "document text")?;
-        // Local anchors have only a nonzero u64 key. Include both parts so
-        // different revisions of a UUID do not share the same anchor namespace.
-        let key = protocol::stable_uuid("buffer", id.to_string());
-        let local_id = BufferId::new(key.as_u64_pair().1.max(1))?;
+        // Zed needs a local nonzero u64. Loro keys use the full stable document UUID.
+        let local_id = BufferId::new(id.uuid().as_u64_pair().1.max(1))?;
         let buffer = Buffer::new_normalized(
             ReplicaId::LOCAL,
             local_id,
@@ -230,7 +238,15 @@ mod tests {
         replica.edit(id, 1..8, "");
         let head = replica.workspace.primary.document(id, None)?;
         assert!(!Arc::ptr_eq(&view.document, &head.document));
-        assert_ne!(head.version, view.version);
+        let pin = view.identifier();
+        assert_eq!(pin.uuid, head.id);
+        assert_ne!(pin.version, head.version);
+        assert_eq!(
+            replica.workspace.primary().document_at(&pin)?.text(),
+            view.text()
+        );
+        let other = TestWorkspace::new();
+        assert!(other.workspace.primary().document_at(&pin).is_err());
         assert_eq!(head.text(), "a\n");
         assert_eq!(
             serde_json::to_value(&view)?,

@@ -188,12 +188,12 @@ impl Workspace {
         let source = string(input, "source_thread_id")?;
         let file = string(input, "file_id")?;
         let child = self.child(source)?;
-        let (parent_id, parent_version) = child.parent().context("missing child")?;
+        let origin = child.parent().context("missing child")?;
         ensure!(
-            parent_id.to_string() == target,
+            origin.uuid.to_string() == target,
             "thread_mismatch: select a direct child of this target"
         );
-        let fork = parent_version.clone();
+        let fork = origin.version.clone();
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
@@ -256,7 +256,10 @@ impl Workspace {
             "budget_exceeded: too many source edits"
         );
         let parent = self.thread(target)?;
-        let base = parent.document_view(&parent.checkout(&fork)?, file)?;
+        let base = parent.document_at(&Identifier {
+            uuid: incoming.id,
+            version: fork,
+        })?;
         let current = parent.live_file(file)?;
         ensure!(
             !base.retired && base.path_candidates.len() == 1 && base.byte_length() <= MAX_FILE,
@@ -276,7 +279,7 @@ impl Workspace {
         let current_text = current.text();
         let (text, conflicts) = merge::merge(&base_text, &current_text, &incoming_text)?;
         let candidate = json!({"thread_id":target,"source_thread_id":source,"file_id":file,
-            "base_version":fork,"source_version":incoming.version,"target_version":current.version,
+            "base_version":base.version,"source_version":incoming.version,"target_version":current.version,
             "base_path":base.path,"target_path":current.path,"source_path":incoming.path,"path":path,
             "base_text":base_text,"target_text":current_text,"source_text":incoming_text,"text":text,
             "source_delta_ids":source_deltas,"draft":draft,"conflicts":conflicts,

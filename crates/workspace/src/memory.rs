@@ -206,7 +206,10 @@ impl Workspace {
             "resnapshot: parser configuration changed"
         );
         let mut threads = Vec::with_capacity(1 + request.threads.len());
-        threads.push((active, version.clone()));
+        threads.push(Identifier {
+            uuid: active,
+            version: version.clone(),
+        });
         for entry in request.threads {
             let (Some(thread), Some(version)) = (entry.get("thread_id"), entry.get("version"))
             else {
@@ -218,9 +221,12 @@ impl Workspace {
             );
             let thread_id = ThreadId::parse(thread, "thread_id")?;
             let version = Version::parse(version)?;
-            threads.push((thread_id, version));
+            threads.push(Identifier {
+                uuid: thread_id,
+                version,
+            });
         }
-        let selected = threads.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        let selected = threads.iter().map(|pin| pin.uuid).collect::<BTreeSet<_>>();
         ensure!(
             selected.len() == threads.len(),
             "invalid_params: duplicate Thread"
@@ -231,10 +237,10 @@ impl Workspace {
         let mut results = Vec::new();
         let mut coverage = Vec::new();
         let mut ambiguous = false;
-        for (thread_id, version) in threads {
+        for pin in threads {
+            let thread_id = pin.uuid;
             let view = self.memory_view(
-                thread_id,
-                version,
+                pin,
                 matches!(query, MemoryQuery::Related(_)).then_some((semantics, &revision)),
             )?;
             let mut report =
@@ -350,10 +356,13 @@ impl Workspace {
 
     fn memory_view(
         &mut self,
-        thread_id: ThreadId,
-        version: Version,
+        pin: Identifier<ThreadId>,
         search: Option<(&SemanticIndex, &str)>,
     ) -> Result<&View> {
+        let Identifier {
+            uuid: thread_id,
+            version,
+        } = pin;
         let mut view = match self
             .memory
             .views
@@ -839,7 +848,7 @@ impl View {
     fn related(&self, query: &str, report: &mut Value) -> Result<Hits> {
         let search = self.search.as_ref().context("missing search index")?;
         let path = Path::new(query);
-        let query_id = Identifier::parse(query, "id").ok();
+        let query_id = protocol::parse_uuid(query, "id").ok();
         let annotation = query_id.map(AnnotationId::from);
         let mut hits = self.exact(
             query_id.map(DocumentId::from),
@@ -965,41 +974,41 @@ mod tests {
     }
 
     #[test]
-    fn replies_with_the_same_uuid_keep_distinct_receipts_and_citations() -> Result<()> {
+    fn replies_keep_distinct_receipts_and_citations_at_pinned_versions() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let file = owner.create("file", "text");
         let note = owner.request(Method::AnnotationCreate,
             json!({"document_id":file["document_id"], "version":file["version"], "start":0, "end":1, "body":"note"}));
-        let uuid = Uuid::new_v4();
-        let reply = |revision, body: &str| {
-            json!({"op_id": OperationId::new(uuid, revision),
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let reply = |operation: Uuid, body: &str| {
+            json!({"op_id": operation,
             "annotation_id": note["annotation_id"], "body":body})
         };
         let earlier = owner
             .workspace
-            .request(Method::AnnotationReply, reply(1, "orchard"))?;
+            .request(Method::AnnotationReply, reply(first, "orchard"))?;
         let later = owner
             .workspace
-            .request(Method::AnnotationReply, reply(2, "marsh"))?;
+            .request(Method::AnnotationReply, reply(second, "marsh"))?;
         assert_ne!(earlier["delta_id"], later["delta_id"]);
         owner.restart();
         assert_eq!(
             owner
                 .workspace
-                .request(Method::AnnotationReply, reply(1, "orchard"))?,
+                .request(Method::AnnotationReply, reply(first, "orchard"))?,
             earlier
         );
         let mut peer = TestWorkspace::new();
         peer.import(owner.export());
         peer.restart();
         for instance in [&mut owner, &mut peer] {
-            for (revision, query, result) in [(1, "orchard", &earlier), (2, "marsh", &later)] {
+            for (operation, query, result) in
+                [(first, "orchard", &earlier), (second, "marsh", &later)]
+            {
                 let page = lookup(instance, Method::MemoryRelated, json!({"query":query}))?;
                 let hit = item(&page, &file)?;
-                assert_eq!(
-                    hit["excerpt"]["reply_id"],
-                    ReplyId::new(uuid, revision).to_string()
-                );
+                assert_eq!(hit["excerpt"]["reply_id"], operation.to_string());
                 assert_eq!(hit["evidence"][0]["delta_id"], result["delta_id"]);
             }
         }

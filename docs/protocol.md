@@ -2,25 +2,33 @@
 
 ## Workspace identifiers
 
-Each typed ID pairs a canonical lowercase, hyphenated, non-nil UUID with an
-unsigned 64-bit revision. Compare, persist and replay the complete ID. The
-revision distinguishes identities that share a UUID. It stays fixed across
-ordinary file edits and annotations. The Loro version token selects the
-content checkout.
+Use canonical lowercase, hyphenated, non-nil UUIDs for routing, storage
+and retries. A document keeps its UUID across edits and renames. A retry
+reuses the exact operation UUID. New requests reject `uuid@number` IDs.
 
-| Identity | Wire and storage key |
-| --- | --- |
-| Revision zero | `693d64aa-645c-5128-a17b-bc608b9546e2` |
-| Revision seven | `693d64aa-645c-5128-a17b-bc608b9546e2@7` |
+A pinned entity pairs its UUID with the observed `Version`. The version
+contains a scope UUID and Loro state frontiers. It selects a causal checkout.
+SQLite publication sequences order the local history. Configuration and
+scheduling revisions remain numeric where their own contracts require it.
 
-New UUIDs start at revision zero. Existing bare UUID keys keep their original
-spelling. Positive revisions use decimal digits without a sign or leading
-zeros. An explicit `@0` suffix is invalid. On retry, reuse the entire `op_id`.
-Changing its revision identifies an independent operation.
+| Purpose | Rust representation | Protocol fields |
+| --- | --- | --- |
+| Route to a Thread | `ThreadId` | `thread_id` |
+| Select a parent checkout | `Identifier<ThreadId>` | `parent.thread_id`, `parent.version` |
+| Reopen a document | `Identifier<DocumentId>` | `document_id`, `version` on the selected Thread |
+| Read the content node | `ThreadSnapshot` | Pin the corresponding version for file and annotation reads. |
 
-In Rust, `DocumentId::new(uuid, revision)` sets both components and
-`DocumentId::from(uuid)` starts at zero. Use `uuid()` and `revision()` to
-inspect the components. The same API applies to each typed ID.
+A standalone `Identifier` serializes as `{"uuid":"…","version":"…"}`.
+Existing endpoints keep their field names. The owner verifies the version
+against the selected Thread and its fork boundary. A document UUID can
+appear in several Threads, each with its own version namespace.
+
+Earlier builds accepted operation keys such as `uuid@1` and `uuid@2`.
+When reading retained Loro history the owner maps those keys to distinct,
+deterministic UUIDs for replies, claims and operation references. Use the
+UUID returned by the owner. The original Loro operations, Delta IDs and
+SQLite receipts remain intact. The owner compares retries against the
+original request fingerprint.
 
 The owner uses UUIDv4 for new entities and derives reproducible UUIDv8
 values from domain-separated SHA-256 inputs for deterministic identities.
@@ -155,7 +163,7 @@ discussion grants and cannot enumerate the owner's history.
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
-| `actor` | An identity with `kind` (role), `id` (revisioned ID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
+| `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
