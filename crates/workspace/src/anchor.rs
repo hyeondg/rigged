@@ -135,7 +135,7 @@ mod tests {
         }));
         let id = string(&annotation, "annotation_id")?;
         let thread = source.workspace.primary();
-        let second = thread.capture_range(document, thread.head_version(), 3..6)?;
+        let second = serde_json::to_value(thread.original_range(&thread.doc, document, 3..6)?)?;
         let forged = thread.doc.fork();
         let mut record = require_record(&forged, "annotations", id)?;
         record["original"]["origins"] = second["origins"].clone();
@@ -165,8 +165,11 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("notes.txt", "aλb");
         let thread = instance.workspace.primary();
-        let mut encoded =
-            thread.capture_range(string(&file, "document_id")?, thread.head_version(), 1..3)?;
+        let mut encoded = serde_json::to_value(thread.original_range(
+            &thread.doc,
+            string(&file, "document_id")?,
+            1..3,
+        )?)?;
         assert_eq!(encoded["start"], 1);
         assert_eq!(encoded["end"], 3);
         assert_eq!(encoded["quote"], "λ");

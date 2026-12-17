@@ -2,37 +2,80 @@ use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
 use protocol::{DocumentId, Method, OperationId, RootId, Version, VersionScope, WorkspaceId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 use store::StagedFork;
 use uuid::Uuid;
 
 use super::{
-    Thread, ThreadId, ThreadSnapshot, Workspace, checked, hash, insert_record, integer,
-    optional_string, read_map, require_record, stable_uuid, string,
+    Thread, ThreadId, ThreadSnapshot, ThreadVersion, Workspace, checked, hash, insert_record,
+    integer, optional_string, read_map, stable_uuid, string,
 };
 
-pub(super) struct Branch {
-    pub(super) id: ThreadId,
-    pub(super) parent: super::ThreadVersion,
-    initial: Version,
+#[derive(Serialize)]
+pub(super) struct ForkPoint {
+    thread_id: ThreadId,
+    pub(super) parent: ThreadVersion,
+    initial_version: Version,
+    inherited_through: i64,
+}
+
+impl ForkPoint {
+    fn check_initial(&self, doc: &LoroDoc, through: &loro::Frontiers) -> Result<()> {
+        ensure!(
+            matches!(
+                doc.cmp_frontiers(self.initial_version.frontiers(), through),
+                Ok(Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Less))
+            ),
+            "thread_mismatch: missing child checkpoint"
+        );
+        Ok(())
+    }
 }
 
 impl Thread {
+    /// The routing UUID for this loaded thread. Use [`Self::default_thread_id`]
+    /// to identify the primary thread even when this is a child. A routing UUID
+    /// alone cannot identify a particular checkout.
+    pub fn id(&self) -> ThreadId {
+        self.child_id().unwrap_or_else(|| self.primary_thread_id())
+    }
+
+    /// The immutable direct parent and its checkout at fork time. The primary
+    /// thread has no parent. This operation never opens the parent.
+    pub fn parent(&self) -> Option<&ThreadVersion> {
+        self.fork.as_ref().map(|fork| &fork.parent)
+    }
+
+    pub(super) fn child_id(&self) -> Option<ThreadId> {
+        self.fork.as_ref().map(|fork| fork.thread_id)
+    }
+
+    pub(super) fn scope_for_thread(&self, id: ThreadId) -> VersionScope {
+        if id == self.primary_thread_id() {
+            VersionScope::primary(self.context.workspace_id)
+        } else {
+            VersionScope::fork(id)
+        }
+    }
+
+    pub(super) fn stored_checkout(
+        &self,
+        thread_id: ThreadId,
+        token: &str,
+    ) -> Result<ThreadVersion> {
+        let version = Version::parse(token)?;
+        version.checked_frontiers(self.scope_for_thread(thread_id))?;
+        Ok(ThreadVersion { thread_id, version })
+    }
+
     pub(super) fn scope(&self) -> VersionScope {
-        self.scope_for(self.context.workspace_id)
+        self.scope_for_workspace(self.context.workspace_id)
     }
 
-    pub(super) fn scope_for(&self, workspace: WorkspaceId) -> VersionScope {
-        self.branch.as_ref().map_or_else(
-            || VersionScope::primary(workspace),
-            |branch| VersionScope::fork(branch.id),
-        )
-    }
-
-    pub(super) fn thread_id(&self) -> String {
-        self.branch
-            .as_ref()
-            .map_or_else(|| self.default_thread_id(), |branch| branch.id.to_string())
+    pub(super) fn scope_for_workspace(&self, workspace: WorkspaceId) -> VersionScope {
+        self.child_id()
+            .map_or_else(|| VersionScope::primary(workspace), VersionScope::fork)
     }
 
     pub(super) fn root_id(&self) -> RootId {
@@ -40,7 +83,7 @@ impl Thread {
     }
 
     pub(super) fn stream_id(&self) -> String {
-        self.stream_for(self.branch.as_ref().map(|branch| branch.id))
+        self.stream_for(self.child_id())
     }
 
     pub(super) fn stream_for(&self, branch: Option<ThreadId>) -> String {
@@ -59,14 +102,20 @@ impl Workspace {
     ///
     /// Fails if a supplied ID is not a UUID string.
     pub fn is_child_request(&self, input: &Value) -> Result<bool> {
-        if input.get("thread_id").is_none() {
-            return Ok(false);
-        }
-        let id = ThreadId::parse(string(input, "thread_id")?, "thread_id")?;
-        Ok(id != self.primary.primary_thread_id())
+        Ok(self.requested_child(input)?.is_some())
     }
 
-    /// Borrows the primary thread or loads a child by UUID.
+    pub(super) fn requested_child(&self, input: &Value) -> Result<Option<ThreadId>> {
+        if input.get("thread_id").is_none() {
+            return Ok(None);
+        }
+        let id = ThreadId::parse(string(input, "thread_id")?, "thread_id")?;
+        Ok((id != self.primary.primary_thread_id()).then_some(id))
+    }
+
+    /// Resolves a primary or child routing UUID. The first access to a child
+    /// restores its Loro state, validates its lineage and caches the projections.
+    /// Use [`Self::request`] with [`Method::ThreadRead`] for metadata alone.
     ///
     /// # Errors
     ///
@@ -83,7 +132,9 @@ impl Workspace {
         }
     }
 
-    /// Loads and caches a child thread. Use [`Self::scoped_thread`] to accept the root too.
+    /// Resolves a child UUID and rejects the primary. Use this for child-only
+    /// operations such as binding a connection or selecting an integration source.
+    /// Use [`Self::scoped_thread`] when either kind is valid.
     ///
     /// # Errors
     ///
@@ -92,7 +143,7 @@ impl Workspace {
         self.load_child(ThreadId::parse(id, "thread_id")?)
     }
 
-    fn load_child(&mut self, key: ThreadId) -> Result<&mut Thread> {
+    pub(super) fn load_child(&mut self, key: ThreadId) -> Result<&mut Thread> {
         Ok(match self.branches.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -100,65 +151,121 @@ impl Workspace {
             }
         })
     }
-
-    pub(super) fn with_branch(&mut self, method: Method, input: Value) -> Result<Value> {
-        let child = self.branch_mut(string(&input, "thread_id")?)?;
-        child.branch_request(method, input, None)
-    }
 }
 
 impl Thread {
+    pub(super) fn fork_point(&self, thread_id: ThreadId) -> Result<ForkPoint> {
+        // Reject orphaned links and cycles even when an ancestry page stops at this edge.
+        let mut statement = self.connection.prepare_cached(
+            "SELECT f.parent_id,f.parent_version,f.initial_version,m.inherited_through,
+                    f.ordinal,p.ordinal
+             FROM thread_forks f JOIN thread_metadata m ON m.branch_id=f.thread_id
+             LEFT JOIN thread_forks p ON p.thread_id=f.parent_id AND p.workspace_id=f.workspace_id
+             WHERE f.thread_id=? AND f.workspace_id=?",
+        )?;
+        let mut rows = statement.query(params![
+            thread_id.to_string(),
+            self.context.workspace_id.to_string()
+        ])?;
+        let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
+        let parent = self.stored_checkout(
+            ThreadId::parse(row.get_ref(0)?.as_str()?, "parent_id")?,
+            row.get_ref(1)?.as_str()?,
+        )?;
+        let ordinal: i64 = row.get(4)?;
+        let parent_ordinal: Option<i64> = row.get(5)?;
+        ensure!(
+            parent.thread_id == self.primary_thread_id()
+                || parent_ordinal.is_some_and(|ancestor| ancestor < ordinal),
+            "storage: invalid fork ancestry"
+        );
+        Ok(ForkPoint {
+            thread_id,
+            initial_version: self
+                .stored_checkout(thread_id, row.get_ref(2)?.as_str()?)?
+                .version,
+            parent,
+            inherited_through: row.get(3)?,
+        })
+    }
+
     fn load_branch(&self, key: ThreadId) -> Result<Self> {
-        let id = key.to_string();
-        let (parent, base, initial, head, snapshot): (String, String, String, String, Vec<u8>) = self
-            .connection
-            .query_row(
-                "SELECT parent_id,parent_version,initial_version,version,snapshot
-             FROM thread_forks JOIN thread_heads USING(thread_id) WHERE thread_id=? AND workspace_id=?",
-                params![id, self.context.workspace_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()?
-            .context("thread_mismatch: unknown Thread")?;
+        let fork = self.fork_point(key)?;
+        let (head, snapshot): (String, Vec<u8>) = self.connection.query_row(
+            "SELECT version,snapshot FROM thread_heads WHERE thread_id=?",
+            [key.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let doc = LoroDoc::new();
         doc.import(&snapshot)?;
-        let parent = super::ThreadVersion {
-            thread_id: super::ThreadId::parse(&parent, "thread_id")?,
-            version: Version::parse(&base)?,
-        };
         let version = Version::current(VersionScope::fork(key), &doc);
-        let marker = require_record(&doc, "identity", &id)?;
         ensure!(
-            marker["parent"] == json!(parent)
-                && marker["thread_id"] == id
-                && version.to_string() == head,
+            version.to_string() == head,
             "storage: inconsistent child checkpoint"
         );
+        self.validate_fork_path(&doc, &fork)?;
         let connection = super::open_connection(std::path::Path::new(
             self.connection
                 .path()
                 .context("storage: missing database path")?,
         ))?;
         let mut child = Self {
-            branch: Some(Branch {
-                id: key,
-                parent,
-                initial: Version::parse(&initial)?,
-            }),
+            fork: Some(fork),
             connection,
             context: self.context.clone(),
             snapshot: ThreadSnapshot::new(version),
             doc,
             undo: Default::default(),
         };
-        child.check_lineage(&child.doc)?;
         super::validate_stored_ids(&child.doc)?;
         child.snapshot =
             child.validate_project_at(&child.doc, child.context.workspace_id, None, |_| true)?;
         Ok(child)
     }
 
+    fn validate_fork_path(&self, doc: &LoroDoc, fork: &ForkPoint) -> Result<()> {
+        // A restored document has no trusted in-memory peer to compare against.
+        // Match every native marker to its immutable SQLite edge instead.
+        let mut markers = super::read_raw_map(doc, "identity")?;
+        let mut through = doc.state_frontiers();
+        let mut point = fork;
+        let mut ancestor;
+        loop {
+            let key = point.thread_id.to_string();
+            let marker = markers
+                .remove(&key)
+                .context("storage: missing fork marker")?;
+            ensure!(
+                marker["thread_id"] == key && marker["parent"] == json!(point.parent),
+                "storage: inconsistent fork marker"
+            );
+            point.check_initial(doc, &through)?;
+            let initial = point.initial_version.frontiers();
+            ensure!(
+                matches!(
+                    doc.cmp_frontiers(point.parent.version.frontiers(), initial),
+                    Ok(Some(std::cmp::Ordering::Less))
+                ),
+                "storage: invalid fork checkpoint"
+            );
+            if point.parent.thread_id == self.primary_thread_id() {
+                break;
+            }
+            through = point.parent.version.frontiers().clone();
+            ancestor = self.fork_point(point.parent.thread_id)?;
+            point = &ancestor;
+        }
+        ensure!(
+            markers.len() == 1 && markers.contains_key("workspace"),
+            "storage: unexpected fork marker"
+        );
+        Ok(())
+    }
+
     /// Dispatches a supported request on an already selected child thread.
+    /// An explicit `thread_id` must match this child. Required method parameters
+    /// still apply. The service supplies the display author. Prefer
+    /// [`Workspace::request`] for ordinary requests.
     ///
     /// # Errors
     ///
@@ -171,7 +278,7 @@ impl Thread {
         author: Option<&str>,
     ) -> Result<Value> {
         ensure!(
-            self.branch.is_some(),
+            self.fork.is_some(),
             "thread_mismatch: explicit child required"
         );
         ensure!(
@@ -209,19 +316,18 @@ impl Thread {
     }
 
     pub(super) fn qualified_operation_id(&self, input: &Value) -> Result<OperationId> {
-        OperationId::parse(string(input, "op_id")?, "op_id").map(|operation| match &self.branch {
+        let operation = OperationId::parse(string(input, "op_id")?, "op_id")?;
+        Ok(match self.child_id() {
             None => operation,
-            Some(branch) => {
-                stable_uuid("branch-operation", format!("{}/{operation}", branch.id)).into()
-            }
+            Some(child) => stable_uuid("branch-operation", format!("{child}/{operation}")).into(),
         })
     }
 
     pub(super) fn check_packet_scope(&self, packet: &Value, workspace: WorkspaceId) -> Result<()> {
-        if let Some(branch) = &self.branch {
+        if let Some(fork) = &self.fork {
             ensure!(
                 workspace == self.context.workspace_id
-                    && packet["thread_id"] == branch.id.to_string(),
+                    && packet["thread_id"] == fork.thread_id.to_string(),
                 "thread_mismatch: foreign branch packet"
             );
         } else {
@@ -237,19 +343,12 @@ impl Thread {
         // Check the native markers as well as the envelope. Relabelling a sibling
         // packet must never make its unrestricted text eligible for import.
         let identities = super::read_raw_map(document, "identity")?;
-        if let Some(branch) = &self.branch {
+        if let Some(fork) = &self.fork {
             ensure!(
                 identities == super::read_raw_map(&self.doc, "identity")?,
                 "thread_mismatch: different fork ancestry"
             );
-            let initial = branch.initial.checked_frontiers(self.scope())?;
-            ensure!(
-                matches!(
-                    document.cmp_frontiers(initial, &document.state_frontiers()),
-                    Ok(Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Less))
-                ),
-                "thread_mismatch: missing child checkpoint"
-            );
+            fork.check_initial(document, &document.state_frontiers())?;
         } else {
             ensure!(
                 identities.len() == 1 && identities.contains_key("workspace"),
@@ -265,10 +364,10 @@ impl Thread {
         // A detached edit can lack its operation metadata. Use only published
         // checkpoints so the inherited prefix always includes its provenance.
         let retained = version == self.snapshot.version()
-            || self.branch.as_ref().is_some_and(|b| &b.initial == version)
+            || self.fork.as_ref().is_some_and(|fork| &fork.initial_version == version)
             || self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ? AND (after_version=? OR before_version=?))",
-                params![self.branch.as_ref().map(|b| b.id.to_string()), base,base],
+                params![self.child_id().map(|id| id.to_string()), base,base],
                 |row| row.get::<_, bool>(0),
             )?;
         ensure!(
@@ -277,13 +376,13 @@ impl Thread {
         );
         // One integration can account for several imported Deltas. Select a
         // prefix by the owner's published checkpoint, never by wall-clock time.
-        let parent = self.thread_id();
+        let parent = self.id().to_string();
         let inherited: i64 = self.connection.query_row(
             "SELECT coalesce(max(e.sequence),0) FROM thread_history_entries e
              JOIN thread_deltas d USING(delta_id) JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE e.thread_id=? AND (d.thread_id<>? OR c.sequence<=coalesce(
                 (SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ? AND after_version=?),0))",
-            params![parent, parent, self.branch.as_ref().map(|b| b.id.to_string()), base],
+            params![parent, parent, self.child_id().map(|id| id.to_string()), base],
             |row| row.get(0),
         )?;
         Ok(inherited)
@@ -300,7 +399,7 @@ impl Thread {
             !used && super::read_record(&self.doc, "operations", &operation)?.is_none(),
             "idempotency_conflict: operation already used for a mutation"
         );
-        let parent = self.thread_id();
+        let parent = self.id().to_string();
         let fingerprint = hash(&serde_json::to_vec(input)?);
         if let Some((previous, receipt)) = self
             .connection
@@ -331,7 +430,9 @@ impl Thread {
         Ok(fork.into_receipt())
     }
 
-    /// Prepares a child snapshot at `base` without publishing the branch.
+    /// Prepares a child at a published checkpoint in this thread. For an ordinary
+    /// fork, use [`Workspace::request`] with [`Method::ThreadFork`] and a stable
+    /// operation UUID. Staging alone provides neither persistence nor retry handling.
     /// The caller can persist the returned [`store::StagedFork`] in a transaction.
     ///
     /// # Errors
@@ -339,7 +440,6 @@ impl Thread {
     /// Fails if the base cannot be reconstructed in this lineage or the child
     /// snapshot or receipt cannot be produced.
     pub fn stage_fork(&self, base: &str, actor: super::Actor) -> Result<StagedFork> {
-        let parent = self.thread_id();
         let base = Version::parse(base)?;
         let inherited = self.history_bound(&base)?;
         let child = self
@@ -348,7 +448,10 @@ impl Thread {
             .context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
         let id = ThreadId::from(Uuid::new_v4());
-        let link = json!({"thread_id":parent,"version":base});
+        let link = ThreadVersion {
+            thread_id: self.id(),
+            version: base,
+        };
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
@@ -421,26 +524,26 @@ impl Thread {
         }
         let next = offset + files.len();
         checked(
-            json!({"workspace_id":self.context.workspace_id,"root_id":root,"thread_id":self.thread_id(),
+            json!({"workspace_id":self.context.workspace_id,"root_id":root,"thread_id":self.id(),
             "version":Version::current(self.scope(),&doc),"files":files,"next":next,"done":next==ids.len()}),
         )
     }
 
-    pub(super) fn branch_cursor(&self, branch: &Branch) -> Result<Value> {
+    pub(super) fn branch_cursor(&self, child: ThreadId) -> Result<Value> {
         let sequence: i64 = self.connection.query_row(
             "SELECT coalesce(max(sequence),0) FROM thread_updates WHERE thread_id=?",
-            [branch.id.to_string()],
+            [child.to_string()],
             |row| row.get(0),
         )?;
         Ok(
-            json!({"thread_id":branch.id,"workspace_id":self.context.workspace_id,"stream_id":self.stream_id(),
+            json!({"thread_id":child,"workspace_id":self.context.workspace_id,"stream_id":self.stream_id(),
             "sequence":sequence,"version":self.current_version()}),
         )
     }
 
     pub(super) fn branch_changes(
         &self,
-        branch: &Branch,
+        child: ThreadId,
         after: i64,
         mut head: Value,
     ) -> Result<Value> {
@@ -449,7 +552,7 @@ impl Thread {
              FROM thread_updates u JOIN workspace_changes c USING(op_id) LEFT JOIN shared_operations s USING(op_id)
              WHERE u.thread_id=? AND u.sequence>? ORDER BY u.sequence LIMIT 64")?;
         let events = sql
-            .query_map(params![branch.id.to_string(), after], |row| {
+            .query_map(params![child.to_string(), after], |row| {
                 let client: Option<String> = row.get(3)?;
                 Ok(
                     json!({"sequence":row.get::<_,i64>(0)?,"method":row.get::<_,String>(1)?,
@@ -488,6 +591,66 @@ mod tests {
             Method::ThreadFork,
             json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":parent["thread_id"],"version":parent["version"]}),
         )
+    }
+
+    #[test]
+    fn routing_distinguishes_the_selected_thread_from_the_primary() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let owner = &mut instance.workspace;
+        let root = owner.request(Method::ThreadRead, json!({}))?;
+        let child = fork(owner, &root, "child")?;
+        let primary_id = string(&root, "thread_id")?;
+        let child_id = string(&child, "thread_id")?;
+        assert!(owner.scoped_thread(primary_id)?.parent().is_none());
+        assert!(owner.branch_mut(primary_id).is_err());
+        let selected = owner.scoped_thread(child_id)?;
+        assert_eq!(selected.id().to_string(), child_id);
+        assert_eq!(selected.default_thread_id(), primary_id);
+        assert_eq!(json!(selected.parent()), child["parent"]);
+        assert!(selected.check_thread_scope(&root).is_err());
+        assert!(
+            selected
+                .branch_request(Method::ThreadList, json!({}), None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_a_missing_ancestor_even_with_a_consistent_head() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let owner = &mut instance.workspace;
+        let root = owner.request(Method::ThreadRead, json!({}))?;
+        let child = fork(owner, &root, "child")?;
+        let leaf = fork(owner, &child, "leaf")?;
+        let leaf_id = string(&leaf, "thread_id")?;
+        let selected = owner.branch_mut(leaf_id)?;
+        let damaged = selected.doc.fork();
+        damaged
+            .get_map(map_root("identity"))
+            .delete(string(&child, "thread_id")?)?;
+        damaged.commit();
+        let version = Version::current(selected.scope(), &damaged);
+        selected.connection.execute(
+            "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=?",
+            params![
+                damaged.export(ExportMode::Snapshot)?,
+                version.to_string(),
+                leaf_id
+            ],
+        )?;
+        instance.restart();
+        let error = instance
+            .workspace
+            .branch_mut(leaf_id)
+            .err()
+            .context("accepted missing ancestor")?;
+        assert!(error.to_string().contains("missing fork marker"), "{error}");
+        assert!(instance.workspace.branches.is_empty());
+        instance
+            .workspace
+            .branch_mut(string(&child, "thread_id")?)?;
+        Ok(())
     }
 
     #[test]

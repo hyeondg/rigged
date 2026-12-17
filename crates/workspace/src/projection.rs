@@ -152,13 +152,9 @@ mod tests {
         ));
         assert_eq!(instance.read(id).text(), "ac\n");
         assert_eq!(original.text_in(1..8)?, "한🙂");
-        assert_eq!(
-            instance
-                .workspace
-                .primary
-                .capture_range(id, &version, 1..8)?["quote"],
-            "한🙂"
-        );
+        let thread = instance.workspace.primary();
+        let historical = thread.at_version(&version)?;
+        assert_eq!(thread.original_range(&historical, id, 1..8)?.quote, "한🙂");
         instance.restart();
         assert_eq!(
             instance

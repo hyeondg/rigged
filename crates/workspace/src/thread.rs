@@ -17,7 +17,7 @@ use super::{
 /// A thread can contain many files and discussions. A [`crate::ThreadSpan`] locates
 /// one discussion within a file. Keep version tokens with their originating thread.
 pub struct Thread {
-    pub(super) branch: Option<branch::Branch>,
+    pub(super) fork: Option<branch::ForkPoint>,
     pub(super) connection: Connection,
     pub(super) context: Arc<super::WorkspaceContext>,
     pub(super) doc: LoroDoc,
@@ -196,8 +196,8 @@ impl Thread {
     pub fn check_thread_scope(&self, input: &Value) -> Result<()> {
         if let Some(thread) = input.get("thread_id") {
             ensure!(
-                thread.as_str() == Some(self.thread_id().as_str()),
-                "thread_mismatch: expected the default Thread"
+                thread.as_str() == Some(self.id().to_string().as_str()),
+                "thread_mismatch: request does not match the selected Thread"
             );
         }
         Ok(())

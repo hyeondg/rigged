@@ -163,7 +163,8 @@ impl Thread {
                 AND json_extract(t.metadata,'$.file_id')=?1 AND json_extract(t.metadata,'$.method') GLOB 'document.*'))
             ORDER BY f.ordinal DESC,d.proposal LIMIT 51 OFFSET ?3",
         )?;
-        let mut rows = statement.query(params![file, self.thread_id(), i64::try_from(after)?])?;
+        let mut rows =
+            statement.query(params![file, self.id().to_string(), i64::try_from(after)?])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
             let actor = row
@@ -187,7 +188,7 @@ impl Workspace {
         let source = string(input, "source_thread_id")?;
         let file = string(input, "file_id")?;
         let child = self.branch_mut(source)?;
-        let link = &child.branch.as_ref().context("missing child")?.parent;
+        let link = child.parent().context("missing child")?;
         ensure!(
             link.thread_id.to_string() == target,
             "thread_mismatch: select a direct child of this target"
@@ -337,7 +338,7 @@ impl Thread {
             ON CONFLICT(id) DO NOTHING",
             params![
                 id,
-                self.thread_id(),
+                self.id().to_string(),
                 string(&candidate, "source_thread_id")?,
                 string(&candidate, "file_id")?,
                 encoded
@@ -351,7 +352,7 @@ impl Thread {
             .connection
             .query_row(
                 "SELECT body FROM integration_candidates WHERE id=? AND target=?",
-                params![id, self.thread_id()],
+                params![id, self.id().to_string()],
                 |row| row.get(0),
             )
             .optional()?
@@ -362,7 +363,7 @@ impl Thread {
         );
         let mut body: Value = serde_json::from_str(&bytes)?;
         ensure!(
-            body["thread_id"] == self.thread_id(),
+            body["thread_id"] == self.id().to_string(),
             "storage: wrong target"
         );
         body["candidate_id"] = id.into();
@@ -374,7 +375,7 @@ impl Thread {
         let (head, closed): (String, bool) = self.connection.query_row(
             "SELECT h.version,EXISTS(SELECT 1 FROM integrations WHERE source=h.thread_id)
             FROM thread_heads h JOIN thread_forks f USING(thread_id) WHERE h.thread_id=? AND f.parent_id=?",
-            params![source, self.thread_id()],
+            params![source, self.id().to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         ensure!(
@@ -534,7 +535,7 @@ impl Thread {
         } else {
             self.local_actor()
         };
-        let edit = json!({"thread_id":self.thread_id(),"op_id":input["op_id"],"document_id":candidate["file_id"],
+        let edit = json!({"thread_id":self.id(),"op_id":input["op_id"],"document_id":candidate["file_id"],
             "base_version":candidate["target_version"],"text":candidate["text"],"origin":"agent/integration",
             "candidate_id":id,"verification_id":verification});
         self.admit(

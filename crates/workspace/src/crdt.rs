@@ -104,10 +104,11 @@ impl Thread {
     ) -> Result<Value> {
         let client = edit.client.to_string();
         let seq = edit.sequence;
+        let thread_id = self.id().to_string();
         let previous: i64 = self.connection.query_row(
             "SELECT coalesce(max(chain_sequence),0) FROM shared_operations
              WHERE thread_id=? AND client=? AND document_id=? AND authored_version IS NOT NULL",
-            params![self.thread_id(), client, id],
+            params![thread_id, client, id],
             |row| row.get(0),
         )?;
         if seq != previous as usize + 1 {
@@ -117,7 +118,7 @@ impl Thread {
             EditBase::Previous(dependency) => self.connection.query_row(
                 "SELECT authored_version FROM shared_operations
                  WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",
-                params![self.thread_id(),client,id,dependency,previous],
+                params![thread_id,client,id,dependency,previous],
                 |row| row.get::<_, String>(0),
             ).context("dependency: missing preceding authored edit")?,
             EditBase::Version(version) => version.to_owned(),
@@ -136,7 +137,7 @@ impl Thread {
             "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
               OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=? AND thread_id=?)
               OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND initial_version=?)",
-            params![base, self.branch.as_ref().map(|b| b.id.to_string()), base, client, id, self.thread_id(), self.thread_id(), base],
+            params![base, self.child_id().map(|id| id.to_string()), base, client, id, thread_id, thread_id, base],
             |r| r.get(0),
         )?;
         if !owned {

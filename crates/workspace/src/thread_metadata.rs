@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use protocol::{Method, RootId, ThreadId, ThreadVersion, Version, VersionScope, WorkspaceId};
+use protocol::{Method, RootId, ThreadId, ThreadVersion, Version, WorkspaceId};
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -35,33 +35,14 @@ pub(super) struct ThreadHead {
     pub(super) inherited_through: i64,
 }
 
-#[derive(Serialize)]
-struct ForkPoint {
-    thread_id: ThreadId,
-    initial_version: Version,
-    parent: ThreadVersion,
-    inherited_through: i64,
-}
-
 impl Thread {
-    fn stored_checkout(&self, thread_id: ThreadId, token: &str) -> Result<ThreadVersion> {
-        let scope = if thread_id == self.primary_thread_id() {
-            VersionScope::primary(self.context.workspace_id)
-        } else {
-            VersionScope::fork(thread_id)
-        };
-        let version = Version::parse(token)?;
-        version.checked_frontiers(scope)?;
-        Ok(ThreadVersion { thread_id, version })
-    }
-
     pub(super) fn thread_query(&self, method: Method, input: &Value) -> Result<Value> {
         if method == Method::ThreadList {
             return self.list_threads(input);
         }
         let root = self.primary_thread_id();
         let selected = match input.get("thread_id") {
-            None => self.branch.as_ref().map_or(root, |branch| branch.id),
+            None => self.id(),
             Some(_) => ThreadId::parse(string(input, "thread_id")?, "thread_id")?,
         };
         if method == Method::ThreadAncestry {
@@ -107,7 +88,7 @@ impl Thread {
 
     fn list_threads(&self, input: &Value) -> Result<Value> {
         ensure!(
-            input.get("thread_id").is_none(),
+            self.child_id().is_none() && input.get("thread_id").is_none(),
             "invalid_params: thread.list is workspace-wide"
         );
         let include_subagents = match input.get("include_subagents") {
@@ -169,44 +150,10 @@ impl Thread {
         let limit = page_size(input)? as usize;
         let mut items = Vec::new();
         let mut current = selected;
-        // Each immutable edge must point to an earlier fork or to the primary.
-        // Checking the ordinal also prevents cycles crossing page boundaries.
-        let mut statement = self.connection.prepare(
-            "SELECT f.parent_id,f.parent_version,f.initial_version,m.inherited_through,
-                    f.ordinal,p.ordinal
-             FROM thread_forks f JOIN thread_metadata m ON m.branch_id=f.thread_id
-             LEFT JOIN thread_forks p ON p.thread_id=f.parent_id AND p.workspace_id=f.workspace_id
-             WHERE f.thread_id=? AND f.workspace_id=?",
-        )?;
         while current != root && items.len() < limit {
-            let mut rows = statement.query(params![
-                current.to_string(),
-                self.context.workspace_id.to_string()
-            ])?;
-            let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
-            let parent = self.stored_checkout(
-                ThreadId::parse(row.get_ref(0)?.as_str()?, "parent_id")?,
-                row.get_ref(1)?.as_str()?,
-            )?;
-            let initial_version = self
-                .stored_checkout(current, row.get_ref(2)?.as_str()?)?
-                .version;
-            let inherited_through = row.get(3)?;
-            let ordinal: i64 = row.get(4)?;
-            let parent_ordinal: Option<i64> = row.get(5)?;
-            ensure!(
-                parent.thread_id == root
-                    || parent_ordinal.is_some_and(|ancestor| ancestor < ordinal),
-                "storage: invalid fork ancestry"
-            );
-            let thread_id = current;
-            current = parent.thread_id;
-            items.push(ForkPoint {
-                thread_id,
-                initial_version,
-                parent,
-                inherited_through,
-            });
+            let point = self.fork_point(current)?;
+            current = point.parent.thread_id;
+            items.push(point);
         }
         let next = (current != root).then_some(current);
         checked(

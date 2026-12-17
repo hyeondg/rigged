@@ -99,6 +99,42 @@ flowchart TD
     D -.->|source evidence| M
 ```
 
+#### What a loaded Thread must remember
+
+A [Thread](../../crates/workspace/src/thread.rs) owns mutable Loro state, a
+projection of its current head and local undo state. Its optional
+[ForkPoint](../../crates/workspace/src/branch.rs) records one immutable edge.
+The primary has no edge. The former `branch::Branch` duplicated three fields
+of this record. Loading a child and reading an ancestry page now decode the
+same edge.
+
+Suppose B forks from A at A4, then C forks from B at B2. A later edit advances
+B to B3. C still integrates into B using B2 as the base. C's first checkout
+includes a new native marker, so it has a different frontier from B2 even if
+all file contents agree. A copy of B2 relabelled with C's UUID would pass a
+scope check alone.
+
+| Priority | Invariant and change | Risk |
+| --- | --- | --- |
+| P0 | Keep the child UUID. `stage_fork` generates it, `persist` keys the head by it and `Thread::id` routes later operations. [Publication](../../crates/workspace/src/workspace.rs) matches both the child ID and previous head version. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
+| P0 | Keep the pinned `parent: ThreadVersion`. Staging writes the parent ID and version into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
+| P0 | Keep `initial_version` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads and imports check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. Version scope alone admits relabelled frontiers. |
+| P0 | Keep the history boundary separate from version tokens. `history_bound` selects an admitted checkpoint, then [persistence](../../crates/store/src/fork.rs) copies references through the selected sequence. `inherited_through` reports that fixed prefix. | A later parent edit must stay out of a child. One publication can carry several Deltas, so publication and history sequence numbers cannot be interchanged. |
+| P1 | Consolidate edge decoding in `fork_point`. Parent ordinals decrease toward the primary. On first load, `validate_fork_path` checks every native marker against the stored edge and rejects missing or extra markers before caching. | A cold load reads one edge per generation. It opens no ancestor snapshots. Previously tolerated inconsistent snapshots can now fail to open. |
+| P1 | Keep the transaction boundary. `fork_thread` checks the operation fingerprint and replays an existing receipt before resolving an omitted version. `StagedFork::persist` lets a caller publish a dependent run and its fork atomically. | Re-resolving the head on retry can create a second fork at a different base. Separate commits can leave a partial run. |
+| P2 | Remove `Thread::document_snapshot` and `Thread::capture_range`. Only tests called these wrappers in the repository. | External Rust callers must migrate. The wire protocol and stored schema are unchanged. |
+
+#### Choosing the public thread API
+
+| Intent | Entry point and contract |
+| --- | --- |
+| Browse | Use [Workspace::request](../../crates/workspace/src/workspace.rs). `thread.list` is workspace-wide and rejects a thread selector. `thread.read` returns the selected head. `thread.children` lists direct descendants. For `thread.ancestry`, pass the returned `next` as the next `thread_id`. These queries read SQLite without loading child documents. |
+| Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `Thread::cursor` is for workspace change delivery, a separate sequence. |
+| Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally a published `version`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
+| Open state | `Workspace::primary` and `primary_mut` select the primary. `scoped_thread` accepts either kind. `branch_mut` requires a child. `is_child_request` classifies a selector without checking existence. `Thread::branch_request` dispatches a supported operation on an already bound child. |
+| Inspect identity | `Thread::id() -> ThreadId` identifies the selected thread. `parent() -> Option<&ThreadVersion>` borrows the direct fork base. `default_thread_id() -> String` always names the primary. Primary version tokens use the workspace UUID as their scope. Child tokens use the child UUID. Preserve the complete token returned by `head_version()`. |
+| Read text | `Thread::document(id, version)` returns a [DocumentView](../../crates/workspace/src/document.rs) with the shared document and observed version. Use `None` for the head and `text_in` for UTF-8 byte ranges. Native anchor capture stays internal to the annotation implementation. |
+
 ### Authority and authorship
 
 The owner resolves the authenticated principal to an Actor. Keep the current private socket trust model explicit. Two clients under the same local UID cannot claim distinct verified Human identities by changing their username. Require distinct authenticated principals for independently accountable collaborators. Map GitHub accounts by immutable numeric ID. Preserve existing restricted guest access until the owner grants more.

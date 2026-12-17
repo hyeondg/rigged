@@ -42,8 +42,16 @@
 //!
 //! # Choosing an API
 //!
-//! - Route protocol messages through [`Workspace::request`] or select a branch
-//!   by UUID with [`Workspace::scoped_thread`].
+//! - Use [`Workspace::request`] for protocol operations. Browse heads, Delta history
+//!   and fork points with [`Method::ThreadRead`], [`Method::ThreadHistory`] and
+//!   [`Method::ThreadAncestry`] without opening child documents.
+//! - Use [`Workspace::primary`] for the default thread, [`Workspace::scoped_thread`]
+//!   for either kind, or [`Workspace::branch_mut`] when a child is required.
+//!   [`Thread::id`] identifies the selection and [`Thread::parent`] returns the
+//!   direct parent checkout captured at creation. [`Thread::head_version`] changes
+//!   as edits are published.
+//! - Fork through [`Method::ThreadFork`] with a stable operation UUID. Use
+//!   [`Thread::stage_fork`] only to include the fork in a larger transaction.
 //! - Pair a [`DocumentView`] with its version when querying [`Thread::threads_in`].
 //!   All selection offsets count UTF-8 bytes in that version.
 //! - Use [`Thread::validate_text_base`] before preparing a proposed edit.
@@ -253,7 +261,7 @@ impl Workspace {
         )?;
         tx.commit()?;
         let mut this = Thread {
-            branch: None,
+            fork: None,
             connection,
             context: Arc::new(WorkspaceContext {
                 root,
@@ -268,6 +276,7 @@ impl Workspace {
             doc,
             undo: Default::default(),
         };
+        this.check_lineage(&this.doc)?;
         validate_stored_ids(&this.doc)?;
         this.snapshot =
             this.validate_project_at(&this.doc, this.context.workspace_id, None, |_| true)?;
@@ -305,8 +314,8 @@ impl Workspace {
             validate_ids(&input)?;
             return self.primary.thread_query(method, &input);
         }
-        if self.is_child_request(&input)? {
-            return self.with_branch(method, input);
+        if let Some(id) = self.requested_child(&input)? {
+            return self.load_child(id)?.branch_request(method, input, None);
         }
         self.primary.request(method, input)
     }
@@ -381,18 +390,9 @@ impl Thread {
         self.documents_at(&self.at_version(version)?)
     }
 
-    /// Shares the document at `version`, defaulting to the head. Use [`Self::document`]
-    /// when the caller also needs the version token.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the version or document cannot be resolved.
-    pub fn document_snapshot(&self, id: &str, version: Option<&str>) -> Result<Arc<Document>> {
-        self.projected(&self.observed_version(version)?, id)
-    }
-
     /// Reads a document by UUID and pairs it with the observed version.
-    /// Pass `None` for the current head.
+    /// Pass `None` for the current head. The returned [`DocumentView`] owns an
+    /// [`Arc<Document>`] and its observed version. Clones share the same buffer.
     ///
     /// # Errors
     ///
@@ -429,23 +429,6 @@ impl Thread {
         AnnotationId::parse(id, "annotation_id")?;
         let doc = self.observed_version(version)?;
         self.annotation_view(&doc, id)
-    }
-
-    /// Capture native anchors and an immutable quote for a semantic adapter.
-    ///
-    /// The half-open range uses UTF-8 bytes at `version`.
-    ///
-    /// # Errors
-    ///
-    /// Fails for unavailable history, invalid document IDs or byte boundaries,
-    /// selections over 64 KiB, or anchors that cannot be encoded.
-    pub fn capture_range(&self, id: &str, version: &str, range: Range<usize>) -> Result<Value> {
-        let historical = self.at_version(version)?;
-        Ok(serde_json::to_value(self.original_range(
-            &historical,
-            id,
-            range,
-        )?)?)
     }
 
     /// Trusted service integration for replicated assignment/task records.
@@ -489,8 +472,8 @@ impl Thread {
     ///
     /// Fails if the publication sequence cannot be read.
     pub fn cursor(&self) -> Result<Value> {
-        if let Some(branch) = &self.branch {
-            return self.branch_cursor(branch);
+        if let Some(child) = self.child_id() {
+            return self.branch_cursor(child);
         }
         let sequence: i64 = self.connection.query_row(
             "SELECT coalesce(max(sequence),0) FROM publications",
@@ -511,8 +494,8 @@ impl Thread {
         {
             bail!("resnapshot: invalid stream or cursor")
         }
-        if let Some(branch) = &self.branch {
-            return self.branch_changes(branch, after, head);
+        if let Some(child) = self.child_id() {
+            return self.branch_changes(child, after, head);
         }
         let mut sql = self.connection.prepare(
             "SELECT sequence,method,after_version,client,coalesce(external_id,c.op_id),
@@ -722,12 +705,12 @@ impl Thread {
         }
         let mut input = input;
         let op_id = self.qualified_operation_id(&input)?.to_string();
-        if self.branch.is_some() {
+        if self.child_id().is_some() {
             input["op_id"] = json!(op_id);
         }
         let used_for_fork = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_forks WHERE parent_id=? AND op_id=?)",
-            params![self.thread_id(), op_id],
+            params![self.id().to_string(), op_id],
             |row| row.get::<_, bool>(0),
         )?;
         if used_for_fork {
@@ -852,7 +835,8 @@ impl Thread {
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let before_version = before_version.to_string();
             let after_version = projection.token();
-            let thread = self.thread_id();
+            let thread = self.id().to_string();
+            let child_id = self.child_id();
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -873,15 +857,10 @@ impl Thread {
                     bail!("stale_approval: review preconditions changed");
                 }
             }
-            if let Some(branch) = &self.branch {
+            if let Some(child) = child_id {
                 let changed = tx.execute(
                     "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=? AND version=?",
-                    params![
-                        snapshot,
-                        after_version,
-                        branch.id.to_string(),
-                        before_version
-                    ],
+                    params![snapshot, after_version, child.to_string(), before_version],
                 )?;
                 if changed != 1 {
                     bail!("stale_version: child head advanced");
@@ -901,7 +880,7 @@ impl Thread {
                 params![after_version, now()],
             )?;
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_version,after_version,update_bytes,created_at,branch_id) VALUES (?,?,?,?,?,?,?)",
-                params![op_id,method.as_str(),before_version,after_version,update,now(),self.branch.as_ref().map(|b| b.id.to_string())])?;
+                params![op_id,method.as_str(),before_version,after_version,update,now(),child_id.map(|id| id.to_string())])?;
             let change = tx.last_insert_rowid();
             let source = if method == Method::WorkspaceImport {
                 "imported"
@@ -1127,7 +1106,7 @@ impl Thread {
 
     fn status(&self) -> Result<Value> {
         Ok(
-            json!({"workspace_id":self.context.workspace_id,"thread_id":self.thread_id(),"replica_id":self.context.replica_id,
+            json!({"workspace_id":self.context.workspace_id,"thread_id":self.id(),"replica_id":self.context.replica_id,
             "version":self.current_version(),"engine":"loro-1.20.0","index":"zed-rope","tree":"gpui_sum_tree",
             "documents":read_map::<DocumentId>(&self.doc,"documents")?.len(),
             "annotations":read_map::<AnnotationId>(&self.doc,"annotations")?.len(),
@@ -1140,8 +1119,8 @@ impl Thread {
         let document = self.observed_version(optional_string(input, "version")?)?;
         let mut envelope = json!({"format":FORMAT,"workspace_id":self.context.workspace_id,
             "version":Version::current(self.scope(),&document),"data":BASE64.encode(document.export(ExportMode::Snapshot)?)});
-        if let Some(branch) = &self.branch {
-            envelope["thread_id"] = json!(branch.id);
+        if let Some(child) = self.child_id() {
+            envelope["thread_id"] = json!(child);
         }
         checked(envelope)
     }
@@ -1219,7 +1198,7 @@ impl Thread {
                     range.verify_import(anchor_history.get_or_insert_with(|| remote.fork()))?;
                 }
                 if *namespace == "operations" && !local.contains_key(&id) {
-                    let scope = self.scope_for(remote_key);
+                    let scope = self.scope_for_workspace(remote_key);
                     deltas.push(thread::Delta::from_record(&remote, scope, &id, &value)?);
                 }
                 expected.insert(id, value);
@@ -1333,7 +1312,10 @@ impl Thread {
                 attachments.bind(records)?;
             }
         }
-        let mut snapshot = ThreadSnapshot::new(Version::current(self.scope_for(workspace_id), doc));
+        let mut snapshot = ThreadSnapshot::new(Version::current(
+            self.scope_for_workspace(workspace_id),
+            doc,
+        ));
         snapshot.documents = documents;
         snapshot.attachments = attachments;
         Ok(snapshot)

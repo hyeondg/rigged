@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::{ActorId, DocumentId, ThreadId, ThreadVersion, WorkspaceId};
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
-use protocol::{AnnotationId, ClaimId, DeltaId, Method, ReplyId, RootId, Version, VersionScope};
+use protocol::{AnnotationId, ClaimId, DeltaId, Method, ReplyId, RootId, Version};
 use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
@@ -377,17 +377,13 @@ impl super::Thread {
              JOIN workspace_changes c ON c.sequence=d.change_sequence
              JOIN thread_history_entries e USING(delta_id)
              WHERE d.delta_id=? AND e.thread_id=? AND e.sequence<=?",
-                params![delta, self.thread_id(), through],
+                params![delta, self.id().to_string(), through],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
         // Inherited checkpoints keep the origin's version namespace. Only use
         // frontiers present in this pinned descendant, never the parent's head.
         let origin = ThreadId::parse(&origin, "thread_id")?;
-        let scope = if origin == self.primary_thread_id() {
-            VersionScope::primary(self.context.workspace_id)
-        } else {
-            VersionScope::fork(origin)
-        };
+        let scope = self.scope_for_thread(origin);
         let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(scope)?)?;
         let mut metadata: Value = serde_json::from_str(&metadata)?;
         super::actor::upgrade(&mut metadata)?;
@@ -671,7 +667,7 @@ impl Search {
                 }
                 // Child syntax uses startup grammar rules without inheriting a
                 // live editor's per-document language override or LSP state.
-                let key = if workspace.branch.is_some() {
+                let key = if workspace.child_id().is_some() {
                     protocol::stable_uuid("semantic-file", format!("{}/{}", view.pin.thread_id, id))
                         .to_string()
                 } else {
