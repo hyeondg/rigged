@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
+
+/// Operations governed by agent grants. Editor access is checked by the service.
 #[derive(Clone, Copy, Debug)]
 pub enum Permission {
-    Control,
     ReadFile,
     ReadContext,
     ProposeEdit,
@@ -39,7 +40,6 @@ impl Grants {
 
     pub fn allows(self, permission: Permission) -> bool {
         match permission {
-            Permission::Control => false,
             Permission::ReadFile => self.allow_read_file,
             Permission::ReadContext => self.allow_read_context,
             Permission::ProposeEdit => self.allow_read_file && self.allow_drafts,
@@ -50,6 +50,7 @@ impl Grants {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn delegation_never_expands_either_set_of_grants() {
         let grants = |bits: u8| Grants {
@@ -60,7 +61,6 @@ mod tests {
         for parent in (0..8).map(grants) {
             for child in (0..8).map(grants) {
                 for permission in [
-                    Permission::Control,
                     Permission::ReadFile,
                     Permission::ReadContext,
                     Permission::ProposeEdit,
@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn role_defaults_and_grants() {
         use Permission::*;
-        for permission in [Control, ReadFile, ReadContext, ProposeEdit] {
+        for permission in [ReadFile, ReadContext, ProposeEdit] {
             assert!(crate::Actor::human("owner", "local", "human").allows(permission));
             assert!(!crate::Actor::agent("owner", "agent", None).allows(permission));
         }
@@ -94,6 +94,5 @@ mod tests {
             allow_drafts: true,
         };
         assert!(grants.allows(ProposeEdit));
-        assert!(!grants.allows(Control));
     }
 }

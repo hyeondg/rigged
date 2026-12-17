@@ -154,10 +154,15 @@ can have a parent. Actors without a parent omit `parent_id`.
 The parent link describes delegation. It grants no permissions. Imported
 identities and historical records cannot confer local authority.
 
-The private human owner has all permissions. Shared connections retain
-their resource scopes. The owner configures [agent grants](../README.md#actor-permissions)
-per native profile or ACP command. Missing agent grants default to false. Human actors carry all three grants. The owner
-checks tool requests independently of advertised capabilities. A forwarded
+Editor access is separate from tool permissions. The private owner can
+invoke editor methods. Shared connections can list and read shared resources.
+Only a human with reply access to a specific thread can forward a reply
+to the editor dispatcher. Tool grants cannot authorize editor methods.
+
+The owner configures [agent grants](../README.md#actor-permissions)
+per native profile or ACP command. Missing agent grants default to false.
+Human actors carry all three grants. The owner checks tool requests
+independently of advertised capabilities. A forwarded
 task, peer question or spawned run can use only the read grants common to
 the source and destination profiles.
 
@@ -835,7 +840,6 @@ for these extensions. Agents can ignore them.
 | `ReadFile` | `fs.readTextFile` | `fs/read_text_file` |
 | `ReadContext` | `_meta["teammates/context"]` when granted | `_teammates/context` |
 | `ProposeEdit` | `_meta["teammates/propose_edit"]` | `_teammates/propose_edit` |
-| `Control` | Reserved for humans | An agent cannot elevate its own permissions |
 
 The owner checks every callback against the registered command's policy.
 The `allow_read_context` grant enables pinned context,

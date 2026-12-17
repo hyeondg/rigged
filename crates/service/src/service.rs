@@ -2,7 +2,7 @@ mod identity;
 mod lsp;
 mod native;
 mod selection;
-use protocol::Method;
+use protocol::{ActorKind, Method};
 use selection::Preparation;
 pub mod shared;
 use std::collections::HashMap;
@@ -137,6 +137,20 @@ fn response(request: &Request, result: Result<Value>, languages: &lsp::Manager) 
     }
 }
 
+// The WebSocket member checks the thread and reply grant before forwarding a
+// reply. No other shared operation may enter the private editor dispatcher.
+fn check_shared_dispatch(kind: ActorKind, method: Method) -> Result<()> {
+    ensure!(
+        kind == ActorKind::Human,
+        "permission_denied: human access required"
+    );
+    ensure!(
+        method == Method::AnnotationReply,
+        "permission_denied: method requires the owner"
+    );
+    Ok(())
+}
+
 impl Service {
     async fn emit(&self, event: &str, data: impl serde::Serialize) -> Result<()> {
         let mut notification = protocol::notification(event, data);
@@ -190,26 +204,13 @@ impl Service {
         if request.method == Method::Hello || request.params.get("op_id").is_some() {
             workspace::validate_ids(&request.params)?;
         }
-        // Only authenticated editor channels reach this entry point. Shared sessions
-        // have already been restricted to their permitted resources by the transport.
-        ensure!(
-            remote_actor
-                .as_ref()
-                .is_none_or(|actor| actor.allows(Permission::Control)),
-            "permission_denied: human access required"
-        );
+        if let Some(actor) = &remote_actor {
+            check_shared_dispatch(actor.kind, request.method)?;
+        }
         if request.method.is_responsibility() {
-            ensure!(
-                remote_actor.is_none(),
-                "permission_denied: responsibilities require the private owner"
-            );
             return self.responsibility_request(request).await;
         }
         if request.method.is_integration() {
-            ensure!(
-                remote_actor.is_none(),
-                "permission_denied: integration requires the owner"
-            );
             let thread = string(&request.params, "thread_id")?;
             let result =
                 self.workspace
@@ -234,20 +235,12 @@ impl Service {
                 | Method::TaskHandoff
                 | Method::TaskAccept
         ) {
-            ensure!(
-                remote_actor.is_none(),
-                "permission_denied: native agents require the owner"
-            );
             return self.native_request(request).await;
         }
         if matches!(
             request.method,
             Method::MemoryForFile | Method::MemoryForThread | Method::MemoryRelated
         ) {
-            ensure!(
-                remote_actor.is_none(),
-                "permission_denied: Memory requires the owner"
-            );
             return self
                 .workspace
                 .memory(request.method, &request.params, &self.semantics);
@@ -1503,6 +1496,17 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_dispatch_only_accepts_human_replies() -> Result<()> {
+        check_shared_dispatch(ActorKind::Human, Method::AnnotationReply)?;
+        assert!(check_shared_dispatch(ActorKind::Human, Method::AgentStart).is_err());
+        assert!(check_shared_dispatch(ActorKind::Human, Method::AnnotationCreate).is_err());
+        let agent =
+            protocol::Actor::agent("owner", "writer", None).with_grants(protocol::Grants::HUMAN);
+        assert!(check_shared_dispatch(agent.kind, Method::AnnotationReply).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn late_agent_failure_cannot_change_a_cancelled_assignment() {

@@ -568,7 +568,6 @@ impl Connection {
                 };
                 Ok(tools.lookup(name, args, query).await?)
             }
-            Permission::Control => bail!("unsupported ACP request"),
         }
     }
 }
@@ -750,7 +749,7 @@ mod tests {
             let actor = &Actor::agent("owner", "fixture", None).with_grants(grants);
             let capabilities = client_capabilities(actor);
             let meta = capabilities.meta.context("missing access metadata")?;
-            assert!(!actor.allows(Permission::Control));
+            assert!(!supports(actor, REQUEST_PERMISSION));
             assert!(!capabilities.terminal);
             assert!(!capabilities.fs.write_text_file);
             assert!(!supports(actor, CLIENT_METHOD_NAMES.fs_write_text_file));

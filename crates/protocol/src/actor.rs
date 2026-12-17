@@ -32,6 +32,7 @@ impl Actor {
         self
     }
 
+    /// Checks a tool operation independently of transport and resource scope.
     pub fn allows(&self, permission: Permission) -> bool {
         match self.kind {
             ActorKind::Human => true,
@@ -203,7 +204,6 @@ mod tests {
         assert_eq!(restored.kind, child.kind);
         assert_eq!(restored.id, child.id);
         assert!(restored.allows(Permission::ProposeEdit));
-        assert!(!restored.allows(Permission::Control));
         wire.as_object_mut().unwrap().remove("grants");
         let legacy: Actor = serde_json::from_value(wire.clone())?;
         assert_eq!(legacy.grants, Grants::default());

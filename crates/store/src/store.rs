@@ -1746,7 +1746,7 @@ mod tests {
             wire["access"] = json!({"role":"human","grants":Grants::HUMAN});
             let decoded: Run = serde_json::from_value(wire)?;
             assert_eq!(decoded.agent()?.grants, restored.agent()?.grants);
-            assert!(!decoded.agent()?.allows(Permission::Control));
+            assert!(!decoded.agent()?.allows(Permission::ProposeEdit));
         }
         Ok(())
     }
