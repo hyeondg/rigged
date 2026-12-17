@@ -23,7 +23,7 @@ const MAX_EXPANSION: usize = 100;
 const MAX_SOURCES: usize = 16;
 const MAX_SEARCH_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Pin {
     thread_id: Uuid,
@@ -50,8 +50,31 @@ struct Request {
 }
 
 #[derive(Default)]
-pub(super) struct Cache {
+pub(super) struct Memory {
     views: VecDeque<View>,
+}
+
+impl Memory {
+    fn take(&mut self, pin: &Pin) -> Option<View> {
+        let index = self.views.iter().position(|view| view.pin == *pin)?;
+        self.views.remove(index)
+    }
+
+    fn insert(&mut self, view: View) -> Result<&View> {
+        if self.views.len() >= MAX_VIEWS {
+            self.views.pop_front();
+        }
+        self.views.push_back(view);
+        self.views.back().context("missing Memory view")
+    }
+
+    fn most_recent(&self, thread: Uuid) -> Result<&View> {
+        self.views
+            .iter()
+            .rev()
+            .find(|view| view.pin.thread_id == thread)
+            .context("missing Memory view")
+    }
 }
 
 struct View {
@@ -236,13 +259,7 @@ impl Workspace {
     }
 
     fn memory_item(&mut self, thread: Uuid, id: Uuid, hit: Hit) -> Result<Value> {
-        let view = self
-            .memory
-            .views
-            .iter()
-            .rev()
-            .find(|view| view.pin.thread_id == thread)
-            .context("missing Memory view")?;
+        let view = self.memory.most_recent(thread)?;
         let file = view.files.get(&id).context("missing Memory file")?;
         let mut item = json!({"thread_id":thread,"version":view.pin.version,"file_id":id,
                 "path":file.paths.first(),"path_candidates":file.paths,"retired":file.retired,
@@ -287,15 +304,8 @@ impl Workspace {
     }
 
     fn memory_view(&mut self, pin: Pin, search: Option<(&SemanticIndex, &str)>) -> Result<&View> {
-        let cached = self.memory.views.iter().position(|view| {
-            view.pin.thread_id == pin.thread_id && view.pin.version == pin.version
-        });
-        let mut view = match cached {
-            Some(index) => self
-                .memory
-                .views
-                .remove(index)
-                .context("missing Memory cache entry")?,
+        let mut view = match self.memory.take(&pin) {
+            Some(view) => view,
             None => {
                 let branch = self.scoped_thread(&pin.thread_id.to_string())?;
                 version_frontiers(branch.scope(), &pin.version)?;
@@ -312,11 +322,7 @@ impl Workspace {
             let branch = self.scoped_thread(&view.pin.thread_id.to_string())?;
             view.search = Some(Search::build(branch, &view, semantics, revision)?);
         }
-        if self.memory.views.len() >= MAX_VIEWS {
-            self.memory.views.pop_front();
-        }
-        self.memory.views.push_back(view);
-        self.memory.views.back().context("missing Memory view")
+        self.memory.insert(view)
     }
 
     fn memory_citation(&self, delta: &str, doc: &LoroDoc, through: i64) -> Result<Value> {
@@ -537,7 +543,7 @@ impl Hit {
 struct Search {
     revision: String,
     corpus: Connection,
-    symbols: BTreeMap<String, BTreeMap<Uuid, Symbol>>,
+    symbols: BTreeMap<String, BTreeMap<Uuid, SymbolOccurrence>>,
     by_file: BTreeMap<Uuid, BTreeSet<String>>,
     indexed: usize,
     definitions: usize,
@@ -545,9 +551,21 @@ struct Search {
     truncated: bool,
 }
 
-struct Symbol {
-    definition: bool,
-    range: ByteRange,
+enum SymbolOccurrence {
+    Definition(ByteRange),
+    Reference(ByteRange),
+}
+
+impl SymbolOccurrence {
+    fn range(&self) -> &ByteRange {
+        match self {
+            Self::Definition(range) | Self::Reference(range) => range,
+        }
+    }
+
+    fn is_definition(&self) -> bool {
+        matches!(self, Self::Definition(_))
+    }
 }
 
 impl Search {
@@ -618,7 +636,7 @@ impl Search {
                 }
                 search.definitions += 1;
                 search.references += usize::from(parsed.coverage["references_configured"] == true);
-                let mut record = |name: &str, range: &ByteRange, definition: bool| {
+                let mut record = |name: &str, occurrence: SymbolOccurrence| {
                     if name.is_empty() || name.len() > 512 {
                         return;
                     }
@@ -628,25 +646,25 @@ impl Search {
                         .entry(name.into())
                         .or_default()
                         .entry(*id)
-                        .or_insert_with(|| Symbol {
-                            definition,
-                            range: range.clone(),
-                        });
+                        .or_insert(occurrence);
                 };
                 for symbol in &parsed.occurrences {
                     if symbol.parse_quality == "complete"
                         && let Some(range) = &symbol.name_range
                     {
-                        record(&symbol.name, range, true);
+                        record(&symbol.name, SymbolOccurrence::Definition(range.clone()));
                         if let Some(parent) = &symbol.parent_name {
-                            record(&format!("{parent}::{}", symbol.name), range, true);
+                            record(
+                                &format!("{parent}::{}", symbol.name),
+                                SymbolOccurrence::Definition(range.clone()),
+                            );
                         }
                     }
                 }
                 for reference in &parsed.references {
                     let range = &reference.range;
                     if let Some(name) = text.get(range.start..range.end) {
-                        record(name, range, false);
+                        record(name, SymbolOccurrence::Reference(range.clone()));
                     }
                 }
             }
@@ -762,15 +780,15 @@ impl Search {
                     if visited > MAX_EXPANSION {
                         return true;
                     }
-                    if target.definition == source.definition || hits.contains_key(id) {
+                    if target.is_definition() == source.is_definition() || hits.contains_key(id) {
                         continue;
                     }
                     let candidate = Hit {
                         score: score * 0.5,
                         reasons: BTreeSet::from(["symbol_candidate"]),
                         symbol: Some(
-                            json!({"name":name,"via_file_id":seed,"via_range":source.range,
-                            "range":target.range,"confidence":"name_only","definition":target.definition}),
+                            json!({"name":name,"via_file_id":seed,"via_range":source.range(),
+                            "range":target.range(),"confidence":"name_only","definition":target.is_definition()}),
                         ),
                         ..Hit::default()
                     };
@@ -824,14 +842,14 @@ impl View {
             for (rank, (id, symbol)) in symbols.iter().take(MAX_SEEDS).enumerate() {
                 let hit = hits.entry(*id).or_default();
                 hit.score += 2.0 / (61 + rank) as f64;
-                hit.reasons.insert(if symbol.definition {
+                hit.reasons.insert(if symbol.is_definition() {
                     "definition"
                 } else {
                     "reference_candidate"
                 });
                 hit.symbol = Some(
-                    json!({"name":query,"range":symbol.range,"definition":symbol.definition,
-                    "confidence":if symbol.definition {"syntax"} else {"name_only"}}),
+                    json!({"name":query,"range":symbol.range(),"definition":symbol.is_definition(),
+                    "confidence":if symbol.is_definition() {"syntax"} else {"name_only"}}),
                 );
             }
         }
@@ -863,6 +881,37 @@ mod tests {
             .iter()
             .find(|entry| entry["file_id"] == file["document_id"])
             .context("missing File ID")
+    }
+
+    #[test]
+    fn revisiting_a_pin_refreshes_its_eviction_order() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("a.rs", "abc");
+        let id = string(&file, "document_id")?;
+        let mut versions = vec![instance.workspace.version()];
+        for _ in 0..super::MAX_VIEWS {
+            instance.edit(id, 0..0, "x");
+            versions.push(instance.workspace.version());
+        }
+        let mut visit = |version: &str| -> Result<()> {
+            let page = lookup(
+                &mut instance,
+                Method::MemoryForThread,
+                json!({"version":version}),
+            )?;
+            assert_eq!(item(&page, &file)?["version"], version);
+            Ok(())
+        };
+        for version in versions.iter().take(super::MAX_VIEWS) {
+            visit(version)?;
+        }
+        visit(&versions[0])?;
+        visit(&versions[super::MAX_VIEWS])?;
+        let views = &instance.workspace.memory.views;
+        assert_eq!(views.len(), super::MAX_VIEWS);
+        assert!(views.iter().any(|view| view.pin.version == versions[0]));
+        assert!(!views.iter().any(|view| view.pin.version == versions[1]));
+        Ok(())
     }
 
     #[test]
@@ -1110,6 +1159,8 @@ mod tests {
                 .workspace
                 .memory(Method::MemoryRelated, &json!({"query":"retry"}), &syntax)?;
         assert_eq!(item(&symbols, &file)?["symbol"]["confidence"], "syntax");
+        assert_eq!(item(&symbols, &file)?["symbol"]["definition"], true);
+        assert_eq!(item(&symbols, &caller)?["symbol"]["definition"], false);
         assert_eq!(
             item(&symbols, &caller)?["symbol"]["confidence"],
             "name_only"

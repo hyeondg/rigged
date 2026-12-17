@@ -19,6 +19,12 @@ use super::{
 pub struct ThreadSpan {
     #[serde(flatten)]
     pub range: Range<usize>,
+    #[serde(flatten)]
+    pub attachment: Attachment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Attachment {
     pub annotation_id: Uuid,
     pub claim_id: Option<Uuid>,
     pub ambiguous: bool,
@@ -56,14 +62,8 @@ fn search_end(range: &Range<usize>) -> usize {
 }
 
 impl ThreadSpan {
-    fn sort_key(&self) -> (usize, usize, Uuid, Option<Uuid>, bool) {
-        (
-            self.range.start,
-            self.range.end,
-            self.annotation_id,
-            self.claim_id,
-            self.ambiguous,
-        )
+    fn sort_key(&self) -> (usize, usize, Attachment) {
+        (self.range.start, self.range.end, self.attachment)
     }
 }
 
@@ -110,12 +110,6 @@ impl ThreadIndex {
             .cloned()
             .collect()
     }
-}
-
-struct Attachment {
-    annotation_id: Uuid,
-    claim_id: Option<Uuid>,
-    ambiguous: bool,
 }
 
 // Keep only keys at the published frontier. Quotes, origins and cursors
@@ -213,9 +207,7 @@ impl Workspace {
                 Some("present_unchanged" | "present_modified" | "partially_deleted")
             ) {
                 spans.push(ThreadSpan {
-                    annotation_id: entry.annotation_id,
-                    claim_id: entry.claim_id,
-                    ambiguous: entry.ambiguous,
+                    attachment: *entry,
                     range: integer(&target, "start")?..integer(&target, "end")?,
                 });
             }
@@ -280,15 +272,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolved_spans_keep_flat_wire_fields() -> Result<()> {
+        let annotation_id = Uuid::new_v4();
+        for claim_id in [None, Some(Uuid::new_v4())] {
+            let ambiguous = claim_id.is_some();
+            let span = ThreadSpan {
+                range: 3..8,
+                attachment: Attachment {
+                    annotation_id,
+                    claim_id,
+                    ambiguous,
+                },
+            };
+            assert_eq!(
+                serde_json::to_value(span)?,
+                serde_json::json!({
+                    "start":3, "end":8, "annotation_id":annotation_id,
+                    "claim_id":claim_id, "ambiguous":ambiguous
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filtered_tree_matches_exhaustive_selection_and_caret_search() {
         let mut spans = (0..600)
             .map(|i| {
                 let start = (i * 43) % 101;
                 ThreadSpan {
                     range: start..start + (i * 17) % 49,
-                    annotation_id: Uuid::from_u128(i as u128 + 1),
-                    claim_id: None,
-                    ambiguous: false,
+                    attachment: Attachment {
+                        annotation_id: Uuid::from_u128(i as u128 + 1),
+                        claim_id: None,
+                        ambiguous: false,
+                    },
                 }
             })
             .collect::<Vec<_>>();
@@ -391,13 +409,15 @@ mod history_tests {
                     continue;
                 }
                 spans.push(ThreadSpan {
-                    annotation_id: Uuid::parse_str(string(note, "annotation_id")?)?,
-                    claim_id: claims
-                        .get(position)
-                        .and_then(Value::as_str)
-                        .map(Uuid::parse_str)
-                        .transpose()?,
-                    ambiguous: resolution["status"] == "ambiguous",
+                    attachment: Attachment {
+                        annotation_id: Uuid::parse_str(string(note, "annotation_id")?)?,
+                        claim_id: claims
+                            .get(position)
+                            .and_then(Value::as_str)
+                            .map(Uuid::parse_str)
+                            .transpose()?,
+                        ambiguous: resolution["status"] == "ambiguous",
+                    },
                     range: integer(target, "start")?..integer(target, "end")?,
                 });
             }
@@ -508,6 +528,7 @@ mod history_tests {
                 spans
                     .first()
                     .context("missing attachment")?
+                    .attachment
                     .annotation_id
                     .to_string(),
                 note

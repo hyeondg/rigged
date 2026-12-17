@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::thread_index::ThreadIndex;
-use super::{Document, ThreadSpan, Workspace, checked, integer, require_record, string};
+use super::{DocumentView, ThreadSpan, Workspace, checked, integer, require_record, string};
 
 const PAGE_BYTES: usize = 128 * 1024;
 const PAGE_SIZE: usize = 64;
@@ -50,11 +50,6 @@ impl Seed {
 struct Handle {
     context_id: Uuid,
     seed: Seed,
-}
-
-struct Region {
-    document_id: Uuid,
-    range: Range<usize>,
 }
 
 struct Discussion {
@@ -111,11 +106,15 @@ impl Discussions {
         for span in spans {
             // Only concurrent claims can repeat an ID, apart from the
             // focal discussion already inserted by a thread seed.
-            if span.ambiguous || self.grouped.contains_key(&span.annotation_id) {
-                self.group(span.annotation_id)?.matches.push(span);
+            if span.attachment.ambiguous
+                || self.grouped.contains_key(&span.attachment.annotation_id)
+            {
+                self.group(span.attachment.annotation_id)?
+                    .matches
+                    .push(span);
             } else {
                 self.items.push(Discussion {
-                    id: span.annotation_id,
+                    id: span.attachment.annotation_id,
                     matches: vec![span],
                 });
             }
@@ -150,13 +149,13 @@ impl Workspace {
         let mut focus = None;
         let mut discussions = Discussions::default();
         let mut semantic = None;
-        let region = match &handle.seed {
+        let selection = match &handle.seed {
             Seed::Selection {
                 document_id, range, ..
-            } => Some(Region {
-                document_id: *document_id,
-                range: range.clone(),
-            }),
+            } => Some((
+                self.projected(&doc, &document_id.to_string())?,
+                range.clone(),
+            )),
             Seed::Thread { annotation_id, .. } => {
                 let thread = self.annotation_view(&doc, &annotation_id.to_string())?;
                 let resolution = &thread["resolution"];
@@ -175,39 +174,35 @@ impl Workspace {
                         focus = Some(json!({"annotation_id":annotation_id,"status":"retired"}));
                         None
                     } else {
-                        Some(Region {
-                            document_id: view.id,
-                            range: integer(target, "start")?..integer(target, "end")?,
-                        })
+                        Some((view, integer(target, "start")?..integer(target, "end")?))
                     }
                 } else {
                     None
                 }
             }
         };
-        let root = if let Some(region) = region {
-            let id = region.document_id;
-            let view = self.projected(&doc, &id.to_string())?;
+        let root = if let Some((document, range)) = selection {
+            let id = document.id;
             ensure!(
-                !view.retired,
+                !document.retired,
                 "retired: select a retained version before retirement"
             );
-            let text = view.text_in(region.range.clone())?;
-            let threads = self.thread_index(&doc, &view)?;
-            discussions.extend(threads.intersecting(region.range.clone()))?;
+            let text = document.text_in(range.clone())?;
+            let threads = self.thread_index(&doc, &document)?;
+            discussions.extend(threads.intersecting(range.clone()))?;
             if let Some(provider) = provider {
-                let scope = Scope {
-                    doc: &doc,
-                    version,
-                    view: &view,
-                    threads: &threads,
-                };
-                semantic = Some(scope.expand(provider, &region)?);
+                semantic = Some(expand_semantic(
+                    &doc,
+                    &document.view(version.to_owned()),
+                    &threads,
+                    provider,
+                    &range,
+                )?);
             }
             if method == Method::ContextSelection {
                 Some(
-                    json!({"document_id":id,"path":view.path,"start":region.range.start,"end":region.range.end,
-                    "text":text,"document_hash":view.content_hash}),
+                    json!({"document_id":id,"path":document.path,"start":range.start,"end":range.end,
+                    "text":text,"document_hash":document.content_hash}),
                 )
             } else {
                 None
@@ -281,69 +276,67 @@ impl Discussions {
     }
 }
 
-struct Scope<'a> {
-    doc: &'a LoroDoc,
-    version: &'a str,
-    view: &'a Document,
-    threads: &'a ThreadIndex,
-}
-
-impl Scope<'_> {
-    fn expand(&self, provider: &SemanticIndex, region: &Region) -> Result<Value> {
-        let id = region.document_id;
-        let parsed = provider.for_selection(
-            &id.to_string(),
-            self.view.path_str()?,
-            self.version,
-            self.view.rope(),
-            &self.view.content_hash,
-        )?;
-        let selection = parsed.selection(&region.range);
-        let mut regions = Vec::new();
-        let mut remaining = PAGE_BYTES;
-        let mut truncated = selection.truncated;
-        for symbol in selection.regions {
-            let ByteRange { start, end } = symbol.range;
-            let mut target = json!({
-                "name":symbol.name,"kind":symbol.kind,"range":symbol.range,
-                "name_range":symbol.name_range,"body_range":symbol.body_range,
-                "seed":{"document_id":id,"version":self.version,"start":start,"end":end,"max_depth":0}
-            });
-            // The root page has priority. Deferred targets remain addressable
-            // without recursively expanding the same declaration.
-            if end - start <= remaining {
-                let seed = Seed::Selection {
-                    document_id: id,
-                    version: self.version.into(),
-                    range: symbol.range.clone(),
-                };
-                let handle = Handle {
-                    context_id: seed.digest()?,
-                    seed,
-                };
-                let mut discussions = Discussions::default();
-                discussions.extend(self.threads.intersecting(symbol.range.clone()))?;
-                let mut preview = discussions.page(self.doc, &handle, 0)?;
-                preview["text"] = self.view.text_in(symbol.range.clone())?.into();
-                let size = serde_json::to_vec(&preview)?.len();
-                if size <= remaining {
-                    remaining -= size;
-                    target["preview"] = preview;
-                }
+fn expand_semantic(
+    doc: &LoroDoc,
+    view: &DocumentView,
+    threads: &ThreadIndex,
+    provider: &SemanticIndex,
+    range: &Range<usize>,
+) -> Result<Value> {
+    let id = view.id;
+    let version = view.version.as_str();
+    let parsed = provider.for_selection(
+        &id.to_string(),
+        view.path_str()?,
+        version,
+        view.rope(),
+        &view.content_hash,
+    )?;
+    let selection = parsed.selection(range);
+    let mut regions = Vec::new();
+    let mut remaining = PAGE_BYTES;
+    let mut truncated = selection.truncated;
+    for symbol in selection.regions {
+        let ByteRange { start, end } = symbol.range;
+        let mut target = json!({
+            "name":symbol.name,"kind":symbol.kind,"range":symbol.range,
+            "name_range":symbol.name_range,"body_range":symbol.body_range,
+            "seed":{"document_id":id,"version":version,"start":start,"end":end,"max_depth":0}
+        });
+        // The root page has priority. Deferred targets remain addressable
+        // without recursively expanding the same declaration.
+        if end - start <= remaining {
+            let seed = Seed::Selection {
+                document_id: id,
+                version: version.into(),
+                range: symbol.range.clone(),
+            };
+            let handle = Handle {
+                context_id: seed.digest()?,
+                seed,
+            };
+            let mut discussions = Discussions::default();
+            discussions.extend(threads.intersecting(symbol.range.clone()))?;
+            let mut preview = discussions.page(doc, &handle, 0)?;
+            preview["text"] = view.text_in(symbol.range.clone())?.into();
+            let size = serde_json::to_vec(&preview)?.len();
+            if size <= remaining {
+                remaining -= size;
+                target["preview"] = preview;
             }
-            if target.get("preview").is_none() {
-                truncated = true;
-            }
-            regions.push(target);
         }
-        Ok(json!({
-            "provider":"tree_sitter","scope":"same_document","language":parsed.language,
-            "parser_fingerprint":parsed.parser_fingerprint,"status":parsed.index_status,
-            "diagnostic":parsed.diagnostic,"coverage":parsed.coverage,
-            "references":selection.references,"enclosing":selection.enclosing,
-            "regions":regions,"truncated":truncated
-        }))
+        if target.get("preview").is_none() {
+            truncated = true;
+        }
+        regions.push(target);
     }
+    Ok(json!({
+        "provider":"tree_sitter","scope":"same_document","language":parsed.language,
+        "parser_fingerprint":parsed.parser_fingerprint,"status":parsed.index_status,
+        "diagnostic":parsed.diagnostic,"coverage":parsed.coverage,
+        "references":selection.references,"enclosing":selection.enclosing,
+        "regions":regions,"truncated":truncated
+    }))
 }
 
 #[cfg(test)]
@@ -820,7 +813,10 @@ mod benchmark {
                 assert_eq!(page["next"]["offset"], seen.len());
                 page = workspace.request(Method::ContextPage, page["next"].take())?;
             }
-            assert!(seen.iter().eq(spans.iter().map(|span| &span.annotation_id)));
+            assert!(
+                seen.iter()
+                    .eq(spans.iter().map(|span| &span.attachment.annotation_id))
+            );
             let last = seen.last().context("missing final thread")?;
             let detail = workspace.request(
                 Method::ContextRead,

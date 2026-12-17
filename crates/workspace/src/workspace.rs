@@ -43,7 +43,7 @@ mod projection;
 mod thread;
 mod thread_index;
 pub use protocol::Actor;
-pub use thread_index::ThreadSpan;
+pub use thread_index::{Attachment, ThreadSpan};
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
@@ -114,7 +114,7 @@ struct Ledger {
 }
 
 pub struct Workspace {
-    memory: memory::Cache,
+    memory: memory::Memory,
     branch: Option<branch::Branch>,
     branches: BTreeMap<Uuid, Workspace>,
     ledgers: BTreeMap<(Uuid, Uuid), Ledger>,
@@ -228,7 +228,7 @@ impl Workspace {
         )?;
         tx.commit()?;
         let mut this = Self {
-            memory: memory::Cache::default(),
+            memory: memory::Memory::default(),
             branch: None,
             branches: BTreeMap::new(),
             connection,
@@ -2097,7 +2097,10 @@ mod tests {
         assert!(matches!(
             before.as_slice(),
             [ThreadSpan {
-                ambiguous: false,
+                attachment: Attachment {
+                    ambiguous: false,
+                    ..
+                },
                 ..
             }]
         ));
@@ -2110,7 +2113,7 @@ mod tests {
             .threads_in(id, &a.workspace.version(), 0..13)
             .unwrap();
         assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().all(|span| span.ambiguous));
+        assert!(candidates.iter().all(|span| span.attachment.ambiguous));
         assert_eq!(
             candidates,
             b.workspace
@@ -2459,7 +2462,7 @@ mod tests {
         assert!(instance.workspace.threads_in(id, &after, 0..8)?.is_empty());
         let rebound = instance.workspace.threads_in(other, &after, 3..3)?;
         assert!(
-            matches!(rebound.as_slice(), [ThreadSpan{claim_id:Some(claim),ambiguous:false,..}] if claim.to_string()=="5468b4f4-6091-50c7-9fa5-7776c0f54cba")
+            matches!(rebound.as_slice(), [ThreadSpan{attachment: Attachment {claim_id:Some(claim),ambiguous:false,..},..}] if claim.to_string()=="5468b4f4-6091-50c7-9fa5-7776c0f54cba")
         );
         instance.restart();
         assert_eq!(instance.workspace.threads_in(other, &after, 3..7)?, rebound);

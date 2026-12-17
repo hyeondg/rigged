@@ -102,7 +102,7 @@ impl Workspace {
         connection.busy_timeout(Duration::from_secs(3))?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let mut child = Self {
-            memory: super::memory::Cache::default(),
+            memory: super::memory::Memory::default(),
             branch: Some(Branch {
                 id: key,
                 parent,
