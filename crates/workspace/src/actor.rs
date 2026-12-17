@@ -94,8 +94,8 @@ mod tests {
             .agent_actor("native:review", Some("Second name"));
         assert_eq!(reviewer.id, renamed.id);
         assert_ne!(reviewer.name, renamed.name);
-        let first = Actor::delegated_agent("Reviewer", reviewer.id);
-        let second = Actor::delegated_agent("Reviewer", reviewer.id);
+        let first = reviewer.delegated_agent("Reviewer")?;
+        let second = reviewer.delegated_agent("Reviewer")?;
         assert_ne!(first.id, second.id);
         let mut forged = json!(first);
         forged["uuid"] = json!(second.id);

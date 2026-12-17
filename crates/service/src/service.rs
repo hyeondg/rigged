@@ -1,3 +1,4 @@
+mod confirmation;
 mod identity;
 mod lsp;
 mod native;
@@ -56,6 +57,7 @@ enum Output {
 }
 
 enum RuntimeMessage {
+    Expire(String),
     Native(native::RequestMessage),
     Notice {
         run_id: String,
@@ -70,6 +72,7 @@ enum RuntimeMessage {
 }
 
 struct Service {
+    confirmations: HashMap<String, confirmation::Pending>,
     profiles: native::Profiles,
     waiting_native: HashMap<String, native::Waiter>,
     agents: agent::Registry,
@@ -207,6 +210,9 @@ impl Service {
         if let Some(actor) = &remote_actor {
             check_shared_dispatch(actor.kind, request.method)?;
         }
+        if request.method == Method::PermissionRespond {
+            return self.respond(&request.params).await;
+        }
         if request.method.is_responsibility() {
             return self.responsibility_request(request).await;
         }
@@ -332,6 +338,7 @@ impl Service {
                     "permission_denied: use agent.cancel with the Thread and generation"
                 );
                 let run = self.store.cancel_run(&p.run_id)?;
+                self.forget_confirmations(&p.run_id);
                 if let Some(task) = self.tasks.remove(&p.run_id) {
                     task.abort();
                 }
@@ -588,8 +595,9 @@ impl Service {
             snapshot.session_id == p.session_id,
             "invalid_params: snapshot belongs to another session"
         );
-        let actor = command.actor(&self.workspace.primary().replica_id(), &p.agent_id);
-        let (history, mut workspace_context) = if actor.allows(Permission::ReadContext) {
+        let mut actor = command.actor(&self.workspace.primary().replica_id(), &p.agent_id);
+        actor.grants.scope_to_path(snapshot.path.as_str());
+        let (history, mut workspace_context) = if actor.grants.enabled(Permission::ReadContext) {
             (
                 self.store.history(&p.session_id)?,
                 self.pinned_context(&snapshot, page)?,
@@ -810,13 +818,13 @@ impl Service {
             matches!(mode, "review" | "direct"),
             "invalid_params: mode must be review or direct"
         );
-        let actor = command.actor(&self.workspace.primary().replica_id(), &agent_id);
+        let mut actor = command.actor(&self.workspace.primary().replica_id(), &agent_id);
         ensure!(
-            actor.allows(Permission::ReadContext),
+            actor.grants.enabled(Permission::ReadContext),
             "permission_denied: annotation assignment requires context access"
         );
         ensure!(
-            mode != "direct" || actor.allows(Permission::ProposeEdit),
+            mode != "direct" || actor.grants.enabled(Permission::ProposeEdit),
             "permission_denied: direct assignment requires file and draft access"
         );
         let mut annotation = self
@@ -862,6 +870,11 @@ impl Service {
         ensure!(
             !document.retired && document.path_candidates.len() == 1,
             "unresolved_target: retired or ambiguous document"
+        );
+        actor.grants.scope_to_path(document.path_str()?);
+        ensure!(
+            actor.grants.allow_read_context && (mode != "direct" || actor.grants.allow_drafts),
+            "permission_denied: assignment denied at this path"
         );
         let page = match page {
             Some(page) => {
@@ -1072,6 +1085,15 @@ impl Service {
 
     async fn runtime_message(&mut self, message: RuntimeMessage) -> Result<()> {
         match message {
+            RuntimeMessage::Expire(id) => {
+                if self.confirmations.contains_key(&id)
+                    && let Err(error) = self.resolve_confirmation(&id, false).await
+                {
+                    self.confirmations.remove(&id);
+                    eprintln!("could not expire permission request {id}: {error:#}");
+                }
+                return Ok(());
+            }
             RuntimeMessage::Native(message) => return self.native_message(message).await,
             RuntimeMessage::Notice {
                 run_id,
@@ -1079,6 +1101,23 @@ impl Service {
                 event,
             } => {
                 let (kind, payload) = match event {
+                    AgentEvent::Confirm {
+                        permission,
+                        target,
+                        detail,
+                        reply,
+                    } => {
+                        return self
+                            .confirm(
+                                run_id,
+                                generation,
+                                permission,
+                                target,
+                                detail,
+                                confirmation::Invocation::Acp(reply),
+                            )
+                            .await;
+                    }
                     AgentEvent::Lookup { query, reply } => {
                         let result = self
                             .lookup(&run_id, &generation, query)
@@ -1135,6 +1174,7 @@ impl Service {
                 generation,
                 output,
             } => {
+                self.forget_confirmations(&run_id);
                 self.tasks.remove(&run_id);
                 match output {
                     Ok(output) => {
@@ -1375,6 +1415,7 @@ pub async fn serve(
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
         profiles: native::Profiles::load()?,
+        confirmations: HashMap::new(),
         waiting_native: HashMap::new(),
         agents: agent::Registry::load()?,
         store,
@@ -1519,6 +1560,7 @@ mod tests {
         let (runtime_tx, _runtime_rx) = mpsc::channel(16);
         let mut service = Service {
             profiles: Default::default(),
+            confirmations: HashMap::new(),
             waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
             store,
@@ -1576,6 +1618,7 @@ mod tests {
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
             profiles: Default::default(),
+            confirmations: HashMap::new(),
             waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
             store,

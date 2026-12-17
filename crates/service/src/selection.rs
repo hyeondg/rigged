@@ -29,10 +29,7 @@ impl Service {
             Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
                 let (_, command) = self.agents.resolve(&input.agent_id)?;
-                if !command.grants().allows(Permission::ReadContext) {
-                    return Ok(Preparation::Ready(None));
-                }
-                let Some(seed) = self.run_seed(&input)? else {
+                let Some(seed) = self.run_seed(&input, &command.grants())? else {
                     return Ok(Preparation::Ready(None));
                 };
                 self.workspace
@@ -66,8 +63,13 @@ impl Service {
             .selection_context(seed, &self.semantics)
     }
 
-    fn run_seed(&self, input: &StartParams) -> Result<Option<Value>> {
+    fn run_seed(&self, input: &StartParams, grants: &protocol::Grants) -> Result<Option<Value>> {
         let snapshot = self.store.snapshot(&input.snapshot_id)?;
+        if grants.decision(Permission::ReadContext, snapshot.path.as_str())
+            == protocol::ToolPermissionMode::Deny
+        {
+            return Ok(None);
+        }
         ensure!(
             snapshot.session_id == input.session_id,
             "invalid_params: snapshot belongs to another session"
@@ -314,6 +316,7 @@ mod tests {
         let (runtime_tx, _runtime) = mpsc::channel(8);
         let mut service = Service {
             profiles: Default::default(),
+            confirmations: Default::default(),
             waiting_native: Default::default(),
             agents: agent::Registry::fixture(),
             store: Store::open(&db, root.path())?,

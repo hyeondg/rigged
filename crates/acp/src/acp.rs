@@ -72,6 +72,7 @@ struct Turn {
 
 #[derive(Debug)]
 enum Pending {
+    ToolDecision(String),
     Forward(String),
     New(String),
     Load { id: String, session: String },
@@ -86,7 +87,8 @@ enum Pending {
 impl Pending {
     fn belongs_to_turn(&self, session: &str) -> bool {
         match self {
-            Self::ReadDocument(id)
+            Self::ToolDecision(id)
+            | Self::ReadDocument(id)
             | Self::Capture(id)
             | Self::Start(id)
             | Self::Cancel(id)
@@ -99,8 +101,14 @@ impl Pending {
 
 #[derive(Debug)]
 enum ClientRequest {
-    Read { session: String, path: String },
-    Permission { session: String },
+    Read {
+        session: String,
+        path: String,
+    },
+    Permission {
+        session: String,
+        request_id: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -452,10 +460,20 @@ impl Adapter {
                 return self.capture(&session, &path, &file.content, false).await;
             }
             Input::Permission(id, result) => {
-                let Some(ClientRequest::Permission { session }) = self.client_pending.remove(&id)
+                let Some(ClientRequest::Permission {
+                    session,
+                    request_id,
+                }) = self.client_pending.remove(&id)
                 else {
                     return Ok(());
                 };
+                if let Some(request_id) = request_id {
+                    let approved = matches!(result.map(|response| response.outcome),
+                        Ok(schema::RequestPermissionOutcome::Selected(option)) if option.option_id.0.as_ref() == "allow-once");
+                    return self.request_owner(Method::PermissionRespond,
+                        json!({"request_id":request_id,"decision":if approved {"allow_once"} else {"deny"}}),
+                        Pending::ToolDecision(session)).await;
+                }
                 return self.permission(session, result).await;
             }
             Input::Request(request, responder) => (request, responder),
@@ -709,6 +727,9 @@ impl Adapter {
                     .unwrap_or("Teammates request failed");
                 let code = native_error_code(error["code"].as_str().unwrap_or("internal_error"));
                 return match pending {
+                    // Another owner connection may already have answered or the request expired.
+                    Pending::ToolDecision(_) if error["code"] == "permission_denied" => Ok(()),
+                    Pending::ToolDecision(session) => self.turn_error(&session, code, text).await,
                     Pending::Forward(id) | Pending::New(id) => self.error(id, code, text),
                     Pending::Load { id, session } => {
                         self.loading.remove(&session);
@@ -742,6 +763,7 @@ impl Adapter {
 
     async fn owner_reply(&mut self, pending: Pending, result: Value) -> Result<()> {
         match pending {
+            Pending::ToolDecision(_) => Ok(()),
             Pending::Forward(id) => self.reply(id, result),
             Pending::New(id) => {
                 let session = result["id"]
@@ -901,6 +923,19 @@ impl Adapter {
             return Ok(());
         }
         match event {
+            "permission.requested" if !turn.cancelled => {
+                let id = data["request_id"]
+                    .as_str()
+                    .context("missing permission request id")?;
+                let title = format!(
+                    "{} requests {} on {}",
+                    data["name"], data["tool"], data["target"]
+                );
+                let tool = ToolCall::new(id.to_owned(), title)
+                    .status(ToolCallStatus::Pending)
+                    .raw_input(data.clone());
+                self.ask_permission(&session, tool, "Allow once", "Deny", Some(id.to_owned()))
+            }
             "tool.called" => {
                 let turn = self
                     .turns
@@ -1003,6 +1038,17 @@ impl Adapter {
         } else {
             "Keep draft for explicit checked application"
         };
+        self.ask_permission(session, tool, name, "Reject proposal", None)
+    }
+
+    fn ask_permission(
+        &mut self,
+        session: &str,
+        tool: ToolCall,
+        name: &str,
+        reject: &str,
+        request_id: Option<String>,
+    ) -> Result<()> {
         let permission = schema::RequestPermissionRequest::new(
             session.to_owned(),
             tool.into(),
@@ -1014,7 +1060,7 @@ impl Adapter {
                 ),
                 schema::PermissionOption::new(
                     "reject-once",
-                    "Reject proposal",
+                    reject,
                     schema::PermissionOptionKind::RejectOnce,
                 ),
             ],
@@ -1032,6 +1078,7 @@ impl Adapter {
         self.client_pending.insert(
             key,
             ClientRequest::Permission {
+                request_id,
                 session: session.to_owned(),
             },
         );
@@ -1108,9 +1155,8 @@ impl Adapter {
         }
         turn.cancelled = true;
         self.client_pending.retain(|_, p| match p {
-            ClientRequest::Read { session: s, .. } | ClientRequest::Permission { session: s } => {
-                s != session
-            }
+            ClientRequest::Read { session: s, .. }
+            | ClientRequest::Permission { session: s, .. } => s != session,
         });
         match turn.stage {
             Stage::Committing | Stage::Rejecting | Stage::Starting | Stage::Capturing => Ok(()),
@@ -1169,9 +1215,8 @@ impl Adapter {
         self.pending
             .retain(|_, request| !request.belongs_to_turn(session));
         self.client_pending.retain(|_, request| match request {
-            ClientRequest::Read { session: id, .. } | ClientRequest::Permission { session: id } => {
-                id != session
-            }
+            ClientRequest::Read { session: id, .. }
+            | ClientRequest::Permission { session: id, .. } => id != session,
         });
     }
 

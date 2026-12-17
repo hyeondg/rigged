@@ -1088,12 +1088,14 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
         actor: match row.get_ref(8)?.as_str_or_null()? {
             None => None,
             Some(encoded) => {
-                let actor: protocol::Actor = serde_json::from_str(encoded)?;
-                // Old ACP manifests and native contexts stored grants outside the actor.
-                Some(match row.get_ref(9)?.as_str_or_null()? {
-                    Some(grants) => actor.with_grants(serde_json::from_str(grants)?),
-                    None => actor,
-                })
+                let mut actor: protocol::Actor = serde_json::from_str(encoded)?;
+                // Legacy manifests contain the already-intersected grants, even for children.
+                if matches!(actor.kind, protocol::ActorKind::Agent { .. })
+                    && let Some(grants) = row.get_ref(9)?.as_str_or_null()?
+                {
+                    actor.grants = serde_json::from_str::<protocol::Grants>(grants)?.effective();
+                }
+                Some(actor)
             }
         },
     })
@@ -1741,12 +1743,15 @@ mod tests {
                 params![hash, run.id],
             )?;
             let restored = store.get_run(&run.id)?;
-            assert_eq!(restored.agent()?.allows(Permission::ReadFile), can_read);
+            assert_eq!(
+                restored.agent()?.grants.enabled(Permission::ReadFile),
+                can_read
+            );
             let mut wire = json!(restored);
             wire["access"] = json!({"role":"human","grants":Grants::HUMAN});
             let decoded: Run = serde_json::from_value(wire)?;
             assert_eq!(decoded.agent()?.grants, restored.agent()?.grants);
-            assert!(!decoded.agent()?.allows(Permission::ProposeEdit));
+            assert!(!decoded.agent()?.grants.enabled(Permission::ProposeEdit));
         }
         Ok(())
     }

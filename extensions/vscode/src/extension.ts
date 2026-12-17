@@ -324,6 +324,25 @@ class Root {
         }
       },
       (name, data) => {
+        if (name === "permission.requested") {
+          void v.window
+            .showWarningMessage(
+              `${data.name} (${data.agent_id}) requests ${data.tool} on ${data.target}`,
+              { modal: true, detail: `${this.dir}\n${data.detail}` },
+              { title: "Allow once" },
+              { title: "Deny", isCloseAffordance: true },
+            )
+            .then((choice) =>
+              w
+                .request("permission.respond", {
+                  request_id: data.request_id,
+                  decision:
+                    choice?.title === "Allow once" ? "allow_once" : "deny",
+                })
+                .catch(message),
+            );
+          return;
+        }
         if (name === "responsibility.progress") {
           if (data.status !== "running") {
             const path = Object.keys(this.j.state.docs).find(

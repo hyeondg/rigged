@@ -1,4 +1,4 @@
-use crate::{ActorId, Grants, Permission, stable_uuid};
+use crate::{ActorId, Grants, Permission, ToolPermissionMode, stable_uuid};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -26,17 +26,19 @@ pub struct Actor {
 impl Actor {
     /// Applies the owner-selected profile after delegation and run-specific restrictions.
     pub fn with_grants(mut self, grants: Grants) -> Self {
-        if matches!(self.kind, ActorKind::Agent { .. }) {
-            self.grants = grants.effective();
-        }
+        self.grants = match self.kind {
+            ActorKind::Human => Grants::HUMAN,
+            ActorKind::Agent { parent_id: None } => grants.effective(),
+            ActorKind::Agent { parent_id: Some(_) } => grants.intersect(self.grants),
+        };
         self
     }
 
     /// Checks a tool operation independently of transport and resource scope.
-    pub fn allows(&self, permission: Permission) -> bool {
+    pub fn decision(&self, permission: Permission, target: &str) -> ToolPermissionMode {
         match self.kind {
-            ActorKind::Human => true,
-            ActorKind::Agent { .. } => self.grants.allows(permission),
+            ActorKind::Human => ToolPermissionMode::Allow,
+            ActorKind::Agent { .. } => self.grants.decision(permission, target),
         }
     }
 
@@ -45,7 +47,11 @@ impl Actor {
         match self.kind {
             ActorKind::Human => serde_json::json!({"role":"human","grants":Grants::HUMAN}),
             ActorKind::Agent { .. } => {
-                serde_json::json!({"role":"agent","grants":self.grants.effective()})
+                serde_json::json!({"role":"agent","grants":{
+                    "allow_read_file":self.grants.allow_read_file,
+                    "allow_read_context":self.grants.allow_read_context,
+                    "allow_drafts":self.grants.enabled(Permission::ProposeEdit)
+                }})
             }
         }
     }
@@ -84,15 +90,26 @@ impl Actor {
         }
     }
 
-    pub fn delegated_agent(name: &str, parent_id: ActorId) -> Self {
-        Self {
-            grants: Grants::default(),
+    /// A fork receives a fresh identity and a snapshot of its immediate parent's policy.
+    pub fn fork(&self) -> Result<Self> {
+        ensure!(
+            matches!(self.kind, ActorKind::Agent { .. }),
+            "only agents can fork"
+        );
+        Ok(Self {
             kind: ActorKind::Agent {
-                parent_id: Some(parent_id),
+                parent_id: Some(self.id),
             },
             id: ActorId::random(),
-            name: name.trim().to_owned(),
-        }
+            ..self.clone()
+        })
+    }
+
+    pub fn delegated_agent(&self, name: &str) -> Result<Self> {
+        ensure!(Self::valid_name(name), "invalid delegated agent name");
+        let mut child = self.fork()?;
+        child.name = name.trim().to_owned();
+        Ok(child)
     }
 }
 
@@ -183,7 +200,7 @@ mod tests {
             json!({"kind":"agent","id":parent.id,"name":"Lead","grants":Grants::default()})
         );
         let parent_id: ActorId = parent.id;
-        let child = Actor::delegated_agent("Reviewer", parent_id);
+        let child = parent.delegated_agent("Reviewer")?;
         let value = json!(child);
         assert_eq!(
             value,
@@ -196,14 +213,55 @@ mod tests {
     }
 
     #[test]
+    fn forks_preserve_restrictions_and_link_each_generation() -> Result<()> {
+        let mut root =
+            Actor::agent("owner", "lead", None).with_grants(serde_json::from_value(json!({
+                "tool_permissions":{"default":"deny","tools":{"read_file":{"default":"confirm"}}}
+            }))?);
+        let fork = root.fork()?;
+        assert_ne!(root.id, fork.id);
+        assert_eq!(root.name, fork.name);
+        assert_eq!(
+            fork.kind,
+            ActorKind::Agent {
+                parent_id: Some(root.id)
+            }
+        );
+        root.grants = Grants::HUMAN;
+        let child = fork.delegated_agent("Reviewer")?.with_grants(Grants::HUMAN);
+        assert_eq!(
+            child.kind,
+            ActorKind::Agent {
+                parent_id: Some(fork.id)
+            }
+        );
+        assert_eq!(
+            child.decision(Permission::ReadFile, "file"),
+            ToolPermissionMode::Confirm
+        );
+        assert_eq!(
+            child.decision(Permission::ReadContext, "file"),
+            ToolPermissionMode::Deny
+        );
+        assert!(Actor::human("owner", "local", "Human").fork().is_err());
+        assert!(root.delegated_agent(" ").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn grants_round_trip_without_changing_identity_or_parentage() -> Result<()> {
         let parent = Actor::agent("owner", "lead", None);
-        let child = Actor::delegated_agent("writer", parent.id).with_grants(Grants::HUMAN);
+        let child = parent
+            .with_grants(Grants::HUMAN)
+            .delegated_agent("writer")?;
         let mut wire = json!(child);
         let restored: Actor = serde_json::from_value(wire.clone())?;
         assert_eq!(restored.kind, child.kind);
         assert_eq!(restored.id, child.id);
-        assert!(restored.allows(Permission::ProposeEdit));
+        assert_eq!(
+            restored.decision(Permission::ProposeEdit, "demo"),
+            ToolPermissionMode::Allow
+        );
         wire.as_object_mut().unwrap().remove("grants");
         let legacy: Actor = serde_json::from_value(wire.clone())?;
         assert_eq!(legacy.grants, Grants::default());

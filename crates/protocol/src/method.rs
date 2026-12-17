@@ -103,6 +103,7 @@ methods! {
         MemorySearch => "memory.search",
     }
     is_permission {
+        PermissionRespond => "permission.respond",
         PermissionGrant => "permission.grant",
         PermissionRevoke => "permission.revoke",
     }

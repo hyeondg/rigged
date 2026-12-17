@@ -6,7 +6,7 @@ mod permission;
 pub use actor::{Actor, ActorKind};
 pub use identity::*;
 pub use method::Method;
-pub use permission::{Grants, Permission};
+pub use permission::{Grants, Permission, ToolPermissionMode, ToolPermissions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

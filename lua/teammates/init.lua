@@ -53,6 +53,20 @@ local cancel_run
 local request
 
 local function notification(event, data)
+  if event == 'permission.requested' then
+    local client = state.client
+    local label = string.format('Teammates · %s (%s) requests %s on %s · %s', data.name, data.agent_id, data.tool, data.target, data.detail)
+    vim.ui.select({ 'Deny', 'Allow once' }, { prompt = label:gsub('%c', ' ') }, function(choice)
+      if state.client == client and not client.closed then
+        client:request('permission.respond', { request_id = data.request_id, decision = choice == 'Allow once' and 'allow_once' or 'deny' }, function(err)
+          if err then
+            ui.error(err.message)
+          end
+        end)
+      end
+    end)
+    return
+  end
   if event == 'responsibility.progress' then
     if data.status ~= 'running' then
       local file = data.file_id

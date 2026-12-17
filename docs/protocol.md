@@ -160,7 +160,7 @@ Only a human with reply access to a specific thread can forward a reply
 to the editor dispatcher. Tool grants cannot authorize editor methods.
 
 The owner configures [agent grants](../README.md#actor-permissions)
-per native profile or ACP command. Missing agent grants default to false.
+per native profile or ACP command. Without a policy, missing grants default to false.
 Human actors carry all three grants. The owner checks tool requests
 independently of advertised capabilities. A forwarded
 task, peer question or spawned run can use only the read grants common to
@@ -763,7 +763,10 @@ paths against the root at capture time. Loading a capture never rereads the file
 
 `Session = {id,title,root,created_at}`.
 `Grants = {allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}`.
-The v1 `access` object is derived from `actor.kind` and `actor.grants` as `{role,grants}`.
+The v1 `access` object reports the role and three capability flags. A true
+flag can still require approval. `actor.grants` additionally carries the
+optional `tool_permissions` policy and any `inherited_permissions` from
+delegation or handoff. A run pins the effective policy to its snapshot.
 `Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,access?,status,generation,answer}`.
 `generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
 base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
@@ -1007,6 +1010,35 @@ The original range is never rewritten by rebinding. A resolution decision does
 not hide a newly observed reply; such a reply derives an open thread and its
 `reopened_by_reply_ids`. Concurrent binding or workflow decisions remain visible.
 
+### Tool confirmation
+
+Use [actor policies](../README.md#actor-permissions) to configure the five
+operations. Rust callers use `Actor::decision(permission, target)` to distinguish
+`Allow`, `Deny` and `Confirm`. `Grants::enabled` checks the capability ceiling
+only. `Actor::fork()` creates an independent agent with the same name and policy,
+a fresh ID and a link to its immediate parent. `delegated_agent(name)` calls
+`fork()` and validates the new name. Human actors cannot fork. Forking never
+copies pending requests, prior approvals, access to a connection or a run.
+
+For `Confirm`, the owner suspends the invocation and emits
+`permission.requested` to private editor connections. The payload includes
+`request_id`, `session_id`, `run_id`, `generation`, `actor_id`, `agent_id`,
+`name`, `tool`, `target` and `detail`. The ID is the stored request event ID.
+Send `permission.respond` with the received ID and either `allow_once` or `deny`.
+
+```json
+{"v":1,"id":"reply-1","method":"permission.respond","params":{"request_id":"<request UUID>","decision":"allow_once"}}
+```
+
+The first valid response consumes that request. The owner records
+`permission.resolved` before it resumes the invocation. No response within
+90 seconds means denial. Cancelling a run invalidates its pending requests.
+Replays and restarts cannot reauthorize calls. Shared guests cannot answer.
+The ACP adapter uses `session/request_permission` for each confirmation,
+including the initial disclosure of context when required. Rejecting that
+disclosure stops the run before the upstream command starts. Approval of
+a tool call and approval of a final edit are independent.
+
 ### Assignment and permission methods
 
 | Method | Params | Result/behavior |
@@ -1073,8 +1105,7 @@ actor under `_meta.teammates.actor` and its effective permissions under
 reports the human editor's access separately in
 `agentCapabilities._meta["teammates/editorAccess"]`. The owner resolves the
 selected agent from its registry on every turn. Client capabilities, supplied
-roles, grants and display names cannot change that decision. A user's
-one-time approval applies only to the proposal under review.
+roles, grants and display names cannot change that decision. Each approval applies only to the specific tool call or proposal under review.
 `teammates acp --db <file> --root <root> [--agent-id <id>]`
 uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
 methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and

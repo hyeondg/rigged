@@ -183,17 +183,21 @@ impl Service {
                 ],
             )?;
             let actor = string(input, "actor_id")?;
-            let profile = self.scheduled_profile(actor)?;
-            let revision = profile.revision()?;
             let allow_drafts = input.get("allow_drafts").map_or(Ok(false), |value| {
                 value.as_bool().context("invalid_params: expected boolean")
             })?;
-            ensure!(
-                !allow_drafts || profile.grants.allows(Permission::ProposeEdit),
-                "permission_denied: drafts disabled"
-            );
             let file = string(input, "file_id")?;
             let document = self.workspace.scoped_thread(thread)?.document(file, None)?;
+            let profile = self.scheduled_profile(actor)?;
+            let revision = profile.revision()?;
+            ensure!(
+                !allow_drafts
+                    || profile
+                        .grants
+                        .decision(Permission::ProposeEdit, document.path_str()?)
+                        != protocol::ToolPermissionMode::Deny,
+                "permission_denied: drafts disabled"
+            );
             ensure!(
                 document.path_candidates.len() == 1
                     && !document.retired
@@ -279,6 +283,7 @@ impl Service {
         plan.owner = json!(self.workspace.primary().local_actor());
         let (receipt, cancelled) = self.store.save_plan(&command, &plan, method, now)?;
         if let Some(id) = cancelled {
+            self.forget_confirmations(&id);
             if let Some(worker) = self.tasks.remove(&id) {
                 worker.abort();
             }
@@ -369,10 +374,11 @@ impl Service {
         if validate_source_path(&self.root, document.path_str()?).is_err() {
             return Ok(Err("path_unavailable"));
         }
+        profile.grants.scope_to_path(document.path_str()?);
         let actor = branch
             .agent_actor(&plan.actor_id, profile.name.as_deref())
-            .with_grants(profile.grants);
-        let fork = if actor.allows(Permission::ProposeEdit) {
+            .with_grants(profile.grants.clone());
+        let fork = if actor.grants.enabled(Permission::ProposeEdit) {
             Some(branch.stage_fork(&occurrence.source_version, actor.clone())?)
         } else {
             None

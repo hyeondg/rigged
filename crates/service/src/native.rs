@@ -46,12 +46,20 @@ impl Profile {
         if limit == 0 {
             self.peers.clear();
             self.subagents.clear();
+        } else {
+            self.peers.retain(|id| {
+                self.grants.decision(Permission::Message, id) != protocol::ToolPermissionMode::Deny
+            });
+            self.subagents.retain(|id| {
+                self.grants.decision(Permission::SpawnAgent, id)
+                    != protocol::ToolPermissionMode::Deny
+            });
         }
     }
 
     fn restrict_to(&mut self, source: Grants) {
         self.restrict(0);
-        self.grants = self.grants.intersect(source);
+        self.grants = self.grants.clone().intersect(source);
     }
 
     fn credential(&self) -> Option<String> {
@@ -128,11 +136,12 @@ impl Profiles {
             .iter()
             .map(|(id, profile)| {
                 let actor_id = format!("native:{id}");
-                let actor = workspace.primary().agent_actor(&actor_id, profile.name.as_deref());
+                let actor = workspace.primary().agent_actor(&actor_id, profile.name.as_deref())
+                    .with_grants(profile.grants.clone());
                 Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
                 "profile_revision":profile.revision()?,"kind":"agent",
-                "allow_read_file":profile.grants.allow_read_file,"allow_read_context":profile.grants.allow_read_context,
-                "allow_drafts":profile.grants.allows(Permission::ProposeEdit),"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
+                "tool_permissions":actor.grants.tool_permissions,"allow_read_file":actor.grants.allow_read_file,"allow_read_context":actor.grants.allow_read_context,
+                "allow_drafts":actor.grants.allow_drafts,"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
                 "accept_handoffs_from":profile.accept_handoffs_from}))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -289,6 +298,7 @@ impl Service {
                     string(input, "generation")?,
                     &context,
                 )?;
+                self.forget_confirmations(id);
                 if let Some(task) = self.tasks.remove(id) {
                     task.abort();
                 }
@@ -332,9 +342,6 @@ impl Service {
         );
         let revision = profile.revision()?;
         profile.restrict(limit);
-        let allow_subagent_drafts =
-            profile.grants.allows(Permission::ProposeEdit) && !profile.subagents.is_empty();
-        profile.grants.allow_drafts &= !input.delegate_drafts_only;
         let turns = input.limits.max_model_calls.unwrap_or(8);
         let tools = input.limits.max_tool_calls.unwrap_or(16);
         ensure!(
@@ -355,11 +362,14 @@ impl Service {
             document.byte_length() <= 256 * 1024,
             "budget_exceeded: native file exceeds 256 KiB"
         );
+        profile.grants.scope_to_path(document.path_str()?);
+        let allow_subagent_drafts = profile.grants.allow_drafts && !profile.subagents.is_empty();
+        profile.grants.allow_drafts &= !input.delegate_drafts_only;
         let actor = self
             .workspace
             .primary()
             .agent_actor(&input.actor_id, profile.name.as_deref())
-            .with_grants(profile.grants);
+            .with_grants(profile.grants.clone());
         let context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
@@ -403,6 +413,80 @@ impl Service {
     }
 
     pub(super) async fn native_message(&mut self, message: RequestMessage) -> Result<()> {
+        use model::Input;
+        use protocol::ToolPermissionMode;
+        if let Action::Invoke(call, input) = &message.action {
+            let (run, context) = self.native_run(&message.run_id)?;
+            if run.status != "running" || run.generation != message.generation {
+                drop(
+                    message
+                        .reply
+                        .send(Err(anyhow::anyhow!("stale_generation: inactive run"))),
+                );
+                return Ok(());
+            }
+            // Replaying a completed call returns its original result without a new prompt.
+            if let Some(result) = self.store.previous_invocation(&run, call).transpose() {
+                drop(message.reply.send(result));
+                return Ok(());
+            }
+            let path = string(&context, "path")?;
+            let file = string(&context, "file_id")?;
+            let scope = match input {
+                Input::Read(id) if id == file => Some((Permission::ReadFile, path)),
+                Input::Memory(id) if id == file => Some((Permission::ReadContext, path)),
+                Input::Propose(_) => Some((Permission::ProposeEdit, path)),
+                Input::Coordinate { actor, .. } => {
+                    let (permission, list) = if call.name == "spawn_agent" {
+                        (Permission::SpawnAgent, "subagents")
+                    } else {
+                        (Permission::Message, "peers")
+                    };
+                    context[list]
+                        .as_array()
+                        .filter(|ids| ids.iter().any(|id| id == actor))
+                        .map(|_| (permission, actor.as_str()))
+                }
+                _ => None,
+            };
+            if let Some((permission, target)) = scope {
+                match run.agent()?.decision(permission, target) {
+                    ToolPermissionMode::Deny => return self.execute_native(message, false).await,
+                    ToolPermissionMode::Allow => {}
+                    ToolPermissionMode::Confirm => {
+                        let detail = match input {
+                            Input::Coordinate { prompt, .. } => prompt.clone(),
+                            Input::Propose(patch) => patch.reason.chars().take(1024).collect(),
+                            _ => call.name.clone(),
+                        };
+                        return self
+                            .confirm(
+                                run.id,
+                                run.generation,
+                                permission,
+                                target.to_owned(),
+                                detail,
+                                confirmation::Invocation::Native(Box::new(message)),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        self.execute_native(message, true).await
+    }
+
+    pub(super) async fn execute_native(
+        &mut self,
+        mut message: RequestMessage,
+        allowed: bool,
+    ) -> Result<()> {
+        if message.reply.is_closed() {
+            return Ok(());
+        }
+        if !allowed && let Action::Invoke(_, input) = &mut message.action {
+            *input = model::Input::Forbidden;
+        }
         let RequestMessage {
             run_id,
             generation,
@@ -412,6 +496,7 @@ impl Service {
         let terminal = matches!(action, Action::Finish(_));
         let result = self.native_action(&run_id, &generation, action);
         if terminal {
+            self.forget_confirmations(&run_id);
             self.tasks.remove(&run_id);
         }
         match result {
@@ -516,14 +601,14 @@ impl Service {
             Input::Read(id) | Input::Memory(id) if id != file => {
                 Ok(Outcome::Denied("permission_denied"))
             }
-            Input::Read(_) if actor.allows(Permission::ReadFile) => {
+            Input::Read(_) if actor.grants.enabled(Permission::ReadFile) => {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
                     json!({"thread_id":thread,"version":version,"file_id":file,
                     "path":snapshot.path,"content_hash":snapshot.text_hash(),"text":snapshot.text()}),
                 ))
             }
-            Input::Memory(_) if actor.allows(Permission::ReadContext) => {
+            Input::Memory(_) if actor.grants.enabled(Permission::ReadContext) => {
                 let page = self.workspace.memory(
                     Method::MemoryForFile,
                     &json!({"thread_id":thread,"file_id":file,"version":version}),
@@ -544,7 +629,7 @@ impl Service {
                     "evidence":evidence,"discussion_ids":item["discussion_ids"]}),
                 ))
             }
-            Input::Propose(patch) if actor.allows(Permission::ProposeEdit) => {
+            Input::Propose(patch) if actor.grants.enabled(Permission::ProposeEdit) => {
                 let branch = self.workspace.scoped_thread(thread)?;
                 let current = branch.document(file, None)?;
                 if current.retired
@@ -586,9 +671,6 @@ impl Service {
         prompt: String,
         name: Option<String>,
     ) -> Result<Dispatch> {
-        if let Some(saved) = self.store.previous_invocation(parent, &call)? {
-            return Ok(Dispatch::Immediate(saved));
-        }
         let deny = |store: &mut Store, code| {
             store
                 .native_result(&parent.id, &parent.generation, &call, Outcome::Denied(code))
@@ -629,9 +711,6 @@ impl Service {
         };
         let profile_revision = profile.revision()?;
         let author = parent.agent()?;
-        let mut source = author.grants;
-        source.allow_drafts = spawn && context["allow_subagent_drafts"] == true;
-        profile.restrict_to(source);
         let thread = string(context, "thread_id")?;
         let file = string(context, "file_id")?.to_owned();
         let version = context["version"]
@@ -640,9 +719,8 @@ impl Service {
         let branch = self.workspace.scoped_thread(thread)?;
         let document = branch.document(&file, Some(version))?;
         let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
-        let (identity, child_actor, fork) = if spawn {
-            let child =
-                Actor::delegated_agent(name.as_deref().unwrap_or(&profile_actor.name), author.id);
+        let (identity, mut child_actor, fork) = if spawn {
+            let child = author.delegated_agent(name.as_deref().unwrap_or(&profile_actor.name))?;
             (
                 format!("native:subagent:{}", child.id),
                 child,
@@ -651,6 +729,17 @@ impl Service {
         } else {
             (actor.clone(), profile_actor, None)
         };
+        // Draft-only delegation reserves this capability for the child. The
+        // parent's path rules and the destination profile still constrain it.
+        let mut source = if spawn {
+            child_actor.grants.clone()
+        } else {
+            author.grants.clone()
+        };
+        source.allow_drafts = spawn && context["allow_subagent_drafts"] == true;
+        profile.restrict_to(source);
+        profile.grants.scope_to_path(document.path_str()?);
+        child_actor.grants = profile.grants.clone();
         let turns =
             serde_json::from_value::<usize>(context["limits"]["max_model_calls"].clone())?.min(4);
         let tools =
@@ -665,7 +754,7 @@ impl Service {
             "task_id":task,"revision":if spawn {json!(0)} else {context["revision"].clone()},
             "thread_id":scope["thread_id"],"version":scope["version"],"file_id":file,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":profile_revision,
-            "actor":child_actor.with_grants(profile.grants),"profile_actor_id":actor,"model":profile.model,
+            "actor":child_actor,"profile_actor_id":actor,"model":profile.model,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":0},
             "parent":{"task_id":context["task_id"],"run_id":parent.id,"generation":parent.generation,"actor_id":parent.agent_id,
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
@@ -696,6 +785,7 @@ impl Service {
             .collect();
         for child in abandoned {
             self.waiting_native.remove(&child);
+            self.forget_confirmations(&child);
             if let Some(task) = self.tasks.remove(&child) {
                 task.abort();
             }
@@ -788,7 +878,8 @@ impl Service {
         let key = profile
             .credential()
             .context("unavailable: missing native provider credential")?;
-        profile.restrict_to(run.agent()?.grants);
+        profile.restrict_to(run.agent()?.grants.clone());
+        profile.grants.scope_to_path(string(context, "path")?);
         let file = string(context, "file_id")?.to_owned();
         let version = context["version"]
             .as_str()
@@ -808,7 +899,7 @@ impl Service {
             self.workspace
                 .primary()
                 .agent_actor(actor, profile.name.as_deref())
-                .with_grants(profile.grants)
+                .with_grants(profile.grants.clone())
         );
         next["profile_revision"] = profile_revision.into();
         next["model"] = json!(profile.model);
@@ -828,6 +919,7 @@ impl Service {
             context: &next,
         };
         let (successor, receipt) = self.store.accept_handoff(&command, run, &expected, input)?;
+        self.forget_confirmations(&run.id);
         if let Some(task) = self.tasks.remove(&run.id) {
             task.abort();
         }

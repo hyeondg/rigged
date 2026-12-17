@@ -88,10 +88,11 @@ class Client:
         cwd: Path | None = None,
         treesitter_config: Path | None = None,
         socket_path: Path | None = None,
+        agent_config: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
         environment["TEAMMATES_ACP_CONFIG"] = str(
-            Path(__file__).with_name("agents.json").resolve()
+            agent_config or Path(__file__).with_name("agents.json").resolve()
         )
         command = [
             str(BINARY),
@@ -383,6 +384,49 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(parsed["language"], "rust")
         self.assertEqual(
             [item["name"] for item in parsed["occurrences"]], ["configured"]
+        )
+
+    def test_confirmed_tools_do_not_approve_the_final_edit(self) -> None:
+        self.client.close()
+        config = self.root / "agents.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "teammates": {
+                            "command": str(
+                                Path(__file__).with_name("acp_agent.py").resolve()
+                            ),
+                            "args": ["edit"],
+                            "tool_permissions": {},
+                        }
+                    }
+                }
+            )
+        )
+        self.client = Client(self.root, self.db, agent_config=config)
+        self.addCleanup(self.client.close)
+        self.client.initialize()
+        document = self.document()
+        session = self.client.new_session(self.root)
+        turn = self.prompt(session, document)
+        for operation in ("read_context", "read_file", "propose_edit"):
+            request = self.client.permission()
+            self.assertEqual(
+                request["params"]["toolCall"]["rawInput"]["tool"], operation
+            )
+            self.client.decide(request, "allow-once")
+        review = self.client.permission()
+        self.assertEqual(
+            review["params"]["toolCall"]["content"][0]["newText"], "after\n"
+        )
+        self.client.decide(review, "reject-once")
+        self.assertEqual(self.client.response(turn)["result"]["stopReason"], "end_turn")
+        self.assertEqual(
+            self.client.request(
+                "_teammates/document.read", {"document_id": document["document_id"]}
+            )["text"],
+            "before\n",
         )
 
     def test_review_permission_applies_only_to_canonical_document(self) -> None:

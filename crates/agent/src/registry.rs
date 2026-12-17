@@ -19,11 +19,11 @@ pub struct Command {
 
 impl Command {
     pub fn actor(&self, replica: &str, id: &str) -> Actor {
-        Actor::agent(replica, id, self.name.as_deref()).with_grants(self.grants)
+        Actor::agent(replica, id, self.name.as_deref()).with_grants(self.grants.clone())
     }
 
     pub fn grants(&self) -> Grants {
-        self.grants.effective()
+        self.grants.clone().effective()
     }
 }
 
@@ -140,7 +140,7 @@ impl Registry {
                     grants: Grants {
                         allow_read_file: true,
                         allow_read_context: true,
-                        allow_drafts: true,
+                        ..Grants::HUMAN
                     },
                     name: None,
                     command: "false".into(),

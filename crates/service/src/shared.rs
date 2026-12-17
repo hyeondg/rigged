@@ -125,6 +125,7 @@ async fn listen_inner(
     } = language_services;
     let service = Service {
         profiles: native::Profiles::load()?,
+        confirmations: HashMap::new(),
         waiting_native: HashMap::new(),
         agents: agent::Registry::load()?,
         store,

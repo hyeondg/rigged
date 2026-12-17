@@ -402,6 +402,103 @@ class NativeTeammateTests(unittest.TestCase):
     def get_children(self):
         return self.client.request("agent.get", self.scope)["dependents"]
 
+    def test_actor_policy_confirm_is_one_shot_and_path_bound(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        config["profiles"]["review"]["tool_permissions"] = {
+            "default": "deny",
+            "tools": {"read_file": {"always_confirm": [{"pattern": r"^DEMO\.rs$"}]}},
+        }
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin()
+        tools = self.receive()["tools"]
+        self.assertEqual([tool["function"]["name"] for tool in tools], ["read_file"])
+        self.respond(self.read, self.memory)
+        event = self.client.event("permission.requested", self.scope["run_id"])
+        self.assertEqual((event["tool"], event["target"]), ("read_file", "demo.rs"))
+        self.assertFalse(self.get_children())
+        response = dict(request_id=event["request_id"], decision="allow_once")
+        self.client.request("permission.respond", response)
+        self.assertEqual(
+            self.client.request_raw("permission.respond", response)["error"]["code"],
+            "permission_denied",
+        )
+        result = self.results()
+        self.assertEqual(result["r"]["text"], "pinned\n")
+        self.assertEqual(result["m"]["error"], "permission_denied")
+        self.respond(self.call("another", "read_file", file_id=self.file))
+        another = self.client.event("permission.requested", self.scope["run_id"])
+        self.client.request(
+            "permission.respond",
+            dict(request_id=another["request_id"], decision="deny"),
+        )
+        self.assertEqual(self.results()["another"]["error"], "permission_denied")
+        self.respond()
+        self.finish()
+
+    def test_cancel_fences_a_pending_permission(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        config["profiles"]["review"]["tool_permissions"] = {}
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin()
+        self.receive()
+        self.respond(self.read)
+        event = self.client.event("permission.requested", self.scope["run_id"])
+        self.client.request(
+            "agent.cancel", dict(self.scope, op_id=fixture_uuid("stop"), generation="0")
+        )
+        late = self.client.request_raw(
+            "permission.respond",
+            dict(request_id=event["request_id"], decision="allow_once"),
+        )
+        self.assertEqual(late["error"]["code"], "permission_denied")
+        self.assertFalse(any(item["kind"] == "tool.result" for item in self.events()))
+
+    def test_spawn_inherits_confirm_and_cannot_bypass_parent_deny(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        config["profiles"]["review"]["tool_permissions"] = {
+            "default": "allow",
+            "tools": {
+                "spawn_agent": {"default": "confirm"},
+                "read_file": {"default": "confirm"},
+                "read_context": {"default": "deny"},
+            },
+        }
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin(limits={"max_delegations": 1})
+        self.receive()
+        self.respond(self.spawn())
+        event = self.client.event("permission.requested", self.scope["run_id"])
+        self.assertEqual(
+            (event["tool"], event["target"]), ("spawn_agent", "native:writer")
+        )
+        self.assertFalse(self.get_children())
+        self.client.request(
+            "permission.respond",
+            dict(request_id=event["request_id"], decision="allow_once"),
+        )
+        self.receive()
+        self.respond(self.read, self.memory)
+        child = self.get_children()[0]
+        event = self.client.event("permission.requested", child["run_id"])
+        self.assertEqual(event["tool"], "read_file")
+        self.client.request(
+            "permission.respond",
+            dict(request_id=event["request_id"], decision="allow_once"),
+        )
+        result = self.results()
+        self.assertEqual(result["r"]["text"], "pinned\n")
+        self.assertEqual(result["m"]["error"], "permission_denied")
+        self.respond()
+        self.results()
+        self.respond()
+        self.finish()
+
     def test_no_grants_denies_fabricated_calls(self):
         self.client.close()
         config = json.loads(self.config.read_text())

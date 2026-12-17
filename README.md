@@ -280,9 +280,52 @@ connection. WebSocket guests remain limited to the resources shared with
 them. Configured and spawned agents share the Agent role. A spawned agent
 records its parent and receives a distinct UUID.
 
-Agents receive the task prompt and have no workspace permissions by default.
-Set these flags on each trusted native profile or ACP command, then restart
-the owner. Existing configurations also need explicit grants.
+Set `tool_permissions` on an individual native profile or ACP command and
+restart the owner. The following example allows ordinary source reads, asks
+before reading private source files, blocks secrets, and asks before drafting.
+
+```json
+{
+  "tool_permissions": {
+    "default": "deny",
+    "tools": {
+      "read_file": {
+        "always_allow": [{ "pattern": "^src/" }],
+        "always_confirm": [{ "pattern": "^src/private/" }],
+        "always_deny": [{ "pattern": "(^|/)secrets/" }]
+      },
+      "propose_edit": { "default": "confirm" }
+    }
+  }
+}
+```
+
+Rules follow [Zed's tool permission model](https://zed.dev/docs/ai/tool-permissions).
+The owner checks resource limits first, then matching `always_deny`,
+`always_confirm` and `always_allow` rules in that order, followed by the
+tool default and the actor default. An empty `tool_permissions` object asks
+for confirmation. Regular expressions ignore case unless a rule sets
+`"case_sensitive": true`.
+
+| Tool | Input matched by rules |
+| --- | --- |
+| `read_file` | Pinned project-relative file path |
+| `read_context` (alias `memory_for_file`) | Assigned file path, including when sending ACP history and workspace context |
+| `propose_edit` (alias `propose_patch`) | Pinned project-relative file path |
+| `message`, `spawn_agent` | Destination profile ID such as `native:reviewer` |
+
+Native coordination also requires a configured peer or subagent and an
+available delegation budget. A fork receives a new UUID and a copy of its
+parent's policy. Delegation and handoff enforce both profiles. A denial wins
+over a confirmation, and either profile can require confirmation.
+
+Neovim, VS Code and ACP clients can approve a [single invocation](docs/protocol.md#tool-confirmation).
+Approval expires after 90 seconds. Approving a draft request leaves normal
+review and direct-edit authorization in force.
+
+Without `tool_permissions`, the following flags retain their original meaning
+and default to false. With a policy, omitted flags defer to that policy.
+An explicit false always disables the corresponding capability.
 
 | Grant | Native agent | ACP agent |
 | --- | --- | --- |
@@ -501,7 +544,8 @@ Teammates starts a fresh process per run and supplies the prompt. With context
 access, the agent also receives session history and pinned context. Authorized
 ACP file reads return the captured document, including
 unsaved text. A full-file write after a read stages one proposal. Teammates
-declines agent permission requests. **Only register trusted commands.** The
+declines arbitrary permission requests initiated by the external command.
+Only the owner can issue a tool confirmation. **Only register trusted commands.** The
 process runs with the owner's OS permissions and environment in the project
 directory. ACP checks do not sandbox it. Check where each agent sends data
 before sharing private code or comments.

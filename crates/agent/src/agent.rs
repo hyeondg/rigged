@@ -15,7 +15,9 @@ use agent_client_protocol::v1::schema::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use protocol::{Actor, ActorId, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Permission, Snapshot};
+use protocol::{
+    Actor, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Permission, Snapshot, ToolPermissionMode,
+};
 pub use registry::{Command, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,6 +54,12 @@ pub struct AgentOutput {
 
 #[derive(Debug)]
 pub enum AgentEvent {
+    Confirm {
+        permission: Permission,
+        target: String,
+        detail: String,
+        reply: oneshot::Sender<bool>,
+    },
     Lookup {
         query: ContextRead,
         reply: oneshot::Sender<std::result::Result<Value, String>>,
@@ -113,9 +121,38 @@ struct RunTools {
     events: mpsc::Sender<AgentEvent>,
 }
 
+async fn authorize(
+    actor: &Actor,
+    events: &mpsc::Sender<AgentEvent>,
+    permission: Permission,
+    target: &str,
+    detail: &str,
+) -> Result<()> {
+    match actor.decision(permission, target) {
+        ToolPermissionMode::Allow => return Ok(()),
+        ToolPermissionMode::Deny => bail!("permission_denied: tool blocked by policy"),
+        ToolPermissionMode::Confirm => {}
+    }
+    let (reply, receive) = oneshot::channel();
+    events
+        .send(AgentEvent::Confirm {
+            permission,
+            target: target.to_owned(),
+            detail: detail.to_owned(),
+            reply,
+        })
+        .await
+        .context("owner disconnected")?;
+    ensure!(
+        receive.await.unwrap_or(false),
+        "permission_denied: tool was not approved"
+    );
+    Ok(())
+}
+
 impl RunTools {
     fn require(&self, permission: Permission) -> Result<(), ToolError> {
-        if self.actor.allows(permission) {
+        if self.actor.grants.enabled(permission) {
             Ok(())
         } else {
             Err(ToolError(
@@ -326,7 +363,7 @@ fn callback_permission(method: &str) -> Option<Permission> {
 }
 
 fn supports(actor: &Actor, method: &str) -> bool {
-    callback_permission(method).is_some_and(|permission| actor.allows(permission))
+    callback_permission(method).is_some_and(|permission| actor.grants.enabled(permission))
 }
 
 fn client_capabilities(actor: &Actor) -> ClientCapabilities {
@@ -355,24 +392,26 @@ impl Subagents {
     fn update(
         &mut self,
         root: &str,
-        root_actor: ActorId,
+        root_actor: &Actor,
         parent: &str,
         update: &SubagentUpdate,
     ) -> Result<&Actor> {
-        let parent_id = if parent == root {
+        let source = if parent == root {
             root_actor
         } else {
-            self.0.get(parent).context("unknown ACP parent session")?.id
+            self.0.get(parent).context("unknown ACP parent session")?
         };
         let child = update.session_id.0.as_ref();
         ensure!(
             child != root && !child.is_empty() && child.len() <= 1024,
             "invalid ACP child session"
         );
-        let actor = self
-            .0
-            .entry(child.to_owned())
-            .or_insert_with(|| Actor::delegated_agent("Subagent", parent_id));
+        let parent_id = source.id;
+        if !self.0.contains_key(child) {
+            let actor = source.delegated_agent("Subagent")?;
+            self.0.insert(child.to_owned(), actor);
+        }
+        let actor = self.0.get_mut(child).context("missing child session")?;
         ensure!(
             actor.kind
                 == protocol::ActorKind::Agent {
@@ -449,9 +488,9 @@ impl Connection {
                     && (active || self.subagents.0.contains_key(parent))
                 {
                     let update: SubagentUpdate = serde_json::from_value(args["update"].clone())?;
-                    let actor =
-                        self.subagents
-                            .update(root, self.tools.actor.id, parent, &update)?;
+                    let actor = self
+                        .subagents
+                        .update(root, &self.tools.actor, parent, &update)?;
                     record(
                         &self.tools.events,
                         "acp.subagent_update",
@@ -506,6 +545,7 @@ impl Connection {
                     "only the captured document is available"
                 );
                 let path = snapshot.path.as_str().to_owned();
+                authorize(&tools.actor, &tools.events, permission, &path, method).await?;
                 let base_hash = snapshot.blob_hash().as_str().to_owned();
                 if matches!(permission, Permission::ReadFile) {
                     ensure!(
@@ -566,8 +606,17 @@ impl Connection {
                     }
                     _ => bail!("unknown context query"),
                 };
+                authorize(
+                    &tools.actor,
+                    &tools.events,
+                    permission,
+                    snapshot.path.as_str(),
+                    name,
+                )
+                .await?;
                 Ok(tools.lookup(name, args, query).await?)
             }
+            Permission::Message | Permission::SpawnAgent => bail!("unsupported ACP request"),
         }
     }
 }
@@ -580,11 +629,23 @@ pub async fn run(
     events: mpsc::Sender<AgentEvent>,
 ) -> Result<AgentOutput> {
     let actor = &input.actor;
+    let mut expected = command.grants();
+    expected.scope_to_path(input.snapshot.path.as_str());
     ensure!(
         matches!(actor.kind, protocol::ActorKind::Agent { parent_id: None })
-            && actor.grants == command.grants(),
+            && actor.grants == expected,
         "permission_denied: actor does not match the configured agent"
     );
+    if supports(actor, CONTEXT) {
+        authorize(
+            actor,
+            &events,
+            Permission::ReadContext,
+            input.snapshot.path.as_str(),
+            "Include session history and pinned workspace context in the prompt",
+        )
+        .await?;
+    }
     let mut child = tokio::process::Command::new(command.command)
         .args(command.args)
         .current_dir(&root)
@@ -605,6 +666,10 @@ pub async fn run(
     if supports(actor, CONTEXT) {
         context["history"] = input.history;
         context["workspace"] = input.workspace_context.clone();
+        // Rule patterns can contain private filenames unrelated to this run.
+        if context["workspace"]["actor"].is_object() {
+            context["workspace"]["actor"]["grants"] = actor.access_metadata()["grants"].take();
+        }
     }
     let mut connection = Connection {
         subagents: Subagents::default(),
@@ -716,7 +781,7 @@ mod tests {
     #[test]
     fn child_sessions_preserve_identity_and_parentage() -> Result<()> {
         let mut children = Subagents::default();
-        let root = ActorId::random();
+        let root = &Actor::agent("owner", "fixture", None);
         let child = SubagentUpdate::new("child").title("Reviewer");
         let id = children.update("root", root, "root", &child)?.id;
         let updated = children.update("root", root, "root", &SubagentUpdate::new("child"))?;
@@ -745,8 +810,9 @@ mod tests {
                 allow_read_file: flags & 1 != 0,
                 allow_read_context: flags & 2 != 0,
                 allow_drafts: flags & 4 != 0,
+                ..Grants::default()
             };
-            let actor = &Actor::agent("owner", "fixture", None).with_grants(grants);
+            let actor = &Actor::agent("owner", "fixture", None).with_grants(grants.clone());
             let capabilities = client_capabilities(actor);
             let meta = capabilities.meta.context("missing access metadata")?;
             assert!(!supports(actor, REQUEST_PERMISSION));
@@ -805,7 +871,7 @@ mod tests {
                 actor: Actor::agent("owner", "fixture", None).with_grants(Grants {
                     allow_read_file: true,
                     allow_read_context: true,
-                    allow_drafts: true,
+                    ..Grants::HUMAN
                 }),
                 snapshot,
                 workspace_context: json!({"available":true,"version":"test-view","annotations":[],"symbols":[],"scope":"registered_documents"}),
