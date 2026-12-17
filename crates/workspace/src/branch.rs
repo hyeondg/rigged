@@ -40,15 +40,13 @@ impl Thread {
     }
 
     pub(super) fn stream_id(&self) -> String {
-        self.branch.as_ref().map_or_else(
+        self.stream_for(self.branch.as_ref().map(|branch| branch.id))
+    }
+
+    pub(super) fn stream_for(&self, branch: Option<ThreadId>) -> String {
+        branch.map_or_else(
             || self.replica_id(),
-            |branch| {
-                stable_uuid(
-                    "stream",
-                    format!("{}/{}", self.context.replica_id, branch.id),
-                )
-                .to_string()
-            },
+            |id| stable_uuid("stream", format!("{}/{id}", self.context.replica_id)).to_string(),
         )
     }
 }
@@ -303,7 +301,6 @@ impl Thread {
             "idempotency_conflict: operation already used for a mutation"
         );
         let parent = self.thread_id();
-        let base = string(input, "version")?;
         let fingerprint = hash(&serde_json::to_vec(input)?);
         if let Some((previous, receipt)) = self
             .connection
@@ -320,6 +317,11 @@ impl Thread {
             );
             return Ok(serde_json::from_str(&receipt)?);
         }
+        // Resolve an omitted cursor only after replaying any earlier receipt.
+        let base = match input.get("version") {
+            None => self.head_version(),
+            Some(_) => string(input, "version")?,
+        };
         let fork = self.stage_fork(base, self.local_actor())?;
         let tx = self
             .connection
@@ -359,8 +361,8 @@ impl Thread {
         Ok(StagedFork::new(receipt, inherited, snapshot))
     }
 
-    pub(super) fn thread_children(&self, input: &Value) -> Result<Value> {
-        let parent = self.thread_id();
+    pub(super) fn thread_children(&self, parent: ThreadId, input: &Value) -> Result<Value> {
+        let parent = parent.to_string();
         let after = page_index(input, "after")?;
         let head: i64 = self.connection.query_row(
             "SELECT coalesce(max(ordinal),0) FROM thread_forks WHERE parent_id=?",
@@ -462,14 +464,14 @@ impl Thread {
     }
 }
 
-fn page_index(input: &Value, field: &str) -> Result<i64> {
+pub(super) fn page_index(input: &Value, field: &str) -> Result<i64> {
     if input.get(field).is_none() {
         return Ok(0);
     }
     Ok(i64::try_from(integer(input, field)?)?)
 }
 
-fn page_size(input: &Value) -> Result<i64> {
+pub(super) fn page_size(input: &Value) -> Result<i64> {
     if input.get("limit").is_none() {
         return Ok(64);
     }

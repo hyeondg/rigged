@@ -208,6 +208,12 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             request(&mut socket, Method::ThreadHistory, head).await?["error"]["code"],
             "permission_denied"
         );
+        for method in [Method::ThreadList, Method::ThreadAncestry] {
+            assert_eq!(
+                request(&mut socket, method, json!({})).await?["error"]["code"],
+                "permission_denied"
+            );
+        }
         let query = json!({"query":"new reply"});
         let memory = owner(&path, Method::MemoryRelated, query.clone()).await?;
         assert_eq!(

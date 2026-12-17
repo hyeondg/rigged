@@ -22,6 +22,7 @@ const hooks = registerHooks({
 });
 const { Reviews } = require("../dist/review");
 const { responsibilities } = require("../dist/responsibilities");
+const { threadHistory } = require("../dist/threadHistory");
 hooks.deregister();
 
 test("coordination requires a separate choice and keeps draft branches directly reviewable", async () => {
@@ -148,4 +149,90 @@ test("responsibilities require explicit activation and revision-bound approval",
   assert.equal(calls[2][1].expected_revision, 2);
   assert.equal(calls[2][1].occurrence_id, "slot");
   assert.equal(calls[2][1].prompt, "Review this file");
+});
+
+test("thread history pins the tail and shows the original fork point without switching branches", async () => {
+  const requests = [];
+  const wire = {
+    async request(method, params) {
+      requests.push(method);
+      switch (method) {
+        case "thread.list":
+          if (!params.offset)
+            return { items: [], done: false, next: 64, revision: 91 };
+          assert.deepEqual(params, { offset: 64, revision: 91 });
+          return {
+            items: [{ kind: "fork", thread_id: "child", updated_at: 1 }],
+            done: true,
+          };
+        case "thread.read":
+          assert.equal(params.thread_id, "child");
+          return {
+            thread_id: "child",
+            version: "tip",
+            stream_id: "stream",
+            through: 90,
+          };
+        case "thread.ancestry":
+          return {
+            done: true,
+            items: [
+              {
+                parent: { thread_id: "parent", version: "base" },
+                inherited_through: 89,
+              },
+            ],
+          };
+        case "thread.history":
+          assert.equal(params.stream_id, "stream");
+          assert.equal(params.through, 90);
+          assert.equal(params.after, 26);
+          return {
+            items: [
+              {
+                sequence: 89,
+                method: "document.open",
+                inherited: true,
+                origin_thread_id: "parent",
+                delta_id: "old",
+              },
+              {
+                sequence: 90,
+                method: "document.edit",
+                inherited: false,
+                delta_id: "new",
+              },
+            ],
+          };
+        default:
+          assert.fail(method);
+      }
+    },
+  };
+  exports.window.showQuickPick = async (items) => items[0];
+  exports.workspace.openTextDocument = async (doc) => doc;
+  exports.ViewColumn = { Beside: 2 };
+  exports.window.showTextDocument = async ({ content }) => {
+    assert.match(content, /Parent parent\n  Fork point base/);
+    assert.match(
+      content,
+      /#90  document.edit[\s\S]+#89  document.open  · inherited from parent/,
+    );
+    assert.match(content, /26 earlier changes retained/);
+  };
+  await threadHistory(wire);
+  assert.deepEqual(requests, [
+    "thread.list",
+    "thread.list",
+    "thread.read",
+    "thread.ancestry",
+    "thread.history",
+  ]);
+  requests.length = 0;
+  await threadHistory(wire, "child");
+  assert.deepEqual(requests, [
+    "thread.read",
+    "thread.ancestry",
+    "thread.history",
+  ]);
 });

@@ -257,14 +257,14 @@ impl Owner {
                         "protocol_version":1, "workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],
                         "thread_id":cursor["thread_id"],"principal_id":principal,"username":self.service.workspace.primary().local_name(),
                         "connection_id":*call.connection,"undo":"session_only",
-                        "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
+                        "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]
                     })
                 })
             } else {
                 Ok(json!({
                     "acp": self.service.agents.info_for(&self.service.workspace.primary().replica_id()), "protocol_version":1,"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],
                     "principal_id":principal,"username":self.service.workspace.primary().local_name(),"connection_id":*call.connection,
-                    "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
+                    "capabilities":["responsibilities","native_coordination","thread_integration","native_teammates","thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"],"undo":"session_only"
                 }))
             }
         } else if active.as_deref() != Some(&call.connection) {

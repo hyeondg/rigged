@@ -53,9 +53,22 @@ impl StagedFork {
             "INSERT INTO thread_heads VALUES(?,?,?)",
             params![id, initial, self.snapshot],
         )?;
+        let created_at = now();
         tx.execute(
             "INSERT INTO workspace_views VALUES(?,?)",
-            params![initial, now()],
+            params![initial, created_at],
+        )?;
+        let kind = if operation.starts_with("native-fork:") {
+            "subagent"
+        } else if operation.starts_with("scheduled:") {
+            "scheduled"
+        } else {
+            "fork"
+        };
+        tx.execute(
+            "INSERT INTO thread_metadata(branch_id,parent_id,kind,version,created_at,updated_at,inherited_through)
+             VALUES(?1,?2,?3,?4,?5,?5,?6)",
+            params![id, parent, kind, initial, created_at, self.inherited],
         )?;
         tx.execute(
             "INSERT INTO thread_history_entries SELECT ?,sequence,delta_id FROM thread_history_entries

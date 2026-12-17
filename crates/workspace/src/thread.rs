@@ -292,27 +292,17 @@ impl Thread {
         Ok(delta)
     }
 
-    pub(super) fn thread_read(&self) -> Result<Value> {
-        let thread = self.thread_id();
-        let last: i64 = self.connection.query_row(
-            "SELECT coalesce(max(sequence),0) FROM thread_history_entries WHERE thread_id=?",
-            [&thread],
-            |r| r.get(0),
-        )?;
-        Ok(
-            json!({"workspace_id":self.context.workspace_id,"thread_id":thread,"parent":self.branch.as_ref().map(|b| &b.parent),
-            "version":self.current_version(),"root_id":self.root_id(),"stream_id":self.stream_id(),"through":last}),
-        )
-    }
-
-    pub(super) fn thread_history(&self, input: &Value) -> Result<Value> {
+    pub(super) fn thread_history(
+        &self,
+        input: &Value,
+        head: &super::thread_metadata::ThreadHead,
+    ) -> Result<Value> {
         let thread = string(input, "thread_id")?;
-        let head = self.thread_read()?;
         ensure!(
-            string(input, "stream_id")? == self.stream_id(),
+            string(input, "stream_id")? == head.stream_id,
             "resnapshot: wrong history stream"
         );
-        let bound = head["through"].as_i64().context("missing history head")?;
+        let bound = head.through;
         let number = |field: &str, default: i64| -> Result<i64> {
             match input.get(field) {
                 None => Ok(default),
@@ -355,7 +345,8 @@ impl Thread {
             items.push(item);
         }
         checked(
-            json!({"thread_id":thread,"stream_id":self.stream_id(),"through":through,
+            json!({"thread_id":thread,"stream_id":head.stream_id,"through":through,
+            "parent":head.parent,"inherited_through":head.inherited_through,
             "next":next,"done":next>=through,"items":items}),
         )
     }
@@ -512,6 +503,7 @@ mod tests {
     fn delta_admission_rolls_back_the_entire_mutation() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let before = instance.workspace.request(Method::ThreadRead, json!({}))?;
+        let recent = instance.workspace.request(Method::ThreadList, json!({}))?;
         let input =
             json!({"op_id":protocol::stable_uuid("test","test"),"path":"demo","text":"original"});
         let mut wrong = input.clone();
@@ -539,6 +531,10 @@ mod tests {
         assert_eq!(
             before,
             instance.workspace.request(Method::ThreadRead, json!({}))?
+        );
+        assert_eq!(
+            instance.workspace.request(Method::ThreadList, json!({}))?,
+            recent
         );
         assert_eq!(instance.workspace.primary.cursor()?["sequence"], 0);
         let created = instance.workspace.request(Method::DocumentOpen, input)?;
@@ -574,7 +570,9 @@ mod tests {
             .request(Method::AnnotationCreate, input.clone())?;
         let cursor = instance.workspace.primary.cursor()?;
         instance.workspace.primary.connection.execute_batch(
-            "DROP TRIGGER publish_workspace;
+            "DROP TRIGGER update_thread_metadata;
+             DROP TABLE thread_metadata;
+             DROP TRIGGER publish_workspace;
              DROP TRIGGER publish_branch;
              DROP TRIGGER append_thread_history;
              DROP TABLE thread_history_entries;

@@ -153,6 +153,8 @@ methods! {
         TaskList => "task.list",
     }
     is_thread {
+        ThreadAncestry => "thread.ancestry",
+        ThreadList => "thread.list",
         ThreadChildren => "thread.children",
         ThreadFork => "thread.fork",
         ThreadHistory => "thread.history",
@@ -180,6 +182,17 @@ impl<'de> Deserialize<'de> for Method {
 }
 
 impl Method {
+    pub const fn is_thread_query(self) -> bool {
+        matches!(
+            self,
+            Self::ThreadList
+                | Self::ThreadRead
+                | Self::ThreadAncestry
+                | Self::ThreadChildren
+                | Self::ThreadHistory
+        )
+    }
+
     pub fn is_workspace_mutation(self) -> bool {
         matches!(
             self,

@@ -62,6 +62,7 @@ SHARED DOCUMENTS                                            *teammates-workspace
 :TeammatesAttach               Attach the current source buffer to replicated text.
 :[range]TeammatesComment [text] Add a positional comment; @id assigns work.
 :TeammatesCommentSelection     Comment on a characterwise visual selection.
+:TeammatesThreadHistory        Browse recent Threads, fork points and changes.
 :TeammatesForkThread           Fork the synchronized files and discussions.
 :TeammatesNativeReview {text}  Start a single review in a child Thread or select
                             Coordinate for up to three additional runs.

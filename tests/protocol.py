@@ -662,6 +662,18 @@ class NativeTeammateTests(unittest.TestCase):
             self.handle["actor"],
         )
         self.assertNotEqual(child["thread_id"], self.scope["thread_id"])
+        recent = self.client.request("thread.list")["items"]
+        self.assertEqual(
+            [entry["thread_id"] for entry in recent], [self.scope["thread_id"]]
+        )
+        all_threads = self.client.request("thread.list", dict(include_subagents=True))[
+            "items"
+        ]
+        delegated = next(
+            entry for entry in all_threads if entry["thread_id"] == child["thread_id"]
+        )
+        self.assertEqual(delegated["kind"], "subagent")
+        self.assertEqual(delegated["parent_id"], self.scope["thread_id"])
         child_scope = dict(thread_id=child["thread_id"], run_id=child["run_id"])
         self.assertEqual(
             self.client.request("agent.get", child_scope)["parent"]["run_id"],

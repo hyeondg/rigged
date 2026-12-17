@@ -54,6 +54,40 @@ flowchart TD
 
 **Causality is a separate relation.** Within a Thread, concurrent edits can share a base. A later operation can observe both. Across Threads, a reviewed integration cites its source. These edges form a directed acyclic graph. They never reparent a Thread. Delegation and reply relationships also have their own IDs. Sending a message need not fork anything.
 
+#### How history and fork ancestry are stored
+
+The implementation follows Zed's [SQLite metadata query and covering index](https://github.com/zed-industries/zed/blob/856708cfac338492c57521653b22585a462ccdc1/crates/agent/src/db.rs#L417-L513).
+Zed [serializes a versioned thread as compressed JSON](https://github.com/zed-industries/zed/blob/856708cfac338492c57521653b22585a462ccdc1/crates/agent/src/db.rs#L528-L609)
+and exposes lightweight metadata separately. Its [native thread store](https://github.com/zed-industries/zed/blob/856708cfac338492c57521653b22585a462ccdc1/crates/agent/src/thread_store.rs#L103-L126)
+filters subagents using a parent ID derived from the subagent context.
+For an ordinary ACP fork, Zed [selects an eligible end cursor](https://github.com/zed-industries/zed/blob/856708cfac338492c57521653b22585a462ccdc1/crates/acp_thread/src/cursors.rs#L47-L56)
+and [delegates creation to the agent server](https://github.com/zed-industries/zed/blob/856708cfac338492c57521653b22585a462ccdc1/crates/agent_servers/src/acp/v2.rs#L1580-L1616).
+An ordinary fork need not be a subagent.
+
+Teammates owns both sides of this operation. The [metadata index](../../migrations/014_thread_metadata.sql)
+stores one current entry per Thread. A change trigger updates the head version,
+timestamp and revision in the publication transaction. The revision breaks
+millisecond ties and invalidates stale pages. Schema 5 migration derives the
+primary creation time from the earliest retained activity, falling back to
+migration time for an empty Workspace. The original primary creation time was
+never recorded. Fork creation times come from the initial retained views.
+
+[Staging a fork](../../crates/workspace/src/branch.rs) validates the published
+parent checkout and uses Loro to create an independent snapshot. [Persistence](../../crates/store/src/fork.rs)
+commits the immutable link, child snapshot, initial view, metadata and inherited
+Delta references together. Subagent and scheduled forks participate in their
+own run transactions. A retry of a head fork looks up the original receipt
+before resolving the current head.
+
+[Metadata reads](../../crates/workspace/src/thread_metadata.rs) follow the
+immutable links by UUID and verify version scopes and decreasing fork ordinals.
+[History pages](../../crates/workspace/src/thread.rs) join Delta references to
+their original publications. Neither operation restores a child's Loro snapshot.
+Opening a document still loads the snapshot and checks its native lineage.
+The inherited prefix costs one reference per inherited Delta and the snapshot
+retains native history. The covering index reduces browsing cost, leaving
+fork creation cost proportional to retained history.
+
 ```mermaid
 flowchart TD
     B["Shared base"] --> A["Parent edit by Human"]

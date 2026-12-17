@@ -177,6 +177,34 @@ local function integration()
     return teammates.status().last_search ~= nil
   end, 'project memory search is exposed through the public API')
   check(#teammates.status().last_search.event_ids > 0, 'lexical search returns saved evidence IDs')
+  local fork
+  teammates.request('thread.fork', { op_id = require('teammates.workspace').operation_id() }, function(err, receipt)
+    assert(not err, vim.inspect(err))
+    fork = receipt
+  end)
+  await(function()
+    return fork ~= nil
+  end, 'fork at the current head')
+  local select = vim.ui.select
+  vim.ui.select = function(items, opts, choose)
+    for _, item in ipairs(items) do
+      if item.thread_id == fork.thread_id then
+        check(opts.format_item(item):find(fork.thread_id, 1, true), 'history picker displays child ID')
+        choose(item)
+        return
+      end
+    end
+    error('missing child in thread list')
+  end
+  vim.cmd('TeammatesThreadHistory')
+  await(function()
+    return vim.api.nvim_buf_get_name(0):find('teammates://history/', 1, true)
+  end, 'history opens in a separate view')
+  vim.ui.select = select
+  local history = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), '\n')
+  check(history:find(fork.parent.version, 1, true), 'history shows the immutable fork point')
+  check(not vim.bo.modifiable, 'history cannot edit the checkout')
+  vim.cmd('close')
   stop()
 
   local result = vim

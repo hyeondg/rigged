@@ -84,6 +84,7 @@ mod mutation;
 mod projection;
 mod thread;
 mod thread_index;
+mod thread_metadata;
 
 use anchor::{AnchoredRange, validate_anchored_range};
 use annotation::AnnotationRecord;
@@ -170,12 +171,15 @@ impl Workspace {
             [],
             |r| r.get(0),
         )?;
-        if !matches!(schema.as_str(), "1" | "2" | protocol::WORKSPACE_SCHEMA) {
+        if !matches!(
+            schema.as_str(),
+            "1" | "2" | "5" | protocol::WORKSPACE_SCHEMA
+        ) {
             bail!("storage: unsupported workspace schema {schema}");
         }
         // Migration 003 backfills all changes into the legacy feed. Once branches
         // exist only the scoped triggers in 008 may publish new changes.
-        if schema != protocol::WORKSPACE_SCHEMA {
+        if matches!(schema.as_str(), "1" | "2") {
             tx.execute_batch(include_str!("../../../migrations/003_shared.sql"))?;
         }
         let replica_id = match tx
@@ -237,8 +241,11 @@ impl Workspace {
         if schema == "1" {
             thread::upgrade(&tx, workspace_id)?;
         }
-        if schema != protocol::WORKSPACE_SCHEMA {
+        if matches!(schema.as_str(), "1" | "2") {
             tx.execute_batch(include_str!("../../../migrations/008_thread_tree.sql"))?;
+        }
+        if schema != protocol::WORKSPACE_SCHEMA {
+            tx.execute_batch(include_str!("../../../migrations/014_thread_metadata.sql"))?;
         }
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS monitored_file_deltas
@@ -290,6 +297,14 @@ impl Workspace {
     ///
     /// Returns routing, validation, execution, or persistence errors from the selected thread.
     pub fn request(&mut self, method: Method, input: Value) -> Result<Value> {
+        if method.is_thread_query() {
+            let input = if input.is_null() { json!({}) } else { input };
+            if !input.is_object() {
+                bail!("invalid_params: params must be an object");
+            }
+            validate_ids(&input)?;
+            return self.primary.thread_query(method, &input);
+        }
         if self.is_child_request(&input)? {
             return self.with_branch(method, input);
         }
@@ -635,10 +650,8 @@ impl Thread {
         self.check_thread_scope(&input)?;
         match method {
             Method::ThreadFork => return self.fork_thread(&input),
-            Method::ThreadChildren => return self.thread_children(&input),
+            method if method.is_thread_query() => return self.thread_query(method, &input),
             Method::WorktreeList => return self.worktree_list(&input),
-            Method::ThreadRead => return self.thread_read(),
-            Method::ThreadHistory => return self.thread_history(&input),
             Method::ContextSelection | Method::ContextPage | Method::ContextRead => {
                 return self.context(method, &input, None);
             }

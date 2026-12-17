@@ -251,6 +251,15 @@ impl Service {
                 .workspace
                 .memory(request.method, &request.params, &self.semantics);
         }
+        if request.method.is_thread_query() {
+            ensure!(
+                remote_actor.is_none(),
+                "permission_denied: thread metadata requires the owner"
+            );
+            return self
+                .workspace
+                .request(request.method, request.params.clone());
+        }
         if self.workspace.is_child_request(&request.params)? {
             ensure!(
                 remote_actor.is_none(),
@@ -272,11 +281,7 @@ impl Service {
             .primary()
             .check_thread_scope(&request.params)?;
         match request.method {
-            Method::ThreadRead
-            | Method::ThreadHistory
-            | Method::ThreadFork
-            | Method::ThreadChildren
-            | Method::WorktreeList => self
+            Method::ThreadFork | Method::WorktreeList => self
                 .workspace
                 .request(request.method, request.params.clone()),
             Method::AgentList => Ok(self.agents.info_for(&self.workspace.primary().replica_id())),
@@ -284,7 +289,7 @@ impl Service {
                 "acp":self.agents.info_for(&self.workspace.primary().replica_id()),
                 "name": "teammates", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.primary().local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             Method::SessionOpen => {
                 let p: OpenSession = params(&request.params)?;
@@ -1545,6 +1550,8 @@ mod tests {
     fn shared_dispatch_only_accepts_human_replies() -> Result<()> {
         check_shared_dispatch(ActorKind::Human, Method::AnnotationReply)?;
         assert!(check_shared_dispatch(ActorKind::Human, Method::AgentStart).is_err());
+        assert!(check_shared_dispatch(ActorKind::Human, Method::ThreadList).is_err());
+        assert!(check_shared_dispatch(ActorKind::Human, Method::ThreadAncestry).is_err());
         assert!(check_shared_dispatch(ActorKind::Human, Method::AnnotationCreate).is_err());
         let agent =
             protocol::Actor::agent("owner", "writer", None).with_grants(protocol::Grants::HUMAN);

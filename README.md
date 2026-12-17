@@ -594,6 +594,18 @@ Git and reload notifications can arrive late. Renames and ambiguous external
 reloads can pause a binding. File deletion does not automatically retire
 a document. See `document.retire` in the [protocol](docs/protocol.md).
 
+### Browse Thread history
+
+Run **Teammates: Show Thread History** in VS Code or
+`:TeammatesThreadHistory` in Neovim. Select a recent Thread to inspect its
+fork points and changes without switching checkouts. A connection bound to a
+child opens that child directly. The preview shows the nearest 64 ancestors
+and latest 64 changes. The [owner protocol](docs/protocol.md#thread-trees-and-worktrees)
+pages through the complete history and can include delegated subagents.
+
+The first open upgrades workspace schema 5 to 6. Back up the database first
+if you need to reopen it with an older binary.
+
 ### Fork a Thread
 
 A Thread contains the Workspace's registered files and discussions. Each

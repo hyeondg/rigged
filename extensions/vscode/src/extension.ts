@@ -4,6 +4,7 @@ import * as v from "vscode";
 import * as path from "node:path";
 import { responsibilities } from "./responsibilities";
 import { Reviews, Target } from "./review";
+import { threadHistory } from "./threadHistory";
 import { Sidebar } from "./sidebar";
 import { avatarUri } from "./avatar";
 import { startDevelopmentOwner } from "./development";
@@ -800,6 +801,14 @@ export async function activate(context: v.ExtensionContext) {
   command("resolveIntegration", () => reviews.resolve());
   command("approveIntegration", () => reviews.decide(true));
   command("rejectIntegration", () => reviews.decide(false));
+  command("threadHistory", async () => {
+    const doc = v.window.activeTextEditor?.document;
+    if (!doc) throw Error("Open a tracked file first");
+    const root = route(doc);
+    if (!root.wire || !root.ready)
+      throw Error("Connect to the private owner first.");
+    await threadHistory(root.wire, root.threadId);
+  });
   command("forkThread", async () => {
     const doc = v.window.activeTextEditor?.document;
     if (!doc) throw Error("Open a tracked file first");

@@ -124,7 +124,7 @@ returns `thread_mismatch`. Restricted guests retain their existing
 discussion grants and cannot enumerate the owner's history.
 
 1. Call `thread.read {}` for a pinned snapshot. It returns `workspace_id`,
-   `root_id`, `thread_id`, `parent`, `version`, `stream_id` and `through`.
+   `root_id`, `thread_id`, `parent`, `version`, `stream_id`, `inherited_through` and `through`.
    The default Thread has a null parent. Each owner and Thread has its own stream.
 2. Pass that snapshot as the parameters to `thread.history`. The required
    keys are `thread_id` and `stream_id`. The inclusive upper bound `through`
@@ -208,10 +208,34 @@ The token format and deterministic Delta IDs remain unchanged.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
+| `thread.list` | Optional `include_subagents`, `limit`, `revision`, `offset` | Workspace-wide recent Threads, most recently updated first. Requires an unbound owner connection. |
 | `thread.read` | Optional `thread_id` | Current Thread metadata and an inclusive history bound. |
-| `thread.fork` | Parent `thread_id` (defaults to the root), published `version`, stable `op_id` | Child ID, parent link, initial child version, Workspace ID, Root ID and initiating Actor. Repeating the request returns the original receipt after the child advances. |
+| `thread.ancestry` | Optional `thread_id`, `limit` | Immutable fork edges from the selected Thread toward the primary Thread. The primary has an empty chain. |
+| `thread.fork` | Parent `thread_id` (defaults to the root), optional published `version` (defaults to the head on first execution), stable `op_id` | Child ID, parent link, initial child version, Workspace ID, Root ID and initiating Actor. Repeating the request returns the original receipt after the child advances. |
 | `thread.children` | Optional parent `thread_id`, `after`, `through`, `limit` | Direct children in creation order, with their original fork receipts. Use the returned `next` as `after` and keep `through` fixed. |
 | `worktree.list` | Optional `thread_id`, `root_id`, `version`, `offset`, `limit` | A logical directory manifest. Each file carries its ID, path candidates, content hash, byte length and retirement state. Reuse the returned version and pass `next` as the offset until `done`. |
+
+The owner advertises `thread_list` and `thread_ancestry`. Each listing entry
+includes `thread_id`, nullable `parent_id`, `kind`, `version`, `inherited_through`,
+and creation and update times (`created_at`, `updated_at`) in Unix milliseconds.
+The default list includes `primary`, `fork` and `scheduled` entries. Set
+`include_subagents` to true to include `subagent` entries. Preserve this filter
+and `revision` and pass `next` as `offset` until `done`. A fork or publication
+changes the revision. On `resnapshot`, restart at offset zero.
+
+For ancestry, each item contains the child's `thread_id`, its `initial_version`,
+the exact `parent` pair (`thread_id`, `version`), and `inherited_through`.
+When `done` is false, use `next` as the next `thread_id` on an unbound owner
+connection. Both methods default to 64 items and clamp `limit` to 1–64.
+
+For example, suppose B forked from A after Delta 3 and C forked from B
+after Delta 5. Reading C's ancestry yields C → B at 5, followed by B → A
+at 3. Neither edge follows later edits. `thread.read` and `thread.history`
+on C return the direct parent and `inherited_through: 5`. Set `after` to 5
+to read only changes made in C. To access an inherited Delta at its own
+checkpoint, use its `origin_thread_id` and `after_version`. A publication
+can contain several Deltas, so a sequence number alone cannot identify a
+forkable checkpoint.
 
 For example, to compare a proposed edit with its source, read the parent
 with `thread.read`, then call `thread.fork` with that version. Historical

@@ -958,6 +958,70 @@ function M.review_integration()
   require('teammates.review').open(state, source_buffer())
 end
 
+function M.thread_history()
+  ensure_setup()
+  if state.opts.server then
+    ui.error('Thread history requires an owner connection')
+    return
+  end
+  source_buffer()
+  service(function(err, client)
+    if err then
+      ui.error(error_text(err))
+      return
+    end
+    local function read(method, params, show)
+      if client ~= state.client then
+        return
+      end
+      client:request(method, params, function(failure, result)
+        if failure then
+          ui.error(error_text(failure))
+        elseif client == state.client then
+          show(result)
+        end
+      end)
+    end
+    local function inspect(id)
+      read('thread.read', { thread_id = id }, function(head)
+        read('thread.ancestry', { thread_id = id }, function(ancestry)
+          head.after = math.max(0, head.through - 64)
+          read('thread.history', head, function(history)
+            ui.thread_history(head, ancestry, history)
+          end)
+        end)
+      end)
+    end
+    local function choose(cursor)
+      read('thread.list', cursor, function(page)
+        if not page.done then
+          table.insert(page.items, {})
+        end
+        vim.ui.select(page.items, {
+          prompt = 'Thread history',
+          format_item = function(item)
+            if not item.thread_id then
+              return 'Older threads…'
+            end
+            return item.kind .. ' · ' .. os.date('%Y-%m-%d %H:%M', math.floor(item.updated_at / 1000)) .. ' · ' .. item.thread_id
+          end,
+        }, function(choice)
+          if choice and choice.thread_id then
+            inspect(choice.thread_id)
+          elseif choice then
+            choose({ revision = page.revision, offset = page.next })
+          end
+        end)
+      end)
+    end
+    if state.opts.thread_id then
+      inspect(state.opts.thread_id)
+    else
+      choose({})
+    end
+  end)
+end
+
 function M.fork_thread()
   ensure_setup()
   if not state.opts.socket or not state.ready or #state.workspace.shared.queue > 0 then

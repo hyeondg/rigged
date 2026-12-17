@@ -87,7 +87,7 @@ impl Store {
                 |row| row.get(0),
             )?;
             ensure!(
-                schema == protocol::WORKSPACE_SCHEMA,
+                matches!(schema.as_str(), "5" | protocol::WORKSPACE_SCHEMA),
                 "unsupported_format: incompatible workspace schema {schema}. Retain the original database and open a new one"
             );
         }

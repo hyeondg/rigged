@@ -173,6 +173,11 @@
         "category": "Teammates"
       },
       {
+        "command": "teammates.threadHistory",
+        "title": "Show Thread History",
+        "category": "Teammates"
+      },
+      {
         "command": "teammates.forkThread",
         "title": "Fork Synchronized Thread",
         "category": "Teammates"

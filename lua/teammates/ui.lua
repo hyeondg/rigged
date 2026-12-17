@@ -118,6 +118,38 @@ function M.review(proposal)
   vim.notify('Review ' .. proposal.base.path .. '. Use :TeammatesApply ' .. key .. ' or :TeammatesReject ' .. key)
 end
 
+function M.thread_history(head, ancestry, history)
+  local lines = { 'Thread ' .. head.thread_id, 'Version ' .. head.version, '', 'Fork ancestry · nearest first' }
+  if #ancestry.items == 0 then
+    table.insert(lines, 'Primary thread')
+  end
+  for _, edge in ipairs(ancestry.items) do
+    table.insert(lines, 'Parent ' .. edge.parent.thread_id)
+    table.insert(lines, '  Fork point ' .. edge.parent.version)
+    table.insert(lines, '  Inherited changes ' .. edge.inherited_through)
+  end
+  if not ancestry.done then
+    table.insert(lines, 'Showing the nearest 64 ancestors.')
+  end
+  vim.list_extend(lines, { '', 'Changes · newest first' })
+  if #history.items == 0 then
+    table.insert(lines, 'No changes yet.')
+  end
+  for index = #history.items, 1, -1 do
+    local item = history.items[index]
+    local origin = item.inherited and ('  · inherited from ' .. item.origin_thread_id) or ''
+    table.insert(lines, '#' .. item.sequence .. '  ' .. item.method .. origin)
+    table.insert(lines, '  ' .. item.delta_id)
+  end
+  if head.after > 0 then
+    table.insert(lines, head.after .. ' earlier changes retained.')
+  end
+  local buf = scratch('teammates://history/' .. tostring((vim.uv or vim.loop).hrtime()), lines, 'text')
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.cmd('botright vsplit')
+  vim.api.nvim_win_set_buf(0, buf)
+end
+
 function M.review_text(path, local_text, shared_text)
   local stamp = tostring((vim.uv or vim.loop).hrtime())
   local left = scratch('teammates://reconcile/' .. stamp .. '/local', vim.split(local_text, '\n', { plain = true }))

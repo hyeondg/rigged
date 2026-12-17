@@ -164,6 +164,33 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.read(document, replica)["path"], "moved.rs")
         self.assertEqual(replica.request("annotation.list")["annotations"], [])
 
+    def test_fork_ancestry_pages_use_immutable_checkpoints(self):
+        capabilities = self.a.request("hello")["capabilities"]
+        self.assertIn("thread_list", capabilities)
+        self.assertIn("thread_ancestry", capabilities)
+        document = self.open("original")
+        root = self.a.request("thread.read")
+        self.edit(document, [dict(start=0, end=8, text="advanced")])
+        parent = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        child = self.mutate(self.a, "thread.fork", dict(thread_id=parent["thread_id"]))
+        first = self.a.request(
+            "thread.ancestry", dict(thread_id=child["thread_id"], limit=1)
+        )
+        self.assertFalse(first["done"])
+        self.assertEqual(first["items"][0]["parent"], child["parent"])
+        self.assertEqual(first["next"], parent["thread_id"])
+        last = self.a.request("thread.ancestry", dict(thread_id=first["next"], limit=1))
+        self.assertTrue(last["done"])
+        self.assertIsNone(last["next"])
+        self.assertEqual(last["items"][0]["parent"], parent["parent"])
+        self.assertEqual(last["items"][0]["parent"]["version"], root["version"])
+        head = self.a.request("thread.read", dict(thread_id=child["thread_id"]))
+        history = self.a.request("thread.history", head)
+        self.assertEqual(history["inherited_through"], 1)
+        self.assertEqual(history["parent"], child["parent"])
+        self.assertEqual(history["items"][0]["origin_thread_id"], root["thread_id"])
+        self.assertEqual(len(self.a.request("thread.list")["items"]), 3)
+
     def test_branch_fencing_and_direct_parent_only(self):
         document = self.open("old")
         file = document["document_id"]
