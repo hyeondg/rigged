@@ -348,7 +348,7 @@ fn expand_semantic(
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     #[test]
@@ -668,7 +668,7 @@ mod benchmark {
     use std::time::Instant;
 
     use super::tests::symbol_provider;
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     fn fixture_id(number: usize) -> String {

@@ -3,6 +3,12 @@ use protocol::Method;
 use super::mutation::{EditBase, LocalEdit};
 use super::*;
 
+#[derive(Default)]
+pub(super) struct ClientUndoHistory {
+    undo: Vec<(Frontiers, Frontiers)>,
+    redo: Vec<(Frontiers, Frontiers)>,
+}
+
 impl Thread {
     pub(super) fn open_document(
         &mut self,
@@ -387,7 +393,7 @@ impl Thread {
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     #[test]

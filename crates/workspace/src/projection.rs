@@ -82,7 +82,7 @@ impl Document {
 mod tests {
     use protocol::Method;
 
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     #[test]

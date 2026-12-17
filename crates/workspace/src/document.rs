@@ -5,12 +5,20 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use protocol::MAX_BUFFER_BYTES;
-use serde::ser::{Serialize, SerializeStruct, Serializer};
+use serde::ser::{SerializeStruct, Serializer};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use text::{Buffer, BufferId, BufferSnapshot, LineEnding, ReplicaId, Rope};
 use uuid::Uuid;
 
 use super::{hash, validate_text};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct DocumentRecord {
+    pub(super) document_id: Uuid,
+    pub(super) path: PathBuf,
+    pub(super) created_at: String,
+}
 
 /// A UTF-8 byte range in the original document and the text that replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,7 +264,7 @@ mod tests {
 
     use super::*;
     use crate::string;
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
 
     #[test]
     fn views_share_the_pinned_document_and_serialize_the_original_version() -> Result<()> {

@@ -361,7 +361,7 @@ mod tests {
 
 #[cfg(test)]
 mod history_tests {
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     struct History(u64);

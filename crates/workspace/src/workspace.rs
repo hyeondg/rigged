@@ -82,7 +82,8 @@ mod document;
 mod integration;
 mod memory;
 mod mutation;
-use mutation::{Claim, Mutation, Rename, TextChange};
+use document::DocumentRecord;
+use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 mod projection;
 mod thread;
 mod thread_index;
@@ -109,13 +110,6 @@ const MAPS: &[&str] = &[
     "assignments",
     "task_events",
 ];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DocumentRecord {
-    document_id: Uuid,
-    path: PathBuf,
-    created_at: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OriginalRange {
@@ -154,12 +148,6 @@ struct AnnotationRecord {
     created_at: String,
 }
 
-#[derive(Default)]
-struct Ledger {
-    undo: Vec<(Frontiers, Frontiers)>,
-    redo: Vec<(Frontiers, Frontiers)>,
-}
-
 /// Owns a project's primary [thread](Thread), lazily loaded branches, and memory index.
 ///
 /// Use [`Self::request`] for protocol dispatch or [`Self::primary`] for typed reads.
@@ -175,7 +163,7 @@ pub struct Workspace {
 /// one discussion within a file. Keep version tokens with their originating thread.
 pub struct Thread {
     branch: Option<branch::Branch>,
-    ledgers: BTreeMap<(ClientId, DocumentId), Ledger>,
+    ledgers: BTreeMap<(ClientId, DocumentId), crdt::ClientUndoHistory>,
     connection: Connection,
     root: PathBuf,
     workspace_id: Uuid,
@@ -184,23 +172,6 @@ pub struct Thread {
     doc: LoroDoc,
     snapshot: ThreadSnapshot,
     undo: BTreeMap<Uuid, UndoManager>,
-}
-
-enum MutationOrigin<'a> {
-    System,
-    Actor {
-        actor: Actor,
-        display_author: Option<&'a str>,
-    },
-    Agent {
-        actor: Actor,
-        run_id: RunId,
-    },
-    Integration {
-        actor: Actor,
-        run_id: Option<RunId>,
-        approval: &'a integration::Approval<'a>,
-    },
 }
 
 impl Workspace {
@@ -1302,13 +1273,8 @@ impl Thread {
 
     fn create_annotation(&mut self, annotation: AnnotationRecord) -> Result<Value> {
         let id = annotation.annotation_id;
-        checked(serde_json::to_value(&annotation)?)?;
-        insert_record(
-            &self.doc,
-            "annotations",
-            &id.to_string(),
-            &serde_json::to_value(annotation)?,
-        )?;
+        let value = checked(serde_json::to_value(annotation)?)?;
+        insert_record(&self.doc, "annotations", &id.to_string(), &value)?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
         self.annotation_view(&self.doc, &id.to_string())
@@ -2113,75 +2079,12 @@ impl Thread {
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
-    use store::Store;
-    use tempfile::TempDir;
-
     use super::*;
-
-    pub(super) struct TestWorkspace {
-        pub(super) directory: TempDir,
-        pub(super) root: PathBuf,
-        pub(super) db: PathBuf,
-        pub(super) workspace: Workspace,
-    }
-
-    impl TestWorkspace {
-        pub(super) fn new() -> Self {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path().join("project");
-            fs::create_dir(&root).unwrap();
-            let db = directory.path().join("state.sqlite3");
-            drop(Store::open(&db, &root).unwrap());
-            let workspace = Workspace::open(&db, &root).unwrap();
-            Self {
-                directory,
-                root,
-                db,
-                workspace,
-            }
-        }
-
-        pub(super) fn restart(&mut self) {
-            self.workspace = Workspace::open(&self.db, &self.root).unwrap();
-        }
-
-        pub(super) fn request(&mut self, method: Method, mut input: Value) -> Value {
-            if !input.as_object().unwrap().contains_key("op_id") {
-                input["op_id"] = uuid().into();
-            }
-            self.workspace.request(method, input).unwrap()
-        }
-
-        pub(super) fn create(&mut self, path: impl AsRef<Path>, text: &str) -> Value {
-            self.request(
-                Method::DocumentOpen,
-                json!({"path":path.as_ref(),"text":text}),
-            )
-        }
-
-        pub(super) fn read(&self, id: &str) -> DocumentView {
-            self.workspace.primary.document(id, None).unwrap()
-        }
-
-        pub(super) fn edit(&mut self, id: &str, range: Range<usize>, text: &str) -> Value {
-            let base = self.read(id).version;
-            self.request(
-                Method::DocumentEdit,
-                json!({"document_id":id,"base_version":base,
-                "edits":[{"start":range.start,"end":range.end,"text":text}]}),
-            )
-        }
-
-        pub(super) fn export(&mut self) -> Value {
-            self.request(Method::WorkspaceExport, json!({}))
-        }
-
-        pub(super) fn import(&mut self, envelope: Value) -> Value {
-            self.request(Method::WorkspaceImport, json!({"envelope":envelope}))
-        }
-    }
-
+    use crate::test_support::TestWorkspace;
     #[test]
     fn workspace_keys_are_canonical_and_replayed_operations_keep_their_identity() -> Result<()> {
         let mut instance = TestWorkspace::new();

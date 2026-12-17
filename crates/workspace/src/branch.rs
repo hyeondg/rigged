@@ -466,7 +466,7 @@ fn page_size(input: &Value) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     fn fork(owner: &mut Workspace, parent: &Value, operation: &str) -> Result<Value> {

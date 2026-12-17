@@ -1,5 +1,22 @@
 use super::*;
 
+pub(super) enum MutationOrigin<'a> {
+    System,
+    Actor {
+        actor: Actor,
+        display_author: Option<&'a str>,
+    },
+    Agent {
+        actor: Actor,
+        run_id: RunId,
+    },
+    Integration {
+        actor: Actor,
+        run_id: Option<RunId>,
+        approval: &'a integration::Approval<'a>,
+    },
+}
+
 pub(super) struct Capture<'a> {
     document: DocumentId,
     version: &'a str,

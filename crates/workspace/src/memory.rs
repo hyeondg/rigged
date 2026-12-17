@@ -934,7 +934,7 @@ impl View {
 mod tests {
     use semantic::SemanticIndex;
 
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     fn lookup(instance: &mut TestWorkspace, method: Method, params: Value) -> Result<Value> {

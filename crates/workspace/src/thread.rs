@@ -340,7 +340,7 @@ impl Thread {
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::TestWorkspace;
+    use crate::test_support::TestWorkspace;
     use crate::*;
 
     #[test]
