@@ -5,11 +5,11 @@ use anyhow::{Context, Result, ensure};
 use protocol::{Method, OperationId, ThreadId, Version, VersionScope, WorkspaceId};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     Actor, AnnotationId, DeltaId, DocumentId, LoroDoc, MutationOrigin, RunId, TaskId,
-    ThreadSnapshot, branch, checked, crdt, require_record, stable_uuid, string,
+    ThreadSnapshot, branch, crdt, require_record, stable_uuid, string,
 };
 
 /// A branch of project history with its own Loro state and document projections.
@@ -290,65 +290,6 @@ impl Thread {
             }
         }
         Ok(delta)
-    }
-
-    pub(super) fn thread_history(
-        &self,
-        input: &Value,
-        head: &super::thread_metadata::ThreadHead,
-    ) -> Result<Value> {
-        let thread = string(input, "thread_id")?;
-        ensure!(
-            string(input, "stream_id")? == head.stream_id,
-            "resnapshot: wrong history stream"
-        );
-        let bound = head.through;
-        let number = |field: &str, default: i64| -> Result<i64> {
-            match input.get(field) {
-                None => Ok(default),
-                Some(value) => value
-                    .as_i64()
-                    .filter(|v| *v >= 0)
-                    .context("invalid_params: expected nonnegative integer"),
-            }
-        };
-        let after = number("after", 0)?;
-        let through = number("through", bound)?;
-        ensure!(
-            after <= through && through <= bound,
-            "resnapshot: invalid history cursor"
-        );
-        let limit = number("limit", 64)?.clamp(1, 64);
-        let mut statement = self.connection.prepare(
-            "SELECT e.sequence,d.source,d.metadata,c.before_version,c.after_version,d.thread_id
-            FROM thread_history_entries e JOIN thread_deltas d USING(delta_id)
-            JOIN workspace_changes c ON c.sequence=d.change_sequence
-            WHERE e.thread_id=? AND e.sequence>? AND e.sequence<=? ORDER BY e.sequence LIMIT ?",
-        )?;
-        let mut rows = statement.query(params![thread, after, through, limit])?;
-        let mut items = Vec::new();
-        let mut next = after;
-        while let Some(row) = rows.next()? {
-            let mut item: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            super::actor::upgrade(&mut item)?;
-            next = row.get(0)?;
-            if let Some(id) = self.integration_id(string(&item, "delta_id")?)? {
-                item["candidate_id"] = id.into();
-            }
-            item["sequence"] = next.into();
-            item["source"] = row.get::<_, String>(1)?.into();
-            item["before_version"] = row.get::<_, String>(3)?.into();
-            item["after_version"] = row.get::<_, String>(4)?.into();
-            let origin: String = row.get(5)?;
-            item["inherited"] = (origin != thread).into();
-            item["origin_thread_id"] = origin.into();
-            items.push(item);
-        }
-        checked(
-            json!({"thread_id":thread,"stream_id":head.stream_id,"through":through,
-            "parent":head.parent,"inherited_through":head.inherited_through,
-            "next":next,"done":next>=through,"items":items}),
-        )
     }
 }
 

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     Thread, ThreadId, ThreadSnapshot, ThreadVersion, Workspace, checked, hash, insert_record,
-    integer, optional_string, read_map, stable_uuid, string,
+    optional_string, read_map, stable_uuid, string,
 };
 
 #[derive(Serialize)]
@@ -17,7 +17,7 @@ pub(super) struct ForkPoint {
     thread_id: ThreadId,
     pub(super) parent: ThreadVersion,
     initial_version: Version,
-    inherited_through: i64,
+    pub(super) inherited_through: i64,
 }
 
 impl ForkPoint {
@@ -156,9 +156,21 @@ impl Workspace {
 impl Thread {
     pub(super) fn fork_point(&self, thread_id: ThreadId) -> Result<ForkPoint> {
         // Reject orphaned links and cycles even when an ancestry page stops at this edge.
+        // Inherited entries form a prefix. Check its two neighbors by index
+        // so browsing a fork does not scan its entire history.
         let mut statement = self.connection.prepare_cached(
             "SELECT f.parent_id,f.parent_version,f.initial_version,m.inherited_through,
-                    f.ordinal,p.ordinal
+                    f.ordinal,p.ordinal AS parent_ordinal,
+                    m.parent_id IS f.parent_id AS same_parent,
+                    (m.inherited_through=0 OR EXISTS (
+                        SELECT 1 FROM thread_history_entries e JOIN thread_deltas d USING(delta_id)
+                        WHERE e.thread_id=f.thread_id AND e.sequence=m.inherited_through
+                          AND d.thread_id<>f.thread_id
+                    )) AND NOT EXISTS (
+                        SELECT 1 FROM thread_history_entries e JOIN thread_deltas d USING(delta_id)
+                        WHERE e.thread_id=f.thread_id AND e.sequence=m.inherited_through+1
+                          AND d.thread_id<>f.thread_id
+                    ) AS valid_boundary
              FROM thread_forks f JOIN thread_metadata m ON m.branch_id=f.thread_id
              LEFT JOIN thread_forks p ON p.thread_id=f.parent_id AND p.workspace_id=f.workspace_id
              WHERE f.thread_id=? AND f.workspace_id=?",
@@ -169,11 +181,19 @@ impl Thread {
         ])?;
         let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
         let parent = self.stored_checkout(
-            ThreadId::parse(row.get_ref(0)?.as_str()?, "parent_id")?,
-            row.get_ref(1)?.as_str()?,
+            ThreadId::parse(row.get_ref("parent_id")?.as_str()?, "parent_id")?,
+            row.get_ref("parent_version")?.as_str()?,
         )?;
-        let ordinal: i64 = row.get(4)?;
-        let parent_ordinal: Option<i64> = row.get(5)?;
+        ensure!(
+            row.get::<_, bool>("same_parent")?,
+            "storage: inconsistent fork parent"
+        );
+        ensure!(
+            row.get::<_, bool>("valid_boundary")?,
+            "storage: invalid inherited history boundary"
+        );
+        let ordinal: i64 = row.get("ordinal")?;
+        let parent_ordinal: Option<i64> = row.get("parent_ordinal")?;
         ensure!(
             parent.thread_id == self.primary_thread_id()
                 || parent_ordinal.is_some_and(|ancestor| ancestor < ordinal),
@@ -182,10 +202,10 @@ impl Thread {
         Ok(ForkPoint {
             thread_id,
             initial_version: self
-                .stored_checkout(thread_id, row.get_ref(2)?.as_str()?)?
+                .stored_checkout(thread_id, row.get_ref("initial_version")?.as_str()?)?
                 .version,
             parent,
-            inherited_through: row.get(3)?,
+            inherited_through: row.get("inherited_through")?,
         })
     }
 
@@ -464,38 +484,6 @@ impl Thread {
         Ok(StagedFork::new(receipt, inherited, snapshot))
     }
 
-    pub(super) fn thread_children(&self, parent: ThreadId, input: &Value) -> Result<Value> {
-        let parent = parent.to_string();
-        let after = page_index(input, "after")?;
-        let head: i64 = self.connection.query_row(
-            "SELECT coalesce(max(ordinal),0) FROM thread_forks WHERE parent_id=?",
-            [&parent],
-            |row| row.get(0),
-        )?;
-        let through = if input.get("through").is_some() {
-            page_index(input, "through")?
-        } else {
-            head
-        };
-        ensure!(
-            after <= through && through <= head,
-            "resnapshot: invalid children cursor"
-        );
-        let mut statement = self.connection.prepare(
-            "SELECT ordinal,receipt FROM thread_forks WHERE parent_id=? AND ordinal>? AND ordinal<=? ORDER BY ordinal LIMIT ?")?;
-        let mut rows = statement.query(params![parent, after, through, page_size(input)?])?;
-        let mut children = Vec::new();
-        let mut next = after;
-        while let Some(row) = rows.next()? {
-            next = row.get(0)?;
-            children.push(serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?)?);
-        }
-        let done = next >= through || children.is_empty();
-        checked(
-            json!({"thread_id":parent,"through":through,"next":next,"done":done,"items":children}),
-        )
-    }
-
     pub(super) fn worktree_list(&self, input: &Value) -> Result<Value> {
         let root = self.root_id();
         if let Some(requested) = input.get("root_id") {
@@ -504,7 +492,7 @@ impl Thread {
                 "root_mismatch: unknown root"
             );
         }
-        let offset = page_index(input, "offset")? as usize;
+        let offset = usize::try_from(page_index(input, "offset")?)?;
         let version = optional_string(input, "version")?;
         ensure!(
             offset == 0 || version.is_some(),
@@ -568,10 +556,13 @@ impl Thread {
 }
 
 pub(super) fn page_index(input: &Value, field: &str) -> Result<i64> {
-    if input.get(field).is_none() {
-        return Ok(0);
+    match input.get(field) {
+        None => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .filter(|index| *index >= 0)
+            .with_context(|| format!("invalid_params: expected nonnegative integer {field}")),
     }
-    Ok(i64::try_from(integer(input, field)?)?)
 }
 
 pub(super) fn page_size(input: &Value) -> Result<i64> {

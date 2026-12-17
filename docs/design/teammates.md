@@ -79,10 +79,16 @@ Delta references together. Subagent and scheduled forks participate in their
 own run transactions. A retry of a head fork looks up the original receipt
 before resolving the current head.
 
-[Metadata reads](../../crates/workspace/src/thread_metadata.rs) follow the
-immutable links by UUID and verify version scopes and decreasing fork ordinals.
-[History pages](../../crates/workspace/src/thread.rs) join Delta references to
-their original publications. Neither operation restores a child's Loro snapshot.
+[Thread queries](../../crates/workspace/src/thread_metadata.rs) read SQLite
+without restoring a child's Loro snapshot. For a selected child, `thread.read`,
+`thread.history` and `thread.children` check its direct fork with the same
+[decoder](../../crates/workspace/src/branch.rs) used by ancestry and restore.
+Each edge must have matching parent IDs, correctly scoped versions and a
+decreasing ordinal toward the primary. Two indexed lookups check the history
+boundary. The last inherited Delta, if present, must originate outside the
+child. The next Delta, if present, must belong to the child. History pages
+join references to their original publications. The recent-thread list
+continues to use only its covering index.
 Opening a document still loads the snapshot and checks its native lineage.
 The inherited prefix costs one reference per inherited Delta and the snapshot
 retains native history. The covering index reduces browsing cost, leaving
