@@ -1,6 +1,6 @@
 # Teammates workspace protocol v1 and ACP v2
 
-This reference covers the private owner protocol and its compatibility workflows.
+This reference covers the private owner protocol and its workspace workflows.
 For the separate workspace and agent connections see the [ACP v2 provider reference](acp-provider.md).
 The [migration plan](design/acp-v2-provider.md) and [method inventory](design/acp-v2-methods.md)
 record the cutover criteria for existing clients.
@@ -65,7 +65,7 @@ provider connections cannot select execution records.
 
 Use canonical lowercase, hyphenated, non-nil UUIDs for routing, storage
 and retries. A document keeps its UUID across edits and renames. A retry
-reuses the exact operation UUID. New requests reject `uuid@number` IDs.
+reuses the exact operation UUID. Requests and stored records must use the same UUID format.
 
 A pinned entity pairs its UUID with the observed `Version`. The version
 contains a scope UUID and Loro state frontiers. It selects a causal checkout.
@@ -84,26 +84,18 @@ Existing endpoints keep their field names. The owner verifies the version
 against the selected Thread and its fork boundary. A document UUID can
 appear in several Threads, each with its own version namespace.
 
-Earlier builds accepted operation keys such as `uuid@1` and `uuid@2`.
-When reading retained Loro history the owner maps those keys to distinct,
-deterministic UUIDs for replies, claims and operation references. Use the
-UUID returned by the owner. The original Loro operations, Delta IDs and
-SQLite receipts remain intact. The owner compares retries against the
-original request fingerprint.
-
 The owner uses UUIDv4 for new entities and derives reproducible UUIDv8
 values from domain-separated SHA-256 inputs for deterministic identities.
 The JSONL envelope still uses `v: 1` and per-connection request IDs.
 Version tokens, content hashes, native Loro cursors, actor principal names
-and provider aliases retain their own formats. Existing v2 workspaces need
-no migration. The owner rejects v1 workspace databases and sync packets.
+and provider aliases retain their own formats. See [supported database versions](../crates/store/README.md#opening-a-database).
 
 ## Shared owner
 
 Start `teammates serve --socket PATH --db FILE --root DIR`. VS Code, Neovim
 and `teammates provider --socket PATH` connect to this one owner. See
 [deployment and recovery](shared-server.md). All use UTF-8 JSONL, with the
-same v1 envelope and 8 MiB limit as the compatibility transport below.
+same v1 envelope and 8 MiB limit as the stdio transport below.
 
 The Unix listener requires a private owner directory and a matching Linux peer
 UID. Each local editor has workspace and review authority. The server supplies author and origin. Native
@@ -111,9 +103,9 @@ import, export, service records and executable configuration are unavailable
 on the endpoint. SSH stream-local forwarding preserves the wire protocol.
 
 For [WebSocket access](shared-server.md#websocket-access), upgrade
-`GET /rpc` with `Authorization: Teammates-GitHub` for device sign-in or
-`Authorization: Bearer <token>` for legacy members. Browser Origin headers,
-unknown tokens and disabled methods are rejected. Use one v1 JSON object
+`GET /rpc` with `Authorization: Teammates-GitHub` for device sign-in.
+The endpoint rejects browser Origin headers, other credentials and disabled
+sign-in. Use one v1 JSON object
 per UTF-8 text message without newlines, up to 8 MiB. Answer ping frames.
 
 GitHub connections receive an `auth.github` event with `user_code`,
@@ -121,11 +113,10 @@ GitHub connections receive an `auth.github` event with `user_code`,
 direct the user to the fixed GitHub device page. Wait for `auth.ready`
 before sending hello. The server closes the connection on denial or timeout.
 The `teammates connect` bridge handles this exchange before forwarding JSONL
-and emits the prompt to the editor. Bearer connections start with hello.
+and emits the prompt to the editor.
 
 WebSocket hello returns `principal_id` as `github:<numeric-id>` with
-`username` for verified GitHub accounts, or `member:<name>` for tokens.
-Both have the `shared_discussions` capability and receive no workspace
+`username` for the verified login. Guests have the `shared_discussions` capability and receive no workspace
 notifications. The server checks grants on every request.
 
 | Method | Parameters and result |
@@ -160,7 +151,7 @@ GitHub CLI's OAuth login, then Git `user.name`, then the Unix principal. The
 server ignores client-supplied `author` and `username` on the socket. New
 thread records store the resolved name. The stable principal remains in the
 request fingerprint so a retry after a login change returns the first receipt.
-WebSocket reply authors are `github:<login>` or `member:<name>`.
+WebSocket reply authors are `github:<login>`.
 
 The private socket provides `access.list` to list verified accounts,
 `access.grant {id, access: {threads, sessions, reply}}` to replace a
@@ -228,7 +219,7 @@ discussion grants and cannot enumerate the owner's history.
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
 | `before_version`, `after_version` | The owner's versions around local integration. Multiple imported Deltas can share this pair. |
-| `sequence`, `source` | Local admission order and provenance (`local`, `imported` or `legacy`). Use the native versions for causal relationships. |
+| `sequence`, `source` | Local admission order and provenance (`local` or `imported`). Use the native versions for causal relationships. |
 
 The `kind` field carries one of two roles, `human` or `agent`. Only an agent
 can have a parent. Actors without a parent omit `parent_id`.
@@ -411,7 +402,7 @@ of identity.
   and publication version. Use that tuple to reopen the source. After
   rebinding, the cited File ID may differ from the hit's. The owner
   includes available matching, latest and creation receipts, deduplicated
-  by Delta ID per hit. Legacy authors may be null. Imported attribution
+  by Delta ID per hit. Imported attribution
   remains a claim. For the complete sequence use `thread.history`.
 - The response includes `coverage` for each requested view with the
   inclusive history bound `through`. For search, compare `indexed_files`,
@@ -850,7 +841,7 @@ and rejoins the latest frontier before writing operation metadata. Strict
 edits and proposal application still check intervening operations, including
 an edit followed by undo.
 
-## Standalone stdio compatibility
+## Standalone stdio
 
 The standalone server applies the same local username when a request omits
 `author`. Explicit authors in this transport are preserved.
@@ -867,7 +858,7 @@ Responses have `{"v":1,"id":"...","result":...}` or
 Notifications have `{"v":1,"event":"...","data":...}`. The frontend must frame
 partial reads, schedule UI work, and fail pending requests on sidecar exit.
 Request IDs are deduplicated within one connection. The client never retries an
-uncertain legacy mutation automatically after reconnect; it resumes durable state.
+uncertain mutation automatically after reconnect. It resumes durable state.
 Workspace mutations additionally use durable `op_id` receipts, permitting exact
 retries across connections without executing the operation twice.
 ## Job evidence and authority
@@ -877,17 +868,12 @@ Thread version. The stored snapshot, actor, prompt and `run.context_pinned`
 event preserve the evidence available at admission. Inspect them with
 `_teammates/jobs.events`. The `context_hash` covers the exact stored context.
 The 2 MiB context limit applies before dispatch. Narrow the selection if needed.
-A historical editor snapshot may carry a buffer lease. Reading it gives no
-authority to write a buffer or restart an agent.
-
 The `acp` field of `_teammates/jobs.attach` and `_teammates/jobs.agents` expose the same registry.
 The `actors` map associates each configured agent key with its display name,
-role, UUID and effective grants. The `access` map mirrors those permissions.
+role, UUID and effective grants.
 At admission the owner pins the actor in the manifest and run context.
-For older records the store recovers missing actor grants from the ACP
-manifest’s `access.grants` or the historical task context’s `grants`. Later changes
-to names or grants leave the run's attribution and recorded permissions intact.
-Older runs may omit `access`. Historical values confer no authority.
+Agents must have explicit grants in the persisted actor record. Later registry
+changes leave the recorded permissions intact.
 The automation process loads [agent profiles](../README.md#agent-tasks).
 Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs
@@ -937,8 +923,7 @@ and receipt checks. Direct file writes are disabled.
 
 `DocumentView = {document_id,path,text,version,content_hash,byte_length,line_count,
 path_candidates,retired}`. Text is UTF-8, ranges are half-open byte ranges, and hashes
-cover the entire canonical text, including any final LF. Unlike legacy snapshots,
-the shared text does not store its final LF outside the text. Neovim's adapter
+cover the entire canonical text, including any final LF. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
 
 A `version` is opaque: a workspace UUID plus an encoded native causal frontier.

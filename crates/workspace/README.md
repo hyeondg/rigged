@@ -7,7 +7,7 @@ local undo history. Editing the workspace leaves project files and editor
 buffers untouched. Clients decide how and when to display or save a change.
 
 [Workspace reviews](src/review.rs) bind a single-use grant to a document,
-Thread, version, path, digest and actor. The [local review tables](../../migrations/017_workspace_reviews.sql)
+Thread, version, path, digest and actor. The [local review tables](../../migrations/019_workspace.sql)
 retain approval and revocation independently of task state. The canonical
 replacement and its receipt commit in one transaction. A child edit remains
 in its Thread until a separate verified integration. See the
@@ -85,7 +85,7 @@ Follow `Workspace::request` and `Thread::admit` in
    fingerprint before mutating. A matching local receipt returns the saved
    response. An operation known only through replication can return
    `already_applied`. Different input with the same key fails with
-   `idempotency_conflict`. [legacy.rs](src/legacy.rs) preserves old receipts.
+   `idempotency_conflict`. Receipt keys must be canonical UUIDs.
 2. Save a rollback checkpoint. [mutation.rs](src/mutation.rs) parses typed
    commands and [crdt.rs](src/crdt.rs) applies text changes. Local writes
    create a Delta. Imports retain the original Deltas so repeated sync

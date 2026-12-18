@@ -83,9 +83,9 @@ const server = "https://example.org";
 test("a single connection owns the GitHub code and the signed-in user", async () => {
   const { remote, transports } = fixture();
   const codes = [];
-  const login = remote.connect(server, true, (code) => codes.push(code));
+  const login = remote.connect(server, (code) => codes.push(code));
   const wire = transports[0];
-  assert.deepEqual(wire.endpoint, { server, github: true });
+  assert.deepEqual(wire.endpoint, { server });
   wire.code("<script>");
   assert.equal(remote.state.code, undefined);
   wire.code("ABCD-1234");
@@ -97,7 +97,7 @@ test("a single connection owns the GitHub code and the signed-in user", async ()
   wire.code("IJKL-1234");
   assert.equal(remote.state.code, undefined);
   assert.equal(remote.state.user, "octocat");
-  assert.equal((await remote.connect(server + "/", true)).wire, wire);
+  assert.equal((await remote.connect(server + "/")).wire, wire);
   assert.equal(transports.length, 1);
   wire.closed();
   assert.equal(remote.state, undefined);
@@ -105,31 +105,31 @@ test("a single connection owns the GitHub code and the signed-in user", async ()
 
 test("cancel and late events cannot update a replacement connection", async () => {
   const { remote, transports } = fixture();
-  const first = remote.connect(server, true);
+  const first = remote.connect(server);
   remote.disconnect();
-  const second = remote.connect(server, false);
+  const second = remote.connect(server);
   transports[0].code("ABCD-1234");
   transports[0].closed();
   transports[1].code("EFGH-5678");
-  assert.equal(remote.state.code, undefined);
+  assert.equal(remote.state.code, "EFGH-5678");
   assert.equal(await first, undefined);
   transports[1].resolve({
-    principal_id: "member:test",
+    username: "bob",
     capabilities: hello.capabilities,
   });
-  assert.equal((await second).user, "member:test");
+  assert.equal((await second).user, "bob");
   remote.disconnect(transports[0]);
-  assert.equal(remote.state.user, "member:test");
+  assert.equal(remote.state.user, "bob");
 });
 
 test("sign-in failures clear the code and allow retry", async () => {
   const { remote, transports } = fixture();
-  const first = remote.connect(server, true);
+  const first = remote.connect(server);
   transports[0].code("ABCD-1234");
   transports[0].reject(Error("Login expired"));
   await assert.rejects(first, /expired/);
   assert.equal(remote.state, undefined);
-  const second = remote.connect(server, true);
+  const second = remote.connect(server);
   transports[1].resolve({ username: "invalid", capabilities: [] });
   await assert.rejects(second, /Incompatible/);
   assert.equal(remote.state, undefined);

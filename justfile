@@ -29,12 +29,9 @@ serve port='8787':
     mkdir -p "$state"
     set -- --root "$PWD" --db "$state/state.sqlite3" --socket "$state/owner.sock" --listen "127.0.0.1:$port"
     printf 'Owner socket: %s\nWebSocket origin: http://127.0.0.1:%s\n' "$state/owner.sock" "$port"
-    if [ -f "$state/members.json" ]; then
-        set -- "$@" --members "$state/members.json"
-    fi
     if [ -n "${TEAMMATES_GITHUB_CLIENT_ID:-}" ]; then
         echo "GitHub sign-in enabled. Run 'just access list' to review accounts."
-    elif [ ! -f "$state/members.json" ]; then
+    else
         echo "WebSocket access disabled. Set TEAMMATES_GITHUB_CLIENT_ID and restart to enable GitHub sign-in."
     fi
     exec cargo run -p teammates --locked -- serve "$@"

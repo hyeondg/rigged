@@ -74,7 +74,7 @@ Anyone who can read a thread can see its authors, including a Git full name.
 Check **Teammates: Sync Status** in VS Code or run
 `:lua print(require('teammates').status().username)` in Neovim. Restart the
 owner after switching accounts. Existing comments retain their authors.
-Remote replies show the verified GitHub login or the configured token member name.
+Remote replies show the verified GitHub login.
 
 ### 2. Build and start the owner
 
@@ -436,12 +436,8 @@ An assignment or selection with draft permission runs on an isolated
 child Thread. Review its draft through the integration workflow below.
 Automation never applies it automatically.
 
-**Upgrading an existing installation.** Automation reads only the ACP registry.
-Move each
-old `profiles` entry into `agents` under its existing route (for example,
-`native:review`), keep delegation references to that route and unset `TEAMMATES_NATIVE_CONFIG`.
-An ID change creates a different actor. Duplicate IDs fail startup. The
-[storage migration](crates/store/README.md) preserves pending task reviews.
+Use a stable registry ID of 1–64 ASCII letters, digits, underscores or hyphens.
+Changing the ID creates a different actor. Duplicate IDs fail startup.
 
 Test both endpoints with `cargo build --workspace --locked` followed by
 `python3 tests/protocol.py AgentTaskTests`. The fixture supplies a local
@@ -580,8 +576,7 @@ several registered IDs in one comment or reply. Each distinct ID queues one
 review task. Rendering or replaying a thread never dispatches new work.
 Use **Review Child Changes** or `:TeammatesReviewIntegration` to inspect,
 verify and approve drafts. The owner rechecks Thread ancestry, source text,
-generation and approval at commit. Direct assignment and legacy buffer
-application are disabled on this route.
+generation and approval at commit. All assignments require review.
 
 Use `:TeammatesAssign <annotation-id>` to request a review or
 `:TeammatesAsk [prompt]` to ask about synchronized code. Use `:TeammatesCancel`
@@ -657,9 +652,6 @@ child opens that child directly. The preview shows the nearest 64 ancestors
 and latest 64 changes. The [owner protocol](docs/protocol.md#thread-trees-and-worktrees)
 pages through the complete history and can include delegated subagents.
 
-The first open upgrades workspace schema 5 to 6. Back up the database first
-if you need to reopen it with an older binary.
-
 ### Fork a Thread
 
 A Thread contains the Workspace's registered files and discussions. Each
@@ -725,8 +717,8 @@ selects additional versions. Use `teammates archive search` for older session te
 
 [master.sql](migrations/master.sql) contains the current SQLite schema. Use it
 only on an empty database with FTS5 enabled. The first owner startup creates
-the workspace identity and initial Thread. Existing databases follow the
-[upgrade path](crates/store/README.md#opening-a-database).
+the workspace identity and initial Thread. See the [supported database
+versions](crates/store/README.md#opening-a-database).
 
 Regenerate the file with `just schema` and commit it with every migration.
 Run `just schema-check` to verify the snapshot locally. CI runs the same
@@ -737,16 +729,15 @@ check in the Rust test suite.
   database and editor journals as you would the source repository.
 - VS Code stores journals by root, endpoint and Thread. Neovim preserves
   `shared-v2.journal` for the default Thread and adds a separate file per
-  child. Preserve older pending JSON files for standalone recovery.
-- **Only pre-rename databases require a fresh database and new editor journals.**
-  The server stores documents under the `teammates` namespace. Databases
-  and replication packets created before the rename are incompatible,
-  including those that already use UUID keys. Reconfigure the editors with
-  the `teammates` settings and set the corresponding `TEAMMATES_*` variables.
-  Stop the owner and back up the database, SQLite WAL files and journals
-  together. Keep the previous binary to read earlier history and export work.
-  There is no in-place conversion. Update all clients and use the full ID returned
-  by `thread.fork` when configuring a child Thread.
+  child. Finish queued work before updating the editors and owner together.
+- Stop the owner and back up the database, WAL files and journals together.
+  The store accepts workspace schema 6 and upgrades store version 7 to 8
+  only when every snapshot has a workspace binding. Keep the original
+  installation and database together if any checks fail. Use a fresh
+  database and journal for unsupported formats.
+- ACP jobs use their negotiated method names in receipt fingerprints.
+  Replaying an operation issued under a different name returns a conflict.
+  Check the existing outcome before submitting another job.
 
 ## Remote access
 
@@ -792,9 +783,7 @@ Install the current `teammates` executable on the editor host. Open **Teammates:
 Shared Discussions** in VS Code and enter the server URL, or configure the
 URL below. Run `:TeammatesShared` in Neovim. Choose **Open GitHub**, enter the
 displayed code and check the app before authorizing. Open the discussions
-again after the owner grants access. No member file or shared token is
-needed. If `TEAMMATES_TOKEN` is set, choose **GitHub OAuth** in the VS Code
-sidebar or unset the variable before starting the editor.
+again after the owner grants access.
 
 In VS Code user settings, replace `teammates.socket` with
 
@@ -1012,9 +1001,7 @@ nvim --headless -u NONE -l tests/neovim_treesitter.lua
 nvim --headless -u NONE -l tests/neovim_offline.lua
 ```
 
-To check an upgrade, build the earlier revision separately and run
-`python3 tests/upgrade.py /path/to/old/teammates`. The test creates a temporary
-database, checks that v2 rejects v1 state and verifies the original owner can reopen it.
+Run `cargo test --locked -p teammates --test schema` to verify database initialization and migration safety.
 
 ### Debug the VS Code extension
 

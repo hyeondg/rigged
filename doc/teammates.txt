@@ -107,8 +107,7 @@ Use TeammatesRebind to confirm a candidate before assigning a review.
 Use TeammatesUndo for shared text: it excludes imported and canonical agent edits.
 Its stack lasts for the current sidecar session; resulting operations persist.
 Native undo remains an ordinary new edit and is not collaborative selective undo.
-Legacy TeammatesAsk retains its editor-buffer undo workflow. Shared agent work uses
-annotation assignments.
+:TeammatesAsk submits the selected synchronized text to the ACP jobs endpoint.
 
 TREE-SITTER                                                 *teammates-treesitter*
 

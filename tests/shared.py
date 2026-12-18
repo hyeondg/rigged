@@ -175,43 +175,6 @@ class Automation:
         self.process.wait(5)
 
 
-class Remote(Client):
-    def __init__(self, server, token):
-        self.process = subprocess.Popen(
-            [BIN, "connect", "--server", server],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            bufsize=0,
-            env=dict(os.environ, TEAMMATES_TOKEN=token),
-        )
-        self.io = self
-        self.seq = 0
-        try:
-            self.hello = self.call(
-                "hello", client_instance_id=fixture_uuid("same-client")
-            )
-        except Exception:
-            self.close()
-            raise
-
-    def write(self, data):
-        self.process.stdin.write(data)
-
-    def flush(self):
-        self.process.stdin.flush()
-
-    def readline(self):
-        if not select.select([self.process.stdout], [], [], 5)[0]:
-            raise TimeoutError("WebSocket bridge timed out")
-        return self.process.stdout.readline()
-
-    def close(self):
-        self.process.terminate()
-        self.process.wait(timeout=5)
-        self.process.stdin.close()
-        self.process.stdout.close()
-
-
 class DebugServer(unittest.TestCase):
     def test_private_owner_lives_until_host_disconnects(self):
         with tempfile.TemporaryDirectory() as root:
@@ -676,7 +639,7 @@ echo octo-test
         self.start(env=env)
         self.assertEqual(self.a.hello["username"], self.a.hello["principal_id"])
 
-    def test_listener_without_members_denies_access_but_keeps_owner(self):
+    def test_listener_without_github_denies_access_but_keeps_owner(self):
         self.stop()
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -684,187 +647,12 @@ echo octo-test
         self.start("--listen", address)
         denied = subprocess.run(
             [BIN, "connect", "--server", "http://" + address],
-            env=dict(os.environ, TEAMMATES_TOKEN="a" * 64),
             capture_output=True,
             timeout=5,
         )
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn(b"401", denied.stderr)
         self.open()
-
-    def test_websocket_members(self):
-        self.automate()
-        view = self.open()
-
-        def thread(op):
-            return self.a.call(
-                "annotation.create",
-                document_id=self.doc,
-                version=view["version"],
-                start=0,
-                end=1,
-                op_id=fixture_uuid(op),
-                body="Why " + op + "?",
-            )["annotation_id"]
-
-        key, private = thread("public"), thread("private")
-        version = self.a.call("workspace.subscribe")["version"]
-        seed = dict(document_id=self.doc, version=version, start=0, end=1)
-        args = dict(
-            thread_id=self.a.hello["primary_thread_id"],
-            agent_id="review",
-            selection=seed,
-        )
-        run = self.jobs.call(
-            "_teammates/jobs.submit",
-            op_id=fixture_uuid("public-job"),
-            prompt="review prefix",
-            **args,
-        )
-        session = run["session_id"]
-        other = self.jobs.call(
-            "_teammates/jobs.submit",
-            op_id=fixture_uuid("private-job"),
-            prompt="hidden prompt",
-            **args,
-        )
-        secret = other["session_id"]
-        evidence = self.jobs.pinned(run)
-        self.assertEqual(self.jobs.finish(run)["status"], "completed")
-        self.assertEqual(self.jobs.finish(other)["status"], "completed")
-        self.automation.stop()
-        handle = evidence["selection"]["context"]
-        self.assertEqual(
-            {note["annotation_id"] for note in evidence["selection"]["threads"]},
-            {key, private},
-        )
-        self.stop()
-        members = self.root / "members.json"
-        members.write_text(
-            json.dumps(
-                {
-                    "alice": dict(
-                        token_sha256=sha("a" * 64),
-                        sessions=[session],
-                        threads=[key],
-                        reply=True,
-                    ),
-                    "bob": dict(token_sha256=sha("b" * 64), threads=[key]),
-                }
-            )
-        )
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            address = f"127.0.0.1:{listener.getsockname()[1]}"
-        self.start("--listen", address, "--members", members)
-        server = "http://" + address
-        for url, token in [(server, "x" * 64), ("http://example.org", "a" * 64)]:
-            denied = subprocess.run(
-                [BIN, "connect", "--server", url],
-                env=dict(os.environ, TEAMMATES_TOKEN=token),
-                capture_output=True,
-                timeout=5,
-            )
-            self.assertNotEqual(denied.returncode, 0)
-            self.assertNotIn(token.encode(), denied.stderr)
-        alice = Remote(server, "a" * 64)
-        self.addCleanup(alice.close)
-        bob = Remote(server, "b" * 64)
-        self.addCleanup(bob.close)
-        self.assertEqual(alice.hello["principal_id"], "member:alice")
-        self.assertEqual(bob.hello["capabilities"], ["shared_discussions"])
-        self.assertEqual(
-            [i["id"] for i in alice.call("shared.list")["items"]], [session, key]
-        )
-        self.assertEqual([i["id"] for i in bob.call("shared.list")["items"]], [key])
-        conversation = alice.call("shared.read", kind="session", id=session)
-        self.assertTrue(conversation["done"])
-        self.assertIn("review prefix", conversation["text"])
-        self.assertEqual(conversation["author_lines"], [0])
-        for hidden in ["Why private?", private, "abc", handle["context_id"]]:
-            self.assertNotIn(hidden, json.dumps(conversation))
-        for method, params in [
-            ("integration.list", {}),
-            ("integration.prepare", {}),
-            ("integration.reject", {}),
-            ("integration.resolve", {}),
-            ("integration.verify", {}),
-            ("integration.get", {}),
-            ("integration.commit", {}),
-            ("actor.list", {}),
-            ("agent.start", {}),
-            ("agent.get", {}),
-            ("agent.cancel", {}),
-            ("agent.events", {}),
-            ("task.handoff", {}),
-            ("task.accept", {}),
-            ("responsibility.list", {}),
-            ("responsibility.activate", {}),
-            ("responsibility.events", {}),
-            ("memory.for_file", dict(file_id=self.doc)),
-            ("memory.for_thread", {}),
-            ("memory.related", dict(query="private")),
-            ("context.selection", seed),
-            ("context.page", dict(context=handle, offset=0)),
-            ("context.read", dict(context=handle, annotation_id=key)),
-            ("run.context", dict(run_id=run["run_id"])),
-            ("session.events", dict(session_id=session)),
-        ]:
-            with self.assertRaisesRegex(ValueError, "permission_denied"):
-                alice.call(method, **params)
-        for method in [
-            "session.list",
-            "document.read",
-            "document.edit_local",
-            "annotation.list",
-            "annotation.reply",
-            "workspace.changes",
-            "run.start",
-            "permission.grant",
-        ]:
-            with self.assertRaisesRegex(ValueError, "permission_denied"):
-                alice.call(method)
-        for client, kind, hidden in [
-            (alice, "session", secret),
-            (alice, "thread", private),
-            (bob, "session", session),
-        ]:
-            with self.assertRaisesRegex(ValueError, "permission_denied"):
-                client.call("shared.read", kind=kind, id=hidden)
-        for client, forbidden in [(bob, key), (alice, private)]:
-            with self.assertRaisesRegex(ValueError, "permission_denied"):
-                client.call(
-                    "shared.reply",
-                    id=forbidden,
-                    body="Denied",
-                    op_id=fixture_uuid("post"),
-                )
-        for _ in range(2):
-            alice.call(
-                "shared.reply",
-                id=key,
-                body="For compatibility.",
-                op_id=fixture_uuid("post"),
-                author="forged",
-            )
-        note = self.a.call("annotation.read", annotation_id=key)
-        self.assertEqual(len(note["replies"]), 1)
-        self.assertEqual(note["replies"][0]["author"], "member:alice")
-        page = bob.call("shared.read", kind="thread", id=key)
-        text = page["text"]
-        self.assertEqual(
-            [text.split("\n")[line] for line in page["author_lines"]],
-            [note["author"], "member:alice"],
-        )
-        self.assertIn("Why public?", text)
-        self.assertIn("For compatibility.", text)
-        self.assertNotIn("Why private?", text)
-        self.assertNotIn("abc", text)
-        again = Remote(server, "a" * 64)
-        self.addCleanup(again.close)
-        with self.assertRaisesRegex(ValueError, "fenced"):
-            alice.call("shared.list")
-        bob.call("shared.list")
 
     def test_selection_run_survives_restart_and_excludes_unrelated_discussions(self):
         self.automate()

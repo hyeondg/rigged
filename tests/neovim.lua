@@ -48,13 +48,13 @@ local function run()
   do
     local ui = require('teammates.ui')
     same(ui.author('github:alice'), 'Ⓐ github:alice', 'round GitHub author initial')
-    same(ui.author('member:bob'), 'Ⓑ member:bob', 'round member initial')
+    same(ui.author('github:bob'), 'Ⓑ github:bob', 'round author initial')
     same(ui.author('You', 'Carlos'), 'Ⓒ You', 'signed in user initial')
     same(ui.author('홍길동'), '◉ 홍길동', 'non-Latin author fallback')
     ui.reset('Discussion')
-    ui.append('Quote\nmember:bob\nReply\ngithub:alice\n', { 1 })
+    ui.append('Quote\ngithub:bob\nReply\ngithub:alice\n', { 1 })
     local lines = vim.api.nvim_buf_get_lines(vim.fn.bufnr('teammates://activity'), 2, -1, true)
-    same(lines, { 'Quote', 'Ⓑ member:bob', 'Reply', 'github:alice', '' }, 'only author rows receive icons')
+    same(lines, { 'Quote', 'Ⓑ github:bob', 'Reply', 'github:alice', '' }, 'only author rows receive icons')
   end
   do
     vim.cmd('runtime plugin/teammates.lua')

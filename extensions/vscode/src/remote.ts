@@ -33,10 +33,10 @@ export function hostCommand(clientId: string, port: string) {
   return "TEAMMATES_GITHUB_CLIENT_ID=" + clientId + " just serve " + port;
 }
 
-type Session = { server: string; github: boolean; wire: Wire; user: string };
+type Session = { server: string; wire: Wire; user: string };
 type Attempt = {
   server: string;
-  github: boolean;
+
   wire: Wire;
   code?: string;
   user?: string;
@@ -53,8 +53,8 @@ export class Remote {
 
   get state() {
     if (!this.current) return undefined;
-    const { server, github, code, user } = this.current;
-    return { server, github, code, user };
+    const { server, code, user } = this.current;
+    return { server, code, user };
   }
 
   disconnect(wire?: Wire) {
@@ -65,17 +65,12 @@ export class Remote {
     this.changed();
   }
 
-  connect(
-    input: string,
-    github: boolean,
-    prompt?: (code: string, wire: Wire) => void,
-  ) {
+  connect(input: string, prompt?: (code: string, wire: Wire) => void) {
     const server = serverOrigin(input);
-    if (this.current?.server === server && this.current.github === github)
-      return this.current.pending;
+    if (this.current?.server === server) return this.current.pending;
     this.disconnect();
     const wire = new this.Transport(
-      { server, github },
+      { server },
       () => {},
       () => {
         // Let a pending hello report its own error, including a missing CLI.
@@ -85,7 +80,6 @@ export class Remote {
       (event, data) => {
         const active = this.current;
         if (
-          !github ||
           active?.wire !== wire ||
           active.user ||
           active.code ||
@@ -103,7 +97,7 @@ export class Remote {
       .request("hello", { client_instance_id: randomUUID() })
       .then((hello) => {
         if (this.current?.wire !== wire) return undefined;
-        const user = hello.username || hello.principal_id;
+        const user = hello.username;
         if (
           typeof user !== "string" ||
           !user ||
@@ -113,14 +107,14 @@ export class Remote {
         this.current.user = user;
         this.current.code = undefined;
         this.changed();
-        return { server, github, wire, user };
+        return { server, wire, user };
       })
       .catch((error) => {
         if (this.current?.wire !== wire) return undefined;
         this.disconnect(wire);
         throw error;
       });
-    this.current = { server, github, wire, pending };
+    this.current = { server, wire, pending };
     this.changed();
     return pending;
   }

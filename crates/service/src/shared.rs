@@ -515,12 +515,7 @@ impl Session {
             self.bytes += size;
             self.seen.insert(id.clone(), digest);
             // Never serve a cached read after a live grant has been revoked.
-            if !self.delegated
-                && !self
-                    .member
-                    .as_ref()
-                    .is_some_and(|member| member.github_id.is_some())
-            {
+            if !self.delegated && self.member.is_none() {
                 self.cached.insert(id, answer.clone());
             }
             answer
@@ -584,15 +579,11 @@ async fn run_owner(
                 );
                 if req.method == Method::Hello {
                     let result = if let Some(member) = &call.member {
-                        let mut hello = json!({"protocol_version":1,"principal_id":member.principal(),"capabilities":["shared_discussions"]});
-                        if let Some(id) = member.github_id {
-                            store
-                                .as_ref()
-                                .context("guest access unavailable")?
-                                .github_login(id, &member.name)?;
-                            hello["username"] = json!(member.name);
-                        }
-                        hello
+                        store
+                            .as_ref()
+                            .context("guest access unavailable")?
+                            .github_login(member.github_id, &member.name)?;
+                        json!({"protocol_version":1,"principal_id":member.principal(),"username":member.name,"capabilities":["shared_discussions"]})
                     } else {
                         enroll(&mut workspace, req, &call.connection, &principal, &head)?
                     };

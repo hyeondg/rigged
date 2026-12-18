@@ -297,9 +297,6 @@ impl Service {
         let input = &request.params;
         let thread = self.workspace.primary().id().to_string();
         let command = coordinator::command(request, &thread)?;
-        if let Some(previous) = self.store.historical_assignment(command.operation, input)? {
-            return Ok(previous);
-        }
         let mut receipt = if let Some(receipt) = self.store.task_replay(&command)? {
             receipt
         } else {

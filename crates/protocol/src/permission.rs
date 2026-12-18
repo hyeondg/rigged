@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
     ReadFile,
-    #[serde(alias = "memory_for_file")]
     ReadContext,
-    #[serde(alias = "propose_patch")]
     ProposeEdit,
     Message,
     SpawnAgent,
@@ -67,7 +65,7 @@ impl TryFrom<Pattern> for Rule {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ToolRules {
-    #[serde(alias = "default_mode", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<ToolPermissionMode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     always_deny: Vec<Rule>,
@@ -80,7 +78,6 @@ struct ToolRules {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolPermissions {
-    #[serde(alias = "default_mode")]
     pub default: ToolPermissionMode,
     tools: BTreeMap<Permission, ToolRules>,
 }
@@ -137,7 +134,7 @@ struct ConfiguredGrants {
 
 impl From<ConfiguredGrants> for Grants {
     fn from(config: ConfiguredGrants) -> Self {
-        // Legacy configurations opt in per capability. A policy can stand alone,
+        // Profiles opt in per capability. A policy can stand alone,
         // but an explicit false remains a hard limit even for matching allow rules.
         let enabled = config.tool_permissions.is_some();
         Self {

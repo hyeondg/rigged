@@ -332,8 +332,10 @@ class ProviderTests(unittest.TestCase):
         )
         self.assertTrue(all(group["version"] == 1 for group in self.meta.values()))
         self.assertNotIn("acp", self.attached)
-        legacy = Path(__file__).with_name("v1-methods.txt").read_text().splitlines()
-        for name in legacy + [
+        workspace_methods = (
+            Path(__file__).with_name("v1-methods.txt").read_text().splitlines()
+        )
+        for name in workspace_methods + [
             "jobs.submit",
             "jobs.attach",
             "jobs.decide",

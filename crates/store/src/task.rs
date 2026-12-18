@@ -27,31 +27,54 @@ pub enum JobMethod {
 }
 
 impl JobMethod {
-    // Operation receipts must remain replayable across the transport migration.
-    pub fn fingerprint_name(self) -> &'static str {
+    pub const ALL: &[Self] = &[
+        Self::Attach,
+        Self::Submit,
+        Self::Cancel,
+        Self::Events,
+        Self::Get,
+        Self::Agents,
+        Self::Actors,
+        Self::Assignments,
+        Self::Assignment,
+        Self::Handoff,
+        Self::Accept,
+        Self::Decide,
+        Self::Assign,
+        Self::ResponsibilityActivate,
+        Self::ResponsibilityApproveFeedback,
+        Self::ResponsibilityEvents,
+        Self::ResponsibilityGet,
+        Self::ResponsibilityList,
+        Self::ResponsibilityPause,
+        Self::ResponsibilityRun,
+        Self::ResponsibilitySet,
+        Self::ResponsibilityTemplates,
+    ];
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Attach => "hello",
-            Self::Submit => "agent.start",
-            Self::Cancel => "agent.cancel",
-            Self::Events => "agent.events",
-            Self::Get => "agent.get",
-            Self::Agents => "agent.list",
-            Self::Actors => "actor.list",
-            Self::Assignments => "task.list",
-            Self::Assignment => "task.get",
-            Self::Handoff => "task.handoff",
-            Self::Accept => "task.accept",
-            Self::Decide => "permission.respond",
-            Self::Assign => "annotation.assign",
-            Self::ResponsibilityActivate => "responsibility.activate",
-            Self::ResponsibilityApproveFeedback => "responsibility.approve_feedback",
-            Self::ResponsibilityEvents => "responsibility.events",
-            Self::ResponsibilityGet => "responsibility.get",
-            Self::ResponsibilityList => "responsibility.list",
-            Self::ResponsibilityPause => "responsibility.pause",
-            Self::ResponsibilityRun => "responsibility.run",
-            Self::ResponsibilitySet => "responsibility.set",
-            Self::ResponsibilityTemplates => "responsibility.templates",
+            Self::Attach => "jobs.attach",
+            Self::Submit => "jobs.submit",
+            Self::Cancel => "jobs.cancel",
+            Self::Events => "jobs.events",
+            Self::Get => "jobs.get",
+            Self::Agents => "jobs.agents",
+            Self::Actors => "jobs.actors",
+            Self::Assignments => "jobs.assignments",
+            Self::Assignment => "jobs.assignment",
+            Self::Handoff => "jobs.handoff",
+            Self::Accept => "jobs.accept",
+            Self::Decide => "jobs.decide",
+            Self::Assign => "jobs.assign",
+            Self::ResponsibilityActivate => "jobs.responsibility.activate",
+            Self::ResponsibilityApproveFeedback => "jobs.responsibility.approve_feedback",
+            Self::ResponsibilityEvents => "jobs.responsibility.events",
+            Self::ResponsibilityGet => "jobs.responsibility.get",
+            Self::ResponsibilityList => "jobs.responsibility.list",
+            Self::ResponsibilityPause => "jobs.responsibility.pause",
+            Self::ResponsibilityRun => "jobs.responsibility.run",
+            Self::ResponsibilitySet => "jobs.responsibility.set",
+            Self::ResponsibilityTemplates => "jobs.responsibility.templates",
         }
     }
 }
@@ -109,35 +132,6 @@ impl Store {
             [run],
             |r| r.get(0),
         )?)
-    }
-
-    pub fn historical_assignment(&self, operation: &str, input: &Value) -> Result<Option<Value>> {
-        if !self.connection.table_exists(None, "task_assignments")? {
-            return Ok(None);
-        }
-        let saved: Option<(String, String)> = self
-            .connection
-            .query_row(
-                "SELECT fingerprint,record FROM task_assignments WHERE op_id=?",
-                [operation],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((fingerprint, record)) = saved else {
-            return Ok(None);
-        };
-        ensure!(
-            fingerprint == hash_bytes(&serde_json::to_vec(input)?),
-            "operation_reused: historical assignment differs"
-        );
-        let mut task: Value = serde_json::from_str(&record)?;
-        if matches!(
-            task["status"].as_str(),
-            Some("queued" | "starting" | "running")
-        ) {
-            task["status"] = json!("interrupted");
-        }
-        Ok(Some(task))
     }
 
     pub fn assigned_tasks(&self, id: Option<&str>, offset: usize) -> Result<Vec<Value>> {
@@ -650,9 +644,8 @@ impl Store {
             .as_str()
             .context("missing source version")?;
         ensure!(
-            proposal.base.binding().is_some_and(
-                |(document, base)| document.to_string() == file && base.to_string() == version
-            ),
+            proposal.base.document_id.to_string() == file
+                && proposal.base.version.to_string() == version,
             "source_mismatch: draft does not match the captured child document"
         );
         let mut draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,

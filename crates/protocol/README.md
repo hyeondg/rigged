@@ -67,25 +67,18 @@ cannot establish causal order.
 
 ## Preserving a capture
 
-[snapshot.rs](src/snapshot.rs) distinguishes an editor capture with a
-`BufferLease` from a workspace capture with a document and version. The
-lease includes the editor instance, buffer number, attachment generation
-and change counter. A workspace capture already contains its complete text.
-
-For an editor body `"abc"` with `endofline = true`, `body()` returns
-`"abc"` and `text()` returns `"abc\n"`. `blob_hash()` covers the former
-and backs the legacy `content_hash` field. `text_hash()` covers the latter.
-`Proposal::replacement_text` joins replacement lines with LF and honors
-the base capture's final newline flag. Use complete text when checking a
-proposal against a shared document. `ProjectPath` checks lexical form.
-The store separately checks filesystem paths.
+[snapshot.rs](src/snapshot.rs) binds each capture to a document ID and
+workspace version. The SHA-256 digest in `content_hash` covers the entire
+UTF-8 text, including any final LF. A trailing empty element in `lines`
+preserves that LF when `Proposal::replacement_text` joins the lines.
+`ProjectPath` checks lexical form. The store also checks filesystem paths.
 
 ## Resolving authority
 
 [actor.rs](src/actor.rs) represents humans and agents with one `Actor`.
 A delegated agent receives a new ID, its immediate parent's ID and the
 parent's restrictions. `Run::agent` rejects missing or human attribution.
-The v1 `access` projection is derived from the actor.
+The ACP endpoint receives only the negotiated access metadata.
 
 [permission.rs](src/permission.rs) first checks capability flags. Drafting
 requires file access. Within a tool policy, matching deny rules precede

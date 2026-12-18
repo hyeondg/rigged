@@ -5,42 +5,6 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 
-const COMMANDS: &[(&str, JobMethod)] = &[
-    ("jobs.attach", JobMethod::Attach),
-    ("jobs.submit", JobMethod::Submit),
-    ("jobs.cancel", JobMethod::Cancel),
-    ("jobs.events", JobMethod::Events),
-    ("jobs.get", JobMethod::Get),
-    ("jobs.agents", JobMethod::Agents),
-    ("jobs.actors", JobMethod::Actors),
-    ("jobs.assignments", JobMethod::Assignments),
-    ("jobs.assignment", JobMethod::Assignment),
-    ("jobs.handoff", JobMethod::Handoff),
-    ("jobs.accept", JobMethod::Accept),
-    ("jobs.decide", JobMethod::Decide),
-    ("jobs.assign", JobMethod::Assign),
-    (
-        "jobs.responsibility.activate",
-        JobMethod::ResponsibilityActivate,
-    ),
-    (
-        "jobs.responsibility.approve_feedback",
-        JobMethod::ResponsibilityApproveFeedback,
-    ),
-    (
-        "jobs.responsibility.events",
-        JobMethod::ResponsibilityEvents,
-    ),
-    ("jobs.responsibility.get", JobMethod::ResponsibilityGet),
-    ("jobs.responsibility.list", JobMethod::ResponsibilityList),
-    ("jobs.responsibility.pause", JobMethod::ResponsibilityPause),
-    ("jobs.responsibility.run", JobMethod::ResponsibilityRun),
-    ("jobs.responsibility.set", JobMethod::ResponsibilitySet),
-    (
-        "jobs.responsibility.templates",
-        JobMethod::ResponsibilityTemplates,
-    ),
-];
 const EVENTS: &[&str] = &[
     "jobs.progress",
     "jobs.permission",
@@ -95,7 +59,7 @@ impl Enrollment {
             "teammates/jobs".into(),
             json!({
                 "version":1,
-                "methods":COMMANDS.iter().map(|(name,_)|name).collect::<Vec<_>>(),
+                "methods":JobMethod::ALL.iter().map(|method| method.as_str()).collect::<Vec<_>>(),
                 "notifications":EVENTS,
             }),
         );
@@ -123,9 +87,10 @@ impl Enrollment {
             .method
             .strip_prefix("_teammates/")
             .context("unknown_method: expected jobs extension")?;
-        let method = COMMANDS
+        let method = JobMethod::ALL
             .iter()
-            .find_map(|(key, method)| (*key == name).then_some(*method))
+            .copied()
+            .find(|method| method.as_str() == name)
             .context("unknown_method: unsupported jobs command")?;
         let client = if method == JobMethod::Attach {
             ensure!(self.client.is_none(), "invalid_request: already attached");

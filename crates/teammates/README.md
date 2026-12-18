@@ -61,7 +61,7 @@ interface uses annotation IDs for discussion threads.
 For `serve` it constructs language services, resolves the root and database
 paths, creates missing database directories and acquires the exclusive
 `sqlite3.lock` file lock. It opens [workspace storage](../store/README.md) and the
-[Workspace](../workspace/README.md) without reconciling legacy runs. The
+[Workspace](../workspace/README.md). The
 lock spans the [service](../service/README.md) lifetime. The owner cannot
 start an agent. Install a Rig endpoint with `cargo install --locked --path
 crates/agent` or configure a command agent directly in your ACP client.
@@ -79,9 +79,7 @@ private socket grants owner access. Keep it separate from guest access.
   Configure commands and Rig endpoints together under `agents`. Editing and
   commenting work without any registered agents.
 - `serve --listen` requires a socket and binds a loopback endpoint.
-  `--members` requires `--listen`. For GitHub sign-in configure
-  `TEAMMATES_GITHUB_CLIENT_ID` on the owner. The client uses GitHub
-  sign-in unless `TEAMMATES_TOKEN` supplies a legacy bearer token.
+  Set `TEAMMATES_GITHUB_CLIENT_ID` on the owner to enable GitHub device sign-in.
   Follow the [deployment guide](../../docs/shared-server.md) for TLS and
   [guest onboarding](../../docs/guest-onboarding.md) for access setup.
 

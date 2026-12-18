@@ -234,7 +234,7 @@ discussions. Open a new connection after 4,096 distinct expanded selections.
    Automatic application is disabled. A child commit stays in that Thread.
    To merge into its parent, prepare a comparison using `source_thread_id`
    and `file_id` on the parent connection. Verify and approve the exact
-   comparison or reject it. Legacy execution proposals remain private.
+   comparison or reject it. Automation drafts remain private until review.
 
 ## Regression coverage and remaining work
 

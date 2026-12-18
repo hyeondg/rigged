@@ -453,7 +453,7 @@ class AgentFixture(unittest.TestCase):
 
 
 class AgentTaskTests(AgentFixture):
-    def connect(self, prefix=""):
+    def connect(self):
         from shared import WorkspaceClient
 
         path = self.root / "owner.sock"
@@ -485,7 +485,7 @@ class AgentTaskTests(AgentFixture):
         self.assertIn("agent_tasks", self.automation["capabilities"])
         self.assertEqual(
             self.client.request("_teammates/jobs.agents")["agents"],
-            [prefix + name for name in ("reader", "review", "writer")],
+            ["reader", "review", "writer"],
         )
 
     def disconnect(self, kill=False):
@@ -1485,52 +1485,19 @@ class AgentTaskTests(AgentFixture):
             ["running", "cancelled"],
         )
 
-    def test_version_four_upgrade_preserves_earlier_review_receipts(self):
-        self.disconnect()
-        profiles = json.loads(self.config.read_text())["agents"]
-        for profile in profiles.values():
-            for field in ("peers", "subagents", "accept_handoffs_from"):
-                if field in profile:
-                    profile[field] = ["native:" + target for target in profile[field]]
-        self.config.write_text(
-            json.dumps({"agents": {"native:" + k: v for k, v in profiles.items()}})
-        )
-        self.start["actor_id"] = "native:review"
-        self.connect(prefix="native:")
+    def test_review_receipts_survive_reconnect(self):
         draft = self.prepare_draft()
         self.disconnect()
-        with sqlite3.connect(self.root / "state") as database:
-            database.executescript("""
-                DROP TRIGGER notify_occurrence_result;
-                DROP TABLE responsibility_notifications;
-                DROP TABLE responsibility_occurrences;
-                DROP TABLE responsibilities;
-                DROP TABLE responsibility_revisions;
-                DROP VIEW reviewable_task_drafts;
-                DROP TABLE task_runs;
-                DROP TABLE task_links;
-                ALTER TABLE task_commands RENAME TO native_commands;
-                ALTER TABLE task_invocations RENAME TO native_invocations;
-                DROP INDEX native_event_lookup;
-                PRAGMA user_version = 4;
-                """)
-        for _ in range(2):
-            self.connect(prefix="native:")
-            self.assertEqual(
-                self.client.request("_teammates/jobs.get", self.scope)["draft"], draft
-            )
-            self.assertEqual(
-                self.workspace.request("integration.list", self.target)["items"][0][
-                    "proposal_id"
-                ],
-                draft["id"],
-            )
-            self.disconnect()
-        with sqlite3.connect(self.root / "state") as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 7)
-            self.assertEqual(
-                database.execute("PRAGMA foreign_key_check").fetchall(), []
-            )
+        self.connect()
+        self.assertEqual(
+            self.client.request("_teammates/jobs.get", self.scope)["draft"], draft
+        )
+        self.assertEqual(
+            self.workspace.request("integration.list", self.target)["items"][0][
+                "proposal_id"
+            ],
+            draft["id"],
+        )
 
     def test_command_can_ask_rig_through_acp_task_batch(self):
         self.disconnect()
@@ -2396,7 +2363,7 @@ class AutomationTests(AgentFixture):
                 finally:
                     process.terminate()
 
-    def test_private_extension_rejects_unattached_and_legacy_calls(self):
+    def test_private_extension_rejects_unattached_and_unknown_calls(self):
         self.client.close()
         jobs = Client(
             self.root, self.database, acp_config=self.config, binary=AUTOMATION

@@ -130,10 +130,9 @@ impl Registry {
     fn validate(&mut self) -> Result<()> {
         ensure!(self.agents.len() <= 128, "too many ACP agents");
         for (id, profile) in &self.agents {
-            let name = id.strip_prefix("native:").unwrap_or(id);
             ensure!(
-                (1..=64).contains(&name.len())
-                    && name
+                (1..=64).contains(&id.len())
+                    && id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
                     && profile.name.as_deref().is_none_or(Actor::valid_name),
@@ -220,12 +219,7 @@ impl Registry {
             .iter()
             .map(|(id, profile)| (id, profile.actor(replica, id)))
             .collect::<BTreeMap<_, _>>();
-        let access = actors
-            .iter()
-            .map(|(id, actor)| (id, actor.access_metadata()))
-            .collect::<BTreeMap<_, _>>();
         let mut info = self.info();
-        info["access"] = json!(access);
         info["actors"] = json!(actors);
         info
     }

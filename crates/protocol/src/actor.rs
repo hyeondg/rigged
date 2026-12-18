@@ -42,7 +42,7 @@ impl Actor {
         }
     }
 
-    /// Protocol v1 still advertises a separate access object to existing clients.
+    /// Only disclose negotiated capabilities to the ACP endpoint.
     pub fn access_metadata(&self) -> serde_json::Value {
         match self.kind {
             ActorKind::Human => serde_json::json!({"role":"human","grants":Grants::HUMAN}),
@@ -76,7 +76,7 @@ impl Actor {
     }
 
     pub fn agent(replica: &str, agent: &str, name: Option<&str>) -> Self {
-        let name = name.unwrap_or_else(|| agent.strip_prefix("native:").unwrap_or(agent));
+        let name = name.unwrap_or(agent);
         Self {
             grants: Grants::default(),
             kind: ActorKind::Agent { parent_id: None },
@@ -159,7 +159,9 @@ impl<'de> Deserialize<'de> for Actor {
                     }
                     Some("agent") => (
                         ActorKind::Agent { parent_id },
-                        grants.unwrap_or_default().effective(),
+                        grants
+                            .ok_or_else(|| M::Error::missing_field("grants"))?
+                            .effective(),
                     ),
                     Some(_) => return Err(M::Error::custom("invalid Actor kind")),
                     None => return Err(M::Error::missing_field("kind")),
@@ -207,14 +209,14 @@ mod tests {
             uuid::uuid!("63bb77a3-9a5c-8a7e-9e0b-ead434733c0c")
         );
         assert_eq!(
-            Actor::agent("owner", "native:lead", None).id.uuid(),
-            uuid::uuid!("bf7a348d-415e-8052-bd80-238cb660f370")
+            Actor::agent("owner", "lead", None).id,
+            Actor::agent("owner", "lead", Some("Lead")).id
         );
     }
 
     #[test]
     fn actor_round_trips_with_one_uuid_and_a_typed_parent() -> Result<()> {
-        let parent = Actor::agent("owner", "native:lead", Some("Lead"));
+        let parent = Actor::agent("owner", "lead", Some("Lead"));
         assert_eq!(
             json!(parent),
             json!({"kind":"agent","id":parent.id,"name":"Lead","grants":Grants::default()})
@@ -283,8 +285,7 @@ mod tests {
             ToolPermissionMode::Allow
         );
         wire.as_object_mut().unwrap().remove("grants");
-        let legacy: Actor = serde_json::from_value(wire.clone())?;
-        assert_eq!(legacy.grants, Grants::default());
+        assert!(serde_json::from_value::<Actor>(wire.clone()).is_err());
         wire["grants"] = json!({"allow_drafts":true});
         let restricted: Actor = serde_json::from_value(wire.clone())?;
         assert!(!restricted.grants.allow_drafts);
@@ -312,10 +313,10 @@ mod tests {
         for value in [
             json!({"kind":"human","id":id,"name":"Sam","parent_id":Uuid::new_v4()}),
             json!({"kind":"agent","id":id,"name":"Sam","parent_id":id}),
-            json!({"kind":"agent","id":id,"name":"Sam","parent_id":"native:lead"}),
+            json!({"kind":"agent","id":id,"name":"Sam","parent_id":"lead"}),
             json!({"kind":"agent","id":id,"name":"Sam","parent_id":Uuid::nil()}),
             json!({"kind":"agent","id":id.simple().to_string(),"name":"Sam"}),
-            json!({"kind":"agent","id":"native:lead","name":"Sam"}),
+            json!({"kind":"agent","id":"lead","name":"Sam"}),
             json!({"kind":"agent","id":Uuid::nil(),"name":"Sam"}),
             json!({"kind":"agent","id":id,"name":"Sam","uuid":id}),
             json!({"kind":"agent","id":id,"name":"Sam","allow_drafts":true}),

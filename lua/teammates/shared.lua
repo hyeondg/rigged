@@ -231,9 +231,6 @@ function Shared:pump()
     end
     return
   end
-  if item.method == 'annotation.assign' then
-    item.method = 'jobs.assign'
-  end
   local d = item.path and s.docs[item.path]
   if d and d.blocked then
     return

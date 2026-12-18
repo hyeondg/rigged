@@ -175,12 +175,13 @@ mod tests {
         assert_eq!(encoded["quote"], "λ");
         assert!(encoded["origins"][0]["peer"].is_string());
         assert!(encoded["start_cursor"].is_string());
-        let mut legacy = encoded.clone();
-        legacy
+        let mut incomplete = encoded.clone();
+        incomplete
             .as_object_mut()
             .context("expected anchor object")?
             .remove("range_policy");
-        let restored: AnchoredRange = serde_json::from_value(legacy)?;
+        assert!(serde_json::from_value::<AnchoredRange>(incomplete).is_err());
+        let restored: AnchoredRange = serde_json::from_value(encoded.clone())?;
         assert_eq!(serde_json::to_value(&restored)?, encoded);
         assert_eq!(
             thread.resolve_range(&thread.doc, &restored)?["status"],

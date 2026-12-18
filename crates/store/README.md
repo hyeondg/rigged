@@ -3,8 +3,7 @@
 `Store` persists sessions, immutable captures, event history, agent runs and
 proposal receipts in SQLite. It also records agent coordination, scheduled
 work and GitHub sharing grants. The [workspace](../workspace/README.md)
-manages Loro history in the same database. Old assignment receipts remain readable through `historical_assignment`.
-A fresh database has no direct-edit grants or legacy assignment journal.
+manages Loro history in the same database.
 
 [Archive](src/archive.rs) exposes root-bound, read-only historical queries.
 The [local CLI](../teammates/README.md#historical-sessions) opens a read
@@ -28,25 +27,17 @@ can interrupt active runs, so use the existing socket for another client.
 
 The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
-[001_initial.sql](../../migrations/001_initial.sql). An unrecognized
-nonempty database with user version zero is rejected. SQLite `user_version`
-and the workspace's `workspace_meta.schema_version` are checked separately.
-Use the migration conditions in `Store::open_workspace` and `Workspace::open` when
-changing a schema. File numbering alone does not define execution order.
+[018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 8.
+[019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
+schema 6. The two counters are checked independently. A nonempty unrecognized
+database, unsupported version or mismatched project root fails startup.
 
-[Migration 015](../../migrations/015_task_runs.sql) upgrades SQLite
-`user_version` to 7. It preserves command, invocation and delegation
-receipts and backfills `task_runs` from historical agent IDs. New tasks
-insert their membership row in the run transaction. The store checks membership, generation
-and parent completion before exposing a draft for integration.
+[020_document_snapshots.sql](../../migrations/020_document_snapshots.sql)
+upgrades store version 7 after verifying that every snapshot is bound to
+a workspace document and version. The transaction removes three unused
+editor fields. An unbound snapshot prevents the upgrade. Back up the database
+and WAL before upgrading. Open the owner once before reading the archive.
 
-[Migration 016](../../migrations/016_acp_prompts.sql) retains the historical
-prompt key table. New command receipts use `task_commands`. Rig owns its
-ACP session idempotency keys in its separate database.
-
-[Migration 017](../../migrations/017_workspace_reviews.sql) creates the
-workspace review and integration rejection tables. The workspace applies
-it on open without advancing either version marker.
 
 ## Current SQLite schema
 
@@ -77,10 +68,10 @@ cargo test --locked -p teammates --test schema
 
 1. `start_scoped_task` checks the durable operation receipt and commits the
    source snapshot, job record, context and any staged fork together. A retry
-   uses the original method fingerprint even after an editor upgrade.
+   must match the ACP method name and parameters in the original fingerprint.
 2. Automation records ACP prompt preparation and acceptance before processing
    the result. The store keeps the pinned document and version alongside the
-   text. Older snapshots may include an editor lease for archival decoding.
+   complete LF text. The content digest includes any final newline.
 3. A tool invocation must belong to the active generation. Only a successful
    earlier read can authorize a draft. The invocation receipt and draft commit
    atomically. A repeated call ID with changed arguments fails.
@@ -112,10 +103,8 @@ Run from the repository root.
 
 ```sh
 cargo test --locked -p store
-cargo test --locked -p store older_assignments_are_read_only_and_never_redispatched
+cargo test --locked -p teammates --test schema
 cargo test --locked -p store startup_interrupts_run_and_preserves_unknown_effect_without_replay
 ```
 
-The focused tests check historical replay and reopen a database with
-unfinished work. For a migration change also inspect the baseline binary
-requirements in [upgrade.py](../../tests/upgrade.py).
+The focused tests cover database version checks, snapshot integrity and interrupted work.

@@ -107,14 +107,9 @@ fieldset label {
   cursor: pointer;
   margin-top: 4px;
 }
-input[type="radio"] {
-  margin: 0;
-  accent-color: var(--vscode-focusBorder);
-}
 input::placeholder {
   color: var(--vscode-input-placeholderForeground);
 }
-#method,
 input + label,
 #disconnect {
   margin-top: 10px;

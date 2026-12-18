@@ -164,7 +164,7 @@ impl Delta {
         operation: &str,
         record: &Value,
     ) -> Result<Self> {
-        super::legacy::key("operations", operation)?;
+        OperationId::parse(operation, "op_id")?;
         ensure!(
             record["scope"] == scope.to_string(),
             "thread_mismatch: operation outside the selected Thread"
@@ -237,49 +237,6 @@ impl Delta {
         )?;
         Ok(())
     }
-}
-
-pub(super) fn upgrade(tx: &Transaction<'_>, workspace: WorkspaceId) -> Result<()> {
-    tx.execute_batch(include_str!("../../../migrations/007_thread_deltas.sql"))?;
-    let thread = root_thread(workspace).to_string();
-    // Legacy receipts identify what the owner admitted. They cannot prove who
-    // authored text or whether an offline writer had observed the owner head.
-    let mut statement = tx.prepare(
-        "SELECT c.sequence,c.op_id,c.method,
-        coalesce(s.document_id,json_extract(r.result_json,'$.document_id'),json_extract(r.result_json,'$.original.document_id')),
-        coalesce(s.annotation_id,json_extract(r.result_json,'$.annotation_id')),s.authored_version
-        FROM workspace_changes c JOIN workspace_receipts r USING(op_id)
-        LEFT JOIN shared_operations s USING(op_id) ORDER BY c.sequence",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let operation: String = row.get(1)?;
-        let delta = Delta {
-            delta_id: delta_id(VersionScope::primary(workspace), &operation),
-            method: Method::from_wire(row.get_ref(2)?.as_str()?),
-            actor: None,
-            run_id: None,
-            task_id: None,
-            file_id: row
-                .get::<_, Option<String>>(3)?
-                .as_deref()
-                .map(|id| DocumentId::parse(id, "file_id"))
-                .transpose()?,
-            discussion_id: row
-                .get::<_, Option<String>>(4)?
-                .as_deref()
-                .map(|id| AnnotationId::parse(id, "discussion_id"))
-                .transpose()?,
-            base_version: None,
-            authored_version: row
-                .get::<_, Option<String>>(5)?
-                .as_deref()
-                .map(Version::parse)
-                .transpose()?,
-        };
-        delta.append(tx, &thread, row.get(0)?, "legacy")?;
-    }
-    Ok(())
 }
 
 impl Thread {
@@ -716,7 +673,7 @@ impl Thread {
             |row| row.get(0),
         )?;
         ensure!(
-            !used && super::read_record(&self.doc, "operations", &operation)?.is_none(),
+            !used && crate::read_record(&self.doc, "operations", &operation)?.is_none(),
             "idempotency_conflict: operation already used for a mutation"
         );
         let parent = self.id().to_string();
@@ -981,7 +938,6 @@ impl Thread {
         let mut next = after;
         while let Some(row) = rows.next()? {
             let mut item: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            super::actor::upgrade(&mut item)?;
             next = row.get(0)?;
             if let Some(id) = self.integration_id(string(&item, "delta_id")?)? {
                 item["candidate_id"] = id.into();
@@ -1307,64 +1263,23 @@ mod tests {
                 .workspace
                 .primary
                 .connection
-                .execute("UPDATE thread_deltas SET source='legacy'", [])
+                .execute("UPDATE thread_deltas SET source='imported'", [])
                 .is_err()
         );
         Ok(())
     }
 
     #[test]
-    fn thread_upgrade_keeps_v1_receipts_and_discussion_sources() -> Result<()> {
-        let mut instance = TestWorkspace::new();
-        let file = instance.create("demo.rs", "before");
-        let doc = string(&file, "document_id")?;
-        let input = json!({"op_id":protocol::stable_uuid("test","comment"),"version":file["version"],"document_id":doc,"start":0,"end":2,"body":"why?"});
-        let note = instance
-            .workspace
-            .request(Method::AnnotationCreate, input.clone())?;
-        let cursor = instance.workspace.primary.cursor()?;
-        instance.workspace.primary.connection.execute_batch(
-            "DROP TRIGGER update_thread_metadata;
-             DROP TABLE thread_metadata;
-             DROP TRIGGER publish_workspace;
-             DROP TRIGGER publish_branch;
-             DROP TRIGGER append_thread_history;
-             DROP TABLE thread_history_entries;
-             DROP TABLE thread_updates;
-             DROP INDEX thread_change_versions;
-             ALTER TABLE workspace_changes DROP COLUMN branch_id;
-             DROP TABLE thread_heads;
-             DROP TABLE thread_forks;
-             DROP TABLE thread_deltas;
-             UPDATE workspace_meta SET value='1' WHERE key='schema_version';",
-        )?;
-        for _ in 0..2 {
-            instance.restart();
-            assert_eq!(cursor, instance.workspace.primary.cursor()?);
-            assert_eq!(
-                instance
-                    .workspace
-                    .request(Method::AnnotationCreate, input.clone())?,
-                note
-            );
-            let head = instance.workspace.request(Method::ThreadRead, json!({}))?;
-            let history = instance.workspace.request(Method::ThreadHistory, head)?;
-            let item = &history["items"][1];
-            assert_eq!(item["source"], "legacy");
-            assert!(item["actor"].is_null());
-            assert!(item["base_version"].is_null());
-            assert_eq!(item["discussion_id"], note["annotation_id"]);
-            assert_eq!(item["file_id"], doc);
-            assert_eq!(item["delta_id"], note["delta_id"]);
-            assert_eq!(
-                instance
-                    .workspace
-                    .primary
-                    .document(doc, Some(string(&file, "version")?))?
-                    .text(),
-                "before"
-            );
-        }
+    fn reject_noncanonical_operation_keys_and_references() -> Result<()> {
+        let id = Uuid::new_v4().to_string();
+        let invalid = format!("{id}@1");
+        let doc = LoroDoc::new();
+        doc.get_map(crate::map_root("operations"))
+            .insert(&invalid, "{}")?;
+        assert!(crate::read_wire_map(&doc, "operations").is_err());
+        assert!(crate::read_record(&doc, "operations", &id)?.is_none());
+        assert!(crate::validate_ids(&json!({"observed_reply_ids":[invalid]})).is_err());
+        crate::validate_ids(&json!({"observed_reply_ids":[id]}))?;
         Ok(())
     }
 
@@ -2091,7 +2006,7 @@ mod metadata_tests {
     }
 
     #[test]
-    fn migration_and_cold_history_keep_the_original_fork_points() -> Result<()> {
+    fn cold_history_keeps_the_original_fork_points() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let file = instance.create("file", "base");
         let root = instance.request(Method::ThreadRead, json!({}));
@@ -2128,12 +2043,6 @@ mod metadata_tests {
                  "parent":{"thread_id":root["thread_id"],"version":root["version"]},"inherited_through":1}
             ])
         );
-        instance.workspace.primary.connection.execute_batch(
-            "DROP TRIGGER update_thread_metadata;
-             DROP TABLE thread_metadata;
-             UPDATE workspace_meta SET value='5' WHERE key='schema_version';",
-        )?;
-        drop(store::Store::open_workspace(&instance.db, &instance.root)?);
         for _ in 0..2 {
             instance.restart();
             let list = instance.request(Method::ThreadList, json!({}));

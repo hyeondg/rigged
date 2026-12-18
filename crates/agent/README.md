@@ -71,7 +71,7 @@ A single entry becomes the implicit default. With multiple entries, set
 ASCII letters, digits, underscores or hyphens. The registry accepts up to
 128 entries. A path such as `./bin/review` resolves relative to the
 configuration file. A bare executable name uses process command lookup.
-`info_for` exposes actor and access metadata without command arguments.
+`info_for` exposes actors and their effective grants without command arguments.
 
 For the [mixed configuration example](../../README.md#agent-tasks), each
 key names one endpoint. A command accepts `args`. A Rig profile requires
@@ -87,7 +87,7 @@ and automatic retries. Credentials remain outside ACP frames.
    workspace context can require confirmation.
 2. The transport supplies a reader and a writer to `exchange`. A child
    process starts in the project root with piped stdin and stdout,
-   discarded stderr and `TEAMMATES_TOKEN` removed. Trust the executable
+   discarded stderr and Teammates socket and token variables removed. Trust the executable
    with the automation client's OS privileges. The embedded server uses a bounded
    Tokio duplex stream and has no workspace or store handle.
 3. `initialize` and `session/new` share a 30-second timeout. The agent

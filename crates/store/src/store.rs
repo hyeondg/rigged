@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{
-    BufferLease, DocumentId, Event, FileFormat, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, ProjectPath,
-    Proposal, Run, Session, SessionId, Snapshot, SnapshotId, SnapshotSource, Version,
+    DocumentId, Event, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, ProjectPath, Proposal, Run, Session,
+    SessionId, Snapshot, SnapshotId, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -28,16 +28,6 @@ use uuid::Uuid;
 // Persist only values that can subsequently be returned over the JSONL channel.
 // Leave room for the response envelope, request ID, and a later apply token.
 const MAX_STORED_RESULT_BYTES: usize = MAX_FRAME_BYTES - 1024;
-
-#[cfg(test)]
-struct CaptureParams {
-    session_id: SessionId,
-    path: ProjectPath,
-    lines: Vec<String>,
-    endofline: bool,
-    fileformat: FileFormat,
-    lease: BufferLease,
-}
 
 #[cfg_attr(test, derive(serde::Deserialize))]
 struct TaskStart {
@@ -67,10 +57,8 @@ impl WorkspaceCapture {
             session,
             self.path,
             self.text,
-            SnapshotSource::Workspace {
-                document_id: self.document_id,
-                version: self.version,
-            },
+            self.document_id,
+            self.version,
         )
     }
 }
@@ -117,7 +105,7 @@ impl Store {
         Self::migrate(db, root).map(drop)
     }
 
-    /// Open workspace and access-control storage without starting recovery of legacy jobs.
+    /// Open workspace and access-control storage.
     pub fn open_workspace(db: &Path, root: &Path) -> Result<Self> {
         Self::migrate(db, root)
     }
@@ -150,7 +138,7 @@ impl Store {
                 |row| row.get(0),
             )?;
             ensure!(
-                matches!(schema.as_str(), "5" | protocol::WORKSPACE_SCHEMA),
+                schema == protocol::WORKSPACE_SCHEMA,
                 "unsupported_format: incompatible workspace schema {schema}. Retain the original database and open a new one"
             );
         }
@@ -169,9 +157,9 @@ impl Store {
                 if existing != 0 {
                     bail!("storage: refusing to initialize an unrecognized existing database");
                 }
-                connection.execute_batch(include_str!("../../../migrations/001_initial.sql"))?;
+                connection.execute_batch(include_str!("../../../migrations/018_store.sql"))?;
             }
-            1..=7 => {}
+            7 | 8 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -195,30 +183,26 @@ impl Store {
                     )?;
                 }
             }
+            if version == 7 {
+                let unbound: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM snapshots s LEFT JOIN snapshot_sources w ON w.snapshot_id=s.id
+                        WHERE w.snapshot_id IS NULL OR s.endofline<>0
+                           OR s.fileformat<>'unix' OR s.lease_json<>'null'
+                    )",
+                    [],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    !unbound,
+                    "unsupported_format: database contains unbound editor snapshots"
+                );
+                tx.execute_batch(include_str!(
+                    "../../../migrations/020_document_snapshots.sql"
+                ))?;
+            }
             tx.commit()?;
         }
-        if version < 2 {
-            connection.execute_batch(include_str!("../../../migrations/006_acp_agents.sql"))?;
-        }
-        if version < 3 {
-            connection.execute_batch(include_str!("../../../migrations/009_native.sql"))?;
-        }
-        if version < 4 {
-            connection.execute_batch(include_str!("../../../migrations/010_integration.sql"))?;
-        }
-        if version < 5 {
-            connection.execute_batch(include_str!("../../../migrations/011_coordination.sql"))?;
-        }
-        if version < 6 {
-            connection
-                .execute_batch(include_str!("../../../migrations/012_responsibilities.sql"))?;
-        }
-        connection.execute_batch(include_str!("../../../migrations/005_github.sql"))?;
-        connection.execute_batch(include_str!("../../../migrations/013_snapshot_sources.sql"))?;
-        if version < 7 {
-            connection.execute_batch(include_str!("../../../migrations/015_task_runs.sql"))?;
-        }
-        connection.execute_batch(include_str!("../../../migrations/016_acp_prompts.sql"))?;
         Ok(Self { connection, root })
     }
 
@@ -364,25 +348,6 @@ impl Store {
         Ok(json!({"events":events,"next_sequence":next,"done":done}))
     }
 
-    /// Validates and persists an editor capture without a workspace binding.
-    #[cfg(test)]
-    fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
-        validate_lines(&input.lines)?;
-        validate_lease(&input.lease)?;
-        let snapshot = Snapshot::from_blob(
-            Uuid::new_v4().into(),
-            input.session_id,
-            input.path,
-            input.lines.join("\n"),
-            SnapshotSource::Editor {
-                lease: input.lease,
-                endofline: input.endofline,
-                fileformat: input.fileformat,
-            },
-        )?;
-        self.persist_capture(snapshot)
-    }
-
     /// Atomically records the document and version with its complete text.
     #[cfg(test)]
     fn capture_workspace(
@@ -408,7 +373,7 @@ impl Store {
         load_session(tx, &snapshot.session_id)?;
         put_blob_with_hash(
             tx,
-            snapshot.body().as_bytes(),
+            snapshot.text().as_bytes(),
             snapshot.blob_hash().as_str(),
         )?;
         let event_id = new_id();
@@ -425,25 +390,24 @@ impl Store {
             &parents,
         )?;
         tx.execute(
-            "INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO snapshots VALUES (?,?,?,?,?,?)",
             params![
                 snapshot.id.to_string(),
                 snapshot.session_id.to_string(),
                 snapshot.path.as_str(),
                 snapshot.blob_hash().as_str(),
-                snapshot.endofline(),
-                snapshot.fileformat().as_str(),
-                serde_json::to_string(&snapshot.lease())?,
                 event_id,
                 now()
             ],
         )?;
-        if let Some((id, version)) = snapshot.binding() {
-            tx.execute(
-                "INSERT INTO snapshot_sources VALUES (?,?,?)",
-                params![snapshot.id.to_string(), id.to_string(), version.to_string()],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO snapshot_sources VALUES (?,?,?)",
+            params![
+                snapshot.id.to_string(),
+                snapshot.document_id.to_string(),
+                snapshot.version.to_string()
+            ],
+        )?;
         Ok(())
     }
 
@@ -567,7 +531,7 @@ impl Store {
             &json!({
                 "generation": run.generation, "request_manifest_hash": manifest_hash, "context_hash":context_hash,
                 "snapshot_id": snapshot.id, "prompt": input.prompt,
-                "agent_id": input.agent_id, "actor":run.actor, "access":run.actor.as_ref().map(protocol::Actor::access_metadata), "history_hash": history_hash
+                "agent_id": input.agent_id, "actor":run.actor, "history_hash": history_hash
             }),
             &parents,
         )?;
@@ -608,13 +572,10 @@ impl Store {
             "storage: corrupted request manifest"
         );
         let manifest: Value = serde_json::from_slice(&manifest)?;
-        // Older request manifests predate the pinned context digest.
-        if let Some(expected) = manifest.get("context_hash") {
-            ensure!(
-                expected == &hash,
-                "storage: run context differs from request manifest"
-            );
-        }
+        ensure!(
+            manifest["context_hash"] == hash,
+            "storage: run context differs from request manifest"
+        );
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -1031,12 +992,7 @@ fn load_session(db: &Connection, id: &SessionId) -> Result<Session> {
 fn load_run(db: &Connection, id: &str) -> Result<Run> {
     let mut statement = db.prepare_cached(
         "SELECT r.id,r.session_id,r.snapshot_id,r.prompt,r.agent_id,r.status,r.generation,r.answer,
-                json_extract(CAST(m.bytes AS TEXT),'$.actor'),
-                CASE WHEN json_type(CAST(m.bytes AS TEXT),'$.actor.grants') IS NULL THEN
-                    coalesce(json_extract(CAST(m.bytes AS TEXT),'$.access.grants'),
-                        (SELECT json_extract(CAST(c.bytes AS TEXT),'$.grants') FROM blobs c
-                         WHERE c.hash=json_extract(CAST(m.bytes AS TEXT),'$.context_hash')))
-                END
+                json_extract(CAST(m.bytes AS TEXT),'$.actor')
          FROM runs r JOIN blobs m ON m.hash=r.request_manifest_hash WHERE r.id=?",
     )?;
     let mut rows = statement.query([id])?;
@@ -1052,19 +1008,11 @@ fn load_run(db: &Connection, id: &str) -> Result<Run> {
         status: row.get(5)?,
         generation: row.get::<_, i64>(6)?.to_string(),
         answer: row.get(7)?,
-        actor: match row.get_ref(8)?.as_str_or_null()? {
-            None => None,
-            Some(encoded) => {
-                let mut actor: protocol::Actor = serde_json::from_str(encoded)?;
-                // Legacy manifests contain the already-intersected grants, even for children.
-                if matches!(actor.kind, protocol::ActorKind::Agent { .. })
-                    && let Some(grants) = row.get_ref(9)?.as_str_or_null()?
-                {
-                    actor.grants = serde_json::from_str::<protocol::Grants>(grants)?.effective();
-                }
-                Some(actor)
-            }
-        },
+        actor: row
+            .get_ref(8)?
+            .as_str_or_null()?
+            .map(serde_json::from_str)
+            .transpose()?,
     })
 }
 
@@ -1072,65 +1020,32 @@ fn snapshot_metadata(snapshot: &Snapshot, mut metadata: Value) -> Value {
     metadata["snapshot_id"] = json!(snapshot.id);
     metadata["path"] = json!(snapshot.path);
     metadata["content_hash"] = json!(snapshot.blob_hash());
-    metadata["text_hash"] = json!(snapshot.text_hash());
-    metadata["endofline"] = snapshot.endofline().into();
-    metadata["fileformat"] = json!(snapshot.fileformat());
-    match snapshot.source() {
-        SnapshotSource::Editor { lease, .. } => {
-            metadata["representation"] = "neovim-lines-lf-joined".into();
-            metadata["attribution"] = "editor_unknown".into();
-            metadata["lease"] = json!(lease);
-        }
-        SnapshotSource::Workspace {
-            document_id,
-            version,
-        } => {
-            metadata["representation"] = "workspace-lf".into();
-            metadata["attribution"] = "workspace".into();
-            metadata["document_id"] = json!(document_id);
-            metadata["version"] = json!(version);
-        }
-    }
+    metadata["representation"] = "workspace-lf".into();
+    metadata["document_id"] = json!(snapshot.document_id);
+    metadata["version"] = json!(snapshot.version);
     metadata
 }
 
 fn load_snapshot(db: &Connection, id: &SnapshotId) -> Result<Snapshot> {
-    let mut query = db.prepare_cached("SELECT s.session_id,s.path,s.content_hash,s.endofline,s.fileformat,s.lease_json,b.bytes,w.document_id,w.version
+    let mut query = db.prepare_cached(
+        "SELECT s.session_id,s.path,s.content_hash,b.bytes,w.document_id,w.version
         FROM snapshots s JOIN blobs b ON b.hash=s.content_hash
-        LEFT JOIN snapshot_sources w ON w.snapshot_id=s.id WHERE s.id=?")?;
+        JOIN snapshot_sources w ON w.snapshot_id=s.id WHERE s.id=?",
+    )?;
     let mut rows = query.query([id.to_string()])?;
     let row = rows
         .next()?
         .with_context(|| format!("not_found: snapshot {id}"))?;
     let session = SessionId::parse(row.get_ref(0)?.as_str()?, "session_id")?;
     let path = ProjectPath::try_from(row.get::<_, String>(1)?)?;
-    let endofline = row.get::<_, bool>(3)?;
-    let fileformat = match row.get_ref(4)?.as_str()? {
-        "unix" => FileFormat::Unix,
-        "dos" => FileFormat::Dos,
-        _ => bail!("storage: invalid file format"),
-    };
-    // Older workspace rows stored synthetic editor leases. The binding is authoritative.
-    let source = if let Some(document) = row.get_ref(7)?.as_str_or_null()? {
-        ensure!(
-            !endofline && fileformat == FileFormat::Unix,
-            "storage: inconsistent workspace snapshot"
-        );
-        SnapshotSource::Workspace {
-            document_id: DocumentId::parse(document, "document_id")?,
-            version: Version::parse(row.get_ref(8)?.as_str()?)?,
-        }
-    } else {
-        let lease = serde_json::from_str(row.get_ref(5)?.as_str()?)?;
-        validate_lease(&lease)?;
-        SnapshotSource::Editor {
-            lease,
-            fileformat,
-            endofline,
-        }
-    };
-    let snapshot =
-        Snapshot::from_blob(*id, session, path, String::from_utf8(row.get(6)?)?, source)?;
+    let snapshot = Snapshot::from_blob(
+        *id,
+        session,
+        path,
+        String::from_utf8(row.get(3)?)?,
+        DocumentId::parse(row.get_ref(4)?.as_str()?, "document_id")?,
+        Version::parse(row.get_ref(5)?.as_str()?)?,
+    )?;
     ensure!(
         snapshot.blob_hash().as_str() == row.get_ref(2)?.as_str()?,
         "storage: corrupted snapshot blob"
@@ -1347,14 +1262,6 @@ fn validate_decimal(value: &str, field: &str) -> Result<()> {
     }
     Ok(())
 }
-fn validate_lease(lease: &BufferLease) -> Result<()> {
-    validate_text(&lease.editor_id, 256, "editor identity")?;
-    if lease.editor_id.is_empty() || lease.bufnr == 0 {
-        bail!("invalid_params: editor identity and positive buffer number are required");
-    }
-    validate_decimal(&lease.generation, "attachment generation")?;
-    validate_decimal(&lease.changedtick, "changedtick")
-}
 fn validate_text(value: &str, maximum: usize, field: &str) -> Result<()> {
     if value.len() > maximum || value.contains('\0') {
         bail!("invalid_params: {field} exceeds its limit or contains NUL");
@@ -1473,24 +1380,19 @@ mod tests {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
-    fn input(session: &SessionId) -> CaptureParams {
-        CaptureParams {
-            session_id: *session,
-            path: ProjectPath::try_from("src/main.rs".to_owned()).unwrap(),
-            lines: vec!["fn main() { println!(\"unsaved\"); }".to_owned()],
-            endofline: true,
-            fileformat: FileFormat::Unix,
-            lease: BufferLease {
-                editor_id: "editor-1".to_owned(),
-                bufnr: 1,
-                generation: "1".to_owned(),
-                changedtick: "9".to_owned(),
-            },
-        }
+    fn capture_input() -> Result<WorkspaceCapture> {
+        Ok(WorkspaceCapture {
+            path: ProjectPath::try_from("src/main.rs".to_owned())?,
+            document_id: Uuid::new_v4().into(),
+            version: Version::parse(&format!("{}:AA==", Uuid::new_v4()))?,
+            text: "fn main() { println!(\"unsaved\"); }\n".to_owned(),
+        })
     }
     fn setup(store: &mut Store) -> (Session, Snapshot) {
         let session = store.create_session("Test session").unwrap();
-        let snapshot = store.capture(input(&session.id)).unwrap();
+        let snapshot = store
+            .capture_workspace(session.id, capture_input().unwrap())
+            .unwrap();
         (session, snapshot)
     }
     fn start(store: &mut Store, session: &Session, snapshot: &Snapshot, prompt: &str) -> Run {
@@ -1626,52 +1528,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_run_grants_are_recovered_only_when_absent_from_the_actor() -> Result<()> {
-        use protocol::{Actor, Grants, Permission};
-
-        let project = Project::new();
-        let mut store = project.open();
-        let (session, snapshot) = setup(&mut store);
-        let run = start(&mut store, &session, &snapshot, "legacy");
-        // Substitute historical manifests in this isolated fixture.
-        store
-            .connection
-            .execute_batch("DROP TRIGGER run_identity_immutable")?;
-        let actor = Actor::agent("owner", "fixture", None);
-        let legacy = json!({"kind":"agent","id":actor.id,"name":actor.name});
-        let grants = json!({"allow_read_file":true});
-        let context_hash = put_blob(
-            &store.connection,
-            &serde_json::to_vec(&json!({"grants":grants}))?,
-        )?;
-        for (manifest, can_read) in [
-            (
-                json!({"actor":legacy,"access":{"role":"agent","grants":grants}}),
-                true,
-            ),
-            (json!({"actor":legacy,"context_hash":context_hash}), true),
-            (json!({"actor":actor,"context_hash":context_hash}), false),
-        ] {
-            let hash = put_blob(&store.connection, &serde_json::to_vec(&manifest)?)?;
-            store.connection.execute(
-                "UPDATE runs SET request_manifest_hash=? WHERE id=?",
-                params![hash, run.id],
-            )?;
-            let restored = store.get_run(&run.id)?;
-            assert_eq!(
-                restored.agent()?.grants.enabled(Permission::ReadFile),
-                can_read
-            );
-            let mut wire = json!(restored);
-            wire["access"] = json!({"role":"human","grants":Grants::HUMAN});
-            let decoded: Run = serde_json::from_value(wire)?;
-            assert_eq!(decoded.agent()?.grants, restored.agent()?.grants);
-            assert!(!decoded.agent()?.grants.enabled(Permission::ProposeEdit));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn failed_context_write_rolls_back_run_manifest_and_events() -> Result<()> {
         let project = Project::new();
         let mut store = project.open();
@@ -1730,33 +1586,6 @@ mod tests {
     }
 
     #[test]
-    fn older_assignments_are_read_only_and_never_redispatched() -> Result<()> {
-        let project = Project::new();
-        let store = project.open();
-        let input = json!({"annotation_id":"note","agent_id":"writer"});
-        assert!(store.historical_assignment("op", &input)?.is_none());
-        store.connection.execute_batch(
-            "CREATE TABLE task_assignments(op_id TEXT PRIMARY KEY, fingerprint TEXT, record TEXT);",
-        )?;
-        let record = json!({"id":"task","status":"running"});
-        store.connection.execute(
-            "INSERT INTO task_assignments VALUES ('op',?,?)",
-            params![hash_bytes(&serde_json::to_vec(&input)?), record.to_string()],
-        )?;
-        assert_eq!(
-            store.historical_assignment("op", &input)?,
-            Some(json!({"id":"task","status":"interrupted"}))
-        );
-        assert!(store.historical_assignment("op", &json!({})).is_err());
-        let stored: String =
-            store
-                .connection
-                .query_row("SELECT record FROM task_assignments", [], |row| row.get(0))?;
-        assert_eq!(stored, record.to_string());
-        Ok(())
-    }
-
-    #[test]
     fn acp_conversation_replay_excludes_oversized_nonconversation_manifests() {
         let project = Project::new();
         let mut store = project.open();
@@ -1782,45 +1611,25 @@ mod tests {
     }
 
     #[test]
-    fn captures_dirty_text_without_touching_disk_and_keeps_newline_metadata_separate() {
+    fn captures_complete_workspace_text_without_touching_disk() -> Result<()> {
         let project = Project::new();
         let mut store = project.open();
         let (session, first) = setup(&mut store);
-        let mut second_input = input(&session.id);
-        second_input.endofline = false;
-        second_input.fileformat = FileFormat::Dos;
-        let second = store.capture(second_input).unwrap();
-        assert_eq!(first.blob_hash(), second.blob_hash());
-        assert_ne!(first.id, second.id);
-        assert_ne!(first.endofline(), second.endofline());
-        let loaded = store.snapshot(&second.id).unwrap();
-        assert_eq!(first.text(), format!("{}\n", loaded.text()));
-        assert_eq!(
-            serde_json::to_value(&loaded).unwrap(),
-            serde_json::to_value(&second).unwrap()
-        );
-
-        assert_ne!(first.text_hash(), loaded.text_hash());
-        let canonical = store
-            .capture_workspace(
-                session.id,
-                WorkspaceCapture {
-                    path: ProjectPath::try_from("src/main.rs".to_owned()).unwrap(),
-                    document_id: Uuid::new_v4().into(),
-                    version: Version::parse(&format!("{}:AA==", Uuid::new_v4())).unwrap(),
-                    text: first.text().to_owned(),
-                },
-            )
-            .unwrap();
-        let restored = store.snapshot(&canonical.id).unwrap();
-        assert_eq!(restored.binding(), canonical.binding());
-        assert!(restored.lease().is_none());
-        assert_eq!(restored.text_hash(), first.text_hash());
-        let wire = json!(restored);
-        assert!(wire.get("lease").is_none());
-        assert_eq!(wire["lines"], json!([first.body(), ""]));
-        assert_eq!(canonical.text(), first.text());
-        assert_ne!(canonical.blob_hash(), first.blob_hash());
+        let mut input = capture_input()?;
+        input.text.pop();
+        let second = store.capture_workspace(session.id, input)?;
+        assert_ne!(first.blob_hash(), second.blob_hash());
+        for snapshot in [first, second] {
+            let restored = store.snapshot(&snapshot.id)?;
+            assert_eq!(restored.document_id, snapshot.document_id);
+            assert_eq!(restored.version, snapshot.version);
+            assert_eq!(restored.text(), snapshot.text());
+            assert_eq!(json!(restored), json!(snapshot));
+            assert_eq!(
+                json!(restored)["lines"],
+                json!(snapshot.text().split('\n').collect::<Vec<_>>())
+            );
+        }
         assert_eq!(
             fs::read_to_string(project.root.join("src/main.rs")).unwrap(),
             "original disk contents\n"
@@ -1837,34 +1646,62 @@ mod tests {
                 .execute("UPDATE events SET kind='changed'", [])
                 .is_err()
         );
+        Ok(())
     }
 
     #[test]
-    fn legacy_workspace_binding_takes_precedence_over_synthetic_lease() -> Result<()> {
+    fn upgrade_requires_bound_snapshots_and_preserves_canonical_text() -> Result<()> {
         let project = Project::new();
         let mut store = project.open();
-        let session = store.create_session("legacy")?;
-        let mut capture = input(&session.id);
-        capture.lease.editor_id = format!("workspace:{}", Uuid::new_v4());
-        capture.endofline = false;
-        capture.lines = vec!["한🙂".into(), String::new(), String::new()];
-        let legacy = store.capture(capture)?;
-        let document = DocumentId::from(Uuid::new_v4());
-        let version = Version::parse(&format!("{}:AA==", Uuid::new_v4()))?;
-        store.connection.execute(
-            "INSERT INTO snapshot_sources VALUES (?,?,?)",
-            params![
-                legacy.id.to_string(),
-                document.to_string(),
-                version.to_string()
-            ],
+        let (_, snapshot) = setup(&mut store);
+        store.connection.execute_batch(
+            "ALTER TABLE snapshots ADD COLUMN endofline INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE snapshots ADD COLUMN fileformat TEXT NOT NULL DEFAULT 'unix';
+             ALTER TABLE snapshots ADD COLUMN lease_json TEXT NOT NULL DEFAULT 'null';
+             PRAGMA user_version=7;",
         )?;
         drop(store);
-        let restored = project.open().snapshot(&legacy.id)?;
-        assert_eq!(restored.binding(), Some((document, &version)));
-        assert!(restored.lease().is_none());
-        assert_eq!(restored.text(), "한🙂\n\n");
-        assert_eq!(restored.blob_hash(), legacy.blob_hash());
+        let store = Store::open_workspace(&project.db, &project.root)?;
+        assert_eq!(json!(store.snapshot(&snapshot.id)?), json!(snapshot));
+        assert_eq!(
+            store
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            8
+        );
+        assert!(
+            !store
+                .connection
+                .prepare("PRAGMA foreign_key_check")?
+                .exists([])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unbound_snapshot_without_changing_the_database() -> Result<()> {
+        let project = Project::new();
+        let mut store = project.open();
+        setup(&mut store);
+        store.connection.execute_batch(
+            "ALTER TABLE snapshots ADD COLUMN endofline INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE snapshots ADD COLUMN fileformat TEXT NOT NULL DEFAULT 'unix';
+             ALTER TABLE snapshots ADD COLUMN lease_json TEXT NOT NULL DEFAULT 'null';
+             DELETE FROM snapshot_sources;
+             PRAGMA user_version=7;",
+        )?;
+        drop(store);
+        assert!(Store::open_workspace(&project.db, &project.root).is_err());
+        let db = Connection::open(&project.db)?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            7
+        );
+        assert_eq!(
+            db.query_row("SELECT lease_json FROM snapshots", [], |row| row
+                .get::<_, String>(0))?,
+            "null"
+        );
         Ok(())
     }
 
@@ -2008,14 +1845,7 @@ mod tests {
             vec!["null\0byte".into()],
             vec!["x".repeat(MAX_BUFFER_BYTES + 1)],
         ] {
-            let mut p = input(&session.id);
-            p.lines = lines;
-            assert!(store.capture(p).is_err());
-        }
-        for generation in ["01", "-1", "1.0", "", "18446744073709551616"] {
-            let mut p = input(&session.id);
-            p.lease.generation = generation.into();
-            assert!(store.capture(p).is_err());
+            assert!(validate_lines(&lines).is_err());
         }
         assert_eq!(store.events(&session.id).unwrap().len(), 1);
     }
@@ -2034,9 +1864,9 @@ mod tests {
         .unwrap();
         symlink(project.root.join("src"), project.root.join("linked")).unwrap();
         for path in ["link.rs", "linked/main.rs"] {
-            let mut p = input(&session.id);
+            let mut p = capture_input().unwrap();
             p.path = ProjectPath::try_from(path.to_owned()).unwrap();
-            assert!(store.capture(p).is_err());
+            assert!(store.capture_workspace(session.id, p).is_err());
         }
     }
 
@@ -2128,9 +1958,9 @@ mod tests {
         let project = Project::new();
         let mut store = project.open();
         let session = store.create_session("Escaped proposal").unwrap();
-        let mut capture = input(&session.id);
-        capture.lines = vec!["\u{1}".repeat(MAX_BUFFER_BYTES)];
-        let snapshot = store.capture(capture).unwrap();
+        let mut capture = capture_input().unwrap();
+        capture.text = "\u{1}".repeat(MAX_BUFFER_BYTES);
+        let snapshot = store.capture_workspace(session.id, capture).unwrap();
         let run = start(&mut store, &session, &snapshot, "propose a replacement");
         let events_before = store.events(&session.id).unwrap().len();
         let head_before = run_last_event(&store.connection, &run.id).unwrap();

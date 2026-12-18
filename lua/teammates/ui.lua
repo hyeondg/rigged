@@ -51,7 +51,7 @@ function M.reset(title)
 end
 
 function M.author(name, identity)
-  local label = (identity or name):gsub('^github:', ''):gsub('^member:', '')
+  local label = (identity or name):gsub('^github:', '')
   local initial = label:match('^%s*([A-Za-z])')
   if label == 'Prompt' or label:match('^uid:%d+$') then
     initial = nil

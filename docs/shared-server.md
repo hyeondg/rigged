@@ -58,7 +58,7 @@ For a complete walkthrough, see [GitHub guest onboarding](guest-onboarding.md).
    The device flow uses neither a callback handler nor a client secret.
 2. Set `TEAMMATES_GITHUB_CLIENT_ID` to the app's public client ID in the owner
    environment and run `just serve`. For a different checkout use the
-   `teammates serve` command below with `--listen` and omit `--members`.
+   `teammates serve` command below with `--listen`.
    The owner needs outbound HTTPS access to github.com and api.github.com.
 3. Share the trusted server origin. Guests run **Teammates: Shared Discussions**
    or `:TeammatesShared` and enter their code at
@@ -82,45 +82,8 @@ replaces the account's entire selection. Repeat `--thread` or `--session`
 for additional items. Omit `--reply` for read-only access. Revocation
 clears all grants immediately. Rerun the editor command to refresh the list.
 The owner stores the last verified login and grants by numeric GitHub ID in
-local SQLite. Restarting the server preserves grants. No `members.json` is
-needed. The equivalent installed command is
+local SQLite. Restarting the server preserves grants. The installed command is
 `teammates access --socket "$TEAMMATES_STATE/owner.sock" list`.
-
-### Issue credentials
-
-Legacy bearer tokens can coexist with GitHub sign-in. Skip this section
-when using only GitHub accounts.
-
-Choose existing IDs from the owner's [the local archive session list](../crates/teammates/README.md#historical-sessions) and `:TeammatesThreads`
-lists. The [context helper](../README.md#thread-context-for-agents) can
-also list thread IDs. Keep the member file in the private state directory.
-Replace the two IDs below with the items to share. Use an empty array for
-a category you want to leave out. Each member needs at least one item.
-
-```sh
-umask 077
-python3 - "$TEAMMATES_STATE/members.json" <<'PYTHON'
-import hashlib, json, secrets, sys
-members = {
-    "alice": {"sessions": ["SESSION_ID"], "threads": ["THREAD_ID"], "reply": True},
-    "bob": {"threads": ["THREAD_ID"]},
-}
-with open(sys.argv[1], "x") as out:
-    for name, access in members.items():
-        token = secrets.token_hex(32)
-        access["token_sha256"] = hashlib.sha256(token.encode()).hexdigest()
-        print(name, token)
-    json.dump(members, out)
-PYTHON
-```
-
-Deliver each printed token privately to its recipient. Only digests are
-saved. By default access is read-only. Setting `reply` to true lets that
-member reply to their listed threads. Replies do not trigger agents.
-
-Member names use 1–48 ASCII letters, digits, dots, underscores or hyphens.
-Use a stable name per person. To revoke access, remove the name and
-restart the owner. To rotate a token, replace its digest and restart.
 
 ### Start the owner
 
@@ -128,19 +91,17 @@ Stop any previous process owning this database. From the Teammates repository,
 run `just serve` for port 8787 or `just serve 9000` for a custom port.
 Both commands use the current checkout as the root and the state directory
 from the build instructions above. Set `TEAMMATES_STATE` to use another private
-directory. The owner reads an optional `members.json` there on startup.
-Without a GitHub client ID or legacy members, WebSocket connections
+directory. Without a GitHub client ID, WebSocket connections
 receive HTTP 401. The local socket remains available.
 
-For a different project root, use the command below. Include the final
-`--members` option only when using legacy tokens. The Unix
+For a different project root, use the command below. The Unix
 socket remains available and the WebSocket listener only accepts loopback
 connections.
 
 ```sh
 target/debug/teammates serve --root /absolute/server/checkout \
   --db "$TEAMMATES_STATE/state.sqlite3" --socket "$TEAMMATES_STATE/owner.sock" \
-  --listen 127.0.0.1:8787 --members "$TEAMMATES_STATE/members.json"
+  --listen 127.0.0.1:8787
 ```
 
 For other machines, terminate TLS on the same host and proxy the WebSocket
@@ -160,14 +121,7 @@ Plain HTTP to remote hosts is rejected.
 ### Connect each editor
 
 Install `teammates` with `cargo install --path crates/teammates --locked` on each editor host.
-For GitHub sign-in, leave `TEAMMATES_TOKEN` unset and enter the server URL.
-To use a legacy token instead, read it into the environment in Bash before
-launching a fresh editor process. An existing token takes precedence.
-
-```sh
-read -rs -p 'Teammates token: ' TEAMMATES_TOKEN
-export TEAMMATES_TOKEN
-```
+Enter the server URL and follow the GitHub device sign-in prompt.
 
 Use the [editor examples](../README.md#remote-access). Configure only
 a trusted server origin. Run **Teammates: Shared Discussions** or
@@ -261,12 +215,7 @@ owners. The workspace service never infers assignments by scanning comments.
 ## Storage and recovery
 
 Back up a stopped database before upgrading, including any SQLite WAL files.
-Startup runs additive migrations 003 and 004 after creating their source
-tables. They preserve native history, legacy operation IDs and receipts.
-The publication log backfills existing workspace changes. Session, permission,
-task and proposal triggers publish subsequent changes in the writer's own
-transaction. Legacy Neovim pending JSON files remain available to the old
-recovery flow in their original outbox. Shared mode uses a separate
+Review the [database requirements](../crates/store/README.md#opening-a-database) before opening it. Neovim uses a separate
 `shared-v2.journal`. VS Code uses an endpoint/root-specific JSON journal in
 the extension's global storage. Journals contain source and discussion text.
 Protect them like the checkout. A held lock excludes another writer and
@@ -307,10 +256,7 @@ extension commands in VS Code and starts real headless Neovim against the
 same owner. The suite runs once with the production workspace and once
 with the automation client and a test ACP agent. It checks convergence,
 unchanged disk bytes, selection, rebinding, reply, offline recovery, child
-review and the assignment capability boundary. To verify the pre-rename
-format boundary, build revision `ee164ee` in another directory and run
-`python3 tests/upgrade.py /path/to/baseline/target/debug/rigged` from this
-checkout. The test uses a fresh temporary database.
+review and the assignment capability boundary.
 
 Initial limits are 1 MiB per document, 64 KiB per body or quotation, and
 8 MiB per protocol frame. The owner retains full history and checkpoints

@@ -40,7 +40,7 @@ enum Command {
         #[command(subcommand)]
         action: access::Access,
     },
-    /// Bridge editor JSONL over WebSocket with GitHub sign-in or TEAMMATES_TOKEN.
+    /// Bridge editor JSONL over WebSocket with GitHub sign-in.
     Connect {
         #[arg(long)]
         server: String,
@@ -83,9 +83,6 @@ enum Command {
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
         #[arg(long, requires = "socket")]
         listen: Option<std::net::SocketAddr>,
-        /// Optional legacy token grants. Set TEAMMATES_GITHUB_CLIENT_ID to enable GitHub sign-in.
-        #[arg(long, requires = "listen")]
-        members: Option<PathBuf>,
         #[arg(long)]
         socket: Option<PathBuf>,
         /// SQLite state file. Keep this outside the source repository.
@@ -160,7 +157,6 @@ async fn main() -> Result<()> {
         Command::Serve {
             workspace_only,
             listen,
-            members,
             socket,
             db,
             root,
@@ -185,10 +181,9 @@ async fn main() -> Result<()> {
             let workspace = Workspace::open(&db, &root)?;
             if let Some(path) = socket {
                 let remote = match listen {
-                    Some(address) => Some(
-                        service::shared::websocket::Endpoint::bind(address, members.as_deref())
-                            .await?,
-                    ),
+                    Some(address) => {
+                        Some(service::shared::websocket::Endpoint::bind(address).await?)
+                    }
                     None => None,
                 };
                 service::shared::listen(path, store, workspace, language_services, remote).await?;

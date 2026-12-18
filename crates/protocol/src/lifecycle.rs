@@ -1,4 +1,4 @@
-//! Compatibility records used by archived executions and the v1 chat adapter.
+//! Durable automation records and review evidence.
 use super::*;
 use std::ops::Range;
 
@@ -17,7 +17,7 @@ pub struct Run {
     pub snapshot_id: SnapshotId,
     pub prompt: String,
     pub agent_id: String,
-    #[serde(flatten, with = "run_actor")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub actor: Option<Actor>,
     pub status: String,
     pub generation: String,
@@ -31,35 +31,6 @@ impl Run {
             .as_ref()
             .filter(|actor| matches!(actor.kind, ActorKind::Agent { .. }))
             .ok_or_else(|| anyhow::anyhow!("permission_denied: missing agent identity"))
-    }
-}
-
-// Keep the v1 access projection at the wire boundary. A second role is never authoritative.
-mod run_actor {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        actor: &Option<Actor>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut fields = serializer.serialize_map(None)?;
-        if let Some(actor) = actor {
-            fields.serialize_entry("actor", actor)?;
-            fields.serialize_entry("access", &actor.access_metadata())?;
-        }
-        fields.end()
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Actor>, D::Error> {
-        #[derive(Deserialize)]
-        struct Fields {
-            actor: Option<Actor>,
-        }
-        Ok(Fields::deserialize(deserializer)?.actor)
     }
 }
 
@@ -79,13 +50,9 @@ pub struct Proposal {
 }
 
 impl Proposal {
-    /// Reconstructs the proposed LF text using the base capture's final newline flag.
+    /// A trailing empty line preserves a final newline.
     pub fn replacement_text(&self) -> String {
-        let mut text = self.replacement_lines.join("\n");
-        if self.base.endofline() {
-            text.push('\n');
-        }
-        text
+        self.replacement_lines.join("\n")
     }
 }
 

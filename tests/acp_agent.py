@@ -180,7 +180,7 @@ else:
     draft = call(
         "_teammates/propose_edit",
         path=path,
-        content="\n".join(replacement) + ("\n" if context["endofline"] else ""),
+        content="\n".join(replacement),
     )
     assert draft == {"status": "draft", "applied": False}
     answer = "Prepared a replacement for review."

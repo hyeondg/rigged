@@ -67,7 +67,7 @@ For an ordinary ACP fork, Zed [selects an eligible end cursor](https://github.co
 and [delegates creation to the agent server](https://github.com/zed-industries/zed/blob/856708cfac338492c57521653b22585a462ccdc1/crates/agent_servers/src/acp/v2.rs#L1580-L1616).
 An ordinary fork need not be a subagent.
 
-Teammates owns both sides of this operation. The [metadata index](../../migrations/014_thread_metadata.sql)
+Teammates owns both sides of this operation. The [metadata index](../../migrations/019_workspace.sql)
 stores one current entry per Thread. A change trigger updates the head version,
 timestamp and revision in the publication transaction. The revision breaks
 millisecond ties and invalidates stale pages. Schema 5 migration derives the
@@ -540,7 +540,7 @@ Extend the existing v1 JSONL envelope through negotiated capabilities. These met
 | `agent.start`, `agent.get`, `agent.events` | Task, view, optional Session and bounded Run policy | Run handle, state, cursor and paged events |
 | `agent.steer`, `agent.cancel`, `approval.decide` | Run, generation, instruction or specific decision | Fencing outcome, successor or effect receipt |
 
-`thread.append` accepts only the variants the caller can author directly. Execution facts, integrations, grants and approvals have dedicated owner transitions. Existing `memory.search` continues returning session events. Existing `shared.read` with kind `thread` continues addressing legacy Discussions. A negotiation failure must never redirect a child edit to the default Thread.
+Only the owner records execution facts, integrations, grants and approvals. A negotiation failure must never redirect a child edit to the default Thread.
 
 **Example request** using abbreviated opaque IDs. The owner resolves the Actor, authorized model profile and scope from the Task.
 
@@ -647,15 +647,13 @@ Treat native Loro history as authoritative for file contents and shared records.
 
 **Transaction boundary.** The current Store, Assignments and Workspace use separate connections. A transaction started on one cannot commit writes on another. Refactor the new write path to pass one `rusqlite::Transaction` through branch admission, receipts, policy validation and publication. Stage CRDT updates privately until commit. For work that crosses a transaction boundary use a durable intent, stable effect ID and reconciliation receipt. Never hold the transaction while awaiting a network call, disk checkout or Human decision.
 
-### Upgrade sequence
+### Storage versions
 
-1. **Inventory and back up.** Acquire the existing exclusive owner lock, stop writers and make a consistent SQLite backup including committed WAL state. Record Workspace ID, native frontier, document hashes, cursor samples, outstanding grants and interrupted operations. Test restore before enabling upgrades.
-2. **Separate migration counters.** [Initial storage](../../migrations/001_initial.sql) and [ACP migration](../../migrations/006_acp_agents.sql) use `PRAGMA user_version`. [Workspace storage](../../migrations/002_workspace.sql) checks its own schema marker. [Publications](../../migrations/003_shared.sql) refer to a singleton state. Introduce explicit version gates for both stores and fail closed with older writers. Do not edit historical migrations.
-3. **Adopt the root.** Create a deterministic default Thread ID from the Workspace identity and a fixed migration namespace. Map the current directory to its first Root ID. Retain all existing Loro bytes, document IDs, version tokens, annotations, replies and source anchors. Accept old tokens only on the default Thread. Expose existing annotations as Discussions. Never merge distinct objects by title or path.
-4. **Backfill honestly.** Index historical changes by stable source identity using a migration namespace. Preserve known authors and mark unknown or unverified attribution explicitly. A bulk import with insufficient attribution remains an import record. Never fabricate one Human per native peer or one Delta per keystroke. Preserve legacy Run sources. Leave inherited grants confined to their original scope.
-5. **Make branch scope explicit.** Include Thread IDs in the client operation namespace, previous-operation chain, per-document sequence, undo ledger, view token, subscriptions, snapshot bindings, grants, proposals and cache keys. Keep v1 clients on the default Thread. Expose a separate scoped change feed for new clients. Avoid placing child records or counts into legacy feeds.
-6. **Verify before activation.** Compare replayed old and new default views at multiple historical versions, including retired files, concurrent rebindings and pending proposals. Rebuild secondary indexes. No trigger may fire during backfill. Enable capabilities separately for reads, forks, ACP requests, effects and scheduling.
-7. **Rollback.** Disable new dispatch, fence workers, reconcile pending effects and preserve all new history. Before any new writes, restore the verified backup if needed. After new writes, keep a compatible reader and use forward repair or verified lossless export. Restoring only the pre-upgrade backup would discard accepted Deltas.
+The [store](../../crates/store/README.md#opening-a-database) checks the SQLite
+and workspace versions separately. Back up the stopped database and editor
+journals before upgrading. Replication retains original authorship and causal
+history. Opening a database must never dispatch agent requests.
+
 
 ### Synchronization and editor experience
 
@@ -672,7 +670,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 | Order | Changes to land together | Acceptance gate |
 | --- | --- | --- |
 | 0. Baseline and dependency spike | Verify the owner v1 and ACP v2 fixtures. Verify the pinned Rig release with a loopback model and one ACP file callback. Test Loro fork isolation and measure history growth. | No ACP subprocess or provider key required for the fixture. Existing server and client suites remain green. |
-| 1. Actor and Delta attribution | Add identity resolution, default Thread, schema gates, durable origin links and historical reader. | Reopen an upgraded database twice. Old IDs and evidence resolve. New Human writes from two editors carry one Actor and distinct journal scopes. |
+| 1. Actor and Delta attribution | Add identity resolution, default Thread, schema gates, durable origin links and historical reader. | Reopen an upgraded database twice. Canonical UUIDs and evidence resolve. New Human writes from two editors carry one Actor and distinct journal scopes. |
 | 2. Thread tree and Worktrees | Fork at retained versions, branch-scoped state, subscriptions, offline edits and read-only inherited history. | A three-level tree survives restart. Parent, siblings and children advance independently. Reordered same-branch operations converge. |
 | 3. Memory without embeddings | Add exact maps, reverse associations, FTS5, symbol expansion, source citations and index replay. | From an old name and a fresh path reach the same File ID. A same-path replacement stays distinct. Restricted edges never appear. |
 | 4. ACP task | Introduce Actor profiles, `agent.start`, the Rig model boundary, typed reads, activity events, cancellation and drafts. | A deterministic provider requests two reads and a draft. The owner records all receipts and stops a late write after cancellation. |
@@ -686,7 +684,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 | Suite | Cases to add | Required observation |
 | --- | --- | --- |
 | [Workspace tests](../../crates/workspace/src/workspace.rs) and [hardening](../../crates/workspace/src/thread.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
-| [Upgrade](../../tests/upgrade.py) and [workspace](../../tests/workspace.py) | Legacy imports with unknown authors, process kill before and after commit, duplicate operation with changed body | Stable provenance, one receipt per intent, zero dispatch during replay |
+| [Workspace](../../tests/workspace.py) and [schema checks](../../crates/teammates/tests/schema.rs) | Duplicate operations and unsupported storage | Stable provenance and one receipt per intent |
 | [Shared server](../../tests/shared.py) and [protocol](../../tests/protocol.py) | Two clients, stale connection, concurrent branch switch, offline journals and invalidation gaps | No cross-branch writes, duplicate edits or lost acknowledged changes |
 | New ACP Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |
 | New Memory fixtures | Same identifier in multiple roots, missing parser, renamed symbol, stale LSP, rejected fork, access revocation and delayed index | Explainable ranked evidence or explicit uncertainty. Zero unauthorized snippets, counts or graph paths. |

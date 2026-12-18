@@ -9,15 +9,6 @@ function updatePort() {
     port && el("port").validity.valid ? "http://127.0.0.1:" + port + "/" : "";
   el("hostResult").textContent = "";
 }
-function updateAuth() {
-  const github = el("github").checked;
-  el("connect").textContent = github
-    ? "Sign in with GitHub"
-    : "Connect with token";
-  el("hint").textContent = github
-    ? "Use a trusted server. Sign in with a GitHub device code."
-    : "This sends TEAMMATES_TOKEN to the selected server.";
-}
 function showAgents(ids) {
   el("agents").textContent = ids.length
     ? "ACP agents · " + ids.join(", ")
@@ -34,7 +25,6 @@ function render(state) {
   const { user, code } = connection || {};
   if (!initialized || !state.error) {
     el("server").value = state.server;
-    el(state.github ? "github" : "token").checked = true;
   }
   if (!initialized) {
     if (state.host) {
@@ -44,8 +34,6 @@ function render(state) {
     updatePort();
     initialized = true;
   }
-  el("method").hidden = !state.tokenAvailable;
-  updateAuth();
   el("guest").hidden = !!connection;
   el("active").hidden = !connection;
   el("status").dataset.state = user ? "ready" : connection ? "pending" : "idle";
@@ -108,10 +96,6 @@ function clearFeedback() {
   el("error").hidden = true;
 }
 el("server").oninput = clearFeedback;
-el("method").onchange = () => {
-  clearFeedback();
-  updateAuth();
-};
 el("port").oninput = updatePort;
 el("clientId").oninput = () => {
   el("hostResult").textContent = "";
@@ -125,7 +109,6 @@ el("local").onclick = () => {
 function submit(type) {
   send(type, {
     server: el("server").value,
-    github: el("github").checked,
   });
 }
 el("guest").onsubmit = (event) => {

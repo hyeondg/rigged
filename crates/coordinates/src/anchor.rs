@@ -87,13 +87,11 @@ impl Origins {
     }
 }
 
-// Older readers expect both fields. They use the start for complete deletion
-// and ignore the end when any original character survives.
 #[derive(Serialize, Deserialize)]
 struct StoredAnchors {
     #[serde(flatten, with = "CursorRange")]
     cursors: Range<Cursor>,
-    #[serde(default, rename = "range_policy")]
+    #[serde(rename = "range_policy")]
     policy: RangePolicy,
     #[serde(with = "origin_encoding")]
     origins: Vec<IdSpan>,
@@ -116,10 +114,9 @@ impl TryFrom<StoredAnchors> for Anchors {
 
     fn try_from(stored: StoredAnchors) -> Result<Self> {
         ensure!(
-            stored.cursors.start.container == stored.cursors.end.container,
-            "invalid_params: inconsistent cursor containers"
+            stored.cursors.start.encode() == stored.cursors.end.encode(),
+            "invalid_params: inconsistent anchor cursors"
         );
-        // Legacy empty-document carets had opposing biases. Preserve the start.
         Ok(Self {
             fallback: stored.cursors.start,
             origins: Origins::from_stored(stored.origins)?,

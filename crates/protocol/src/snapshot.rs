@@ -3,19 +3,6 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-/// Editor attachment metadata retained in historical snapshots.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BufferLease {
-    /// Editor instance that owns the attachment.
-    pub editor_id: String,
-    /// Positive buffer number local to that instance.
-    pub bufnr: u64,
-    /// Decimal attachment epoch, changed on reattachment.
-    pub generation: String,
-    /// Decimal editor change counter at capture time.
-    pub changedtick: String,
-}
-
 /// A lexical project-relative path. The store separately checks filesystem symlinks.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -41,23 +28,7 @@ impl ProjectPath {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FileFormat {
-    Unix,
-    Dos,
-}
-
-impl FileFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unix => "unix",
-            Self::Dos => "dos",
-        }
-    }
-}
-
-/// SHA-256 of the stored line body. Used for editor and ACP preconditions.
+/// SHA-256 of the complete document, including the final newline if present.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct BlobHash(String);
 
@@ -67,31 +38,14 @@ impl BlobHash {
     }
 }
 
-/// SHA-256 of the complete LF text, including the final newline if present.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct TextHash(String);
-
-/// A workspace version pins a document independently of any editor attachment.
-#[derive(Debug)]
-pub enum SnapshotSource {
-    Editor {
-        lease: BufferLease,
-        fileformat: FileFormat,
-        endofline: bool,
-    },
-    Workspace {
-        document_id: DocumentId,
-        version: Version,
-    },
-}
-
 /// Durable run input. Text and its provenance are immutable after construction.
 #[derive(Debug)]
 pub struct Snapshot {
     pub id: SnapshotId,
     pub session_id: SessionId,
     pub path: ProjectPath,
-    source: SnapshotSource,
+    pub document_id: DocumentId,
+    pub version: Version,
     text: Box<str>,
     blob_hash: BlobHash,
 }
@@ -102,119 +56,48 @@ impl Snapshot {
         id: SnapshotId,
         session_id: SessionId,
         path: ProjectPath,
-        mut body: String,
-        source: SnapshotSource,
+        body: String,
+        document_id: DocumentId,
+        version: Version,
     ) -> Result<Self> {
         ensure!(
             body.len() <= MAX_BUFFER_BYTES && !body.contains('\0'),
             "invalid_params: invalid snapshot body"
         );
         let blob_hash = BlobHash(format!("{:x}", Sha256::digest(body.as_bytes())));
-        if matches!(
-            source,
-            SnapshotSource::Editor {
-                endofline: true,
-                ..
-            }
-        ) {
-            body.push('\n');
-        }
         Ok(Self {
             id,
             session_id,
             path,
-            source,
+            document_id,
+            version,
             text: body.into_boxed_str(),
             blob_hash,
         })
     }
 
-    /// Full LF text including the editor's optional final newline.
+    /// Full LF text including any final newline.
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Persisted bytes before the editor's final newline is applied.
-    pub fn body(&self) -> &str {
-        if self.endofline() {
-            self.text.strip_suffix('\n').unwrap_or(&self.text)
-        } else {
-            &self.text
-        }
-    }
-
-    /// Digest used by the legacy `content_hash` wire field.
+    /// Digest used by the `content_hash` wire field.
     pub fn blob_hash(&self) -> &BlobHash {
         &self.blob_hash
-    }
-
-    /// Digest for comparisons with the full workspace document.
-    pub fn text_hash(&self) -> TextHash {
-        TextHash(format!("{:x}", Sha256::digest(self.text.as_bytes())))
-    }
-
-    pub fn source(&self) -> &SnapshotSource {
-        &self.source
-    }
-
-    pub fn binding(&self) -> Option<(DocumentId, &Version)> {
-        match &self.source {
-            SnapshotSource::Workspace {
-                document_id,
-                version,
-            } => Some((*document_id, version)),
-            SnapshotSource::Editor { .. } => None,
-        }
-    }
-
-    pub fn lease(&self) -> Option<&BufferLease> {
-        match &self.source {
-            SnapshotSource::Editor { lease, .. } => Some(lease),
-            SnapshotSource::Workspace { .. } => None,
-        }
-    }
-
-    /// Workspace bodies already contain all line separators.
-    pub fn endofline(&self) -> bool {
-        matches!(
-            self.source,
-            SnapshotSource::Editor {
-                endofline: true,
-                ..
-            }
-        )
-    }
-
-    pub fn fileformat(&self) -> FileFormat {
-        match self.source {
-            SnapshotSource::Editor { fileformat, .. } => fileformat,
-            SnapshotSource::Workspace { .. } => FileFormat::Unix,
-        }
     }
 }
 
 impl Serialize for Snapshot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut wire = serializer
-            .serialize_struct("Snapshot", if self.binding().is_some() { 9 } else { 8 })?;
+        let mut wire = serializer.serialize_struct("Snapshot", 7)?;
         wire.serialize_field("id", &self.id)?;
         wire.serialize_field("session_id", &self.session_id)?;
         wire.serialize_field("path", &self.path)?;
-        wire.serialize_field("lines", &self.body().split('\n').collect::<Vec<_>>())?;
+        wire.serialize_field("lines", &self.text().split('\n').collect::<Vec<_>>())?;
         wire.serialize_field("content_hash", self.blob_hash())?;
-        wire.serialize_field("endofline", &self.endofline())?;
-        wire.serialize_field("fileformat", &self.fileformat())?;
-        match self.source() {
-            SnapshotSource::Editor { lease, .. } => wire.serialize_field("lease", lease)?,
-            SnapshotSource::Workspace {
-                document_id,
-                version,
-            } => {
-                wire.serialize_field("document_id", document_id)?;
-                wire.serialize_field("version", version)?;
-            }
-        }
+        wire.serialize_field("document_id", &self.document_id)?;
+        wire.serialize_field("version", &self.version)?;
         wire.end()
     }
 }

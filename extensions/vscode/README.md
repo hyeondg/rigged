@@ -39,10 +39,6 @@ initiate work. Without a matching automation endpoint mentions remain text.
    The sidebar and **Teammates: Shared Discussions** use the same connection.
    Choose **Disconnect** to change servers or accounts.
 
-If the extension inherits a legacy `TEAMMATES_TOKEN`, the sidebar offers
-**Environment token** and **GitHub OAuth**. Choosing GitHub sets
-`teammates.authentication` to `github` and omits the token from the connection.
-
 Hosts can expand **Host a server**, enter a public GitHub Client ID and port,
 and copy a startup command to run in the Teammates checkout. See the
 [onboarding tutorial](https://github.com/hyeondg/rigged/blob/main/docs/guest-onboarding.md)

@@ -10,7 +10,7 @@ const colors = [
 ];
 
 export function avatarUri(author: string): string {
-  const name = author.replace(/^(github|member):/, "").trim();
+  const name = author.replace(/^github:/, "").trim();
   const color =
     colors[parseInt(hash(name.toLowerCase()).slice(0, 4), 16) % colors.length];
   // Only a single letter can enter the SVG, even for untrusted shared comments.

@@ -86,7 +86,7 @@ impl Workspace {
         self.integration_request(method, input, Some(store))
     }
 
-    /// Compare shared Thread heads without access to the legacy proposal store.
+    /// Compare shared Thread heads.
     pub fn integrate_threads(&mut self, method: Method, input: &Value) -> Result<Value> {
         self.integration_request(method, input, None)
     }

@@ -55,8 +55,7 @@ without extending the corresponding text slice.
    versioned quote. The coordinate layer records one right-biased fallback cursor
    and groups contiguous counters by peer. The wire fields remain
    `start`, `end`, `start_cursor`, `end_cursor`, `range_policy` and
-   `origins`. Both cursor fields encode the fallback. Older records use
-   the start cursor, including carets with opposing biases. Peer IDs remain
+   `origins`. Both cursor fields must encode the same fallback. Peer IDs remain
    decimal strings. Import checks new targets against their authored checkout
    when available, including the original quote and ordered insertion IDs.
 2. On read, surviving original IDs bound a nonempty selection. Insertions
@@ -171,9 +170,8 @@ annotations and bindings on a separate historical checkout.
 
 | Priority | Entity and change | Invariant and risk |
 |---|---|---|
-| P0 | Keep `StoredAnchors { cursors, policy, origins }`, `From<Anchors>` and `TryFrom<StoredAnchors>`. | High. Write the fallback twice for legacy readers. Decode both containers, require agreement, use the start and validate spans. Removing either field breaks existing readers. |
-| P0 | Keep `RangePolicy::SurvivingOrigins` as a wire discriminator. | High. Missing policy defaults to the known behavior. Unknown policy names must fail. There is no runtime choice to dispatch. |
-| P2 | Consider replacing `CursorRange { start, end }` with two renamed fields on `StoredAnchors`. | Medium. The remote Serde adapter keeps `start_cursor` and `end_cursor` separate from flattened byte fields. Test legacy reads and exact field names before changing this. |
+| P0 | Validate `StoredAnchors` on decode. | High. Reject unequal encoded cursors and invalid spans. |
+| P0 | Require `RangePolicy::SurvivingOrigins` on the wire. | High. Missing and unknown policy names fail decoding. |
 | P0 | Keep `cursor_encoding::{serialize, deserialize}`. | High. Native Loro bytes pass through standard Base64. Reject malformed Base64 and native cursor encodings. |
 | P0 | Keep `origin_encoding::{serialize, deserialize}` and `OriginSpan { peer, start, end }`. | High. Decimal peer strings preserve all 64 bits through JavaScript. Parse native counters here and enforce cross-span validity in `from_stored`. |
 

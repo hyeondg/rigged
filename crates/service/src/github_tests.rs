@@ -1,6 +1,8 @@
 use protocol::Method;
 use semantic::SemanticIndex;
+use std::path::Path;
 use store::Store;
+use store::github::Grants;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use workspace::Workspace;
 
@@ -121,7 +123,6 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
     let mock = tokio::spawn(provider(listener));
     let endpoint = Endpoint {
         listener: TcpListener::bind("127.0.0.1:0").await?,
-        members: Arc::default(),
         github: Some(Arc::new(github)),
     };
     let url = format!("ws://{}/rpc", endpoint.listener.local_addr()?);
@@ -133,6 +134,14 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         Some(endpoint),
     );
     let scenario = async {
+        let mut unauthorized = url.as_str().into_client_request()?;
+        unauthorized
+            .headers_mut()
+            .insert("authorization", "Bearer invalid".parse()?);
+        assert!(
+            matches!(connect_async_with_config(unauthorized, None, true).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 401)
+        );
         let mut upgrade = url.as_str().into_client_request()?;
         upgrade
             .headers_mut()
@@ -193,6 +202,11 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             request(&mut socket, Method::SharedReply, reply).await?["result"]["posted"],
             true
         );
+        let hidden = json!({"kind":"thread","id":protocol::stable_uuid("test","hidden")});
+        assert_eq!(
+            request(&mut socket, Method::SharedRead, hidden).await?["error"]["code"],
+            "permission_denied"
+        );
         let head = owner(&path, Method::ThreadRead, json!({})).await?;
         let history = owner(&path, Method::ThreadHistory, head.clone()).await?;
         let last = history["items"]
@@ -205,7 +219,17 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             request(&mut socket, Method::ThreadHistory, head).await?["error"]["code"],
             "permission_denied"
         );
-        for method in [Method::ThreadList, Method::ThreadAncestry] {
+        for method in [
+            Method::ThreadList,
+            Method::ThreadAncestry,
+            Method::MemoryForFile,
+            Method::MemoryForThread,
+            Method::AnnotationList,
+            Method::DocumentRead,
+            Method::WorkspaceChanges,
+            Method::IntegrationList,
+            Method::IntegrationCommit,
+        ] {
             assert_eq!(
                 request(&mut socket, method, json!({})).await?["error"]["code"],
                 "permission_denied"

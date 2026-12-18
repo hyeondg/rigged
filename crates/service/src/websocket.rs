@@ -1,18 +1,13 @@
 #[path = "github.rs"]
 mod github;
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use protocol::Method;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use store::github::Grants;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{Semaphore, broadcast, mpsc};
@@ -34,24 +29,14 @@ fn config() -> WebSocketConfig {
         .max_message_size(Some(MAX_FRAME_BYTES))
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Member {
-    #[serde(skip)]
     pub name: String,
-    #[serde(skip)]
-    pub github_id: Option<i64>,
-    token_sha256: String,
-    #[serde(flatten)]
-    grants: Grants,
+    pub github_id: i64,
 }
 
 impl Member {
     pub fn principal(&self) -> String {
-        self.github_id.map_or_else(
-            || format!("member:{}", self.name),
-            |id| format!("github:{id}"),
-        )
+        format!("github:{}", self.github_id)
     }
 
     pub fn request(
@@ -67,13 +52,7 @@ impl Member {
             req.v == 1,
             "unsupported_protocol: expected protocol version 1"
         );
-        let current;
-        let access = if let Some(id) = self.github_id {
-            current = store.github_access(id)?;
-            &current
-        } else {
-            &self.grants
-        };
+        let access = store.github_access(self.github_id)?;
         let id = req.params["id"].as_str().unwrap_or_default();
         match req.method {
             Method::SharedList => {
@@ -163,7 +142,7 @@ impl Member {
                 };
                 let principal = self.principal();
                 super::normalize(workspace, client, uid, &principal, &mut reply)?;
-                let author = self.github_id.map(|_| format!("github:{}", self.name));
+                let author = Some(format!("github:{}", self.name));
                 let actor = workspace.primary().human_actor(&principal, &self.name);
                 super::Domain {
                     workspace,
@@ -181,48 +160,14 @@ impl Member {
 pub struct Endpoint {
     github: Option<Arc<github::GitHub>>,
     listener: TcpListener,
-    members: Arc<HashMap<String, Arc<Member>>>,
 }
 
 impl Endpoint {
-    pub async fn bind(address: SocketAddr, file: Option<&Path>) -> Result<Self> {
+    pub async fn bind(address: SocketAddr) -> Result<Self> {
         ensure!(
             address.ip().is_loopback(),
             "bind WebSocket to loopback behind a TLS proxy"
         );
-        let entries = if let Some(file) = file {
-            let entries: HashMap<String, Member> = serde_json::from_slice(&std::fs::read(file)?)?;
-            ensure!(!entries.is_empty(), "empty member list");
-            entries
-        } else {
-            HashMap::new()
-        };
-        let mut members = HashMap::new();
-        for (name, mut member) in entries {
-            let digest = std::mem::take(&mut member.token_sha256);
-            ensure!(
-                !member.grants.sessions.is_empty() || !member.grants.threads.is_empty(),
-                "specify at least one session or thread ID per member"
-            );
-            ensure!(
-                (1..=48).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
-                "invalid member name"
-            );
-            ensure!(
-                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-                "expected SHA-256 token digest"
-            );
-            member.name = name;
-            ensure!(
-                members
-                    .insert(digest.to_ascii_lowercase(), Arc::new(member))
-                    .is_none(),
-                "duplicate token digest"
-            );
-        }
         let github = std::env::var("TEAMMATES_GITHUB_CLIENT_ID")
             .ok()
             .filter(|s| !s.is_empty())
@@ -231,7 +176,6 @@ impl Endpoint {
             .map(Arc::new);
         Ok(Self {
             listener: TcpListener::bind(address).await?,
-            members: Arc::new(members),
             github,
         })
     }
@@ -245,31 +189,24 @@ impl Endpoint {
         loop {
             let permit = slots.clone().acquire_owned().await?;
             let (stream, _) = self.listener.accept().await?;
-            let members = self.members.clone();
             let github = self.github.clone();
             let mailbox = tx.clone();
             let notifications = events.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok(Ok((mut socket, token_member))) =
-                    timeout(TIMEOUT, authenticate(stream, members, github.is_some())).await
+                if let Ok(Ok(mut socket)) =
+                    timeout(TIMEOUT, authenticate(stream, github.is_some())).await
                 {
-                    let member = match token_member {
-                        Some(member) => member,
-                        None => {
-                            github
-                                .context("GitHub sign-in disabled")?
-                                .login(&mut socket)
-                                .await?
-                        }
-                    };
-                    let oauth = member.github_id.is_some();
+                    let member = github
+                        .context("GitHub sign-in disabled")?
+                        .login(&mut socket)
+                        .await?;
                     let (local, bridge) = UnixStream::pair()?;
                     let (reader, writer) = bridge.into_split();
                     tokio::select! {
                         result = super::connection(local, mailbox, notifications.subscribe(), Some(member)) => result,
                         result = relay(socket, reader, writer) => result,
-                        _ = tokio::time::sleep(Duration::from_secs(8*60*60)), if oauth => Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(8*60*60)) => Ok(()),
                     }
                 } else {
                     Ok(())
@@ -281,10 +218,8 @@ impl Endpoint {
 
 async fn authenticate(
     stream: TcpStream,
-    members: Arc<HashMap<String, Arc<Member>>>,
     github_enabled: bool,
-) -> Result<(WebSocketStream<TcpStream>, Option<Arc<Member>>)> {
-    let mut name = None;
+) -> Result<WebSocketStream<TcpStream>> {
     let socket = accept_hdr_async_with_config(
         stream,
         |request: &Request, response: Response| {
@@ -293,22 +228,13 @@ async fn authenticate(
                 .path_and_query()
                 .is_some_and(|path| path.as_str() == "/rpc")
                 && !request.headers().contains_key("origin")
-                && let Some(auth) = request
+                && github_enabled
+                && request
                     .headers()
                     .get("authorization")
-                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|auth| auth == "Teammates-GitHub")
             {
-                if github_enabled && auth == "Teammates-GitHub" {
-                    return Ok(response);
-                }
-                if let Some(token) = auth.strip_prefix("Bearer ")
-                    && token.len() >= 32
-                    && let Some(member) =
-                        members.get(&format!("{:x}", Sha256::digest(token.as_bytes())))
-                {
-                    name = Some(member.clone());
-                    return Ok(response);
-                }
+                return Ok(response);
             }
             let mut denied = tokio_tungstenite::tungstenite::http::Response::new(None);
             *denied.status_mut() = StatusCode::UNAUTHORIZED;
@@ -317,7 +243,7 @@ async fn authenticate(
         Some(config()),
     )
     .await?;
-    Ok((socket, name))
+    Ok(socket)
 }
 
 async fn relay<S, R, W>(mut socket: WebSocketStream<S>, reader: R, mut writer: W) -> Result<()>
@@ -366,7 +292,6 @@ where
 
 async fn open_server(
     server: &str,
-    token: Option<&str>,
 ) -> Result<WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>> {
     let base: Uri = server.parse()?;
     let authority = base.authority().context("server requires a host")?;
@@ -382,20 +307,10 @@ async fn open_server(
         Some("http") if matches!(base.host(), Some("127.0.0.1" | "[::1]")) => "ws",
         _ => anyhow::bail!("use https or loopback http"),
     };
-    ensure!(
-        token.as_ref().is_none_or(|s| s.len() >= 32),
-        "invalid TEAMMATES_TOKEN"
-    );
     let mut request = format!("{scheme}://{authority}/rpc").into_client_request()?;
-    let mut auth = token
-        .as_ref()
-        .map_or_else(
-            || "Teammates-GitHub".to_owned(),
-            |token| format!("Bearer {token}"),
-        )
-        .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
-    auth.set_sensitive(true);
-    request.headers_mut().insert("authorization", auth);
+    request
+        .headers_mut()
+        .insert("authorization", "Teammates-GitHub".parse()?);
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
@@ -406,29 +321,24 @@ async fn open_server(
         connect_async_with_config(request, Some(config()), true),
     )
     .await??;
-    if token.is_none() {
-        timeout(
-            Duration::from_secs(940),
-            github::wait_for_login(&mut socket),
-        )
-        .await??;
-    }
+    timeout(
+        Duration::from_secs(940),
+        github::wait_for_login(&mut socket),
+    )
+    .await??;
     Ok(socket)
 }
 
 pub async fn connect(server: &str) -> Result<()> {
-    let token = std::env::var("TEAMMATES_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let socket = match open_server(server, token.as_deref()).await {
-        Err(error) if token.is_none() => {
+    let socket = match open_server(server).await {
+        Err(error) => {
             let event = protocol::notification("auth.error", json!({}));
             tokio::io::stdout()
                 .write_all(format!("{event}\n").as_bytes())
                 .await?;
             return Err(error);
         }
-        result => result?,
+        Ok(socket) => socket,
     };
     // Tokio's blocking stdin keeps the runtime alive after a remote disconnect.
     let (mut input, reader) = std::os::unix::net::UnixStream::pair()?;

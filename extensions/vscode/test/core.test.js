@@ -35,7 +35,7 @@ test("round avatars are local, stable and safe for untrusted names", () => {
   const svg = (name) =>
     Buffer.from(avatarUri(name).split(",")[1], "base64").toString();
   assert.equal(avatarUri("github:alice"), avatarUri("Alice"));
-  assert.match(svg("member:홍길동"), />홍<\/text>/);
+  assert.match(svg("홍길동"), />홍<\/text>/);
   assert.match(svg("Alice"), /<circle cx="20" cy="20" r="20"/);
   assert.match(svg("uid:42"), /<path/);
   assert.doesNotMatch(svg("A</text><script>bad()</script>"), /script/);

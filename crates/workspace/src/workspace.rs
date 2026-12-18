@@ -88,7 +88,6 @@ mod context;
 mod crdt;
 mod document;
 mod integration;
-mod legacy;
 mod memory;
 mod mutation;
 mod projection;
@@ -175,30 +174,21 @@ impl Workspace {
                 [],
                 |r| r.get(0),
             )
-            .context("storage: initialize the legacy store before the workspace")?;
+            .context("storage: initialize the store before the workspace")?;
         if saved_root != root.to_string_lossy() {
             bail!("root_mismatch: workspace database belongs to another project root");
         }
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(include_str!("../../../migrations/002_workspace.sql"))?;
-        tx.execute_batch(include_str!(
-            "../../../migrations/017_workspace_reviews.sql"
-        ))?;
+        if !tx.table_exists(None, "workspace_meta")? {
+            tx.execute_batch(include_str!("../../../migrations/019_workspace.sql"))?;
+        }
         let schema: String = tx.query_row(
             "SELECT value FROM workspace_meta WHERE key='schema_version'",
             [],
             |r| r.get(0),
         )?;
-        if !matches!(
-            schema.as_str(),
-            "1" | "2" | "5" | protocol::WORKSPACE_SCHEMA
-        ) {
+        if schema != protocol::WORKSPACE_SCHEMA {
             bail!("storage: unsupported workspace schema {schema}");
-        }
-        // Migration 003 backfills all changes into the legacy feed. Once branches
-        // exist only the scoped triggers in 008 may publish new changes.
-        if matches!(schema.as_str(), "1" | "2") {
-            tx.execute_batch(include_str!("../../../migrations/003_shared.sql"))?;
         }
         let replica_id = match tx
             .query_row(
@@ -253,31 +243,14 @@ impl Workspace {
                         Version::current(VersionScope::primary(id), &doc).to_string(),
                     ],
                 )?;
-                // A schema-only database already has migration 014's tables, but
-                // its primary version exists only after creating the first LoroDoc.
-                if schema == protocol::WORKSPACE_SCHEMA {
-                    tx.execute(
-                        "INSERT INTO thread_metadata(kind,version,created_at,updated_at)
+                tx.execute(
+                    "INSERT INTO thread_metadata(kind,version,created_at,updated_at)
                          SELECT 'primary',version,?1,?1 FROM workspace_state WHERE singleton=1",
-                        [now()],
-                    )?;
-                }
+                    [now()],
+                )?;
                 id
             }
         };
-        if schema == "1" {
-            thread::upgrade(&tx, workspace_id)?;
-        }
-        if matches!(schema.as_str(), "1" | "2") {
-            tx.execute_batch(include_str!("../../../migrations/008_thread_tree.sql"))?;
-        }
-        if schema != protocol::WORKSPACE_SCHEMA {
-            tx.execute_batch(include_str!("../../../migrations/014_thread_metadata.sql"))?;
-        }
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS monitored_file_deltas
-             ON thread_deltas(thread_id, json_extract(metadata,'$.file_id'), sequence) WHERE source='local';",
-        )?;
         tx.commit()?;
         Self::restore_workspace(connection, root, workspace_id, replica_id, doc)
     }
@@ -524,7 +497,7 @@ impl Thread {
              FROM publications c LEFT JOIN shared_operations USING(op_id)
              WHERE sequence>? ORDER BY sequence LIMIT 64",
         )?;
-        let mut rows = sql
+        let rows = sql
             .query_map([after], |r| {
                 Ok(json!({
                     "sequence":r.get::<_,i64>(0)?, "method":r.get::<_,String>(1)?,
@@ -534,9 +507,12 @@ impl Thread {
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for event in &mut rows {
-            legacy::reference(&mut event["op_id"])?;
-            legacy::reference(&mut event["client_instance_id"])?;
+        for event in &rows {
+            for field in ["op_id", "client_instance_id"] {
+                if let Some(id) = event[field].as_str() {
+                    parse_uuid(id, field)?;
+                }
+            }
         }
         head["events"] = rows.into();
         checked(head)
@@ -551,48 +527,24 @@ impl Thread {
     /// cannot be read or decoded.
     pub fn retry_annotation(&self, input: &Value) -> Result<Option<Value>> {
         let operation = string(input, "op_id")?;
-        let original = legacy::original(
-            &self.doc.get_map(map_root("operations")),
-            "operations",
-            operation,
-        )?;
+        OperationId::parse(operation, "op_id")?;
         let saved = self
             .connection
             .query_row(
-                "SELECT fingerprint,request_hash,result_json FROM workspace_receipts
+                "SELECT fingerprint,result_json FROM workspace_receipts
              LEFT JOIN annotation_inputs USING(op_id) WHERE op_id=?",
-                [original.as_deref().unwrap_or(operation)],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
+                [operation],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?;
-        let Some((public, old, encoded)) = saved else {
+        let Some((fingerprint, encoded)) = saved else {
             return Ok(None);
         };
-        let result = legacy::receipt(&encoded)?;
-        let mut input = input.clone();
-        if let Some(original) = original {
-            input["op_id"] = json!(original);
+        let expected = hash(&serde_json::to_vec(input)?);
+        if fingerprint.as_deref() != Some(expected.as_str()) {
+            bail!("idempotency_conflict: annotation parameters changed");
         }
-        let matches = if let Some(public) = public {
-            public == hash(&serde_json::to_vec(&input)?)
-        } else {
-            // Legacy receipts hashed host-derived evidence. Reconstruct the
-            // legacy input from that receipt without consulting today's parser.
-            let mut legacy = input;
-            legacy["semantic"] = result["semantic"].clone();
-            let candidate = json!({"method":Method::AnnotationCreate,"params":legacy});
-            old == hash(&serde_json::to_vec(&candidate)?)
-        };
-        if !matches {
-            bail!("idempotency_conflict: annotation parameters changed")
-        }
-        Ok(Some(result))
+        Ok(Some(serde_json::from_str(&encoded)?))
     }
 
     fn request(&mut self, method: Method, input: Value) -> Result<Value> {
@@ -759,17 +711,6 @@ impl Thread {
             bail!("idempotency_conflict: operation already used for a fork");
         }
         let mut public = input.clone();
-        // Receipts and fingerprints are immutable. Reconstruct the original
-        // request only when this UUID already names a legacy operation.
-        let original = legacy::original(
-            &self.doc.get_map(map_root("operations")),
-            "operations",
-            &op_id,
-        )?;
-        if let Some(raw) = &original {
-            public["op_id"] = json!(raw);
-        }
-        let receipt_key = original.as_deref().unwrap_or(&op_id);
         if method == Method::AnnotationCreate {
             public.as_object_mut().unwrap().remove("semantic");
         }
@@ -780,7 +721,7 @@ impl Thread {
             .connection
             .query_row(
                 "SELECT request_hash,result_json FROM workspace_receipts WHERE op_id=?",
-                [receipt_key],
+                [&op_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
@@ -788,9 +729,9 @@ impl Thread {
             if previous != request_hash {
                 bail!("idempotency_conflict: op_id was used for different parameters");
             }
-            return legacy::receipt(&result);
+            return Ok(serde_json::from_str(&result)?);
         }
-        if let Some(previous) = read_record(&self.doc, "operations", receipt_key)? {
+        if let Some(previous) = read_record(&self.doc, "operations", &op_id)? {
             if previous["request_hash"].as_str() != Some(&request_hash) {
                 bail!("idempotency_conflict: replicated op_id has different parameters");
             }
@@ -1246,7 +1187,7 @@ impl Thread {
             };
             let mut expected = local.clone();
             for (id, value) in read_raw_map(&remote, namespace)? {
-                legacy::validate(namespace, &id, &value)?;
+                validate_record_ids(namespace, &id, &value)?;
                 if let Some(previous) = local.get(&id)
                     && previous != &value
                 {
@@ -1389,7 +1330,7 @@ fn validate_text(text: &str, limit: usize, label: &str) -> Result<()> {
 fn validate_stored_ids(doc: &LoroDoc) -> Result<()> {
     for namespace in MAPS {
         for (id, value) in read_raw_map(doc, namespace)? {
-            legacy::validate(namespace, &id, &value)?;
+            validate_record_ids(namespace, &id, &value)?;
         }
     }
     Ok(())
@@ -1521,36 +1462,25 @@ fn validate_path(path: &Path) -> Result<()> {
     Ok(())
 }
 fn read_map<K: From<Uuid> + Ord>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
-    decode_map(doc, namespace, |key, value| {
-        legacy::project(namespace, value)?;
-        legacy::key(namespace, key).map(K::from)
+    decode_map(doc, namespace, |key| {
+        parse_uuid(key, namespace).map(K::from)
     })
 }
 
 fn read_wire_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
-    decode_map(doc, namespace, |key, value| {
-        legacy::project(namespace, value)?;
-        Ok(legacy::key(namespace, key)?.to_string())
+    decode_map(doc, namespace, |key| {
+        Ok(parse_uuid(key, namespace)?.to_string())
     })
 }
 
-// Replication also compares named Loro roots, including the workspace singleton.
 fn read_raw_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
-    let records = decode_map(doc, namespace, |key, _| Ok(key.to_owned()))?;
-    if namespace == "operations" {
-        for raw in records.keys().filter(|raw| raw.contains('@')) {
-            if records.contains_key(&legacy::key(namespace, raw)?.to_string()) {
-                bail!("idempotency_conflict: ambiguous legacy operation alias");
-            }
-        }
-    }
-    Ok(records)
+    decode_map(doc, namespace, |key| Ok(key.to_owned()))
 }
 
 fn decode_map<K: Ord>(
     doc: &LoroDoc,
     namespace: &str,
-    key_of: impl Fn(&str, &mut Value) -> Result<K>,
+    key_of: impl Fn(&str) -> Result<K>,
 ) -> Result<BTreeMap<K, Value>> {
     let mut result = BTreeMap::new();
     let mut error = None;
@@ -1559,9 +1489,9 @@ fn decode_map<K: Ord>(
             let encoded = value.into_value().ok().and_then(|v| v.into_string().ok()).with_context(|| {
                 format!("invalid_params: replicated {namespace} records must be immutable JSON strings")
             })?;
-            let mut value = serde_json::from_str(encoded.as_str())
+            let value = serde_json::from_str(encoded.as_str())
                 .with_context(|| format!("invalid_params: invalid replicated {namespace} JSON"))?;
-            Ok((key_of(key, &mut value)?, value))
+            Ok((key_of(key)?, value))
         })();
         match record {
             Ok((key, value)) => {
@@ -1579,23 +1509,16 @@ fn decode_map<K: Ord>(
 }
 fn read_record(doc: &LoroDoc, namespace: &str, id: &str) -> Result<Option<Value>> {
     let map = doc.get_map(map_root(namespace));
-    let value = match map.get(id) {
-        Some(value) => value,
-        None => {
-            let Some(raw) = legacy::original(&map, namespace, id)? else {
-                return Ok(None);
-            };
-            map.get(&raw).context("storage: missing legacy record")?
-        }
+    let Some(value) = map.get(id) else {
+        return Ok(None);
     };
     let encoded = value
         .into_value()
         .ok()
         .and_then(|v| v.into_string().ok())
         .context("invalid_params: replicated record must be a JSON string")?;
-    let mut value = serde_json::from_str(encoded.as_str())
+    let value = serde_json::from_str(encoded.as_str())
         .context("invalid_params: invalid replicated record JSON")?;
-    legacy::project(namespace, &mut value)?;
     Ok(Some(value))
 }
 fn require_record(doc: &LoroDoc, namespace: &str, id: &str) -> Result<Value> {

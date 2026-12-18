@@ -405,8 +405,7 @@ impl super::Thread {
         let origin = ThreadId::parse(&origin, "thread_id")?;
         let scope = self.scope_for_thread(origin);
         let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(scope)?)?;
-        let mut metadata: Value = serde_json::from_str(&metadata)?;
-        super::actor::upgrade(&mut metadata)?;
+        let metadata: Value = serde_json::from_str(&metadata)?;
         let file = string(&metadata, "file_id")?;
         let document = super::Document::project(&checkpoint, file, None)?;
         let integration = self.integration_id(delta)?;

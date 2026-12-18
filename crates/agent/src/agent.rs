@@ -470,12 +470,18 @@ pub async fn run(
     }
 
     if let Some(executable) = &profile.command {
-        let mut child = tokio::process::Command::new(executable)
+        let mut command = tokio::process::Command::new(executable);
+        for (key, _) in std::env::vars_os() {
+            if let Some(name) = key.to_str()
+                && name.starts_with("TEAMMATES_")
+                && (name.ends_with("_TOKEN") || name.ends_with("_SOCKET"))
+            {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
             .args(&profile.args)
             .current_dir(&root)
-            .env_remove("TEAMMATES_TOKEN")
-            .env_remove("TEAMMATES_SOCKET")
-            .env_remove("TEAMMATES_AUTOMATION_SOCKET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -530,7 +536,6 @@ async fn exchange(
     if supports(actor, READ_FILE) {
         context["path"] = json!(path);
         context["base_hash"] = json!(input.snapshot.blob_hash());
-        context["endofline"] = input.snapshot.endofline().into();
     }
     if supports(actor, CONTEXT) {
         context["workspace"] = input.workspace_context.clone();

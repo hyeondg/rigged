@@ -17,7 +17,6 @@ owner socket.
 
 The host does this once. Local `gh auth login` supplies the owner's display
 name. Guest authentication needs a registered app with device flow enabled.
-Neither party needs a `members.json` file for this setup.
 
 1. On GitHub, open **Settings → Developer settings → OAuth Apps** and
    [register a new OAuth App](https://github.com/settings/applications/new).
@@ -145,7 +144,6 @@ git clone https://github.com/hyeondg/rigged.git teammates
 cd teammates
 cargo install --path crates/teammates --locked
 export PATH="$HOME/.cargo/bin:$PATH"
-unset TEAMMATES_TOKEN
 command -v teammates
 teammates connect --help
 ```
@@ -154,10 +152,6 @@ Check for `teammates connect --server <SERVER>` in the usage text. If an
 older executable is still active, check `command -v teammates` and reinstall
 from the current checkout with `cargo install --path crates/teammates --locked --force`.
 On macOS, add the PATH export to `~/.zshrc` if needed.
-
-A nonempty legacy `TEAMMATES_TOKEN` takes precedence by default.
-Start a fresh editor process from the shell where you unset it, or select
-**GitHub OAuth** in the VS Code sidebar to override that default.
 
 ## Join from VS Code
 
@@ -175,7 +169,7 @@ Start a fresh editor process from the shell where you unset it, or select
    Connection** from the Command Palette (Cmd+Shift+P on macOS or
    Ctrl+Shift+P on Linux). Enter the trusted server URL or choose **Use
    local** for a server on this machine or an SSH tunnel.
-4. If authentication options appear, select **GitHub OAuth**. Click
+4. Click
    **Sign in with GitHub** to save the settings and connect. **Save** on
    its own stores the settings without starting sign-in.
 5. When the device code appears, click **Copy**, then **Open GitHub**.
@@ -191,8 +185,7 @@ those settings untouched.
 
 ```json
 {
-  "teammates.server": "http://127.0.0.1:8787",
-  "teammates.authentication": "github"
+  "teammates.server": "http://127.0.0.1:8787"
 }
 ```
 
@@ -293,7 +286,6 @@ This optional check isolates the server and client from editor setup.
 On the guest machine, substitute the same URL you use in the editor.
 
 ```sh
-unset TEAMMATES_TOKEN
 teammates connect --server http://127.0.0.1:8787
 ```
 
@@ -321,7 +313,7 @@ Ctrl+C to stop the check. The editor opens its own connection with a new code.
 | Symptom | What to check |
 | --- | --- |
 | GitHub asks for a callback URI | Use the [registration table](#register-the-app). For local development enter `http://127.0.0.1:8787/`. Check **Enable Device Flow**. |
-| No **Open GitHub** prompt | Run the [terminal check](#test-the-connection-in-a-terminal). Check the editor's PATH, unset `TEAMMATES_TOKEN` and restart the editor. An existing signed-in connection skips the prompt. |
+| No **Open GitHub** prompt | Run the [terminal check](#test-the-connection-in-a-terminal). Check the editor's PATH. A signed-in connection skips the prompt. |
 | `Configure server in Teammates setup` | Add `server` to the Neovim setup and restart. |
 | `Connection refused` | Check the host, port and tunnel. On macOS, run `lsof -nP -iTCP:8787 -sTCP:LISTEN` on the host. Use `just serve` for guests. |
 | `401 Unauthorized` | Check that the owner started with `TEAMMATES_GITHUB_CLIENT_ID`. For HTTPS, check the proxy forwards `/rpc`, the WebSocket upgrade and the authorization header. |
@@ -332,5 +324,5 @@ Ctrl+C to stop the check. The editor opens its own connection with a new code.
 | Signed in but the list is empty | Have the owner check `just access list` against the correct state directory and [grant access](#share-a-thread-or-session). Reopen the list. |
 | Thread opens without a reply option | The owner must include `--reply` when granting the full selection. Sessions are read-only. |
 
-For deployment details and legacy token access, see the
+For deployment details, see the
 [shared server guide](shared-server.md#websocket-access).

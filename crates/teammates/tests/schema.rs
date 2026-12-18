@@ -200,3 +200,35 @@ fn master_matches_migrated_databases() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("unsupported.sqlite3");
+    migrate(&path, root)?;
+    let db = Connection::open(&path)?;
+    let original = db.query_row("SELECT snapshot FROM workspace_state", [], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    db.execute(
+        "UPDATE workspace_meta SET value='5' WHERE key='schema_version'",
+        [],
+    )?;
+    assert!(Store::open_workspace(&path, root).is_err());
+    assert!(Workspace::open(&path, root).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT value FROM workspace_meta WHERE key='schema_version'",
+            [],
+            |row| row.get::<_, String>(0)
+        )?,
+        "5"
+    );
+    assert_eq!(
+        db.query_row("SELECT snapshot FROM workspace_state", [], |row| row
+            .get::<_, Vec<u8>>(0))?,
+        original
+    );
+    Ok(())
+}

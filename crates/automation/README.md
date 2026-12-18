@@ -102,7 +102,7 @@ prompt is automatically retried against a different session.
    Active plans may dispatch immediately.
 3. Reuse the original editor journal. Repeating a command with its original
    issuer and operation ID returns its receipt. Changed parameters conflict.
-   Historical assignment receipts are checked without creating legacy tables.
+   Fingerprints include the ACP job method. Drain queued work before an upgrade.
    Interrupted work requires a new explicit request.
 4. Review eligible drafts with **Review Child Changes** or
    `:TeammatesReviewIntegration`. Old direct grants confer no authority on

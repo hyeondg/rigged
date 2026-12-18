@@ -1,15 +1,7 @@
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
-use super::{Actor, ActorId, Thread, Workspace};
-
-pub(super) fn upgrade(metadata: &mut Value) -> Result<()> {
-    if metadata["actor"].is_object() {
-        let actor: Actor = serde_json::from_value(metadata["actor"].take())?;
-        metadata["actor"] = serde_json::to_value(actor)?;
-    }
-    Ok(())
-}
+use super::{Actor, Thread, Workspace};
 
 impl Workspace {
     /// Sets the local display name for the primary thread and loaded branches.
@@ -53,26 +45,12 @@ impl Thread {
     }
 
     pub(super) fn draft_actor(&self, draft: &Value) -> Result<Actor> {
-        if let Some(actor) = draft.get("actor") {
-            return Ok(serde_json::from_value(actor.clone())?);
-        }
-        let agent = super::string(draft, "actor_id")?;
-        if draft["parent"]["kind"] == "spawn_agent" {
-            let parent = super::string(&draft["parent"], "actor_id")?;
-            let id = agent
-                .strip_prefix("subagent:")
-                .or_else(|| agent.strip_prefix("native:subagent:"))
-                .ok_or_else(|| anyhow::anyhow!("invalid delegated agent route"))?;
-            return Ok(Actor {
-                kind: protocol::ActorKind::Agent {
-                    parent_id: Some(self.agent_actor(parent, None).id),
-                },
-                id: ActorId::parse(id, "id")?,
-                name: "Subagent".into(),
-                grants: protocol::Grants::default(),
-            });
-        }
-        Ok(self.agent_actor(agent, None))
+        let actor: Actor = serde_json::from_value(draft["actor"].clone())?;
+        ensure!(
+            matches!(actor.kind, protocol::ActorKind::Agent { .. }),
+            "expected an agent draft"
+        );
+        Ok(actor)
     }
 }
 
@@ -87,12 +65,12 @@ mod tests {
         let reviewer = instance
             .workspace
             .primary
-            .agent_actor("native:review", Some("First name"));
+            .agent_actor("review", Some("First name"));
         instance.restart();
         let renamed = instance
             .workspace
             .primary
-            .agent_actor("native:review", Some("Second name"));
+            .agent_actor("review", Some("Second name"));
         assert_eq!(reviewer.id, renamed.id);
         assert_ne!(reviewer.name, renamed.name);
         let first = reviewer.delegated_agent("Reviewer")?;

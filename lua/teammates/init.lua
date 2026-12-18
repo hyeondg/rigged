@@ -269,7 +269,7 @@ local function service(callback)
   end
   state.connecting = true
   local client
-  local signing_in = state.opts.server and (vim.env.TEAMMATES_TOKEN or '') == ''
+  local signing_in = state.opts.server ~= nil
   client = Transport.new({
     cmd = state.opts.cmd,
     socket = state.opts.socket,
@@ -349,7 +349,10 @@ local function service(callback)
     if
       hello.protocol_version ~= 1
       or (state.opts.socket and (not hello.workspace_id or not hello.stream_id))
-      or (state.opts.server and not vim.tbl_contains(hello.capabilities or {}, 'shared_discussions'))
+      or (state.opts.server and (type(hello.username) ~= 'string' or hello.username == '' or not vim.tbl_contains(
+        hello.capabilities or {},
+        'shared_discussions'
+      )))
       or (not state.opts.server and not state.opts.socket and vim.fs.normalize(hello.root) ~= state.opts.root)
     then
       finish_connect({ code = 'wrong_service', message = 'Sidecar protocol or project root does not match this editor' })
@@ -632,7 +635,7 @@ function M.shared()
       return
     end
     if #list.items == 0 then
-      vim.notify('Signed in as ' .. (state.username or 'member') .. '. Ask the owner to grant access, then run :TeammatesShared again.')
+      vim.notify('Signed in as ' .. state.username .. '. Ask the owner to grant access, then run :TeammatesShared again.')
       return
     end
     vim.ui.select(list.items, {

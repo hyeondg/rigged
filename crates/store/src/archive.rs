@@ -12,7 +12,7 @@ impl Archive {
         let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.execute_batch("PRAGMA query_only=ON; BEGIN DEFERRED;")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version == 7, "unsupported archive schema {version}");
+        ensure!(version == 8, "unsupported archive schema {version}");
         let stored: String = connection.query_row(
             "SELECT value FROM metadata WHERE key='project_root'",
             [],

@@ -175,13 +175,6 @@ A broad workspace snapshot is insufficient to explain what the model saw. Record
 ### Edit proposals are versioned operations
 
 ```rust
-struct BufferLease {
-    editor_instance: EditorInstanceId,
-    buffer_number: u32,
-    attachment_generation: u64,
-    changedtick: u64,
-}
-
 struct EditProposal {
     id: ProposalId,
     invocation: InvocationId,
@@ -193,7 +186,7 @@ struct ProposedFileEdit {
     document: DocumentId,
     expected_before: BlobHash,
     proposed_after: BlobHash,
-    lease: Option<BufferLease>,
+    version: Version,
     edits: Vec<ByteRangeEdit>,
 }
 
@@ -206,7 +199,7 @@ enum ApplyOutcome {
 }
 ```
 
-The content hash is a durable content identity. `BufferLease` identifies one editor observation and becomes invalid on reload, detach, or reattachment. A local change counter cannot substitute for a durable version.
+A proposal binds the document UUID, causal version and SHA-256 digest of the entire text.
 
 Use an internal validated type to distinguish a received proposal from one admitted by the broker. This prevents accidental misuse inside the service. Validation must still happen again when applying to a live editor: Rust types cannot prevent another process or the user from changing external state.
 

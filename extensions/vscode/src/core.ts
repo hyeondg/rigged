@@ -83,12 +83,11 @@ export async function tracked(root: string, file: string) {
     throw Error("Resolve the Git index or select a tracked file");
   return rows[0].split("\t")[0];
 }
-function openServer(endpoint: string, github?: boolean): Duplex {
+function openServer(endpoint: string): Duplex {
   if (!/^https?:\/\//.test(endpoint))
     throw Error("Expected an HTTP(S) server origin");
   const child = spawn("teammates", ["connect", "--server", endpoint], {
     stdio: ["pipe", "pipe", "inherit"],
-    env: github ? { ...process.env, TEAMMATES_TOKEN: undefined } : process.env,
   });
   const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
   child.on("error", (error) => stream.destroy(error));
@@ -112,7 +111,7 @@ export class Wire {
     { resolve: (value: any) => void; reject: (err: Error) => void }
   >();
   constructor(
-    endpoint: string | { server: string; github?: boolean },
+    endpoint: string | { server: string },
     available: () => void,
     closed: () => void,
     private readonly event?: (name: string, data: any) => void,
@@ -122,7 +121,7 @@ export class Wire {
     const s = (this.socket =
       typeof endpoint === "string"
         ? createConnection(endpoint)
-        : openServer(endpoint.server, endpoint.github));
+        : openServer(endpoint.server));
     let rest = "";
     let disconnected = "Disconnected";
     s.setEncoding("utf8");
@@ -502,7 +501,6 @@ export class Journal {
     const { queue, docs, receipts } = this.state;
     while (queue.length && !this.failed) {
       const item = queue[0];
-      if (item.method === "annotation.assign") item.method = "jobs.assign";
       const d = docs[item.path],
         { method, params, capture, depends } = item;
       if (d?.blocked) throw Error(d.blocked);

@@ -138,7 +138,7 @@ pub(super) struct RequestMessage {
 pub(super) fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
     let operation = string(&request.params, "op_id")?;
     ensure!(operation.len() <= 256, "invalid_params: long operation id");
-    let bytes = serde_json::to_vec(&(request.method.fingerprint_name(), &request.params))?;
+    let bytes = serde_json::to_vec(&(request.method.as_str(), &request.params))?;
     Ok(Command {
         thread,
         operation,
@@ -639,7 +639,7 @@ impl Service {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
                     json!({"thread_id":thread,"version":version,"file_id":file,
-                    "path":snapshot.path,"content_hash":snapshot.text_hash(),"text":snapshot.text()}),
+                    "path":snapshot.path,"content_hash":snapshot.blob_hash(),"text":snapshot.text()}),
                 ))
             }
             Input::Memory(_) if actor.grants.enabled(Permission::ReadContext) => {

@@ -136,7 +136,7 @@ fn invalid_boundaries_never_become_edits() -> Result<()> {
 }
 
 #[test]
-fn empty_document_caret_and_legacy_opposing_cursors_follow_insertions() -> Result<()> {
+fn empty_document_caret_rejects_opposing_cursors_and_follows_insertions() -> Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use loro::cursor::Side;
 
@@ -147,23 +147,17 @@ fn empty_document_caret_and_legacy_opposing_cursors_follow_insertions() -> Resul
     assert_eq!(wire["start_cursor"], wire["end_cursor"]);
     let left = text.get_cursor(0, Side::Left).context("left cursor")?;
     wire["end_cursor"] = STANDARD.encode(left.encode()).into();
-    wire.as_object_mut()
-        .context("anchor")?
-        .remove("range_policy");
-    let legacy: Anchors = serde_json::from_value(wire)?;
-    legacy.verify_at_origin(&text, 0..0, "")?;
+    assert!(serde_json::from_value::<Anchors>(wire).is_err());
     text.insert(0, "한🙂")?;
     doc.commit();
-    for anchor in [caret, legacy] {
-        assert_eq!(
-            anchor.resolve(&doc, "file")?,
-            Resolution::Located(Projection {
-                bytes: 7..7,
-                original_count: 0,
-                surviving_count: 0,
-            })
-        );
-    }
+    assert_eq!(
+        caret.resolve(&doc, "file")?,
+        Resolution::Located(Projection {
+            bytes: 7..7,
+            original_count: 0,
+            surviving_count: 0,
+        })
+    );
     Ok(())
 }
 
@@ -239,12 +233,12 @@ fn unused_cursor_history_does_not_block_survivors() -> Result<()> {
     let foreign = serde_json::to_value(&missing)?;
     for field in ["end_cursor", "start_cursor"] {
         wire[field] = foreign[field].clone();
-        let restored: Anchors = serde_json::from_value(wire.clone())?;
-        assert_eq!(
-            restored.resolve(&doc, "file")?,
-            selection.resolve(&doc, "file")?
-        );
     }
+    let restored: Anchors = serde_json::from_value(wire)?;
+    assert_eq!(
+        restored.resolve(&doc, "file")?,
+        selection.resolve(&doc, "file")?
+    );
     Ok(())
 }
 

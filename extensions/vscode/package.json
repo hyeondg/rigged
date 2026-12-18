@@ -68,20 +68,6 @@
           "scope": "machine",
           "default": {},
           "description": "Map absolute Git worktree roots to sockets. Overrides the single-root socket."
-        },
-        "teammates.authentication": {
-          "type": "string",
-          "scope": "machine",
-          "enum": [
-            "auto",
-            "github"
-          ],
-          "default": "auto",
-          "enumDescriptions": [
-            "Use TEAMMATES_TOKEN if present, otherwise GitHub device sign-in.",
-            "Always use GitHub device sign-in, even when TEAMMATES_TOKEN is set."
-          ],
-          "description": "Authentication method for shared discussions."
         }
       }
     },

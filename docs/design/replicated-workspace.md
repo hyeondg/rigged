@@ -2,8 +2,7 @@
 
 This document describes the code in this repository. The earlier architecture
 and reference SQL files describe broader research directions; they are not the
-runtime schema. Runtime tables are created by `migrations/001_initial.sql`,
-`migrations/002_workspace.sql`, the local execution coordinator, `003_shared.sql` and `004_execution_publications.sql`.
+runtime schema. See [the store](../../migrations/018_store.sql) and [workspace](../../migrations/019_workspace.sql) for the initialization scripts.
 
 ## Ownership and communication
 
@@ -272,57 +271,19 @@ across a delete-and-insert code move.
 
 ## Agent context and execution
 
-A run captures one text snapshot and a [selection page](selection-context.md)
-at a single workspace version. Assignments capture the focal thread before
-writing task metadata. Explicit searches use that version on demand. An
-unmatched buffer has captured-buffer-only scope.
+The editors send explicit assignments and selection questions over the
+[ACP v2 jobs extension](../../crates/automation/README.md). Workspace
+replication, imports and annotation replay cannot dispatch agents.
+Agent tools operate on a pinned document and version. The complete
+UTF-8 text determines the content hash, including a final newline.
 
-| Tool | Data and authority |
-| --- | --- |
-| `read_buffer` | Exact immutable captured text and representation metadata |
-| `selection_context` | Saved initial page, paired code, coverage, direct discussions and related regions |
-| `read_context_region` | Page discussions with `offset` and optional `provider` and `index` from the initial page |
-| `expand_symbol` | Read source and discussions for an index in `semantic.regions` or `lsp.regions` |
-| `query_threads` | Filtered, paginated discussion records with view and scope |
-| `read_thread` | Original evidence, resolution, claims, and replies for one annotation |
-| `find_symbols` | Versioned Tree-sitter occurrences in the pinned registered documents |
-| `propose_edit` | One proposed replacement after successful text inspection |
+## Draft integration
 
-Tool results wait for their durable event receipt. Teammates records the prepared
-ACP prompt before sending it and records the outcome separately. See the
-[protocol](../protocol.md) for ACP file and context requests.
+Automation isolates drafts on a child Thread. The owner verifies the
+document binding, Thread heads, generation and human approval before
+committing an edit. See [integration](../../crates/workspace/README.md)
+and the [provider protocol](../acp-provider.md).
 
-The local frontend turns each registered `@agent-id` into `annotation.assign`.
-Ordinary storage, imports, reads, and replay never dispatch mentions. Assignments
-record an immutable executor replica, target document/view, instruction, mode,
-and optional local grant. A local idempotency receipt prevents repeated execution
-of the same assignment request. Other replicas retain assignment data without
-executing it. This release runs the configured `teammates` agent identity.
-
-Review mode is the default. A direct grant is explicitly created, scoped to a
-document and agent, expires, and can be revoked. It is checked at assignment and
-again at application. Late results are checked against the durable run generation
-before changing task state. Cancellation does not undo effects already admitted.
-
-## Canonical proposal broker
-
-`proposal.commit` first verifies the exact materialized base, retained text
-version, document identity, and current run authority. It currently accepts
-Unix/canonical snapshots; legacy DOS buffers use their editor broker or are
-recaptured from the shared document.
-
-The proposal admission token and canonical intent are persisted in one SQLite
-transaction. The native text mutation then uses a stable operation ID and Loro's
-refined text diff, retaining identities in unchanged text. It originates on a
-distinct native peer and is imported into the local replica, which excludes it
-from user undo. The proposal receipt, task outcome, and cached commit result
-complete the local journal.
-
-If a process stops between these stages, startup marks uncertain proposals and
-never replays them automatically. An explicit identical commit request resumes
-the stored intent. A native receipt proves whether the effect was already
-committed, so retry does not duplicate an edit. Failure to insert the intent
-rolls back proposal preparation in the same transaction.
 
 ## Centralized clients
 

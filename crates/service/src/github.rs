@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -167,9 +168,8 @@ impl GitHub {
         )
         .await??;
         Ok(Arc::new(Member {
-            github_id: Some(user.id),
+            github_id: user.id,
             name: user.login,
-            ..Member::default()
         }))
     }
 }

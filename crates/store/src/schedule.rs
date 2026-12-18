@@ -288,7 +288,7 @@ impl Store {
                 plan.revision,
                 plan.thread_id,
                 serde_json::to_string(plan)?,
-                action.fingerprint_name(),
+                action.as_str(),
                 now
             ],
         )?;
