@@ -43,6 +43,35 @@ of the key and run ID. The session and digest form the primary key.
 `acp_prompt_run` lets the adapter acknowledge a retry without starting a
 second worker. Existing sessions and the SQLite version marker are unchanged.
 
+[Migration 017](../../migrations/017_workspace_reviews.sql) creates the
+workspace review and integration rejection tables. The workspace applies
+it on open without advancing either version marker.
+
+## Current SQLite schema
+
+[master.sql](../../migrations/master.sql) is an executable snapshot for an
+empty SQLite database with FTS5. The owner tables, indexes, views and triggers
+live in `main`. The script attaches two in-memory databases so the private
+Rig transcript (`rig`) and per-checkout search index (`search`) remain
+isolated. Both attachments disappear when the connection closes. At runtime
+Rig opens its own persistent file and Memory builds a temporary index.
+
+For each migration, update the appropriate startup code, run `just schema`
+and commit the generated file in the same change. The generator opens a
+clean database through Store, Workspace and Assignments. It records both
+version markers and a digest of the numbered files so data-only migrations
+also require a refresh. The [schema test](../teammates/tests/schema.rs)
+replays the script, compares the database objects, opens the workspace,
+edits a document and checks database integrity and foreign keys.
+
+Run `just schema-check` for a read-only comparison. Without Just, use these
+commands to regenerate and verify the snapshot respectively.
+
+```sh
+TEAMMATES_WRITE_SCHEMA=1 cargo test --locked -p teammates --test schema
+cargo test --locked -p teammates --test schema
+```
+
 ## Following a session through storage
 
 | Step | API | Durable evidence |

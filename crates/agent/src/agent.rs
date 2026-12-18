@@ -2,7 +2,7 @@
 mod registry;
 mod rig_agent;
 mod rig_session;
-pub use rig_session::serve_stdio as serve_rig;
+pub use rig_session::{SESSION_SCHEMA, serve_stdio as serve_rig};
 mod task;
 pub use task::{Call, Task};
 

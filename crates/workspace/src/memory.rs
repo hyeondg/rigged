@@ -611,6 +611,17 @@ struct Search {
     truncated: bool,
 }
 
+/// Per-checkout in-memory search index. Its statistics must not span Threads.
+pub const EVIDENCE_SCHEMA: &str = "
+CREATE VIRTUAL TABLE evidence USING fts5(
+    file_id UNINDEXED,
+    discussion_id UNINDEXED,
+    reply_id UNINDEXED,
+    path,
+    body,
+    tokenize='unicode61'
+);";
+
 impl Search {
     fn build(
         workspace: &super::Thread,
@@ -630,10 +641,7 @@ impl Search {
             references: 0,
             truncated: false,
         };
-        search.corpus.execute_batch(
-            "CREATE VIRTUAL TABLE evidence USING fts5(file_id UNINDEXED, discussion_id UNINDEXED,
-                reply_id UNINDEXED, path, body, tokenize='unicode61');",
-        )?;
+        search.corpus.execute_batch(EVIDENCE_SCHEMA)?;
         let version = view.version.to_string();
         let doc = workspace.checkout(&view.version)?;
         let mut budget = MAX_SEARCH_BYTES;

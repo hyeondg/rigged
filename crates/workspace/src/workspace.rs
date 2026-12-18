@@ -78,6 +78,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub use self::memory::EVIDENCE_SCHEMA;
 pub use self::projection::ThreadSnapshot;
 
 mod actor;
@@ -246,6 +247,15 @@ impl Workspace {
                         Version::current(VersionScope::primary(id), &doc).to_string(),
                     ],
                 )?;
+                // A schema-only database already has migration 014's tables, but
+                // its primary version exists only after creating the first LoroDoc.
+                if schema == protocol::WORKSPACE_SCHEMA {
+                    tx.execute(
+                        "INSERT INTO thread_metadata(kind,version,created_at,updated_at)
+                         SELECT 'primary',version,?1,?1 FROM workspace_state WHERE singleton=1",
+                        [now()],
+                    )?;
+                }
                 id
             }
         };

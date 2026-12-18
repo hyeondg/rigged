@@ -50,7 +50,15 @@ access +args:
 release:
     cargo build --release --locked
 
-check: fmt-check clippy
+# Regenerate the SQLite reference after changing a migration or runtime schema.
+schema:
+    TEAMMATES_WRITE_SCHEMA=1 cargo test --locked -p teammates --test schema
+
+# Fail if the checked-in DDL differs from a clean migration.
+schema-check:
+    cargo test --locked -p teammates --test schema
+
+check: fmt-check clippy schema-check
 
 test: build
     cargo test --workspace --locked

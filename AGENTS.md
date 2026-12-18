@@ -2,6 +2,10 @@
 
 Follow [FORMAT.md](FORMAT.md) for formatting each affected subproject before finishing a change.
 
+# SQLite migrations
+
+For every migration or runtime schema change, regenerate [migrations/master.sql](migrations/master.sql) with `just schema` and commit the result alongside the change. Run `just schema-check` to verify it. Keep upgrades in the numbered migrations. Never run the generated snapshot on an existing database.
+
 # Rust coding guidelines
 
 - Prioritize code correctness and clarity. Speed and efficiency are secondary priorities unless otherwise specified.

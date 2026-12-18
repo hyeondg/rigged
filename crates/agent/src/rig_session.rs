@@ -16,6 +16,21 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sdk::v2::{ConnectionTo, Dispatch, Responder};
 use uuid::Uuid;
 
+/// Private ACP endpoint schema. The workspace database must never contain these tables.
+pub const SESSION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS rig_sessions (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    cwd TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rig_messages (
+    id TEXT PRIMARY KEY,
+    session TEXT NOT NULL REFERENCES rig_sessions(id),
+    submission TEXT,
+    body TEXT NOT NULL,
+    UNIQUE(session, submission)
+);";
+
 pub async fn serve_stdio(id: &str, path: &Path) -> Result<()> {
     let (name, profile) = Registry::load()?.resolve(id)?;
     ensure!(profile.command.is_none(), "Select a Rig agent profile");
@@ -97,12 +112,8 @@ async fn serve(
         |row| row.get(0),
     )?;
     ensure!(!foreign, "Use a separate Rig session database");
-    database.execute_batch("PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS rig_sessions(id TEXT PRIMARY KEY, scope TEXT NOT NULL,cwd TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS rig_messages(
-            id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES rig_sessions(id),
-            submission TEXT, body TEXT NOT NULL, UNIQUE(session,submission)
-        );")?;
+    database.pragma_update(None, "foreign_keys", true)?;
+    database.execute_batch(SESSION_SCHEMA)?;
     let (sender, mut inbox) = mpsc::channel(64);
     let (output, input) = acp::transport(reader, writer);
     let agent = Agent.v2().name("teammates-rig").on_receive_dispatch(

@@ -727,6 +727,15 @@ existing session search continues to use `memory.search`.
 
 ### Data and upgrades
 
+[master.sql](migrations/master.sql) contains the current SQLite schema. Use it
+only on an empty database with FTS5 enabled. The first owner startup creates
+the workspace identity and initial Thread. Existing databases follow the
+[upgrade path](crates/store/README.md#opening-a-database).
+
+Regenerate the file with `just schema` and commit it with every migration.
+Run `just schema-check` to verify the snapshot locally. CI runs the same
+check in the Rust test suite.
+
 - The owner stores full Loro history, annotations, captured source, prompts,
   task records, proposal receipts and search data in SQLite. Protect the
   database and editor journals as you would the source repository.
