@@ -1,5 +1,7 @@
 # Teammates protocol v1
 
+This reference describes the current implementation. The [ACP v2 migration plan](design/acp-v2-provider.md) and [method inventory](design/acp-v2-methods.md) describe the proposed separation of agent sessions from workspace services.
+
 ## Workspace identifiers
 
 Use canonical lowercase, hyphenated, non-nil UUIDs for routing, storage

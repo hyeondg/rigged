@@ -2,6 +2,8 @@
 
 **Implementation plan · Proposed · 16 December 2026**
 
+> The [ACP v2 ownership plan](acp-v2-provider.md) supersedes this proposal’s allocation of agent sessions, dispatch and scheduling to the workspace owner. The Thread and Memory design remains relevant.
+
 Baseline [b3d0756](https://github.com/hyeondg/rigged/tree/b3d0756981e8b7df2f4fa3586bf7d39dee1c724c) · Rust owner, VS Code and Neovim
 
 A person should be able to select a function, ask a teammate to investigate it every week, leave the editor, and return to a reviewable change. Another person should be able to ask why that function behaves as it does and reach the exact edit, discussion and evidence, even after a rename or a rejected alternative.
