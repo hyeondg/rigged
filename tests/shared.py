@@ -25,7 +25,9 @@ def connect_socket(endpoint, server=None):
     deadline = time.monotonic() + 15
     while True:
         if server is not None and (status := server.poll()) is not None:
-            raise RuntimeError(f"Shared server exited with status {status} before accepting connections")
+            raise RuntimeError(
+                f"Shared server exited with status {status} before accepting connections"
+            )
         sock = socket.socket(socket.AF_UNIX)
         sock.settimeout(5)
         try:
@@ -36,7 +38,9 @@ def connect_socket(endpoint, server=None):
             if server is None:
                 raise
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Shared server did not accept connections on {endpoint}") from error
+                raise TimeoutError(
+                    f"Shared server did not accept connections on {endpoint}"
+                ) from error
             time.sleep(0.01)
         except OSError:
             sock.close()
@@ -178,7 +182,7 @@ class Shared(unittest.TestCase):
         self.path = self.root / "socket"
         self.start()
 
-    def start(self, *extra, env=None):
+    def start(self, *extra, env=None, config=None):
         self.server = subprocess.Popen(
             [
                 BIN,
@@ -194,7 +198,7 @@ class Shared(unittest.TestCase):
             env=dict(
                 env or os.environ,
                 TEAMMATES_ACP_CONFIG=str(
-                    Path(__file__).with_name("agents.json").resolve()
+                    config or Path(__file__).with_name("agents.json").resolve()
                 ),
             ),
         )
@@ -221,7 +225,7 @@ class Shared(unittest.TestCase):
 
     def test_private_clients_share_responsibility_and_recover_denial(self):
         self.stop()
-        config = self.root / "native.json"
+        config = self.root / "agents.json"
         profile = dict(
             model="fixture",
             instructions="Read.",
@@ -229,17 +233,17 @@ class Shared(unittest.TestCase):
             api_key_env="TEAMMATES_UNSET_CREDENTIAL",
             allow_schedules=True,
         )
-        config.write_text(json.dumps(dict(profiles=dict(reviewer=profile))))
-        env = dict(os.environ, TEAMMATES_NATIVE_CONFIG=str(config))
+        config.write_text(json.dumps(dict(agents=dict(reviewer=profile))))
+        env = os.environ.copy()
         env.pop("TEAMMATES_UNSET_CREDENTIAL", None)
-        self.start(env=env)
+        self.start(env=env, config=config)
         view = self.open()
         thread = self.a.call("thread.read")["thread_id"]
         plan = self.a.call(
             "responsibility.set",
             op_id=fixture_uuid("set"),
             expected_revision=0,
-            actor_id="native:reviewer",
+            actor_id="reviewer",
             template_id="explain_change",
             file_id=self.doc,
             thread_id=thread,
@@ -268,7 +272,7 @@ class Shared(unittest.TestCase):
         self.assertEqual(denial["denial"], "credential_unavailable")
         self.assertEqual(denial["revision"], active["revision"])
         self.stop()
-        self.start(env=env)
+        self.start(env=env, config=config)
         (item,) = self.a.call("responsibility.events", **identity)["items"]
         self.assertEqual(item["task_id"], denial["task_id"])
         self.assertEqual(

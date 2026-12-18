@@ -1,5 +1,8 @@
 //! ACP v1 client with snapshot-scoped file requests and review-only drafts.
 mod registry;
+mod rig_agent;
+mod task;
+pub use task::{Call, Task};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,16 +21,16 @@ use futures_util::StreamExt;
 use protocol::{
     Actor, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Permission, Snapshot, ToolPermissionMode,
 };
-pub use registry::{Command, Registry};
+pub use registry::{Profile, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 #[derive(Debug)]
 pub struct AgentInput {
+    pub task: Option<Task>,
     pub actor: Actor,
     pub snapshot: Snapshot,
     pub prompt: String,
@@ -48,12 +51,17 @@ pub struct Draft {
 pub struct AgentOutput {
     pub answer: String,
     pub proposal: Option<Draft>,
-    /// This run's native message suffix, including its user prompt and tool pairs.
+    /// The prompt and final reply appended to the session history.
     pub messages: Value,
 }
 
 #[derive(Debug)]
 pub enum AgentEvent {
+    Invoke {
+        call: Call,
+        turn: usize,
+        reply: oneshot::Sender<Result<Value>>,
+    },
     Confirm {
         permission: Permission,
         target: String,
@@ -352,6 +360,8 @@ const PROPOSE_EDIT: &str = "_teammates/propose_edit";
 const REQUEST_PERMISSION: &str = CLIENT_METHOD_NAMES.session_request_permission;
 
 const CONTEXT: &str = "_teammates/context";
+const MODEL_EVENT: &str = "_teammates/model_event";
+const TASK_TOOLS: &str = "_teammates/tools";
 
 fn callback_permission(method: &str) -> Option<Permission> {
     match method {
@@ -369,6 +379,7 @@ fn supports(actor: &Actor, method: &str) -> bool {
 fn client_capabilities(actor: &Actor) -> ClientCapabilities {
     let mut meta = Meta::new();
     meta.insert("teammates/access".into(), actor.access_metadata());
+    meta.insert("teammates/model_event".into(), json!(true));
     if supports(actor, CONTEXT) {
         meta.insert("teammates/context".into(), json!(true));
     }
@@ -431,8 +442,9 @@ impl Subagents {
 
 struct Connection {
     subagents: Subagents,
-    writer: ChildStdin,
-    reader: FramedRead<ChildStdout, LinesCodec>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    reader: FramedRead<Box<dyn AsyncRead + Unpin + Send>, LinesCodec>,
+    task: Option<task::Broker>,
     session: Option<Value>,
     answer: String,
     path: PathBuf,
@@ -528,13 +540,32 @@ impl Connection {
         bail!("agent disconnected during {method}")
     }
 
-    async fn callback(&self, method: &str, params: &Value) -> Result<Value> {
+    async fn callback(&mut self, method: &str, params: &Value) -> Result<Value> {
         let tools = &self.tools;
         let snapshot = &tools.snapshot;
         if method == REQUEST_PERMISSION {
             return Ok(json!(RequestPermissionResponse::new(
                 RequestPermissionOutcome::Cancelled
             )));
+        }
+        if method == MODEL_EVENT {
+            let kind = match params["kind"].as_str() {
+                Some("model.requested") => "model.requested",
+                Some("model.responded") => "model.responded",
+                _ => bail!("invalid model event"),
+            };
+            ensure!(
+                params["payload"].is_object()
+                    && serde_json::to_vec(&params["payload"])?.len() <= MAX_BUFFER_BYTES,
+                "invalid model payload"
+            );
+            record(&tools.events, kind, params["payload"].clone()).await?;
+            return Ok(Value::Null);
+        }
+        if let Some(task) = &mut self.task {
+            return task
+                .callback(&tools.events, &self.path, method, params)
+                .await;
         }
         let permission = callback_permission(method).context("unsupported ACP request")?;
         tools.require(permission)?;
@@ -621,41 +652,88 @@ impl Connection {
     }
 }
 
-/// Each run owns its process. Aborting the run drops the child and fences late events.
+/// Each run owns one ACP session and the lifetime of its transport.
 pub async fn run(
     root: PathBuf,
-    command: Command,
+    profile: Profile,
+    mut cancelled: oneshot::Receiver<()>,
     input: AgentInput,
     events: mpsc::Sender<AgentEvent>,
 ) -> Result<AgentOutput> {
     let actor = &input.actor;
-    let mut expected = command.grants();
+    let mut expected = profile.grants();
     expected.scope_to_path(input.snapshot.path.as_str());
     ensure!(
-        matches!(actor.kind, protocol::ActorKind::Agent { parent_id: None })
-            && actor.grants == expected,
+        matches!(actor.kind, protocol::ActorKind::Agent { .. }) && actor.grants == expected,
         "permission_denied: actor does not match the configured agent"
     );
-    if supports(actor, CONTEXT) {
-        authorize(
-            actor,
-            &events,
-            Permission::ReadContext,
-            input.snapshot.path.as_str(),
-            "Include session history and pinned workspace context in the prompt",
-        )
-        .await?;
+    if input.task.is_none() && supports(actor, CONTEXT) {
+        tokio::select! {
+            _ = &mut cancelled => bail!("cancelled"),
+            result = authorize(
+                actor,
+                &events,
+                Permission::ReadContext,
+                input.snapshot.path.as_str(),
+                "Include session history and pinned workspace context in the prompt",
+            ) => result?,
+        }
     }
-    let mut child = tokio::process::Command::new(command.command)
-        .args(command.args)
-        .current_dir(&root)
-        .env_remove("TEAMMATES_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("could not start ACP agent {}", input.agent_id))?;
+
+    if let Some(executable) = &profile.command {
+        let mut child = tokio::process::Command::new(executable)
+            .args(&profile.args)
+            .current_dir(&root)
+            .env_remove("TEAMMATES_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("could not start ACP agent {}", input.agent_id))?;
+        let writer = child.stdin.take().context("agent stdin unavailable")?;
+        let reader = child.stdout.take().context("agent stdout unavailable")?;
+        exchange(
+            root,
+            input,
+            events,
+            cancelled,
+            Box::new(reader),
+            Box::new(writer),
+        )
+        .await
+    } else {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(client);
+        let client = exchange(
+            root,
+            input,
+            events,
+            cancelled,
+            Box::new(reader),
+            Box::new(writer),
+        );
+        let server = rig_agent::serve(server, profile);
+        tokio::pin!(client);
+        tokio::select! {
+            result = &mut client => result,
+            result = server => {
+                result?;
+                client.await
+            }
+        }
+    }
+}
+
+async fn exchange(
+    root: PathBuf,
+    input: AgentInput,
+    events: mpsc::Sender<AgentEvent>,
+    mut cancelled: oneshot::Receiver<()>,
+    reader: Box<dyn AsyncRead + Unpin + Send>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+) -> Result<AgentOutput> {
+    let actor = &input.actor;
     let path = root.join(input.snapshot.path.as_str());
     let mut context = json!({});
     if supports(actor, READ_FILE) {
@@ -671,13 +749,18 @@ pub async fn run(
             context["workspace"]["actor"]["grants"] = actor.access_metadata()["grants"].take();
         }
     }
+    let mut capabilities = client_capabilities(actor);
+    if input.task.is_some() {
+        capabilities
+            .meta
+            .get_or_insert_with(Meta::new)
+            .insert("teammates/tools".into(), json!(true));
+    }
     let mut connection = Connection {
         subagents: Subagents::default(),
-        writer: child.stdin.take().context("agent stdin unavailable")?,
-        reader: FramedRead::new(
-            child.stdout.take().context("agent stdout unavailable")?,
-            LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
-        ),
+        writer,
+        task: input.task.as_ref().map(task::Broker::new),
+        reader: FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)),
         session: None,
         answer: String::new(),
         path,
@@ -689,13 +772,12 @@ pub async fn run(
             events: events.clone(),
         },
     };
-    let new = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let init = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let init: InitializeResponse = connection
             .request(
                 1,
                 "initialize",
-                InitializeRequest::new(ProtocolVersion::V1)
-                    .client_capabilities(client_capabilities(&connection.tools.actor)),
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
             )
             .await?;
         ensure!(
@@ -706,9 +788,11 @@ pub async fn run(
             .request(2, "session/new", NewSessionRequest::new(root))
             .await?;
         Ok::<_, anyhow::Error>(new)
-    })
-    .await
-    .context("ACP initialization timed out")??;
+    });
+    let new = tokio::select! {
+        _ = &mut cancelled => bail!("cancelled"),
+        response = init => response.context("ACP initialization timed out")??,
+    };
     connection.session = Some(json!(new.session_id));
     let actor = &connection.tools.actor;
     let mut instructions = String::from(
@@ -731,6 +815,9 @@ pub async fn run(
         "teammates".into(),
         json!({"access":actor.access_metadata()}),
     );
+    if let Some(task) = &input.task {
+        meta.get_mut("teammates").context("missing access")?["task"] = task.metadata(actor);
+    }
     let prompt = PromptRequest::new(new.session_id, blocks).meta(meta);
     record(
         &events,
@@ -738,7 +825,22 @@ pub async fn run(
         json!({"agent_id":input.agent_id,"request":prompt}),
     )
     .await?;
-    let result: Result<PromptResponse> = connection.request(3, "session/prompt", prompt).await;
+    let result: Result<PromptResponse> = tokio::select! {
+        biased;
+        _ = &mut cancelled => {
+            let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":connection.session}});
+            // A stalled endpoint must not retain a worker after its generation is fenced.
+            if let Ok(sent) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                connection.send(cancel).await?;
+                connection.reader.next().await.transpose()?;
+                Ok::<_, anyhow::Error>(())
+            }).await {
+                sent?;
+            }
+            bail!("cancelled");
+        }
+        result = connection.request(3, "session/prompt", prompt) => result,
+    };
     let success = result
         .as_ref()
         .is_ok_and(|response| matches!(response.stop_reason, StopReason::EndTurn));

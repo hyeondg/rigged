@@ -11,6 +11,11 @@ local function actor_label(actor, id)
   return id
 end
 
+local function profile_label(actor)
+  local label = actor_label(actor, actor.actor_id)
+  return actor.model and actor.model ~= '' and label .. ' · ' .. actor.model or label
+end
+
 local function request(target, method, params, done)
   if target.client ~= target.state.client or not target.state.ready then
     return ui.error('Connection changed. Reopen the review.')
@@ -91,7 +96,7 @@ local function preview(target, candidate)
     local action = conflict and 'Edit the right pane and use :TeammatesResolveIntegration'
       or 'Snapshot verified. Use :TeammatesApproveIntegration in the right pane.'
     if type(candidate.draft) == 'table' then
-      local author = candidate.draft.profile_actor_id and 'Subagent · ' .. candidate.draft.profile_actor_id or 'Native draft'
+      local author = candidate.draft.profile_actor_id and 'Subagent · ' .. candidate.draft.profile_actor_id or 'Agent draft'
       ui.message(actor_label(candidate.draft.actor, author) .. ' for ' .. path, candidate.draft.reason)
       action = action .. ' Use :TeammatesRejectIntegration to reject the draft.'
     end
@@ -156,15 +161,15 @@ local function watch(target, run)
       return
     end
     if result.status ~= 'completed' then
-      return ui.error('Native run ' .. run.run_id .. ' ' .. result.status)
+      return ui.error('Agent run ' .. run.run_id .. ' ' .. result.status)
     end
-    ui.message('Native teammate · ' .. actor_label(result.actor, result.actor_id), result.answer)
+    ui.message('Teammate · ' .. actor_label(result.actor, result.actor_id), result.answer)
     local available = type(result.draft) == 'table'
     for _, child in ipairs(result.dependents or {}) do
       available = available or type(child.proposal_id) == 'string'
     end
     vim.notify(
-      available and 'Draft available. Use :TeammatesReviewIntegration from the parent file.' or 'Native review complete. Use :Teammates for the answer.'
+      available and 'Draft available. Use :TeammatesReviewIntegration from the parent file.' or 'Agent review complete. Use :Teammates for the answer.'
     )
   end)
 end
@@ -172,11 +177,11 @@ end
 local function start(target, prompt)
   request(target, 'actor.list', {}, function(result)
     if #result.actors == 0 then
-      return ui.error('Configure TEAMMATES_NATIVE_CONFIG on the owner first.')
+      return ui.error('Configure TEAMMATES_ACP_CONFIG on the owner first.')
     end
     local choices = {}
     for _, actor in ipairs(result.actors) do
-      local label = actor_label(actor, actor.actor_id) .. ' · ' .. actor.model
+      local label = profile_label(actor)
       table.insert(choices, { actor_id = actor.actor_id, label = label })
       local targets = vim.list_extend(vim.deepcopy(actor.peers or {}), actor.subagents or {})
       if #targets > 0 then
@@ -188,7 +193,7 @@ local function start(target, prompt)
       end
     end
     vim.ui.select(choices, {
-      prompt = 'Choose providers authorized to receive this file, its history and questions',
+      prompt = 'Choose agents authorized to receive this file, its history and questions',
       format_item = function(actor)
         return actor.label
       end,
@@ -210,7 +215,7 @@ local function start(target, prompt)
           params.delegate_drafts_only = true
         end
         request(target, 'agent.start', params, function(run)
-          ui.message('Native review started', run.run_id .. '\n' .. run.thread_id)
+          ui.message('Agent review started', run.run_id .. '\n' .. run.thread_id)
           watch(target, run)
         end)
       end
@@ -241,7 +246,7 @@ local function create_plan(target)
     local choices = {}
     for _, actor in ipairs(profiles.actors) do
       if actor.allow_schedules then
-        local name = actor_label(actor, actor.actor_id) .. ' · ' .. actor.model
+        local name = profile_label(actor)
         table.insert(choices, { label = name .. ' · read only', actor = actor.actor_id, draft = false })
         if actor.allow_drafts then
           table.insert(choices, { label = name .. ' · draft in a child Thread', actor = actor.actor_id, draft = true })
@@ -249,9 +254,9 @@ local function create_plan(target)
       end
     end
     if #choices == 0 then
-      return ui.error('Set allow_schedules on a native profile on the owner first.')
+      return ui.error('Set allow_schedules on an agent profile on the owner first.')
     end
-    select_item('Choose the provider and permissions', choices, function(actor)
+    select_item('Choose the agent and permissions', choices, function(actor)
       request(target, 'responsibility.templates', {}, function(templates)
         for _, item in ipairs(templates.items) do
           item.label = item.template_id .. ' · ' .. item.prompt
@@ -467,7 +472,7 @@ function M.decide(action)
   if not approve and type(candidate.draft) ~= 'table' then
     return ui.error('Close this preview to leave the child unchanged.')
   end
-  local question = approve and 'Apply ' .. candidate.path .. ' and close the child to further integrations?' or 'Reject this native draft?'
+  local question = approve and 'Apply ' .. candidate.path .. ' and close the child to further integrations?' or 'Reject this agent draft?'
   vim.ui.select({ 'Cancel', approve and 'Approve' or 'Reject' }, { prompt = question }, function(_, index)
     if index ~= 2 or not current(target) or reviews[buf] ~= review or vim.api.nvim_get_current_buf() ~= buf then
       return

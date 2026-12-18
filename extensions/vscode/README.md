@@ -43,7 +43,7 @@ reset when the server restarts. Native undo publishes a new local change.
 With a private socket, select code and choose **Teammates: Show Selection
 Context** to inspect the source, paired discussions and related symbols.
 **Teammates: Ask About Selection** freezes the selection before opening the
-prompt. [Configure ACP agents](https://github.com/hyeondg/rigged#agent-review)
+prompt. [Configure ACP agents](https://github.com/hyeondg/teammates#agent-review)
 on the owner and restart it. Choose an agent for the prompt or use **Assign
 to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
 `@editor` in one submitted comment or reply to request separate reviews.
@@ -51,7 +51,7 @@ Review proposed edits in Neovim or an ACP client.
 
 ## Recurring reviews
 
-Enable `allow_schedules` on a trusted native profile. Open a synchronized
+Enable `allow_schedules` on a trusted agent profile. Open a synchronized
 default Thread file and choose **Teammates: Manage Responsibilities**. Save
 a template, run it once and inspect the result before activating automatic
 checks. The owner can send file contents and history while editors are
@@ -61,8 +61,8 @@ explains missed checks, blocked profiles and notification history.
 
 ## Review child changes
 
-[Configure native teammates](https://github.com/hyeondg/rigged#native-teammates)
-on the owner. Use **Teammates: Ask Native Teammate** from a synchronized file
+[Configure agents](https://github.com/hyeondg/teammates#agent-tasks)
+on the owner. Use **Teammates: Ask Teammate** from a synchronized file
 to start a single review in a new child Thread. Profiles with eligible
 recipients also offer **Coordinate**. This lets the reviewer ask peers
 and delegate up to three additional runs in total. Check the listed
@@ -72,7 +72,7 @@ to inspect pending Subagent drafts or existing child edits for that file.
 Inspect the parent on the left and the proposed result on the right.
 For conflicts, edit the right pane and run **Teammates: Resolve Integration**.
 Inspect the new diff. With the right pane focused, use **Teammates: Approve
-Integration** or **Teammates: Reject Native Draft**. Verification checks
+Integration** or **Teammates: Reject Agent Draft**. Verification checks
 snapshot integrity. Approval updates the shared document without saving it
 to disk and closes that child to further integrations.
 

@@ -4,7 +4,7 @@ mod merge;
 use anyhow::ensure;
 use protocol::Method;
 use rusqlite::Transaction;
-use store::{Store, native};
+use store::{Store, task};
 
 use super::*;
 
@@ -47,7 +47,7 @@ impl Approval<'_> {
             params![source, id, self.verification, operation, delta, serde_json::to_string(&receipt)?],
         )?;
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
-            native::integrate_proposal(transaction, proposal, &receipt)?;
+            task::integrate_proposal(transaction, proposal, &receipt)?;
         }
         Ok(())
     }
@@ -106,7 +106,7 @@ impl Workspace {
             Method::IntegrationReject => {
                 let proposal = candidate["draft"]["proposal_id"]
                     .as_str()
-                    .context("invalid_state: this comparison has no native draft")?;
+                    .context("invalid_state: this comparison has no task draft")?;
                 let rejected = store.reject_proposal(proposal)?;
                 Ok(json!({"candidate_id":id,"proposal_id":rejected.id,"status":rejected.status}))
             }
@@ -151,7 +151,7 @@ impl Thread {
                 SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor_id,
                     json_extract(CAST(b.bytes AS TEXT),'$.actor') AS actor,
                     json_extract(CAST(b.bytes AS TEXT),'$.thread_id') AS child
-                FROM reviewable_native_drafts p JOIN events e ON e.run_id=p.run_id
+                FROM reviewable_task_drafts p JOIN events e ON e.run_id=p.run_id
                 JOIN blobs b ON b.hash=e.payload_hash JOIN snapshot_sources s ON s.snapshot_id=p.base_snapshot_id
                 WHERE e.kind='run.context_pinned' AND s.document_id=?1
             )
@@ -200,11 +200,11 @@ impl Workspace {
             let proposal = store.get_proposal(id)?;
             let run = store.get_run(&proposal.run_id)?;
             ensure!(
-                run.agent_id.starts_with("native:")
+                store.is_task_run(&run.id)?
                     && run.status == "completed"
                     && run.generation == proposal.run_generation
                     && proposal.status == "proposed",
-                "invalid_state: expected a completed native run with a pending draft"
+                "invalid_state: expected a completed task run with a pending draft"
             );
             let context = store.run_context(&run.id)?;
             ensure!(
@@ -392,7 +392,7 @@ impl Thread {
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
             let pending: bool = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM reviewable_native_drafts WHERE id=?)",
+                "SELECT EXISTS(SELECT 1 FROM reviewable_task_drafts WHERE id=?)",
                 [proposal],
                 |row| row.get(0),
             )?;

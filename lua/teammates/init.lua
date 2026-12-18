@@ -952,7 +952,7 @@ function M.responsibilities()
   require('teammates.review').open(state, source_buffer(), nil, true)
 end
 
-function M.native_review(prompt)
+function M.agent_review(prompt)
   ensure_setup()
   require('teammates.review').open(state, source_buffer(), prompt)
 end

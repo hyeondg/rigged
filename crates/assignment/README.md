@@ -60,7 +60,7 @@ strictly later than the current Unix second and an unset revocation flag.
 ## Recovery after interruption
 
 Opening the executor marks `queued`, `starting` and `running` tasks
-`interrupted`. An external agent may already have received the request.
+`interrupted`. An ACP agent may already have received the request.
 Inspect its effects and explicitly assign new work if necessary. Opening
 another executor against a live database would also run this recovery.
 

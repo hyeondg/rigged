@@ -1,142 +1,18 @@
-#[path = "native_model.rs"]
-mod model;
-#[path = "native_schedule.rs"]
+#[path = "schedule.rs"]
 mod schedule;
-
-use std::collections::BTreeMap;
-
-use protocol::{Grants, Method, Run};
-use serde::Serialize;
-use store::native::{Command, Invocation, NativeInput, Outcome, handle};
+use agent::Profile;
+use protocol::{Method, Run};
+use store::task::{Command, Invocation, Outcome, TaskInput, handle};
 use tokio::sync::oneshot;
-use url::{Host, Url};
 use workspace::Actor;
 
 use super::*;
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Profiles {
-    profiles: BTreeMap<String, Profile>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Profile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    base_url: String,
-    model: String,
-    api_key_env: String,
-    instructions: String,
-    #[serde(flatten)]
-    grants: Grants,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    allow_schedules: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    peers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    subagents: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    accept_handoffs_from: Vec<String>,
-}
-
-impl Profile {
-    fn restrict(&mut self, limit: usize) {
-        if limit == 0 {
-            self.peers.clear();
-            self.subagents.clear();
-        } else {
-            self.peers.retain(|id| {
-                self.grants.decision(Permission::Message, id) != protocol::ToolPermissionMode::Deny
-            });
-            self.subagents.retain(|id| {
-                self.grants.decision(Permission::SpawnAgent, id)
-                    != protocol::ToolPermissionMode::Deny
-            });
-        }
-    }
-
-    fn restrict_to(&mut self, source: Grants) {
-        self.restrict(0);
-        self.grants = self.grants.clone().intersect(source);
-    }
-
-    fn credential(&self) -> Option<String> {
-        std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    }
-
-    fn revision(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
-    }
-}
-
-impl Profiles {
-    pub(super) fn load() -> Result<Self> {
-        let Some(path) = std::env::var_os("TEAMMATES_NATIVE_CONFIG") else {
-            return Ok(Self::default());
-        };
-        let registry: Self = serde_json::from_slice(&std::fs::read(path)?)
-            .context("invalid native configuration")?;
-        ensure!(registry.profiles.len() <= 128, "too many native profiles");
-        for (name, profile) in &registry.profiles {
-            for targets in [
-                &profile.peers,
-                &profile.subagents,
-                &profile.accept_handoffs_from,
-            ] {
-                ensure!(
-                    targets.len() <= registry.profiles.len()
-                        && targets.iter().all(|target| target
-                            .strip_prefix("native:")
-                            .is_some_and(|id| id != name && registry.profiles.contains_key(id))),
-                    "invalid native coordination target for {name}"
-                );
-            }
-            let url = Url::parse(&profile.base_url)?;
-            let local = match url.host() {
-                Some(Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            };
-            ensure!(
-                url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.fragment().is_none()
-                    && url.query().is_none()
-                    && (url.scheme() == "https" || (url.scheme() == "http" && local)),
-                "invalid native provider endpoint"
-            );
-            ensure!(
-                profile.name.as_deref().is_none_or(Actor::valid_name)
-                    && (1..=64).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-                    && (1..=128).contains(&profile.api_key_env.len())
-                    && profile
-                        .api_key_env
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    && !profile.model.trim().is_empty()
-                    && profile.model.len() <= 256
-                    && (1..=65536).contains(&profile.instructions.len()),
-                "invalid native profile"
-            );
-        }
-        Ok(registry)
-    }
-
-    fn actors(&self, workspace: &Workspace) -> Result<Value> {
-        let actors = self
-            .profiles
-            .iter()
-            .map(|(id, profile)| {
-                let actor_id = format!("native:{id}");
-                let actor = workspace.primary().agent_actor(&actor_id, profile.name.as_deref())
+impl Service {
+    fn actors(&self) -> Result<Value> {
+        let actors = self.agents.profiles()
+            .map(|(actor_id, profile)| {
+                let actor = self.workspace.primary().agent_actor(actor_id, profile.name.as_deref())
                     .with_grants(profile.grants.clone());
                 Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
                 "profile_revision":profile.revision()?,"kind":"agent",
@@ -172,10 +48,68 @@ struct Start {
     delegate_drafts_only: bool,
 }
 
-enum Action {
-    Event(&'static str, Value),
-    Invoke(Invocation, model::Input),
-    Finish(Result<String, &'static str>),
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+    read_receipt: String,
+    text: String,
+    reason: String,
+}
+
+enum Input {
+    Coordinate {
+        actor: String,
+        prompt: String,
+        name: Option<String>,
+    },
+    Read(String),
+    Memory(String),
+    Propose(Patch),
+    Invalid,
+    Forbidden,
+}
+
+impl Input {
+    fn decode(call: &Invocation) -> Self {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File {
+            file_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Peer {
+            actor_id: String,
+            question: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Child {
+            actor_id: String,
+            task: String,
+            name: Option<String>,
+        }
+        let args = call.arguments.clone();
+        match call.name.as_str() {
+            "read_file" => serde_json::from_value::<File>(args).map(|f| Self::Read(f.file_id)),
+            "memory_for_file" => {
+                serde_json::from_value::<File>(args).map(|f| Self::Memory(f.file_id))
+            }
+            "propose_patch" => serde_json::from_value(args).map(Self::Propose),
+            "message" => serde_json::from_value::<Peer>(args).map(|q| Self::Coordinate {
+                actor: q.actor_id,
+                prompt: q.question,
+                name: None,
+            }),
+            "spawn_agent" => serde_json::from_value::<Child>(args).map(|c| Self::Coordinate {
+                actor: c.actor_id,
+                prompt: c.task,
+                name: c.name,
+            }),
+            _ => return Self::Forbidden,
+        }
+        .unwrap_or(Self::Invalid)
+    }
 }
 
 pub(super) struct Waiter {
@@ -196,7 +130,8 @@ enum Dispatch {
 pub(super) struct RequestMessage {
     run_id: String,
     generation: String,
-    action: Action,
+    call: Invocation,
+    input: Input,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -212,21 +147,21 @@ fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
 }
 
 impl Service {
-    pub(super) async fn native_request(&mut self, request: &Request) -> Result<Value> {
+    pub(super) async fn task_request(&mut self, request: &Request) -> Result<Value> {
         let input = &request.params;
         if request.method == Method::ActorList {
-            return self.profiles.actors(&self.workspace);
+            return self.actors();
         }
         let thread = string(input, "thread_id")?;
         if request.method == Method::AgentStart {
             let command = command(request, thread)?;
-            if let Some(receipt) = self.store.native_replay(&command)? {
+            if let Some(receipt) = self.store.task_replay(&command)? {
                 return Ok(receipt);
             }
-            return self.start_native(command, params(input)?);
+            return self.start_task(command, params(input)?);
         }
         let id = string(input, "run_id")?;
-        let (run, context) = self.native_run(id)?;
+        let (run, context) = self.task_run(id)?;
         ensure!(
             context["thread_id"] == thread,
             "thread_mismatch: run belongs to another Thread"
@@ -289,56 +224,48 @@ impl Service {
             }
             Method::AgentCancel => {
                 let command = command(request, thread)?;
-                if let Some(receipt) = self.store.native_replay(&command)? {
+                if let Some(receipt) = self.store.task_replay(&command)? {
                     return Ok(receipt);
                 }
-                let receipt = self.store.cancel_native(
-                    &command,
-                    id,
-                    string(input, "generation")?,
-                    &context,
-                )?;
+                let receipt =
+                    self.store
+                        .cancel_task(&command, id, string(input, "generation")?, &context)?;
                 self.forget_confirmations(id);
-                if let Some(task) = self.tasks.remove(id) {
-                    task.abort();
-                }
+                self.tasks.remove(id);
                 self.finish_coordination(id).await?;
                 self.progress(id, thread, "run.cancelled").await?;
                 Ok(receipt)
             }
-            _ => bail!("unknown_method: unsupported native command"),
+            _ => bail!("unknown_method: unsupported task command"),
         }
     }
 
-    fn native_run(&self, id: &str) -> Result<(Run, Value)> {
+    fn task_run(&self, id: &str) -> Result<(Run, Value)> {
         let run = self.store.get_run(id)?;
-        ensure!(
-            run.agent_id.starts_with("native:"),
-            "not_found: unknown native run"
-        );
+        ensure!(self.store.is_task_run(id)?, "not_found: unknown task run");
         Ok((run, self.store.run_context(id)?))
     }
 
-    fn start_native(&mut self, command: Command<'_>, input: Start) -> Result<Value> {
+    fn start_task(&mut self, command: Command<'_>, input: Start) -> Result<Value> {
         ensure!(
             input.op_id == command.operation
                 && !input.prompt.trim().is_empty()
                 && input.prompt.len() <= 64 * 1024,
             "invalid_params: expected a nonempty prompt up to 64 KiB"
         );
-        let mut profile = input
-            .actor_id
-            .strip_prefix("native:")
-            .and_then(|id| self.profiles.profiles.get(id))
-            .context("permission_denied: unknown native actor")?
+        let mut profile = self
+            .agents
+            .get(&input.actor_id)
+            .context("permission_denied: unknown agent profile")?
             .clone();
-        let key = profile
-            .credential()
-            .context("unavailable: missing native provider credential")?;
+        ensure!(
+            profile.available(),
+            "unavailable: missing provider credential"
+        );
         let limit = input.limits.max_delegations.unwrap_or(0);
         ensure!(
             limit <= 3,
-            "invalid_params: native delegation limit exceeds policy"
+            "invalid_params: delegation limit exceeds policy"
         );
         let revision = profile.revision()?;
         profile.restrict(limit);
@@ -346,7 +273,7 @@ impl Service {
         let tools = input.limits.max_tool_calls.unwrap_or(16);
         ensure!(
             (1..=8).contains(&turns) && tools <= 16,
-            "invalid_params: native run limits exceed policy"
+            "invalid_params: task run limits exceed policy"
         );
         let document = self
             .workspace
@@ -360,7 +287,7 @@ impl Service {
         );
         ensure!(
             document.byte_length() <= 256 * 1024,
-            "budget_exceeded: native file exceeds 256 KiB"
+            "budget_exceeded: task file exceeds 256 KiB"
         );
         profile.grants.scope_to_path(document.path_str()?);
         let allow_subagent_drafts = profile.grants.allow_drafts && !profile.subagents.is_empty();
@@ -376,34 +303,47 @@ impl Service {
             "allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
         let capture = Self::workspace_capture(&document, None)?;
-        let (run, receipt) = self.store.start_native(
+        let (run, receipt) = self.store.start_task(
             &command,
-            NativeInput {
+            TaskInput {
                 capture,
                 actor_id: input.actor_id,
                 prompt: input.prompt,
                 context: &context,
             },
         )?;
-        self.launch_native(run, profile, key, input.file_id, turns, tools);
+        self.launch_task(run, profile, input.file_id, turns, tools)?;
         Ok(receipt)
     }
 
-    fn launch_native(
+    fn launch_task(
         &mut self,
         run: Run,
         profile: Profile,
-        key: String,
-        file: String,
+        file_id: String,
         turns: usize,
         tools: usize,
-    ) {
-        let worker = model::Worker::new(self.runtime_tx.clone(), &run);
-        let task = tokio::spawn(worker.run(profile, key, run.prompt, file, turns, tools));
-        self.tasks.insert(run.id, task);
+    ) -> Result<()> {
+        let input = AgentInput {
+            actor: run.agent()?.clone(),
+            snapshot: self.store.snapshot(&run.snapshot_id)?,
+            prompt: run.prompt.clone(),
+            agent_id: run.agent_id.clone(),
+            history: json!([]),
+            workspace_context: Value::Null,
+            task: Some(agent::Task {
+                file_id,
+                turns,
+                tools,
+                peers: profile.peers.clone(),
+                subagents: profile.subagents.clone(),
+            }),
+        };
+        self.launch_acp(&run, profile, input);
+        Ok(())
     }
 
-    async fn progress(&self, id: &str, thread: &str, kind: &str) -> Result<()> {
+    pub(super) async fn progress(&self, id: &str, thread: &str, kind: &str) -> Result<()> {
         self.emit(
             "agent.progress",
             json!({"thread_id":thread,"default_thread":thread==self.workspace.primary().id().to_string(),
@@ -412,11 +352,32 @@ impl Service {
         .await
     }
 
-    pub(super) async fn native_message(&mut self, message: RequestMessage) -> Result<()> {
-        use model::Input;
+    pub(super) async fn invoke(
+        &mut self,
+        run_id: String,
+        generation: String,
+        call: agent::Call,
+        turn: usize,
+        reply: oneshot::Sender<Result<Value>>,
+    ) -> Result<()> {
         use protocol::ToolPermissionMode;
-        if let Action::Invoke(call, input) = &message.action {
-            let (run, context) = self.native_run(&message.run_id)?;
+        let call = Invocation {
+            turn,
+            name: call.name,
+            arguments: call.arguments,
+            call_id: call.call_id,
+        };
+        let message = RequestMessage {
+            run_id,
+            generation,
+            input: Input::decode(&call),
+            call,
+            reply,
+        };
+        let call = &message.call;
+        let input = &message.input;
+        {
+            let (run, context) = self.task_run(&message.run_id)?;
             if run.status != "running" || run.generation != message.generation {
                 drop(
                     message
@@ -451,7 +412,7 @@ impl Service {
             };
             if let Some((permission, target)) = scope {
                 match run.agent()?.decision(permission, target) {
-                    ToolPermissionMode::Deny => return self.execute_native(message, false).await,
+                    ToolPermissionMode::Deny => return self.execute_tool(message, false).await,
                     ToolPermissionMode::Allow => {}
                     ToolPermissionMode::Confirm => {
                         let detail = match input {
@@ -466,17 +427,17 @@ impl Service {
                                 permission,
                                 target.to_owned(),
                                 detail,
-                                confirmation::Invocation::Native(Box::new(message)),
+                                confirmation::Invocation::Task(Box::new(message)),
                             )
                             .await;
                     }
                 }
             }
         }
-        self.execute_native(message, true).await
+        self.execute_tool(message, true).await
     }
 
-    pub(super) async fn execute_native(
+    pub(super) async fn execute_tool(
         &mut self,
         mut message: RequestMessage,
         allowed: bool,
@@ -484,24 +445,20 @@ impl Service {
         if message.reply.is_closed() {
             return Ok(());
         }
-        if !allowed && let Action::Invoke(_, input) = &mut message.action {
-            *input = model::Input::Forbidden;
+        if !allowed {
+            message.input = Input::Forbidden;
         }
         let RequestMessage {
             run_id,
             generation,
-            action,
+            call,
+            input,
             reply,
         } = message;
-        let terminal = matches!(action, Action::Finish(_));
-        let result = self.native_action(&run_id, &generation, action);
-        if terminal {
-            self.forget_confirmations(&run_id);
-            self.tasks.remove(&run_id);
-        }
+        let result = self.task_action(&run_id, &generation, call, input);
         match result {
             Ok((thread, kind, Dispatch::Waiting { child, invocation })) => {
-                self.waiting_native.insert(
+                self.waiting_peers.insert(
                     child,
                     Waiter {
                         parent: run_id.clone(),
@@ -513,89 +470,95 @@ impl Service {
                 self.progress(&run_id, &thread, kind).await
             }
             Ok((thread, kind, Dispatch::Immediate(value))) => {
-                if terminal {
-                    self.finish_coordination(&run_id).await?;
-                }
                 // A timeout can drop the receiver after the transaction has committed.
                 drop(reply.send(Ok(value)));
                 self.progress(&run_id, &thread, kind).await
             }
             Err(error) => {
-                if terminal && !is_fenced(&error) {
-                    self.store.fail_run(
-                        &run_id,
-                        &generation,
-                        "native_storage_error: unable to complete run",
-                    )?;
-                    self.finish_coordination(&run_id).await?;
-                }
                 drop(reply.send(Err(error)));
                 Ok(())
             }
         }
     }
 
-    fn native_action(
+    fn task_action(
         &mut self,
         id: &str,
         generation: &str,
-        action: Action,
+        call: Invocation,
+        input: Input,
     ) -> Result<(String, &'static str, Dispatch)> {
-        let (run, context) = self.native_run(id)?;
+        let (run, context) = self.task_run(id)?;
         ensure!(
             run.generation == generation && run.status == "running",
-            "stale_generation: inactive native run"
+            "stale_generation: inactive task run"
         );
         let thread = string(&context, "thread_id")?.to_owned();
-        let (kind, result) = match action {
-            Action::Event(kind, payload) => {
-                self.store
-                    .record_tool_event(id, generation, kind, &payload)?;
-                (kind, Value::Null)
-            }
-            Action::Invoke(
-                call,
-                model::Input::Coordinate {
-                    actor,
-                    prompt,
-                    name,
-                },
-            ) => {
-                let dispatch = self.coordinate(&run, &context, call, actor, prompt, name)?;
-                let kind = if matches!(dispatch, Dispatch::Waiting { .. }) {
-                    "coordination.started"
-                } else {
-                    "tool.result"
-                };
-                return Ok((thread, kind, dispatch));
-            }
-            Action::Invoke(call, input) => {
-                let outcome = self.native_tool(&run, &context, input)?;
-                (
-                    "tool.result",
-                    self.store.native_result(id, generation, &call, outcome)?,
-                )
-            }
-            Action::Finish(Ok(answer)) => {
-                let history = json!([{"role":"user","content":run.prompt},{"role":"assistant","content":answer}]);
-                self.store.complete_run(id, generation, &answer, &history)?;
-                ("run.completed", Value::Null)
-            }
-            Action::Finish(Err(code)) => {
-                self.store.fail_run(id, generation, code)?;
-                ("run.failed", Value::Null)
-            }
-        };
-        Ok((thread, kind, Dispatch::Immediate(result)))
+        if let Input::Coordinate {
+            actor,
+            prompt,
+            name,
+        } = input
+        {
+            let dispatch = self.coordinate(&run, &context, call, actor, prompt, name)?;
+            let kind = if matches!(dispatch, Dispatch::Waiting { .. }) {
+                "coordination.started"
+            } else {
+                "tool.result"
+            };
+            return Ok((thread, kind, dispatch));
+        }
+        let outcome = self.task_tool(&run, &context, input)?;
+        let value = self
+            .store
+            .invocation_result(id, generation, &call, outcome)?;
+        Ok((thread, "tool.result", Dispatch::Immediate(value)))
     }
 
-    fn native_tool(&mut self, run: &Run, context: &Value, input: model::Input) -> Result<Outcome> {
-        use model::Input;
+    pub(super) async fn finish_task(
+        &mut self,
+        id: &str,
+        generation: &str,
+        output: Result<AgentOutput>,
+    ) -> Result<()> {
+        let (run, context) = self.task_run(id)?;
+        if run.status != "running" || run.generation != generation {
+            return Ok(());
+        }
+        let result = match output {
+            Ok(output) => self
+                .store
+                .complete_run(id, generation, &output.answer, &output.messages)
+                .map(|_| "run.completed"),
+            Err(error) => self
+                .store
+                .fail_run(
+                    id,
+                    generation,
+                    &error.to_string().chars().take(4096).collect::<String>(),
+                )
+                .map(|_| "run.failed"),
+        };
+        let kind = match result {
+            Ok(kind) => kind,
+            Err(error) if is_fenced(&error) => return Ok(()),
+            Err(_) => {
+                self.store
+                    .fail_run(id, generation, "storage_error: unable to complete run")?;
+                "run.failed"
+            }
+        };
+        self.finish_coordination(id).await?;
+        self.progress(id, string(&context, "thread_id")?, kind)
+            .await
+    }
+
+    fn task_tool(&mut self, run: &Run, context: &Value, input: Input) -> Result<Outcome> {
         let file = string(context, "file_id")?;
         let thread = string(context, "thread_id")?;
         let version = context["version"]
             .as_str()
-            .context("missing native version")?;
+            .context("missing pinned version")?;
         let actor = run.agent()?;
         match input {
             Input::Read(id) | Input::Memory(id) if id != file => {
@@ -673,7 +636,7 @@ impl Service {
     ) -> Result<Dispatch> {
         let deny = |store: &mut Store, code| {
             store
-                .native_result(&parent.id, &parent.generation, &call, Outcome::Denied(code))
+                .invocation_result(&parent.id, &parent.generation, &call, Outcome::Denied(code))
                 .map(Dispatch::Immediate)
         };
         let spawn = call.name == "spawn_agent";
@@ -699,14 +662,10 @@ impl Service {
         if self.store.dependents(&parent.id)?.len() >= limit {
             return deny(&mut self.store, "budget_exceeded");
         }
-        let Some(mut profile) = actor
-            .strip_prefix("native:")
-            .and_then(|id| self.profiles.profiles.get(id))
-            .cloned()
-        else {
+        let Some(mut profile) = self.agents.get(actor.as_str()).cloned() else {
             return deny(&mut self.store, "permission_denied");
         };
-        let Some(key) = profile.credential() else {
+        if !profile.available() {
             return deny(&mut self.store, "unavailable");
         };
         let profile_revision = profile.revision()?;
@@ -715,14 +674,14 @@ impl Service {
         let file = string(context, "file_id")?.to_owned();
         let version = context["version"]
             .as_str()
-            .context("missing native version")?;
+            .context("missing pinned version")?;
         let branch = self.workspace.thread(thread)?;
         let document = branch.document(&file, Some(version))?;
         let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
         let (identity, mut child_actor, fork) = if spawn {
             let child = author.delegated_agent(name.as_deref().unwrap_or(&profile_actor.name))?;
             (
-                format!("native:subagent:{}", child.id),
+                format!("subagent:{}", child.id),
                 child,
                 Some(branch.stage_fork(&document.version, author.clone())?),
             )
@@ -759,7 +718,7 @@ impl Service {
             "parent":{"task_id":context["task_id"],"run_id":parent.id,"generation":parent.generation,"actor_id":parent.agent_id,
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
         });
-        let input = NativeInput {
+        let input = TaskInput {
             capture: Self::workspace_capture(&document, fork.as_ref())?,
             actor_id: identity,
             prompt,
@@ -769,7 +728,7 @@ impl Service {
             .store
             .start_dependent(parent, &call, input, fork, limit)?;
         let child = run.id.clone();
-        self.launch_native(run, profile, key, file, turns, tools);
+        self.launch_task(run, profile, file, turns, tools)?;
         Ok(Dispatch::Waiting {
             child,
             invocation: call,
@@ -778,26 +737,24 @@ impl Service {
 
     async fn finish_coordination(&mut self, id: &str) -> Result<()> {
         let abandoned: Vec<_> = self
-            .waiting_native
+            .waiting_peers
             .iter()
             .filter(|(_, waiter)| waiter.parent == id)
             .map(|(child, _)| child.clone())
             .collect();
         for child in abandoned {
-            self.waiting_native.remove(&child);
+            self.waiting_peers.remove(&child);
             self.forget_confirmations(&child);
-            if let Some(task) = self.tasks.remove(&child) {
-                task.abort();
-            }
+            self.tasks.remove(&child);
             let context = self.store.run_context(&child)?;
             self.progress(&child, string(&context, "thread_id")?, "run.cancelled")
                 .await?;
         }
-        let Some(waiter) = self.waiting_native.remove(id) else {
+        let Some(waiter) = self.waiting_peers.remove(id) else {
             return Ok(());
         };
         let result = self.store.dependent_result(id).and_then(|result| {
-            self.store.native_result(
+            self.store.invocation_result(
                 &waiter.parent,
                 &waiter.generation,
                 &waiter.invocation,
@@ -824,7 +781,7 @@ impl Service {
         let input = &request.params;
         let thread = string(input, "thread_id")?;
         let command = command(request, thread)?;
-        if let Some(receipt) = self.store.native_replay(&command)? {
+        if let Some(receipt) = self.store.task_replay(&command)? {
             return Ok(receipt);
         }
         let accepting = request.method == Method::TaskAccept;
@@ -856,9 +813,9 @@ impl Service {
             "stale_generation: handoff requires the current assignee and revision"
         );
         let actor = string(input, "actor_id")?;
-        let mut profile = actor
-            .strip_prefix("native:")
-            .and_then(|name| self.profiles.profiles.get(name))
+        let mut profile = self
+            .agents
+            .get(actor)
             .filter(|profile| profile.accept_handoffs_from.contains(&run.agent_id))
             .context("permission_denied: recipient has not authorized this handoff")?
             .clone();
@@ -875,15 +832,16 @@ impl Service {
         }
         let mut expected = offer;
         expected["offer_id"] = string(input, "offer_id")?.into();
-        let key = profile
-            .credential()
-            .context("unavailable: missing native provider credential")?;
+        ensure!(
+            profile.available(),
+            "unavailable: missing provider credential"
+        );
         profile.restrict_to(run.agent()?.grants.clone());
         profile.grants.scope_to_path(string(context, "path")?);
         let file = string(context, "file_id")?.to_owned();
         let version = context["version"]
             .as_str()
-            .context("missing native version")?;
+            .context("missing pinned version")?;
         let document = self
             .workspace
             .thread(thread)?
@@ -912,7 +870,7 @@ impl Service {
         next["limits"]["max_delegations"] = 0.into();
         let turns = serde_json::from_value(next["limits"]["max_model_calls"].clone())?;
         let tools = serde_json::from_value(next["limits"]["max_tool_calls"].clone())?;
-        let input = NativeInput {
+        let input = TaskInput {
             capture: Self::workspace_capture(&document, None)?,
             actor_id: actor.to_owned(),
             prompt: run.prompt.clone(),
@@ -920,10 +878,8 @@ impl Service {
         };
         let (successor, receipt) = self.store.accept_handoff(&command, run, &expected, input)?;
         self.forget_confirmations(&run.id);
-        if let Some(task) = self.tasks.remove(&run.id) {
-            task.abort();
-        }
-        self.launch_native(successor, profile, key, file, turns, tools);
+        self.tasks.remove(&run.id);
+        self.launch_task(successor, profile, file, turns, tools)?;
         self.finish_coordination(&run.id).await?;
         self.progress(&run.id, thread, "run.cancelled").await?;
         Ok(receipt)

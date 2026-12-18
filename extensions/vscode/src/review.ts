@@ -84,13 +84,15 @@ export class Reviews implements v.TextDocumentContentProvider {
       }[];
     } = await wire.request("actor.list");
     if (!actors.length)
-      throw Error("Configure TEAMMATES_NATIVE_CONFIG on the owner first.");
+      throw Error("Configure TEAMMATES_ACP_CONFIG on the owner first.");
     const actor = await v.window.showQuickPick(
       actors.flatMap((actor) => {
         const single = {
           label: actor.name ?? actor.actor_id,
           actor_id: actor.actor_id,
-          description: actor.actor_id + " · " + actor.model,
+          description: [actor.actor_id, actor.model]
+            .filter(Boolean)
+            .join(" · "),
           detail: "Single reviewer in a new child Thread",
           coordinated: false,
         };
@@ -109,13 +111,13 @@ export class Reviews implements v.TextDocumentContentProvider {
             ]
           : [single];
       }),
-      { title: "Choose a native teammate" },
+      { title: "Choose a teammate" },
     );
     if (!actor) return;
     const prompt = await v.window.showInputBox({
       prompt: actor.coordinated
-        ? "The selected providers may receive the file, history and questions. Drafts stay in child Threads."
-        : "Request a review in a new child Thread. The provider may receive this file and its history.",
+        ? "The selected agents may receive the file, history and questions. Drafts stay in child Threads."
+        : "Request a review in a new child Thread. The agent may receive this file and its history.",
     });
     if (!prompt?.trim()) return;
     const head = await wire.request("thread.read");
@@ -161,7 +163,7 @@ export class Reviews implements v.TextDocumentContentProvider {
           const current = await wire.request("agent.get", scope);
           if (current.status !== "running") {
             if (current.status !== "completed")
-              throw Error("Native run " + run.run_id + " " + current.status);
+              throw Error("Agent run " + run.run_id + " " + current.status);
             const childDrafts = current.dependents?.some(
               (entry: { proposal_id?: string }) => entry.proposal_id,
             );
@@ -356,7 +358,7 @@ export class Reviews implements v.TextDocumentContentProvider {
       ? "Apply the reviewed change to " +
         candidate.path +
         " and close this child to further integrations?"
-      : "Reject this native proposal?";
+      : "Reject this agent proposal?";
     if (
       (await v.window.showWarningMessage(
         question,

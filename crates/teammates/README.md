@@ -71,9 +71,9 @@ private socket grants owner access. Keep it separate from guest access.
 - Pass `--treesitter-config` for [grammar manifests](../semantic/README.md)
   and `--lsp-config` for trusted language servers. With `acp --socket`
   configure these on the existing owner.
-- `TEAMMATES_ACP_CONFIG` selects the [external agent registry](../agent/README.md).
-  `TEAMMATES_NATIVE_CONFIG` selects native model profiles. Editing and
-  commenting work without either.
+- `TEAMMATES_ACP_CONFIG` selects the [agent registry](../agent/README.md).
+  Configure commands and Rig endpoints together under `agents`. Editing and
+  commenting work without any registered agents.
 - `serve --listen` requires a socket and binds a loopback endpoint.
   `--members` requires `--listen`. For GitHub sign-in configure
   `TEAMMATES_GITHUB_CLIENT_ID` on the owner. The client uses GitHub
@@ -87,12 +87,12 @@ Run from the repository root.
 
 ```sh
 cargo run --locked -p teammates -- --help
-cargo test --locked -p teammates --test rig_native
+cargo test --locked -p teammates --test rig_acp
 cargo test --locked --workspace
 ```
 
-[rig_native.rs](tests/rig_native.rs) uses a loopback model fixture and
-a typed tool to check that an older pinned document remains readable after
-a later edit. The workspace flag includes sibling crates that a default
+[rig_acp.rs](tests/rig_acp.rs) uses a loopback model fixture and
+the actual binary to verify that the ACP callback reads the editor snapshot
+even when the disk contains different text. The workspace flag includes sibling crates that a default
 Cargo invocation would omit. See the [justfile](../../justfile) for
 editor and process suites.

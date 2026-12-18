@@ -28,8 +28,8 @@ impl Service {
                 .selection_context(request.params.clone(), &self.semantics)?,
             Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
-                let (_, command) = self.agents.resolve(&input.agent_id)?;
-                let Some(seed) = self.run_seed(&input, &command.grants())? else {
+                let (_, profile) = self.agents.resolve(&input.agent_id)?;
+                let Some(seed) = self.run_seed(&input, &profile.grants())? else {
                     return Ok(Preparation::Ready(None));
                 };
                 self.workspace
@@ -316,9 +316,8 @@ mod tests {
         let (output, _receiver) = mpsc::channel(8);
         let (runtime_tx, _runtime) = mpsc::channel(8);
         let mut service = Service {
-            profiles: Default::default(),
             confirmations: Default::default(),
-            waiting_native: Default::default(),
+            waiting_peers: Default::default(),
             agents: agent::Registry::fixture(),
             store: Store::open(&db, root.path())?,
             workspace: Workspace::open(&db, root.path())?,

@@ -181,7 +181,7 @@ Only a human with reply access to a specific thread can forward a reply
 to the editor dispatcher. Tool grants cannot authorize editor methods.
 
 The owner configures [agent grants](../README.md#actor-permissions)
-per native profile or ACP command. Without a policy, missing grants default to false.
+per ACP profile. Without a policy, missing grants default to false.
 Human actors carry all three grants. The owner checks tool requests
 independently of advertised capabilities. A forwarded
 task, peer question or spawned run can use only the read grants common to
@@ -386,15 +386,15 @@ or vice versa earns half the seed score. The owner uses up to 30 seeds
 and examines up to 100 links per view. `results_truncated` signals that
 a retrieval limit was reached. Pagination covers the resulting set.
 
-### Native teammates
+### Agent tasks
 
-The private socket and standalone JSONL service advertise `native_teammates`.
-[Configure profiles](../README.md#native-teammates) on the owner. An unset
-`TEAMMATES_NATIVE_CONFIG` produces an empty registry. Profile names contain
-1–64 ASCII letters, digits, underscores or hyphens. The provider must use
-HTTPS or a loopback IP over HTTP. Redirects are disabled. The owner reads
-the credential by environment variable name. Requests cannot select a
-different endpoint, model, credential, instructions or tool policy.
+The private socket and standalone JSONL service advertise `agent_tasks`.
+[Configure agents](../README.md#agent-tasks) on the owner. `agent.list`
+and `actor.list` share one registry. Each profile ID selects an ACP
+endpoint. Requests cannot override its credentials, command, provider,
+instructions or policy. Both `agent.start` and `run.start` use
+`initialize`, `session/new` and `session/prompt`. A task pins a Thread
+version, while an editor session uses its captured snapshot.
 
 1. Call `actor.list` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
    `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
@@ -409,7 +409,7 @@ different endpoint, model, credential, instructions or tool policy.
   "method": "agent.start",
   "params": {
     "op_id": "bb4787c6-a6fb-5c57-8ed0-a24942da81ac",
-    "actor_id": "native:review",
+    "actor_id": "review",
     "thread_id": "2462e2e0-5c56-5c0b-a964-418de3e52c31",
     "version": "retained-version",
     "file_id": "d2fef2e1-7d4f-58e6-89da-5319ce0ce6ee",
@@ -419,18 +419,18 @@ different endpoint, model, credential, instructions or tool policy.
 }
 ```
 
-The owner can set a display `name` on a native profile. It defaults to the
-profile key. Send the profile route in `actor_id` (for example, `native:review`)
+The owner can set a display `name` on an agent profile. It defaults to the
+profile key. Send the profile route in `actor_id` (for example, `review`)
 for routing and permission checks. The `id` field is the actor ID. The start
 receipt and `agent.get` include the `actor` captured at launch. An approved
 draft retains that identity even if the profile changes before approval.
 
 The start receipt includes `run_id`, `session_id`, `generation` (initially
 `"0"`), `status` (initially `running`), the pinned identifiers and the profile
-revision. Each run has a dedicated session. Native sessions are omitted from
+revision. Each run has a dedicated session. Task sessions are omitted from
 `session.list` and `memory.search`. Save the handle or retry the original start
 command. The session, pinned capture, manifest and command receipt commit
-before the first model request.
+before the first ACP prompt.
 
 | Request | Parameters | Result |
 | --- | --- | --- |
@@ -446,9 +446,43 @@ original receipt even after a restart. Use `agent.get` for current status.
 A request accepts one live, unambiguous file of up to 256 KiB at a retained
 version and a prompt of up to 64 KiB. The optional limits default to 8 model
 calls and 16 tool calls. Clients may lower either limit, with a minimum of
-one model call and zero tools. The worker has a 180-second deadline and
-requests at most 8,192 output tokens per turn. The owner admits tool calls in
-provider order. A batch over the remaining tool budget fails before dispatch.
+one model call and zero tools. The worker has a 180-second deadline.
+The Rig endpoint enforces the model call limit and requests at most
+8,192 output tokens per turn. The owner can enforce callback limits
+for any endpoint. It cannot observe private inference inside a command.
+
+#### ACP task callbacks
+
+The owner advertises `_meta["teammates/tools"]` in the client capabilities.
+`session/prompt.params._meta.teammates.task` carries `limits`, `peers`,
+`subagents` and, when file or context access permits, `file_id`.
+Only the active root session may send requests. A batch looks like this.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "_teammates/tools",
+  "params": {
+    "sessionId": "session-from-session-new",
+    "calls": [
+      {
+        "call_id": "read-1",
+        "name": "read_file",
+        "arguments": { "file_id": "d2fef2e1-7d4f-58e6-89da-5319ce0ce6ee" }
+      }
+    ]
+  }
+}
+```
+
+Each batch must contain at least one call with a distinct, nonempty ID
+of at most 256 bytes. The client assigns a turn to the batch and checks
+the remaining turn and tool budgets before dispatch. Results form an
+array in call order. The single-file callbacks `fs/read_text_file` and
+`_teammates/propose_edit` use the same receipt checks. For task context
+send `_teammates/context` with `name: "memory_for_file"` and the assigned
+`file_id` in `arguments`.
 
 | Tool | Arguments | Owner response |
 | --- | --- | --- |
@@ -464,10 +498,12 @@ ID returns the saved result. Changed arguments fail the run. The draft,
 result event and receipt commit together. No tool applies edits.
 
 `agent.progress` is a notification with `thread_id`, `default_thread`,
-`run_id` and `kind`. Use `agent.events` for the durable record, including
-`model.requested` before inference, `model.responded` with text, calls and
-usage before dispatch, `tool.called`, `tool.result` and terminal run events.
-`run.failed` carries a diagnostic code. Cancellation fences late results
+`run_id` and `kind`. Use `agent.events` to inspect `acp.request_prepared`,
+`acp.request_outcome`, tool receipts and terminal events. The Rig server
+also sends `_teammates/model_event` with `sessionId`, `kind` and `payload`.
+It records `model.requested` before inference and `model.responded` with
+text, calls and usage before tool dispatch. These events confer no grants.
+`run.failed` carries a diagnostic code. Cancellation signals `session/cancel` on an active prompt and fences late results
 before aborting the worker. An outstanding provider call may still incur
 charges. Restart marks unfinished runs `interrupted` and never resends them.
 
@@ -476,12 +512,12 @@ completed default Thread run, send `proposal.commit` with `proposal_id`,
 `document_id`, `expected_version` equal to the draft's `base_version` and
 a fresh `op_id`. The owner rechecks the generation, Thread, file identity,
 path and text history. Approval updates the shared document. Disk remains
-unchanged. Editor-side `proposal.prepare` is disabled for native drafts.
+unchanged. Editor-side `proposal.prepare` is disabled for task drafts.
 Use the reviewed integration path below for a child draft.
 
-### Native coordination
+### Agent coordination
 
-The private owner advertises `native_coordination`. A new `agent.start`
+The private owner advertises `agent_coordination`. A new `agent.start`
 receipt contains a stable `task_id` and integer `revision` starting at zero.
 Older runs may have null values. Existing clients can continue to run a
 single reviewer. Configure eligible recipients on the owner and explicitly
@@ -494,7 +530,7 @@ enable additional runs in the start request.
   "method": "agent.start",
   "params": {
     "op_id": "a79327f9-19ec-55f5-9875-525b583431fb",
-    "actor_id": "native:review",
+    "actor_id": "review",
     "thread_id": "c1635e96-bbef-54ad-849c-68f79d6c4dc6",
     "file_id": "fd8f0076-6fa3-5ab5-9056-044b52ad98cd",
     "version": "retained-version",
@@ -506,14 +542,14 @@ enable additional runs in the start request.
 ```
 
 `actor.list` returns the configured `peers`, `subagents` and
-`accept_handoffs_from` arrays of native profile routes. All three default to
+`accept_handoffs_from` arrays of agent IDs. All three default to
 empty. The owner validates each name on startup and rejects self references.
 Only listed targets are eligible. Allow a provider only when it may receive
 the question or task, the pinned file and its evidence. A recipient starts
 with its own instructions and the submitted question or task. The owner
 does not copy the caller's transcript.
 
-| Rig tool | Arguments | Scope and result |
+| Task tool | Arguments | Scope and result |
 | --- | --- | --- |
 | `message` | `actor_id`, `question` | A read-only peer answers on the same Task, file, Thread and version. The assignee remains unchanged. |
 | `spawn_agent` | `actor_id`, `task`, optional `name` | A newly spawned agent and Task work on the same file in an isolated direct child. Both profiles must allow drafts. The response may include a `proposal_id`. |
@@ -542,7 +578,7 @@ For each admission, a single transaction records `tool.called`, the new
 run and its capture, the link keyed by caller, generation and call ID,
 `coordination.started` and any new Thread. The owner dispatches after commit.
 Calls in one response can run concurrently. The event log records reply
-arrival order. Rig receives paired results in the model's original order.
+arrival order. The ACP client returns paired results in request order.
 Identical retries reuse the receipt without consuming another slot.
 A changed call body under the same ID fails the run.
 
@@ -561,7 +597,7 @@ records the delegator, run and task. A human resolution keeps human authorship.
 
 Handoff uses two explicit owner requests. The receiving profile must list
 the current Actor in `accept_handoffs_from`. For example, put
-`"accept_handoffs_from": ["native:review"]` on `writer`. The private
+`"accept_handoffs_from": ["review"]` on `writer`. The private
 owner accepts on behalf of that configured profile. Neither tool calls
 nor WebSocket guests can authorize a transfer.
 
@@ -585,7 +621,7 @@ nor WebSocket guests can authorize a transfer.
 
 The private owner advertises `responsibilities` over JSONL and its local
 socket. WebSocket members cannot create, inspect or activate rules. A rule
-belongs to one Thread, one File ID and one configured native Actor. Forking
+belongs to one Thread, one File ID and one configured Agent. Forking
 a Thread or exporting a workspace carries no schedule or credential.
 Set `allow_schedules` on the owner profile to opt in. It defaults to false.
 `actor.list` reports this permission, `allow_drafts` and the profile revision.
@@ -603,7 +639,7 @@ at 09:00 in Seoul. Substitute the IDs from `thread.read` and `document.read`.
     "expected_revision": 0,
     "thread_id": "b00b766c-f323-510f-8d0b-bf753bc2d25e",
     "file_id": "30fb6bb7-a8c4-5031-bca3-01182b1f456e",
-    "actor_id": "native:review",
+    "actor_id": "review",
     "template_id": "reliability",
     "trigger": { "kind": "weekly", "timezone": "Asia/Seoul", "weekday": 5, "hour": 9, "minute": 0 },
     "allow_drafts": false
@@ -676,13 +712,13 @@ members cannot call these methods.
 
 | Method | Other parameters | Result |
 | --- | --- | --- |
-| `integration.list` | `file_id`, optional integer `after` | Direct children with pending completed native proposals or document history for the file. Follow `next` until `done`. Each live page has up to 50 entries. |
+| `integration.list` | `file_id`, optional integer `after` | Direct children with pending completed task proposals or document history for the file. Follow `next` until `done`. Each live page has up to 50 entries. |
 | `integration.prepare` | `source_thread_id`, `file_id`, optional `proposal_id` | Immutable three-way comparison and deterministic UUID `candidate_id` |
 | `integration.get` | `candidate_id` | Original comparison with verification and commit receipt when available |
 | `integration.resolve` | `candidate_id`, `text` | New candidate from the complete LF resolution, with `resolver` and `resolved_from` |
 | `integration.verify` | `candidate_id` | `verification_id` and evidence from a scratch Loro snapshot round trip |
 | `integration.commit` | `candidate_id`, `verification_id`, `op_id` | Durable receipt with approver, source version, target version, file ID, path, content hash and target Delta ID |
-| `integration.reject` | `candidate_id` | Reject the associated native proposal. For ordinary child edits simply close the review. |
+| `integration.reject` | `candidate_id` | Reject the associated task proposal. For ordinary child edits simply close the review. |
 
 A typical review uses `thread.read` and the current document ID to locate the
 parent and file. Run `integration.list`, then pass the selected item to
@@ -720,7 +756,7 @@ a stable operation ID. For example, the final JSONL request has this shape.
 
 Any advance of either Thread, including a change followed by undo, requires
 a fresh comparison. The owner rechecks the heads and draft status, then
-commits the parent CRDT change, Delta, publication, receipt and any native
+commits the parent CRDT change, Delta, publication, receipt and any task
 proposal transition in one SQLite transaction. A failed commit restores
 the previous in-memory state. Retry the same operation and IDs after a lost
 acknowledgement. The original receipt survives restart. After success the
@@ -729,7 +765,7 @@ time. Fork again for further integrations.
 
 Follow `candidate_id` in the parent `thread.history` or `memory.for_file`
 evidence to `integration.get` for the reviewed change. The target Delta
-attributes a clean native change to the agent and a manual resolution to
+attributes a clean task change to the agent and a manual resolution to
 the Human, with the approving Human recorded separately. The trusted
 receipt stays on the owner. Replication of the target text cannot grant
 access to the source or import an approval.
@@ -888,15 +924,15 @@ The `actors` map associates each configured agent key with its display name,
 role, UUID and effective grants. The `access` map mirrors those permissions.
 At admission the owner pins the actor in the manifest and run context.
 For older records the store recovers missing actor grants from the ACP
-manifest’s `access.grants` or the native context’s `grants`. Later changes
+manifest’s `access.grants` or the historical task context’s `grants`. Later changes
 to names or grants leave the run's attribution and recorded permissions intact.
 Older runs may omit `access`. Historical values confer no authority.
-Only the owner loads [executable names and arguments](../README.md#agent-review).
+Only the owner loads [agent profiles](../README.md#agent-tasks).
 Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
 
-Each run opens one ACP v1 stdio process, initializes it, creates a session and
+Each run opens an ACP v1 connection, initializes it, creates a session and
 sends the user's prompt. The owner supplies the same `access` value in
 `initialize.params.clientCapabilities._meta["teammates/access"]` and
 `session/prompt.params._meta.teammates.access`. Teammates uses ACP v1 metadata
@@ -908,7 +944,7 @@ for these extensions. Agents can ignore them.
 | `ReadContext` | `_meta["teammates/context"]` when granted | `_teammates/context` |
 | `ProposeEdit` | `_meta["teammates/propose_edit"]` | `_teammates/propose_edit` |
 
-The owner checks every callback against the registered command's policy.
+The owner checks every callback against the registered profile's policy.
 The `allow_read_context` grant enables pinned context,
 earlier completed turns, context queries and annotation assignments. This
 can expose source excerpts. The `allow_read_file` grant enables snapshot reads.
@@ -1100,7 +1136,7 @@ The first valid response consumes that request. The owner records
 Replays and restarts cannot reauthorize calls. Shared guests cannot answer.
 The ACP adapter uses `session/request_permission` for each confirmation,
 including the initial disclosure of context when required. Rejecting that
-disclosure stops the run before the upstream command starts. Approval of
+disclosure stops the run before the outbound ACP session starts. Approval of
 a tool call and approval of a final edit are independent.
 
 ### Assignment and permission methods
@@ -1151,7 +1187,7 @@ Use a local set of admitted apply tokens to prevent an identical request applyin
 twice. A lost receipt leaves an unknown outcome; startup must never reapply it.
 
 The frontend fences its run locally before sending `run.cancel`; the sidecar
-updates durable generation and stops the ACP agent process. Apply already admitted
+updates durable generation and cancels the active ACP session. Apply already admitted
 before cancellation may complete. Cancellation does not undo edits.
 
 On sidecar startup, unfinished agent runs become interrupted; applying proposals
@@ -1195,7 +1231,7 @@ target. For a versioned range, set `_meta.teammates.selection` alongside it.
 The adapter advertises `teammates/selectionContext` and reads that document at
 the requested version before capture. Use `_teammates/context.selection`,
 `_teammates/context.page`, `_teammates/context.read` and `_teammates/run.context` with
-their native parameters. Allowing a document-bound edit invokes the canonical broker. An external
+their owner API parameters. Allowing a document-bound edit invokes the canonical broker. An external
 file attachment without a document binding yields a retained reviewed proposal;
 it does not cause a non-atomic `fs/write_text_file` call. Session replay never
 requests permissions or replays edits.
@@ -1203,9 +1239,8 @@ requests permissions or replays edits.
 The [Rust SDK](https://crates.io/crates/agent-client-protocol) handles ACP v1
 dispatch, request IDs for client calls, responses and notifications. Teammates
 uses the SDK's line transport with an 8 MiB limit. Teammates retains its own
-owner protocol, request deduplication and review policy. The previous
-standalone implementation is archived in [legacy/acp.rs](../legacy/acp.rs)
-and is excluded from the build.
+owner protocol, request deduplication and review policy. For the outbound
+agent connection, see the [ACP client](../crates/agent/README.md).
 
 This adapter does not implement MCP servers, terminals, ACP v2, or every optional
 ACP method. Replication remains a Teammates extension rather than an ACP guarantee.

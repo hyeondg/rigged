@@ -45,7 +45,7 @@ and build artifacts.
 | VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and either util-linux `/usr/bin/flock` on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
-| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. Local ACP executables for agent tasks. |
+| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. ACP agents configured on the owner. |
 
 You can use either editor individually. The walkthrough uses both.
 
@@ -280,7 +280,7 @@ connection. WebSocket guests remain limited to the resources shared with
 them. Configured and spawned agents share the Agent role. A spawned agent
 records its parent and receives a distinct UUID.
 
-Set `tool_permissions` on an individual native profile or ACP command and
+Set `tool_permissions` on an individual agent profile and
 restart the owner. The following example allows ordinary source reads, asks
 before reading private source files, blocks secrets, and asks before drafting.
 
@@ -312,9 +312,9 @@ for confirmation. Regular expressions ignore case unless a rule sets
 | `read_file` | Pinned project-relative file path |
 | `read_context` (alias `memory_for_file`) | Assigned file path, including when sending ACP history and workspace context |
 | `propose_edit` (alias `propose_patch`) | Pinned project-relative file path |
-| `message`, `spawn_agent` | Destination profile ID such as `native:reviewer` |
+| `message`, `spawn_agent` | Destination profile ID such as `reviewer` |
 
-Native coordination also requires a configured peer or subagent and an
+Coordination also requires a configured peer or subagent and an
 available delegation budget. A fork receives a new UUID and a copy of its
 parent's policy. Delegation and handoff enforce both profiles. A denial wins
 over a confirmation, and either profile can require confirmation.
@@ -327,11 +327,11 @@ Without `tool_permissions`, the following flags retain their original meaning
 and default to false. With a policy, omitted flags defer to that policy.
 An explicit false always disables the corresponding capability.
 
-| Grant | Native agent | ACP agent |
-| --- | --- | --- |
-| `allow_read_file` | Read the pinned file | Read the captured buffer |
-| `allow_read_context` | Read file memory and discussion IDs | Receive session history, use pinned workspace context and accept annotation assignments |
-| `allow_drafts` | Propose a patch | Propose a replacement |
+| Grant | Access for any ACP agent |
+| --- | --- |
+| `allow_read_file` | Read the captured buffer or pinned Thread file, including unsaved text. |
+| `allow_read_context` | Receive permitted session history and context, query evidence for an assigned file, and accept annotation assignments. |
+| `allow_drafts` | Submit one full replacement for review after a successful read. |
 
 Context can contain source excerpts. Drafting also requires file access
 and a successful read. A draft does not authorize a direct edit. Scheduling,
@@ -342,35 +342,52 @@ The [ACP adapter](docs/protocol.md#acp-transport) reports the selected agent's
 access on review requests and prompt results. The owner checks each callback
 against the permissions in effect when the run began.
 
-## Native teammates
+## Agent tasks
 
-The [native owner API](docs/protocol.md#native-teammates) runs a Rig-backed
-reviewer against one file at a retained Thread version. The owner can send
-the prompt, file contents, path and edit provenance to the configured
-Chat Completions endpoint. Choose an endpoint authorized for that material.
+Every request to an agent uses [ACP v1](https://agentclientprotocol.com/).
+The owner resolves one profile, initializes a session and sends a prompt.
+The same [ACP client](crates/agent/README.md) handles editor reviews, Thread
+tasks, peer questions, delegated work, handoffs and scheduled runs.
 
-Set `TEAMMATES_NATIVE_CONFIG` to a trusted JSON file on the owner host and set
-the named credential in the owner's environment before starting the server.
-For example, replace the endpoint and model in this profile.
+Configure `~/.config/teammates/agents.json` on the owner or point
+`TEAMMATES_ACP_CONFIG` at another file. Each entry selects an ACP endpoint.
+A `command` speaks ACP over stdio. A model profile starts the embedded
+[Rig ACP server](crates/agent/src/rig_agent.rs) over an in-memory stream.
+Only that server calls the Chat Completions provider. Set the named key
+in the owner's environment and restart the owner. Choose a trusted
+executable and a provider authorized to see the assigned material.
 
 ```json
 {
-  "profiles": {
+  "default": "review",
+  "agents": {
     "review": {
       "name": "Code Reviewer",
       "base_url": "https://provider.example/v1",
       "model": "your-model",
       "api_key_env": "TEAMMATES_REVIEW_KEY",
-      "instructions": "Explain the last edit. Cite the relevant Delta and suggest a minimal correction if needed.",
+      "instructions": "Explain the last edit and suggest a minimal correction.",
       "allow_read_file": true,
       "allow_read_context": true,
-      "allow_drafts": true
+      "allow_drafts": true,
+      "peers": ["reader"]
+    },
+    "reader": {
+      "command": "/opt/agents/reviewer",
+      "args": ["--stdio"],
+      "allow_read_file": true,
+      "allow_read_context": true
     }
   }
 }
 ```
 
-Use `actor.list` and `agent.start` over JSONL to run `native:review`.
+Use `agent.list` for selection and `actor.list` for coordination policy.
+Both expose the same IDs. Use `run.start` with an editor capture or
+[`agent.start`](docs/protocol.md#agent-tasks) with a Thread, version and file ID.
+For example, `review` can ask `reader` a question when the request permits
+delegation. Each recipient gets its own ACP session.
+
 The optional `name` appears in both editors and defaults to the profile key.
 Changing the display name preserves the UUID in `actor.id` and earlier attributions.
 A delegated agent’s `parent_id` is the UUID of the actor that spawned it.
@@ -379,11 +396,17 @@ receives its own UUID, even when two subagents share a name.
 A draft remains in SQLite until a person reviews it. Only a completed
 default Thread run can be approved with `proposal.commit`. Both editors
 can review a child draft through the integration workflow below.
-Existing editor assignment commands continue to use ACP.
 
-To exercise the entire native workflow locally with a loopback provider,
-run `cargo build --locked` followed by `python3 tests/protocol.py NativeTeammateTests`.
-The fixture supplies its own test credential.
+**Upgrading an existing installation.** The owner still imports
+`TEAMMATES_NATIVE_CONFIG` into the registry. To consolidate files, move each
+old `profiles` entry into `agents` under its existing route (for example,
+`native:review`), keep references to that route and unset the old variable.
+An ID change creates a different actor. Duplicate IDs fail startup. The
+[storage migration](crates/store/README.md) preserves pending task reviews.
+
+Test both endpoints with `cargo build --locked` followed by
+`python3 tests/protocol.py AgentTaskTests`. The fixture supplies a local
+provider and a test credential.
 
 ### Coordinate a review
 
@@ -393,14 +416,14 @@ example, the following fields refer to profiles named `reader` and `writer`.
 
 ```json
 {
-  "peers": ["native:reader", "native:writer"],
-  "subagents": ["native:writer"]
+  "peers": ["reader", "writer"],
+  "subagents": ["writer"]
 }
 ```
 
-In **Ask Native Teammate** or `:TeammatesNativeReview`, select **Coordinate**
+In **Ask Teammate** or `:TeammatesAgentReview`, select **Coordinate**
 to permit up to three additional runs. Check the listed recipients first.
-Their providers may receive the file, its path, evidence and questions.
+The selected agents may receive the file, its path, evidence and questions.
 The ordinary single-reviewer choice leaves delegation disabled.
 
 A peer answers the same question with read-only access. A spawned agent receives
@@ -410,14 +433,14 @@ editor reviews only spawned agents can draft. Use **Review Child Changes** or
 `:TeammatesReviewIntegration` to inspect the results after the coordinator
 finishes. Each draft requires separate human approval.
 
-The [coordination protocol](docs/protocol.md#native-coordination) also
+The [coordination protocol](docs/protocol.md#agent-coordination) also
 supports explicit transfers of active work between configured profiles.
 
 ### Recurring responsibilities
 
 Before enabling automatic reviews, choose a provider authorized to receive
 the synchronized file and its edit history. Set `"allow_schedules": true`
-on that native profile and restart the owner. The default is off.
+on that agent profile and restart the owner. The default is off.
 
 1. In a synchronized file on the default Thread, open **Manage Responsibilities**
    in VS Code or `:TeammatesResponsibilities` in Neovim.
@@ -442,17 +465,17 @@ also supports custom prompts, intervals, weekly times and debounce windows.
 
 ### Review a child Thread
 
-Open a synchronized file in the default Thread. Ask a native teammate to
+Open a synchronized file in the default Thread. Ask a teammate to
 review it in a new child or select changes from an existing child. A second
 editor connected to the same owner can perform the review.
 
 | Step | VS Code command | Neovim command |
 | --- | --- | --- |
-| Start a child review | Ask Native Teammate | `:TeammatesNativeReview <prompt>` |
+| Start a child review | Ask Teammate | `:TeammatesAgentReview <prompt>` |
 | Select a child edit or draft | Review Child Changes | `:TeammatesReviewIntegration` |
 | Submit edited conflict text | Resolve Integration | `:TeammatesResolveIntegration` |
 | Approve the verified diff | Approve Integration | `:TeammatesApproveIntegration` |
-| Decline a native draft | Reject Native Draft | `:TeammatesRejectIntegration` |
+| Decline a draft | Reject Agent Draft | `:TeammatesRejectIntegration` |
 
 The left pane shows the parent and the right pane shows the proposed result.
 Resolve overlaps in the right pane, then inspect the newly verified diff.
@@ -469,8 +492,9 @@ never writes the working tree during approval.
 
 ## Agent review
 
-Teammates can run multiple [ACP](https://agentclientprotocol.com/) agents over
-stdio. Editing, discussion and context lookup work with no agents installed.
+The [same registry](#agent-tasks) serves annotation assignments and editor
+sessions. Editing, discussion and context lookup work with an empty registry.
+To register executable agents over stdio, follow these steps.
 
 1. Install and authenticate each agent on the machine running the owner.
    Check that its ACP executable is available to the server process.
@@ -540,11 +564,11 @@ can invalidate the proposal even if undo restored the same bytes.
 
 Direct grants expire after one hour by default. Confirm an inferred attachment
 with a rebind before granting direct edits. Proposals affect one document.
-Teammates starts a fresh process per run and supplies the prompt. With context
+Teammates opens a fresh ACP session per run and supplies the prompt. With context
 access, the agent also receives session history and pinned context. Authorized
 ACP file reads return the captured document, including
-unsaved text. A full-file write after a read stages one proposal. Teammates
-declines arbitrary permission requests initiated by the external command.
+unsaved text. After a read, `_teammates/propose_edit` stages one proposal. Teammates
+declines arbitrary permission requests initiated by an agent.
 Only the owner can issue a tool confirmation. **Only register trusted commands.** The
 process runs with the owner's OS permissions and environment in the project
 directory. ACP checks do not sandbox it. Check where each agent sends data
@@ -948,9 +972,9 @@ Never start a second owner on a running server's database.
 
 The [Cargo workspace](Cargo.toml) builds `crates/teammates` by default.
 `cargo build --locked` and `cargo run --locked -- --help` still work from
-the root. Use `--workspace` to include all nine crates in checks and tests.
+the root. Use `--workspace` to include all ten crates in checks and tests.
 For a focused test, run `cargo test --locked -p workspace` or
-`cargo test --locked -p teammates --test rig_native`. See the
+`cargo test --locked -p teammates --test rig_acp`. See the
 [crate guide](#repository-guide) for dependency boundaries.
 
 Run the following checks from the repository root with
@@ -1058,10 +1082,10 @@ dependencies among members of the root workspace.
 | Crate | Responsibility | Direct workspace dependencies |
 | --- | --- | --- |
 | [`teammates`](crates/teammates/README.md) | CLI, access commands and public Rust API | `acp`, `agent`, `assignment`, `protocol`, `semantic`, `service`, `store`, `workspace` |
-| [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
+| [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [task coordinator](crates/service/src/coordinator.rs) | `agent`, `assignment`, `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
 | [`workspace`](crates/workspace/README.md) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees, Deltas and history queries](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `coordinates`, `protocol`, `semantic`, `store` |
-| [`store`](crates/store/README.md) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
-| [`agent`](crates/agent/README.md) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
+| [`store`](crates/store/README.md) | SQLite sessions, [task receipts](crates/store/src/task.rs), schedules and atomic fork persistence | `protocol` |
+| [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
 | [`acp`](crates/acp/README.md) | ACP server adapter for editor sessions and reviews | `protocol` |
 | [`assignment`](crates/assignment/README.md) | Local execution grants, assignments and commit journal | `protocol` |
 | [`semantic`](crates/semantic/README.md) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | `coordinates` |
@@ -1070,7 +1094,7 @@ dependencies among members of the root workspace.
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the
-dependent Run. The service starts the [Rig model loop](crates/service/src/native_model.rs)
+dependent Run. The service starts an [ACP session](crates/agent/src/agent.rs)
 after commit. This keeps the store independent of the CRDT and model clients.
 All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.

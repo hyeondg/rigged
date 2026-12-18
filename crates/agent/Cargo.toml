@@ -17,10 +17,15 @@ agent-client-protocol.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
 protocol.workspace = true
+reqwest.workspace = true
+rig-reqwest.workspace = true
+rig.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+sha2.workspace = true
 tokio-util.workspace = true
+tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

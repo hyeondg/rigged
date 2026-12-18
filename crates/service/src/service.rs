@@ -1,7 +1,7 @@
 mod confirmation;
+mod coordinator;
 mod identity;
 mod lsp;
-mod native;
 mod selection;
 use protocol::{ActorKind, Method};
 use selection::Preparation;
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use store::Store;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use workspace::Workspace;
 
@@ -58,7 +58,6 @@ enum Output {
 
 enum RuntimeMessage {
     Expire(String),
-    Native(native::RequestMessage),
     Notice {
         run_id: String,
         generation: String,
@@ -73,15 +72,14 @@ enum RuntimeMessage {
 
 struct Service {
     confirmations: HashMap<String, confirmation::Pending>,
-    profiles: native::Profiles,
-    waiting_native: HashMap<String, native::Waiter>,
+    waiting_peers: HashMap<String, coordinator::Waiter>,
     agents: agent::Registry,
     store: Store,
     workspace: Workspace,
     assignments: Assignments,
     semantics: SemanticIndex,
     root: PathBuf,
-    tasks: HashMap<String, JoinHandle<()>>,
+    tasks: HashMap<String, oneshot::Sender<()>>,
     runtime_tx: mpsc::Sender<RuntimeMessage>,
     output: Output,
 }
@@ -241,7 +239,7 @@ impl Service {
                 | Method::TaskHandoff
                 | Method::TaskAccept
         ) {
-            return self.native_request(request).await;
+            return self.task_request(request).await;
         }
         if matches!(
             request.method,
@@ -289,7 +287,7 @@ impl Service {
                 "acp":self.agents.info_for(&self.workspace.primary().replica_id()),
                 "name": "teammates", "protocol_version": PROTOCOL_VERSION, "username": self.workspace.primary().local_name(),
                 "version": env!("CARGO_PKG_VERSION"), "root": self.root,
-                "capabilities": ["responsibilities","native_coordination","thread_integration", "native_teammates", "thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
+                "capabilities": ["responsibilities","agent_coordination","thread_integration", "agent_tasks", "thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","replicated_documents", "positional_annotations", "native_selection_context", "run_selection_context", "local_symbol_context", "semantic_resolution", "runtime_tree_sitter", "explicit_assignments", "reviewed_proposals", "scoped_direct_edit_grants"],
             })),
             Method::SessionOpen => {
                 let p: OpenSession = params(&request.params)?;
@@ -335,18 +333,12 @@ impl Service {
             Method::RunCancel => {
                 let p: RunRef = params(&request.params)?;
                 ensure!(
-                    !self
-                        .store
-                        .get_run(&p.run_id)?
-                        .agent_id
-                        .starts_with("native:"),
+                    !self.store.is_task_run(&p.run_id)?,
                     "permission_denied: use agent.cancel with the Thread and generation"
                 );
                 let run = self.store.cancel_run(&p.run_id)?;
                 self.forget_confirmations(&p.run_id);
-                if let Some(task) = self.tasks.remove(&p.run_id) {
-                    task.abort();
-                }
+                self.tasks.remove(&p.run_id);
                 self.update_task(&p.run_id, "cancelled", None)?;
                 self.emit("run.cancelled", &run).await?;
                 Ok(serde_json::to_value(run)?)
@@ -364,12 +356,8 @@ impl Service {
                 let p: ProposalRef = params(&request.params)?;
                 let proposal = self.store.get_proposal(&p.proposal_id)?;
                 ensure!(
-                    !self
-                        .store
-                        .get_run(&proposal.run_id)?
-                        .agent_id
-                        .starts_with("native:"),
-                    "permission_denied: native drafts require the canonical broker"
+                    !self.store.is_task_run(&proposal.run_id)?,
+                    "permission_denied: task drafts require the canonical broker"
                 );
                 Ok(serde_json::to_value(
                     self.store.prepare_proposal(&p.proposal_id)?,
@@ -580,9 +568,8 @@ impl Service {
     }
 
     fn start_run(&mut self, mut p: StartParams, page: Option<Value>) -> Result<Value> {
-        let (id, command) = self.agents.resolve(&p.agent_id)?;
+        let (id, profile) = self.agents.resolve(&p.agent_id)?;
         p.agent_id = id;
-        let root = self.root.clone();
         ensure!(
             !p.prompt.trim().is_empty(),
             "invalid_params: prompt cannot be empty"
@@ -596,7 +583,7 @@ impl Service {
             snapshot.session_id == p.session_id,
             "invalid_params: snapshot belongs to another session"
         );
-        let mut actor = command.actor(&self.workspace.primary().replica_id(), &p.agent_id);
+        let mut actor = profile.actor(&self.workspace.primary().replica_id(), &p.agent_id);
         actor.grants.scope_to_path(snapshot.path.as_str());
         let (history, mut workspace_context) = if actor.grants.enabled(Permission::ReadContext) {
             (
@@ -611,10 +598,8 @@ impl Service {
         };
         workspace_context["actor"] = json!(actor);
         let run = self.store.start_with_context(&p, &workspace_context)?;
-        let run_id = run.id.clone();
-        let generation = run.generation.clone();
-        let tx = self.runtime_tx.clone();
         let input = AgentInput {
+            task: None,
             actor,
             snapshot,
             prompt: p.prompt.clone(),
@@ -622,9 +607,30 @@ impl Service {
             history,
             workspace_context,
         };
-        let task = tokio::spawn(async move {
+        self.launch_acp(&run, profile, input);
+        Ok(serde_json::to_value(run)?)
+    }
+
+    fn launch_acp(&mut self, run: &protocol::Run, profile: agent::Profile, input: AgentInput) {
+        let run_id = run.id.clone();
+        let generation = run.generation.clone();
+        let tx = self.runtime_tx.clone();
+        let root = self.root.clone();
+        // Removing the sender cancels the session, including on owner shutdown.
+        let (cancel, cancelled) = oneshot::channel();
+        tokio::spawn(async move {
             let (notice_tx, mut notices) = mpsc::channel(32);
-            let future = agent::run(root, command, input, notice_tx);
+            let future = async {
+                let pinned = input.task.is_some();
+                let exchange = agent::run(root, profile, cancelled, input, notice_tx);
+                if pinned {
+                    tokio::time::timeout(std::time::Duration::from_secs(180), exchange)
+                        .await
+                        .context("timeout")?
+                } else {
+                    exchange.await
+                }
+            };
             tokio::pin!(future);
             loop {
                 tokio::select! {
@@ -635,16 +641,13 @@ impl Service {
                         while let Ok(event) = notices.try_recv() {
                             if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { return; }
                         }
-                        let _ = tx.send(RuntimeMessage::Finished { run_id, generation, output }).await;
+                        drop(tx.send(RuntimeMessage::Finished { run_id, generation, output }).await);
                         break;
                     }
                 }
             }
         });
-        self.tasks.insert(run.id.clone(), task);
-        // The reply is queued by the caller before agent/tool notifications
-        // can be processed by the owner loop.
-        Ok(serde_json::to_value(run)?)
+        self.tasks.insert(run.id.clone(), cancel);
     }
 
     fn parse_document(&self, document: &workspace::DocumentView) -> Result<ParsedDocument> {
@@ -747,12 +750,7 @@ impl Service {
 
     fn proposal_view(&self, proposal: &protocol::Proposal) -> Result<Value> {
         let mut value = serde_json::to_value(proposal)?;
-        if self
-            .store
-            .get_run(&proposal.run_id)?
-            .agent_id
-            .starts_with("native:")
-        {
+        if self.store.is_task_run(&proposal.run_id)? {
             let context = self.store.run_context(&proposal.run_id)?;
             value["thread_id"] = context["thread_id"].clone();
             value["document_id"] = context["file_id"].clone();
@@ -768,7 +766,7 @@ impl Service {
         Ok(value)
     }
 
-    fn selected_agent(&self, input: &Value, fields: &[&str]) -> Result<(String, agent::Command)> {
+    fn selected_agent(&self, input: &Value, fields: &[&str]) -> Result<(String, agent::Profile)> {
         // Never redirect a queued request from an older client to the owner's default agent.
         for key in input
             .as_object()
@@ -804,7 +802,7 @@ impl Service {
         if let Some(task) = self.assignments.previous(op_id, input)? {
             return Ok(task);
         }
-        let (agent_id, command) = self.selected_agent(
+        let (agent_id, profile) = self.selected_agent(
             input,
             &["annotation_id", "observed_version", "mode", "grant_id"],
         )?;
@@ -813,7 +811,7 @@ impl Service {
             matches!(mode, "review" | "direct"),
             "invalid_params: mode must be review or direct"
         );
-        let mut actor = command.actor(&self.workspace.primary().replica_id(), &agent_id);
+        let mut actor = profile.actor(&self.workspace.primary().replica_id(), &agent_id);
         ensure!(
             actor.grants.enabled(Permission::ReadContext),
             "permission_denied: annotation assignment requires context access"
@@ -999,11 +997,11 @@ impl Service {
             );
             let current = self.workspace.primary().document(document_id, None)?;
             let run = self.store.get_run(&proposal.run_id)?;
-            if run.agent_id.starts_with("native:") {
+            if self.store.is_task_run(&run.id)? {
                 let context = self.store.run_context(&run.id)?;
                 ensure!(
                     run.status == "completed" && run.generation == proposal.run_generation,
-                    "stale_generation: only a completed native run can be approved"
+                    "stale_generation: only a completed task run can be approved"
                 );
                 ensure!(
                     context["thread_id"] == self.workspace.primary().id().to_string()
@@ -1048,8 +1046,8 @@ impl Service {
                 && run.generation == proposal.run_generation,
             "stale_generation: run authority has been revoked"
         );
-        // Older native runs pinned the actor only in their context.
-        let context = (run.actor.is_none() && run.agent_id.starts_with("native:"))
+        // Older task runs pinned the actor only in their context.
+        let context = (run.actor.is_none() && self.store.is_task_run(&run.id)?)
             .then(|| self.store.run_context(&run.id))
             .transpose()?;
         let name = run
@@ -1089,13 +1087,15 @@ impl Service {
                 }
                 return Ok(());
             }
-            RuntimeMessage::Native(message) => return self.native_message(message).await,
             RuntimeMessage::Notice {
                 run_id,
                 generation,
                 event,
             } => {
                 let (kind, payload) = match event {
+                    AgentEvent::Invoke { call, turn, reply } => {
+                        return self.invoke(run_id, generation, call, turn, reply).await;
+                    }
                     AgentEvent::Confirm {
                         permission,
                         target,
@@ -1109,7 +1109,7 @@ impl Service {
                                 permission,
                                 target,
                                 detail,
-                                confirmation::Invocation::Acp(reply),
+                                confirmation::Invocation::Session(reply),
                             )
                             .await;
                     }
@@ -1134,7 +1134,14 @@ impl Service {
                                 .record_tool_event(&run_id, &generation, &kind, &payload);
                         match result {
                             Ok(record) => {
-                                let _ = acknowledgement.send(Ok(record.id.clone()));
+                                drop(acknowledgement.send(Ok(record.id.clone())));
+                                if matches!(kind.as_str(), "model.requested" | "model.responded")
+                                    && self.store.is_task_run(&run_id)?
+                                {
+                                    let context = self.store.run_context(&run_id)?;
+                                    self.progress(&run_id, string(&context, "thread_id")?, &kind)
+                                        .await?;
+                                }
                                 if matches!(kind.as_str(), "tool.result" | "acp.subagent_update") {
                                     let mut data = payload;
                                     data["run_id"] = json!(run_id);
@@ -1144,7 +1151,7 @@ impl Service {
                                 }
                             }
                             Err(error) => {
-                                let _ = acknowledgement.send(Err(format!("{error:#}")));
+                                drop(acknowledgement.send(Err(format!("{error:#}"))));
                             }
                         }
                         return Ok(());
@@ -1171,6 +1178,9 @@ impl Service {
             } => {
                 self.forget_confirmations(&run_id);
                 self.tasks.remove(&run_id);
+                if self.store.is_task_run(&run_id)? {
+                    return self.finish_task(&run_id, &generation, output).await;
+                }
                 match output {
                     Ok(output) => {
                         let proposal = match output.proposal {
@@ -1283,7 +1293,7 @@ impl Service {
 
     fn shutdown(&mut self) {
         for (id, task) in self.tasks.drain().collect::<Vec<_>>() {
-            task.abort();
+            drop(task);
             if self.store.cancel_run(&id).is_ok() {
                 let _ = self.update_task(&id, "cancelled", None);
             }
@@ -1409,9 +1419,8 @@ pub async fn serve(
     });
     let (runtime_tx, mut runtime_rx) = mpsc::channel(64);
     let mut service = Service {
-        profiles: native::Profiles::load()?,
         confirmations: HashMap::new(),
-        waiting_native: HashMap::new(),
+        waiting_peers: HashMap::new(),
         agents: agent::Registry::load()?,
         store,
         workspace: workspace.with_local_name(identity::username(&root).await)?,
@@ -1556,9 +1565,8 @@ mod tests {
         let (output, _output_rx) = mpsc::channel(16);
         let (runtime_tx, _runtime_rx) = mpsc::channel(16);
         let mut service = Service {
-            profiles: Default::default(),
             confirmations: HashMap::new(),
-            waiting_native: Default::default(),
+            waiting_peers: Default::default(),
             agents: agent::Registry::fixture(),
             store,
             workspace,
@@ -1614,9 +1622,8 @@ mod tests {
         let (output, mut output_rx) = mpsc::channel(1);
         let (runtime_tx, _) = mpsc::channel(1);
         let service = Service {
-            profiles: Default::default(),
             confirmations: HashMap::new(),
-            waiting_native: Default::default(),
+            waiting_peers: Default::default(),
             agents: agent::Registry::fixture(),
             store,
             workspace: Workspace::open(&root.path().join("state.sqlite3"), root.path()).unwrap(),

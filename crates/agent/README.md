@@ -1,12 +1,12 @@
 # agent
 
-Teammates acts as an **ACP client** here. For each run it launches a
-configured external agent, supplies a pinned input and handles callbacks
-until the agent finishes. The reverse direction, where an editor launches
-Teammates as its ACP agent, lives in [acp](../acp/README.md). The
-[service](../service/README.md) also has a separate native model runtime.
+This crate is the **ACP v1 client** for every Teammates agent run.
+It also provides the [embedded Rig endpoint](src/rig_agent.rs). The
+[acp crate](../acp/README.md) faces the other direction, exposing
+Teammates to editors that speak ACP. An incoming editor prompt reaches
+the owner and starts the same outbound ACP exchange as an assignment.
 
-## Registering a process
+## Registering an agent
 
 [Registry::load](src/registry.rs) reads `TEAMMATES_ACP_CONFIG` when set.
 Otherwise it looks for `$HOME/.config/teammates/agents.json`. Without a
@@ -46,17 +46,24 @@ ASCII letters, digits, underscores or hyphens. The registry accepts up to
 configuration file. A bare executable name uses process command lookup.
 `info_for` exposes actor and access metadata without command arguments.
 
+For the [mixed configuration example](../../README.md#agent-tasks), each
+key names one endpoint. A command accepts `args`. A Rig profile requires
+`model`, `base_url`, `api_key_env` and `instructions`. The registry rejects
+ambiguous entries and unknown peers. Provider URLs require HTTPS except
+for HTTP on loopback IP addresses. The HTTP client disables redirects
+and automatic retries. Credentials remain outside ACP frames.
+
 ## Following one run
 
-1. [run](src/agent.rs) receives the project root, `Command`, `AgentInput`
-   and a Tokio event sender. It verifies that the root agent's grants match
-   the configured policy scoped to the snapshot path. Including history
-   and pinned context can require confirmation.
-2. The child starts in the project root with piped stdin and stdout,
-   discarded stderr and `TEAMMATES_TOKEN` removed. The process runs with
-   the owner's OS privileges. Callback permissions only govern access
-   through Teammates. Use trusted executables.
-3. `initialize` and `session/new` share a 30-second timeout. Each process
+1. [run](src/agent.rs) verifies the actor's grants against the `Profile`
+   scoped to the snapshot path. Sending session history and pinned
+   workspace context can require confirmation.
+2. The transport supplies a reader and a writer to `exchange`. A child
+   process starts in the project root with piped stdin and stdout,
+   discarded stderr and `TEAMMATES_TOKEN` removed. Trust the executable
+   with the owner's OS privileges. The embedded server uses a bounded
+   Tokio duplex stream and has no workspace or store handle.
+3. `initialize` and `session/new` share a 30-second timeout. Each run
    starts a new ACP session. Earlier completed messages travel in the
    context when access permits.
 4. The prompt contains instructions, serialized context and the user's
@@ -72,18 +79,42 @@ configuration file. A bare executable name uses process command lookup.
 | Agent request | Conditions and result |
 | --- | --- |
 | `fs/read_text_file` | Read the entire captured path. Omit `limit` and use line 1 or omit `line`. The owner supplies the captured text, including unsaved changes. |
-| `_teammates/context` | Supply `name` and `arguments` for `query_threads`, `find_symbols`, `read_thread`, `read_context_region` or `expand_symbol`. The service resolves the lookup. |
+| `_teammates/context` | For editor sessions supply `name` and `arguments` for `query_threads`, `find_symbols`, `read_thread`, `read_context_region` or `expand_symbol`. The service resolves the lookup. |
 | `_teammates/propose_edit` | After a successful read, send the same path and complete replacement `content`. The first valid draft occupies the run's only proposal slot. |
-| `session/request_permission` | The external agent's generic permission request receives a cancelled outcome. Teammates handles its own policy confirmations separately. |
+| `session/request_permission` | The agent's generic permission request receives a cancelled outcome. Teammates handles its own policy confirmations separately. |
 
 A replacement is normalized to the snapshot's line representation. An
 invalid draft leaves the slot available. A successful callback returns
 `applied: false`. [Assignment policy](../assignment/README.md) and the
 proposal broker determine what happens after the run.
 
+### Thread tasks
+
+The client advertises `teammates/tools` in the capabilities metadata
+and supplies `_meta.teammates.task` with the allowed destinations,
+limits and file ID when authorized. The [broker](src/task.rs) maps
+`fs/read_text_file` to a receipted read and `_teammates/propose_edit` to
+a draft citing that read. Task context uses `memory_for_file`.
+
+For multiple calls in one turn, send [`_teammates/tools`](../../docs/protocol.md#agent-tasks).
+The client assigns the batch number, charges its budget before dispatch
+and pairs replies in request order. A draft requires a read from an
+earlier batch in the same generation. Each approved peer question or
+delegation starts a new ACP exchange through the owner.
+
+### Rig completion loop
+
+[rig_agent.rs](src/rig_agent.rs) derives tools from the negotiated grants
+and task metadata. Each iteration reports `model.requested` and
+`model.responded` through `_teammates/model_event`. The server appends
+the current input and assistant message to history, then uses the
+corresponding tool results as the next input. The final answer arrives as
+a `session/update` followed by `end_turn`. Cancellation sends `session/cancel`
+and closes the transport after a bounded wait.
+
 ## Integrating an event consumer
 
-Drain `AgentEvent` concurrently with `run`. `Confirm`, `Lookup` and
+Drain `AgentEvent` concurrently with `run`. `Confirm`, `Invoke`, `Lookup` and
 `Durable` carry one-shot reply channels. Waiting for the run to finish
 before replying can block the run itself. `ToolCalled` reports invocation.
 Child session updates receive stable actors within the connection. An
@@ -95,6 +126,7 @@ Run from the repository root.
 
 ```sh
 cargo test --locked -p agent
+cargo test --locked -p teammates --test rig_acp
 cargo test --locked -p agent proposal_requires_a_read_and_cannot_replace_an_accepted_draft
 ```
 

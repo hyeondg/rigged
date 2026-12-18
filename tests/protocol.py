@@ -47,7 +47,7 @@ class Client:
         database: Path,
         treesitter_config: Path | None = None,
         *,
-        native_config: Path | None = None,
+        legacy_config: Path | None = None,
         acp_config: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
@@ -55,11 +55,11 @@ class Client:
             acp_config or Path(__file__).with_name("agents.json").resolve()
         )
         environment.pop("TEAMMATES_NATIVE_CONFIG", None)
-        if native_config is not None:
+        if legacy_config is not None:
             environment.pop("TEAMMATES_ACP_CONFIG")
             environment["HOME"] = str(root)
-            environment["TEAMMATES_NATIVE_CONFIG"] = str(native_config)
-            environment["TEAMMATES_TEST_KEY"] = "private-fixture-key"
+            environment["TEAMMATES_NATIVE_CONFIG"] = str(legacy_config)
+        environment["TEAMMATES_TEST_KEY"] = "private-fixture-key"
         self.plan = database.with_suffix(".fixture.json")
         environment["TEAMMATES_FIXTURE_PLAN"] = str(self.plan)
         command = [str(BINARY), "serve", "--db", str(database), "--root", str(root)]
@@ -227,7 +227,7 @@ class Client:
                     pass
 
 
-class NativeTeammateTests(unittest.TestCase):
+class AgentTaskTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -243,25 +243,25 @@ class NativeTeammateTests(unittest.TestCase):
             "allow_read_file": True,
             "allow_read_context": True,
         }
-        self.config = self.root / "profiles.json"
+        self.config = self.root / "agents.json"
         self.config.write_text(
             json.dumps(
                 {
-                    "profiles": {
+                    "agents": {
                         "review": dict(
                             profile,
                             name="Code Reviewer",
                             allow_drafts=True,
                             allow_schedules=True,
-                            peers=["native:reader", "native:writer"],
-                            subagents=["native:writer"],
+                            peers=["reader", "writer"],
+                            subagents=["writer"],
                         ),
                         "writer": dict(
                             profile,
                             allow_drafts=True,
-                            peers=["native:reader"],
-                            subagents=["native:reader"],
-                            accept_handoffs_from=["native:review"],
+                            peers=["reader"],
+                            subagents=["reader"],
+                            accept_handoffs_from=["review"],
                         ),
                         "reader": profile,
                     }
@@ -276,7 +276,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.file = self.document["document_id"]
         self.start = dict(
             op_id=fixture_uuid("start"),
-            actor_id="native:review",
+            actor_id="review",
             thread_id=self.client.request("thread.read")["thread_id"],
             version=self.document["version"],
             file_id=self.file,
@@ -285,11 +285,18 @@ class NativeTeammateTests(unittest.TestCase):
         self.read = self.call("r", "read_file", file_id=self.file)
         self.memory = self.call("m", "memory_for_file", file_id=self.file)
 
-    def connect(self):
-        self.client = Client(self.root, self.root / "state", native_config=self.config)
+    def connect(self, legacy=False):
+        config = (
+            {"legacy_config": self.config} if legacy else {"acp_config": self.config}
+        )
+        self.client = Client(self.root, self.root / "state", **config)
         self.addCleanup(self.client.close)
-        self.assertIn("native_teammates", self.client.request("hello")["capabilities"])
-        self.assertEqual(self.client.request("agent.list")["agents"], [])
+        self.assertIn("agent_tasks", self.client.request("hello")["capabilities"])
+        prefix = "native:" if legacy else ""
+        self.assertEqual(
+            self.client.request("agent.list")["agents"],
+            [prefix + name for name in ("reader", "review", "writer")],
+        )
 
     def call(self, identifier, tool, **arguments):
         return {
@@ -386,7 +393,7 @@ class NativeTeammateTests(unittest.TestCase):
         return self.call(
             identifier,
             "message",
-            actor_id="native:" + recipient,
+            actor_id=recipient,
             question="Check " + identifier,
         )
 
@@ -394,7 +401,7 @@ class NativeTeammateTests(unittest.TestCase):
         return self.call(
             identifier,
             "spawn_agent",
-            actor_id="native:writer",
+            actor_id="writer",
             name="Patch Author",
             task="Draft a smaller fix.",
         )
@@ -405,7 +412,7 @@ class NativeTeammateTests(unittest.TestCase):
     def test_actor_policy_confirm_is_one_shot_and_path_bound(self):
         self.client.close()
         config = json.loads(self.config.read_text())
-        config["profiles"]["review"]["tool_permissions"] = {
+        config["agents"]["review"]["tool_permissions"] = {
             "default": "deny",
             "tools": {"read_file": {"always_confirm": [{"pattern": r"^DEMO\.rs$"}]}},
         }
@@ -440,7 +447,7 @@ class NativeTeammateTests(unittest.TestCase):
     def test_cancel_fences_a_pending_permission(self):
         self.client.close()
         config = json.loads(self.config.read_text())
-        config["profiles"]["review"]["tool_permissions"] = {}
+        config["agents"]["review"]["tool_permissions"] = {}
         self.config.write_text(json.dumps(config))
         self.connect()
         self.begin()
@@ -460,7 +467,7 @@ class NativeTeammateTests(unittest.TestCase):
     def test_spawn_inherits_confirm_and_cannot_bypass_parent_deny(self):
         self.client.close()
         config = json.loads(self.config.read_text())
-        config["profiles"]["review"]["tool_permissions"] = {
+        config["agents"]["review"]["tool_permissions"] = {
             "default": "allow",
             "tools": {
                 "spawn_agent": {"default": "confirm"},
@@ -474,9 +481,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.receive()
         self.respond(self.spawn())
         event = self.client.event("permission.requested", self.scope["run_id"])
-        self.assertEqual(
-            (event["tool"], event["target"]), ("spawn_agent", "native:writer")
-        )
+        self.assertEqual((event["tool"], event["target"]), ("spawn_agent", "writer"))
         self.assertFalse(self.get_children())
         self.client.request(
             "permission.respond",
@@ -502,11 +507,11 @@ class NativeTeammateTests(unittest.TestCase):
     def test_no_grants_denies_fabricated_calls(self):
         self.client.close()
         config = json.loads(self.config.read_text())
-        reader = config["profiles"]["reader"]
+        reader = config["agents"]["reader"]
         del reader["allow_read_file"], reader["allow_read_context"]
         self.config.write_text(json.dumps(config))
         self.connect()
-        self.begin(actor_id="native:reader")
+        self.begin(actor_id="reader")
         request = self.receive()
         self.assertFalse(request.get("tools"))
         self.assertNotIn(self.file, json.dumps(request))
@@ -530,7 +535,7 @@ class NativeTeammateTests(unittest.TestCase):
     def test_spawn_cannot_expand_parent_reads(self):
         self.client.close()
         config = json.loads(self.config.read_text())
-        del config["profiles"]["review"]["allow_read_context"]
+        del config["agents"]["review"]["allow_read_context"]
         self.config.write_text(json.dumps(config))
         self.connect()
         self.begin(limits={"max_delegations": 1})
@@ -553,7 +558,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.begin(limits={"max_delegations": 2})
         first = self.receive()
         self.assertIn(
-            "native_coordination", self.client.request("hello")["capabilities"]
+            "agent_coordination", self.client.request("hello")["capabilities"]
         )
         self.assertIn("message", [tool["function"]["name"] for tool in first["tools"]])
         self.respond(self.ask(), self.ask("two", "writer"))
@@ -570,9 +575,7 @@ class NativeTeammateTests(unittest.TestCase):
             streams[question] = self.stream
         self.assertEqual(set(streams), {"Check one", "Check two"})
         links = self.get_children()
-        self.assertEqual(
-            [link["actor_id"] for link in links], ["native:reader", "native:writer"]
-        )
+        self.assertEqual([link["actor_id"] for link in links], ["reader", "writer"])
         self.assertTrue(
             all(
                 link["thread_id"] == self.scope["thread_id"]
@@ -646,10 +649,10 @@ class NativeTeammateTests(unittest.TestCase):
         )
         child = self.get_children()[0]
         self.assertNotEqual(child["task_id"], self.handle["task_id"])
-        self.assertTrue(child["actor_id"].startswith("native:subagent:"))
-        self.assertEqual(child["profile_actor_id"], "native:writer")
+        self.assertTrue(child["actor_id"].startswith("subagent:"))
+        self.assertEqual(child["profile_actor_id"], "writer")
         self.assertEqual(child["actor"]["name"], "Patch Author")
-        self.assertEqual(child["actor_id"], "native:subagent:" + child["actor"]["id"])
+        self.assertEqual(child["actor_id"], "subagent:" + child["actor"]["id"])
         self.assertEqual(uuid.UUID(child["actor"]["id"]).version, 4)
         self.assertEqual(child["actor"]["parent_id"], self.handle["actor"]["id"])
         self.assertEqual(child["actor"]["kind"], "agent")
@@ -793,7 +796,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.receive()
         with sqlite3.connect(self.root / "state") as database:
             database.execute(
-                "CREATE TRIGGER fail_link BEFORE INSERT ON native_links BEGIN SELECT RAISE(ABORT,'rollback'); END"
+                "CREATE TRIGGER fail_link BEFORE INSERT ON task_links BEGIN SELECT RAISE(ABORT,'rollback'); END"
             )
         self.respond(self.spawn())
         self.assertEqual(self.finish("failed")["dependents"], [])
@@ -831,15 +834,15 @@ class NativeTeammateTests(unittest.TestCase):
             self.call(
                 "forge",
                 "spawn_agent",
-                actor_id="native:writer",
+                actor_id="writer",
                 task="Do it",
                 thread_id="outside",
             ),
-            self.call("empty", "message", actor_id="native:writer", question=" "),
+            self.call("empty", "message", actor_id="writer", question=" "),
             self.call(
                 "blank",
                 "spawn_agent",
-                actor_id="native:writer",
+                actor_id="writer",
                 name="  ",
                 task="Check it",
             ),
@@ -870,13 +873,13 @@ class NativeTeammateTests(unittest.TestCase):
             task_id=self.handle["task_id"],
             revision=0,
             generation="0",
-            actor_id="native:writer",
+            actor_id="writer",
             op_id=fixture_uuid("offer"),
         )
         self.assertEqual(
-            self.client.request_raw(
-                "task.handoff", dict(request, actor_id="native:reader")
-            )["error"]["code"],
+            self.client.request_raw("task.handoff", dict(request, actor_id="reader"))[
+                "error"
+            ]["code"],
             "permission_denied",
         )
         self.assertEqual(
@@ -901,7 +904,7 @@ class NativeTeammateTests(unittest.TestCase):
         )
         with sqlite3.connect(self.root / "state") as db:
             db.execute(
-                "CREATE TRIGGER fail_accept BEFORE INSERT ON native_commands BEGIN SELECT RAISE(ABORT,'rollback'); END"
+                "CREATE TRIGGER fail_accept BEFORE INSERT ON task_commands BEGIN SELECT RAISE(ABORT,'rollback'); END"
             )
         self.assertIn(
             "rollback",
@@ -916,7 +919,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertNotEqual(successor["actor"]["id"], self.handle["actor"]["id"])
         self.assertEqual(
             (successor["actor_id"], successor["task_id"], successor["revision"]),
-            ("native:writer", request["task_id"], 1),
+            ("writer", request["task_id"], 1),
         )
         self.assertEqual(
             self.client.request_raw(
@@ -971,7 +974,7 @@ class NativeTeammateTests(unittest.TestCase):
         params = dict(
             self.parent,
             op_id=fixture_uuid("schedule"),
-            actor_id="native:review",
+            actor_id="review",
             file_id=self.file,
             template_id="reliability",
             trigger=dict(kind="interval", every_seconds=3600),
@@ -1046,7 +1049,7 @@ class NativeTeammateTests(unittest.TestCase):
         plan = self.control("activate", self.schedule(allow_drafts=True))
         original = self.config.read_text()
         profiles = json.loads(original)
-        profiles["profiles"]["review"]["allow_schedules"] = False
+        profiles["agents"]["review"]["allow_schedules"] = False
         self.config.write_text(json.dumps(profiles))
         self.make_overdue()
         denial = self.client.wait_for(
@@ -1313,7 +1316,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.assertIn("responsibilities", self.client.request("hello")["capabilities"])
         template = self.client.request("responsibility.templates")["items"][0]
         for override in [
-            dict(actor_id="native:reader"),
+            dict(actor_id="reader"),
             dict(trigger=dict(kind="interval", every_seconds=0)),
             dict(
                 trigger=dict(
@@ -1387,6 +1390,15 @@ class NativeTeammateTests(unittest.TestCase):
         )
 
     def test_version_four_upgrade_preserves_earlier_review_receipts(self):
+        self.client.close()
+        profiles = json.loads(self.config.read_text())["agents"]
+        for profile in profiles.values():
+            for field in ("peers", "subagents", "accept_handoffs_from"):
+                if field in profile:
+                    profile[field] = ["native:" + target for target in profile[field]]
+        self.config.write_text(json.dumps({"profiles": profiles}))
+        self.start["actor_id"] = "native:review"
+        self.connect(legacy=True)
         draft = self.prepare_draft()
         self.client.close()
         with sqlite3.connect(self.root / "state") as database:
@@ -1396,13 +1408,16 @@ class NativeTeammateTests(unittest.TestCase):
                 DROP TABLE responsibility_occurrences;
                 DROP TABLE responsibilities;
                 DROP TABLE responsibility_revisions;
-                DROP VIEW reviewable_native_drafts;
-                DROP TABLE native_links;
+                DROP VIEW reviewable_task_drafts;
+                DROP TABLE task_runs;
+                DROP TABLE task_links;
+                ALTER TABLE task_commands RENAME TO native_commands;
+                ALTER TABLE task_invocations RENAME TO native_invocations;
                 DROP INDEX native_event_lookup;
                 PRAGMA user_version = 4;
                 """)
         for _ in range(2):
-            self.connect()
+            self.connect(legacy=True)
             self.assertEqual(
                 self.client.request("agent.get", self.scope)["draft"], draft
             )
@@ -1414,16 +1429,78 @@ class NativeTeammateTests(unittest.TestCase):
             )
             self.client.close()
         with sqlite3.connect(self.root / "state") as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 7)
             self.assertEqual(
                 database.execute("PRAGMA foreign_key_check").fetchall(), []
             )
+
+    def test_command_can_ask_rig_through_acp_task_batch(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        config["agents"]["review"] = dict(
+            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
+            args=["coordinate"],
+            allow_read_file=True,
+            allow_read_context=True,
+            allow_drafts=True,
+            peers=["reader"],
+        )
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin(limits={"max_delegations": 1})
+        request = self.receive()
+        self.assertIn("Check this change.", request["messages"][-1]["content"])
+        self.assertNotIn(
+            "propose_patch", [tool["function"]["name"] for tool in request["tools"]]
+        )
+        self.respond(answer="Peer reply.")
+        self.assertEqual(self.finish()["answer"], "coordinate: Peer reply.")
+
+    def test_mixed_endpoints_share_registry_callbacks_and_task_isolation(self):
+        self.client.close()
+        config = json.loads(self.config.read_text())
+        command = dict(
+            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
+            allow_read_file=True,
+            allow_read_context=True,
+        )
+        config["agents"]["reader"] = dict(command, args=["review"])
+        config["agents"]["writer"] = dict(command, args=["edit"], allow_drafts=True)
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        listing = self.client.request("agent.list")
+        actors = self.client.request("actor.list")["actors"]
+        self.assertEqual(listing["agents"], [profile["actor_id"] for profile in actors])
+        for profile in actors:
+            self.assertEqual(
+                listing["actors"][profile["actor_id"]]["id"], profile["id"]
+            )
+        self.begin(limits={"max_delegations": 1})
+        self.receive()
+        self.respond(self.ask())
+        self.assertIn("review: reviewed", self.results()["one"]["answer"])
+        self.respond()
+        self.finish()
+        self.begin(actor_id="writer", op_id=fixture_uuid("command-draft"))
+        view = self.finish()
+        self.assertEqual(view["answer"], "edit: Prepared a replacement for review.")
+        self.assertIn("draft", view)
+        events = [event["kind"] for event in self.events()]
+        self.assertIn("acp.request_prepared", events)
+        self.assertIn("acp.request_outcome", events)
+        self.assertEqual(self.client.request("session.list")["sessions"], [])
+        self.assertEqual(
+            self.client.request_raw(
+                "proposal.prepare", {"proposal_id": view["draft"]["id"]}
+            )["error"]["code"],
+            "permission_denied",
+        )
 
     def test_paired_reads_durable_draft_and_human_commit(self):
         actors = self.client.request("actor.list")
         self.assertNotIn("api_key", json.dumps(actors))
         reviewer = next(
-            item for item in actors["actors"] if item["actor_id"] == "native:review"
+            item for item in actors["actors"] if item["actor_id"] == "review"
         )
         self.assertEqual(reviewer["name"], "Code Reviewer")
         self.assertTrue(uuid.UUID(reviewer["id"]).int)
@@ -1469,19 +1546,26 @@ class NativeTeammateTests(unittest.TestCase):
             [event["kind"] for event in events].count("model.requested"), 3
         )
         self.assertNotIn("private-fixture-key", json.dumps(events))
+        kinds = [event["kind"] for event in events]
+        self.assertLess(
+            kinds.index("acp.request_prepared"), kinds.index("model.requested")
+        )
+        self.assertLess(
+            kinds.index("model.responded"), kinds.index("acp.request_outcome")
+        )
         self.assertEqual(
             self.client.request("document.read", dict(document_id=self.file))["text"],
             "pinned\n",
         )
         self.client.close()
         config = json.loads(self.config.read_text())
-        config["profiles"]["review"]["name"] = "Renamed Reviewer"
+        config["agents"]["review"]["name"] = "Renamed Reviewer"
         self.config.write_text(json.dumps(config))
         self.connect()
         renamed = next(
             item
             for item in self.client.request("actor.list")["actors"]
-            if item["actor_id"] == "native:review"
+            if item["actor_id"] == "review"
         )
         self.assertEqual(renamed["id"], reviewer["id"])
         self.assertEqual(renamed["name"], "Renamed Reviewer")
@@ -1560,7 +1644,7 @@ class NativeTeammateTests(unittest.TestCase):
             op_id=fixture_uuid("integrate"),
         )
 
-    def test_native_review_survives_rename_restart_rollback_and_recall(self):
+    def test_task_review_survives_rename_restart_rollback_and_recall(self):
         draft = self.prepare_draft()
         self.client.request(
             "document.rename",
@@ -1780,7 +1864,10 @@ class NativeTeammateTests(unittest.TestCase):
         )
         self.stream.close()
         self.finish("failed")
-        self.assertEqual(self.events()[-1]["payload"]["message"], "provider_error")
+        self.assertEqual(
+            self.events()[-1]["payload"]["message"],
+            "ACP session/prompt failed: provider_error",
+        )
 
     def test_cancel_with_outstanding_model_request(self):
         self.begin()
@@ -1838,7 +1925,7 @@ class NativeTeammateTests(unittest.TestCase):
         self.begin(
             thread_id=child["thread_id"],
             version=child["version"],
-            actor_id="native:reader",
+            actor_id="reader",
         )
         self.assertNotIn("propose_patch", json.dumps(self.receive()["tools"]))
         self.respond(self.read, self.memory)
@@ -2003,6 +2090,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(
             all(event["session_id"] == session["id"] for event in found["events"])
         )
+
+    def test_active_session_receives_acp_cancellation(self):
+        session, snapshot = self.capture()
+        self.client.plan.write_text(json.dumps({"observe_cancel": True}))
+        run = self.client.request(
+            "run.start",
+            {
+                "session_id": session["id"],
+                "snapshot_id": snapshot["id"],
+                "agent_id": "slow",
+                "prompt": "Wait.",
+            },
+        )
+        for signal in ["ready", "cancelled"]:
+            deadline = time.monotonic() + TIMEOUT
+            while not self.client.plan.with_suffix("." + signal).exists():
+                self.assertLess(time.monotonic(), deadline, signal)
+                time.sleep(0.01)
+            if signal == "ready":
+                self.client.request("run.cancel", {"run_id": run["id"]})
 
     def test_cancelled_agent_never_produces_a_late_proposal(self) -> None:
         session, snapshot = self.capture()

@@ -1,7 +1,7 @@
 # store
 
 `Store` persists sessions, immutable captures, event history, agent runs and
-proposal receipts in SQLite. It also records native coordination, scheduled
+proposal receipts in SQLite. It also records agent coordination, scheduled
 work and GitHub sharing grants. The [workspace](../workspace/README.md)
 manages Loro history in the same database. The [assignment](../assignment/README.md)
 crate owns local execution grants and the canonical commit journal.
@@ -21,6 +21,14 @@ nonempty database with user version zero is rejected. SQLite `user_version`
 and the workspace's `workspace_meta.schema_version` are checked separately.
 Use the migration conditions in `Store::open` and `Workspace::open` when
 changing a schema. File numbering alone does not define execution order.
+
+[Migration 015](../../migrations/015_task_runs.sql) upgrades SQLite
+`user_version` to 7. It preserves command, invocation and delegation
+receipts and backfills `task_runs` from historical agent IDs. New tasks
+insert their membership row in the run transaction. The same agent can
+now hold an editor session and a task session with independent visibility
+and approval rules. `reviewable_task_drafts` checks membership, generation
+and parent completion before exposing a draft for integration.
 
 ## Following a session through storage
 
@@ -55,7 +63,7 @@ and include unfinished work.
 
 `search` quotes each whitespace-separated term and combines terms with
 AND in FTS5. It ranks by BM25 and then descending event sequence. It
-accepts limits from 1 to 100 and excludes sessions containing native runs.
+accepts limits from 1 to 100 and excludes sessions containing task runs.
 For file relationships and citations at a pinned Thread version use
 [workspace Memory](../workspace/src/memory.rs).
 
@@ -82,7 +90,7 @@ a missing final result means no mutation occurred.
 
 ## Other transaction boundaries
 
-- [native.rs](src/native.rs) records native command fingerprints, invocation
+- [task.rs](src/task.rs) records task command fingerprints, invocation
   results, dependent runs and task handoffs. A draft refers to a prior
   read receipt.
 - [fork.rs](src/fork.rs) persists a `StagedFork` inside the caller's

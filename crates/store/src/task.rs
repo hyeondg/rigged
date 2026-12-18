@@ -9,7 +9,7 @@ pub struct Command<'a> {
 impl Command<'_> {
     pub(super) fn save(&self, transaction: &Transaction<'_>, receipt: &Value) -> Result<()> {
         transaction.execute(
-            "INSERT INTO native_commands VALUES (?,?,?,?)",
+            "INSERT INTO task_commands VALUES (?,?,?,?)",
             params![
                 self.thread,
                 self.operation,
@@ -47,11 +47,19 @@ pub fn handle(run: &Run, context: &Value) -> Value {
 }
 
 impl Store {
-    pub fn native_replay(&self, command: &Command<'_>) -> Result<Option<Value>> {
+    pub fn is_task_run(&self, run: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_runs WHERE run_id=?)",
+            [run],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn task_replay(&self, command: &Command<'_>) -> Result<Option<Value>> {
         let saved: Option<(String, String)> = self
             .connection
             .query_row(
-                "SELECT fingerprint,receipt FROM native_commands WHERE thread_id=? AND op_id=?",
+                "SELECT fingerprint,receipt FROM task_commands WHERE thread_id=? AND op_id=?",
                 params![command.thread, command.operation],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -61,17 +69,17 @@ impl Store {
         };
         ensure!(
             fingerprint == command.fingerprint,
-            "idempotency_conflict: different native command"
+            "idempotency_conflict: different task command"
         );
         Ok(Some(serde_json::from_str(&receipt)?))
     }
 
-    pub(super) fn create_native_in(
+    pub(super) fn create_task_in(
         transaction: &Transaction<'_>,
         root: &Path,
-        input: NativeInput,
+        input: TaskInput,
     ) -> Result<Run> {
-        let NativeInput {
+        let TaskInput {
             capture,
             actor_id,
             prompt,
@@ -81,7 +89,7 @@ impl Store {
         ensure!(
             context["file_id"] == json!(capture.document_id)
                 && context["version"] == json!(capture.version),
-            "source_mismatch: native capture differs from run context"
+            "source_mismatch: task capture differs from run context"
         );
         let snapshot = capture.into_snapshot(session.id)?;
         Self::capture_in(transaction, root, &snapshot)?;
@@ -92,19 +100,17 @@ impl Store {
             prompt,
             selection: None,
         };
-        Self::start_with_context_in(transaction, &input, context)
+        let run = Self::start_with_context_in(transaction, &input, context)?;
+        transaction.execute("INSERT INTO task_runs(run_id) VALUES (?)", [&run.id])?;
+        Ok(run)
     }
 
-    pub fn start_native(
-        &mut self,
-        command: &Command<'_>,
-        input: NativeInput,
-    ) -> Result<(Run, Value)> {
+    pub fn start_task(&mut self, command: &Command<'_>, input: TaskInput) -> Result<(Run, Value)> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let context = input.context;
-        let run = Self::create_native_in(&transaction, &self.root, input)?;
+        let run = Self::create_task_in(&transaction, &self.root, input)?;
         let receipt = handle(&run, context);
         command.save(&transaction, &receipt)?;
         transaction.commit()?;
@@ -115,7 +121,7 @@ impl Store {
         &mut self,
         parent: &Run,
         call: &Invocation,
-        input: NativeInput,
+        input: TaskInput,
         fork: Option<StagedFork>,
         limit: usize,
     ) -> Result<Run> {
@@ -123,7 +129,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count: i64 = tx.query_row(
-            "SELECT count(*) FROM native_links WHERE parent_id=?",
+            "SELECT count(*) FROM task_links WHERE parent_id=?",
             [&parent.id],
             |row| row.get(0),
         )?;
@@ -141,14 +147,14 @@ impl Store {
         if let Some(fork) = fork {
             fork.persist(
                 &tx,
-                &format!("native-fork:{}", new_id()),
+                &format!("subagent-fork:{}", new_id()),
                 &call.fingerprint()?,
             )?;
         }
         let context = input.context;
-        let run = Self::create_native_in(&tx, &self.root, input)?;
+        let run = Self::create_task_in(&tx, &self.root, input)?;
         tx.execute(
-            "INSERT INTO native_links(child_id,parent_id,parent_generation,call_id,kind) VALUES(?,?,?,?,?)",
+            "INSERT INTO task_links(child_id,parent_id,parent_generation,call_id,kind) VALUES(?,?,?,?,?)",
             params![run.id, parent.id, parent.generation, call.call_id, call.name],
         )?;
         Self::record_tool_event_in(
@@ -164,8 +170,8 @@ impl Store {
 
     pub fn dependents(&self, id: &str) -> Result<Vec<Value>> {
         let mut statement = self.connection.prepare(
-            "SELECT l.child_id,l.call_id,l.kind,d.id FROM native_links l
-                LEFT JOIN reviewable_native_drafts d ON l.child_id=d.run_id WHERE l.parent_id=? ORDER BY l.rowid",
+            "SELECT l.child_id,l.call_id,l.kind,d.id FROM task_links l
+                LEFT JOIN reviewable_task_drafts d ON l.child_id=d.run_id WHERE l.parent_id=? ORDER BY l.rowid",
         )?;
         let mut rows = statement.query([id])?;
         let mut links = Vec::new();
@@ -209,7 +215,7 @@ impl Store {
         Ok(result)
     }
 
-    pub fn cancel_native(
+    pub fn cancel_task(
         &mut self,
         command: &Command<'_>,
         id: &str,
@@ -233,7 +239,7 @@ impl Store {
         replay_invocation(&self.connection, &run.id, &run.generation, call)
     }
 
-    pub fn native_result(
+    pub fn invocation_result(
         &mut self,
         id: &str,
         generation: &str,
@@ -269,7 +275,7 @@ impl Store {
                 reason,
             } => {
                 let authorized: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM native_invocations WHERE run_id=? AND generation=?
+                    "SELECT EXISTS(SELECT 1 FROM task_invocations WHERE run_id=? AND generation=?
                      AND name='read_file' AND successful=1 AND receipt_id=? AND turn<?)",
                     params![id, generation, read_receipt, turn],
                     |row| row.get(0),
@@ -301,7 +307,7 @@ impl Store {
             &json!({"turn":turn,"call_id":call.call_id,"name":call.name,"result":result}),
         )?;
         transaction.execute(
-            "INSERT INTO native_invocations VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO task_invocations VALUES (?,?,?,?,?,?,?,?,?)",
             params![
                 id,
                 generation,
@@ -326,7 +332,7 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
         run.status == "completed"
             && run.generation == draft.run_generation
             && draft.status == "proposed",
-        "stale_approval: native draft is no longer available"
+        "stale_approval: task draft is no longer available"
     );
     let event = new_id();
     append_event(
@@ -347,7 +353,7 @@ pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Val
     Ok(())
 }
 
-pub struct NativeInput<'a> {
+pub struct TaskInput<'a> {
     pub capture: WorkspaceCapture,
     pub actor_id: String,
     pub prompt: String,
@@ -372,7 +378,7 @@ fn replay_invocation(
     let fingerprint = call.fingerprint()?;
     let prior: Option<(String, Vec<u8>)> = connection
         .query_row(
-            "SELECT i.fingerprint,b.bytes FROM native_invocations i JOIN events e ON i.event_id=e.id
+            "SELECT i.fingerprint,b.bytes FROM task_invocations i JOIN events e ON i.event_id=e.id
              JOIN blobs b ON b.hash=e.payload_hash WHERE i.run_id=? AND i.generation=? AND i.call_id=?",
             params![id, generation, call.call_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -392,7 +398,7 @@ fn replay_invocation(
 
 pub(super) fn cancel_dependents(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let mut statement = tx.prepare(
-        "SELECT r.id FROM native_links l JOIN runs r ON l.child_id=r.id
+        "SELECT r.id FROM task_links l JOIN runs r ON l.child_id=r.id
         WHERE l.parent_id=? AND r.status='running'",
     )?;
     let ids = statement
@@ -444,7 +450,7 @@ impl Store {
         command: &Command<'_>,
         run: &Run,
         offer: &Value,
-        input: NativeInput,
+        input: TaskInput,
     ) -> Result<(Run, Value)> {
         let tx = self
             .connection
@@ -454,7 +460,7 @@ impl Store {
             "stale_offer: select the latest handoff for this revision"
         );
         let context = input.context;
-        let successor = Self::create_native_in(&tx, &self.root, input)?;
+        let successor = Self::create_task_in(&tx, &self.root, input)?;
         let receipt = handle(&successor, context);
         Self::record_tool_event_in(
             &tx,

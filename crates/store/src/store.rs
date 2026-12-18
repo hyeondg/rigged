@@ -5,8 +5,8 @@
 mod fork;
 pub use fork::StagedFork;
 pub mod github;
-pub mod native;
 pub mod schedule;
+pub mod task;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -108,7 +108,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../../../migrations/001_initial.sql"))?;
             }
-            1..=6 => {}
+            1..=7 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -152,6 +152,9 @@ impl Store {
         }
         connection.execute_batch(include_str!("../../../migrations/005_github.sql"))?;
         connection.execute_batch(include_str!("../../../migrations/013_snapshot_sources.sql"))?;
+        if version < 7 {
+            connection.execute_batch(include_str!("../../../migrations/015_task_runs.sql"))?;
+        }
         let mut store = Self { connection, root };
         store.reconcile_startup()?;
         Ok(store)
@@ -203,7 +206,7 @@ impl Store {
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let mut statement = self.connection.prepare(
             "SELECT id,title,root,created_at FROM sessions
-             WHERE NOT EXISTS(SELECT 1 FROM runs WHERE session_id=sessions.id AND agent_id GLOB 'native:*')
+             WHERE NOT EXISTS(SELECT 1 FROM runs r JOIN task_runs t ON t.run_id=r.id WHERE r.session_id=sessions.id)
              ORDER BY rowid DESC",
         )?;
         let values = statement
@@ -413,13 +416,13 @@ impl Store {
             bail!("invalid_params: snapshot belongs to a different session");
         }
         let dedicated: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=? AND agent_id GLOB 'native:*')",
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN task_runs t ON t.run_id=r.id WHERE r.session_id=?)",
             [input.session_id.to_string()],
             |row| row.get(0),
         )?;
         ensure!(
             !dedicated,
-            "permission_denied: native sessions cannot be reused for another run"
+            "permission_denied: task sessions cannot be reused for another run"
         );
         let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='running')",
@@ -442,7 +445,7 @@ impl Store {
                 "schema_version": 1,
                 "prompt": input.prompt, "history_hash": history_hash,
                 "agent_id": input.agent_id, "actor":context["actor"],
-                "scope": if input.agent_id.starts_with("native:") { "pinned native teammate" } else { "logical input before ACP dispatch" },
+                "scope": "logical input before ACP dispatch",
                 "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
             }),
         );
@@ -625,7 +628,7 @@ impl Store {
             return Ok(current);
         }
         ensure_running(&current)?;
-        native::cancel_dependents(&tx, id)?;
+        task::cancel_dependents(&tx, id)?;
         let event_id = new_id();
         append_event(
             &tx,
@@ -967,7 +970,7 @@ impl Store {
             "SELECT e.sequence,e.id,e.session_id,e.run_id,e.kind,b.bytes,e.created_at \
              FROM memory_fts JOIN memory_documents m ON m.id=memory_fts.rowid \
              JOIN events e ON e.id=m.event_id JOIN blobs b ON b.hash=e.payload_hash \
-             WHERE memory_fts MATCH ? AND NOT EXISTS(SELECT 1 FROM runs WHERE session_id=e.session_id AND agent_id GLOB 'native:*')
+             WHERE memory_fts MATCH ? AND NOT EXISTS(SELECT 1 FROM runs r JOIN task_runs t ON t.run_id=r.id WHERE r.session_id=e.session_id)
              ORDER BY bm25(memory_fts),e.sequence DESC LIMIT ?",
         )?;
         let rows = statement
@@ -1606,8 +1609,8 @@ mod tests {
     }
 
     #[test]
-    fn native_draft_and_receipt_roll_back_together_and_cancellation_fences_retries() -> Result<()> {
-        use super::native::{Command, Invocation, NativeInput, Outcome};
+    fn task_draft_and_receipt_roll_back_together_and_cancellation_fences_retries() -> Result<()> {
+        use super::task::{Command, Invocation, Outcome, TaskInput};
         let project = Project::new();
         let mut store = project.open();
         let command = Command {
@@ -1615,21 +1618,21 @@ mod tests {
             operation: "start",
             fingerprint: "one".into(),
         };
-        let actor = protocol::Actor::agent("owner", "native:review", Some("Reviewer"));
+        let actor = protocol::Actor::agent("owner", "review", Some("Reviewer"));
         let document_id = DocumentId::from(Uuid::new_v4());
         let version = Version::parse(&format!("{}:AA==", Uuid::new_v4()))?;
         let context =
             json!({"file_id":document_id,"thread_id":"thread","version":version,"actor":actor});
-        let (run, _) = store.start_native(
+        let (run, _) = store.start_task(
             &command,
-            NativeInput {
+            TaskInput {
                 capture: WorkspaceCapture {
                     path: ProjectPath::try_from("src/main.rs".to_owned())?,
                     text: "original".into(),
                     document_id,
                     version,
                 },
-                actor_id: "native:review".into(),
+                actor_id: "review".into(),
                 prompt: "review".into(),
                 context: &context,
             },
@@ -1650,13 +1653,13 @@ mod tests {
             name: "read_file".into(),
             arguments: json!({"file_id":document_id}),
         };
-        let result = store.native_result(
+        let result = store.invocation_result(
             &run.id,
             "0",
             &read,
             Outcome::Read(json!({"text":"original"})),
         )?;
-        let replay = store.native_result(&run.id, "0", &read, Outcome::Denied("changed"))?;
+        let replay = store.invocation_result(&run.id, "0", &read, Outcome::Denied("changed"))?;
         assert_eq!(result, replay);
         let changed = Invocation {
             arguments: json!({"file_id":"different"}),
@@ -1664,7 +1667,7 @@ mod tests {
         };
         assert!(
             store
-                .native_result(&run.id, "0", &changed, Outcome::Denied("changed"))
+                .invocation_result(&run.id, "0", &changed, Outcome::Denied("changed"))
                 .is_err()
         );
         let receipt = result["receipt_id"].as_str().context("read receipt")?;
@@ -1681,11 +1684,11 @@ mod tests {
         };
         let count = store.events(&run.session_id)?.len();
         store.connection.execute_batch(
-            "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON native_invocations
+            "CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON task_invocations
                 BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
         )?;
         let error = store
-            .native_result(&run.id, "0", &call, draft())
+            .invocation_result(&run.id, "0", &call, draft())
             .err()
             .context("expected rollback")?;
         assert!(error.to_string().contains("injected failure"));
@@ -1699,9 +1702,9 @@ mod tests {
             operation: "cancel",
             fingerprint: "two".into(),
         };
-        store.cancel_native(&cancel, &run.id, "0", &context)?;
+        store.cancel_task(&cancel, &run.id, "0", &context)?;
         let late = store
-            .native_result(&run.id, "0", &call, draft())
+            .invocation_result(&run.id, "0", &call, draft())
             .err()
             .context("expected fencing")?;
         assert!(late.to_string().starts_with("stale_generation:"));

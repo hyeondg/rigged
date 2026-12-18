@@ -792,7 +792,7 @@ export async function activate(context: v.ExtensionContext) {
     };
   }
   command("responsibilities", () => responsibilities(reviewTarget(true)));
-  command("nativeReview", () => reviews.start(reviewTarget(true)));
+  command("agentReview", () => reviews.start(reviewTarget(true)));
   command("reviewIntegration", () => reviews.choose(reviewTarget()));
   command("resolveIntegration", () => reviews.resolve());
   command("approveIntegration", () => reviews.decide(true));

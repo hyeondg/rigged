@@ -5,8 +5,8 @@ use tokio::sync::oneshot;
 use super::*;
 
 pub(super) enum Invocation {
-    Acp(oneshot::Sender<bool>),
-    Native(Box<native::RequestMessage>),
+    Session(oneshot::Sender<bool>),
+    Task(Box<coordinator::RequestMessage>),
 }
 
 pub(super) struct Pending {
@@ -113,8 +113,8 @@ impl Service {
             .remove(id)
             .context("missing pending request")?;
         match pending.invocation {
-            Invocation::Acp(reply) => drop(reply.send(allowed)),
-            Invocation::Native(message) => self.execute_native(*message, allowed).await?,
+            Invocation::Session(reply) => drop(reply.send(allowed)),
+            Invocation::Task(message) => self.execute_tool(*message, allowed).await?,
         }
         ensure!(!allow || !expired, "permission_denied: expired request");
         Ok(())

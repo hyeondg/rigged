@@ -41,11 +41,11 @@ test("coordination requires a separate choice and keeps draft branches directly 
             return {
               actors: [
                 {
-                  actor_id: "native:review",
+                  actor_id: "review",
                   name: "Code Reviewer",
                   model: "test",
-                  peers: ["native:reader"],
-                  subagents: ["native:writer"],
+                  peers: ["reader"],
+                  subagents: ["writer"],
                 },
               ],
             };
@@ -70,7 +70,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
     exports.window.showQuickPick = async (options) => {
       assert.equal(options.length, 2);
       assert.equal(options[Number(coordinated)].label, "Code Reviewer");
-      assert.match(options[1].detail, /native:reader, native:writer/);
+      assert.match(options[1].detail, /reader, writer/);
       return options[Number(coordinated)];
     };
     await reviews.start(target);
@@ -79,7 +79,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
       !coordinated,
     );
     const start = requests.find(([name]) => name === "agent.start")[1];
-    assert.equal(start.actor_id, "native:review");
+    assert.equal(start.actor_id, "review");
     assert.equal(start.thread_id, coordinated ? "parent" : "child");
     assert.equal(start.version, coordinated ? "base" : "initial");
     assert.equal(start.delegate_drafts_only, coordinated ? true : undefined);
@@ -92,7 +92,7 @@ test("responsibilities require explicit activation and revision-bound approval",
   const plan = {
     responsibility_id: "schedule",
     revision: 2,
-    actor_id: "native:a",
+    actor_id: "a",
     prompt: "Explain",
     active: false,
     trigger: { kind: "on_change", debounce_seconds: 30 },
@@ -110,9 +110,9 @@ test("responsibilities require explicit activation and revision-bound approval",
         if (method === "actor.list")
           return {
             actors: [
-              { actor_id: "native:b" },
+              { actor_id: "b" },
               {
-                actor_id: "native:a",
+                actor_id: "a",
                 name: "Scheduled Reviewer",
                 allow_schedules: true,
                 allow_drafts: true,
@@ -132,7 +132,7 @@ test("responsibilities require explicit activation and revision-bound approval",
   assert.equal(calls.length, 1);
   const [method, params] = calls[0];
   assert.equal(method, "responsibility.set");
-  assert.equal(params.actor_id, "native:a");
+  assert.equal(params.actor_id, "a");
   assert.equal(params.expected_revision, 0);
   assert.equal(params.allow_drafts, false);
   assert.deepEqual(params.trigger, plan.trigger);

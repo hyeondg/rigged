@@ -50,7 +50,7 @@ Choose a distinct client UUID for each independent editor instance.
 3. [selection.rs](src/selection.rs) can produce a local page immediately
    or schedule an LSP job. The owner checks the connection again when the
    job finishes. [service.rs](src/service.rs) routes the prepared request
-   to the workspace, store, assignments or native coordinator.
+   to the workspace, store, assignments or task coordinator.
 4. The owner sends the correlated reply. A change to the primary cursor
    triggers `workspace.available`. A client should treat it as a signal
    to fetch changes. Notifications can interleave with replies.
@@ -80,14 +80,24 @@ the primary checkout's LSP preparation.
 
 ## Agent execution
 
-### External ACP runs
+Every run uses `Service::launch_acp` in [service.rs](src/service.rs).
+The [registry](../agent/src/registry.rs) provides the same profile for a
+given ID across all entry points. The request determines which evidence
+and approval rules apply.
 
-`start_run` resolves the [agent registry](../agent/README.md), restricts
-grants to the captured path and gathers permitted history and context.
-It persists the run before spawning the worker. The worker forwards
-notices with the run ID and generation and drains queued notices before
-reporting completion. `runtime_message` processes confirmations, lookups,
-durable events and terminal results.
+| Request | Admission and review |
+| --- | --- |
+| `run.start` or `annotation.assign` | `start_run` checks the session and captured path, scopes grants and gathers permitted history and workspace context. |
+| `agent.start` | [coordinator.rs](src/coordinator.rs) pins a Thread, file and version. The store commits the run and command receipt together. |
+| `message`, `spawn_agent` or accepted handoff | The coordinator checks the destination, intersects permissions and commits the dependent run or transfer before opening another ACP session. |
+| Scheduled responsibility | [schedule.rs](src/schedule.rs) validates the plan revision and current grants. The occurrence receipt prevents duplicate dispatch. |
+
+The worker calls the [ACP client](../agent/src/agent.rs). It tags each
+notice with a run ID and generation and drains queued notices before
+reporting completion. `runtime_message` handles confirmations, lookups,
+tool invocations, durable events and terminal results. Cancellation fences
+the generation and signals the active ACP session. The owner never calls
+a model provider directly.
 
 [confirmation.rs](src/confirmation.rs) records a permission request and
 gives it a 90-second deadline. `permission.respond` accepts `allow_once`
@@ -101,15 +111,12 @@ the shared edit through the workspace. It records the proposal receipt and
 journal result. A failed automatic application can return to human review
 with a reason in the task detail.
 
-### Native runs
+### Task callbacks
 
-[native.rs](src/native.rs) loads profiles from `TEAMMATES_NATIVE_CONFIG`,
-pins the file and Thread, and checks the permitted tools and destinations.
-[native_model.rs](src/native_model.rs) drives the Rig completion loop.
-Each tool turn appends the prompt and assistant response to history and
-uses the paired tool results as the next input. Tool calls can be pending
-concurrently. The owner serializes admission and the loop pairs results
-with calls in request order.
+The [task broker](../agent/src/task.rs) translates ACP callbacks into
+`AgentEvent::Invoke` messages. The owner checks arguments, generation,
+scope and permissions. Calls can be pending concurrently. The owner
+serializes admission and returns results in request order.
 
 | Tool | Scope |
 | --- | --- |
@@ -119,16 +126,15 @@ with calls in request order.
 | `message` | Ask an allowed peer on the same Thread without draft access. |
 | `spawn_agent` | Create a delegated actor, task and child Thread at the pinned version. |
 
-A native draft must cite a successful `read_file` receipt from an earlier
-model turn in the same run and generation. A read and a proposed change
+A task draft must cite a successful `read_file` receipt from an earlier
+tool batch in the same run and generation. A read and a proposed change
 in one parallel batch cannot satisfy that requirement. The
-[invocation transaction](../store/src/native.rs) also limits each run to
+[invocation transaction](../store/src/task.rs) also limits each run to
 one draft.
 
-[native_schedule.rs](src/native_schedule.rs) polls responsibility plans
-and checks eligibility before launching work. The [store](../store/README.md)
-persists occurrence and dependent-run receipts. A child draft follows the
-[workspace integration process](../workspace/README.md).
+A default Thread draft requires `proposal.commit`. A child draft follows
+the [workspace integration process](../workspace/README.md). The store
+identifies task runs by durable membership, independent of the agent ID.
 
 ## Troubleshooting and tests
 
@@ -146,6 +152,7 @@ own deterministic server.
 ```sh
 cargo test --locked -p service
 cargo build --locked
+python3 tests/protocol.py AgentTaskTests
 python3 tests/shared.py
 python3 tests/lsp.py
 ```

@@ -363,7 +363,7 @@ local function unit()
   end
 end
 
-local function native_review_choices()
+local function agent_review_choices()
   local buf = source('pinned\n')
   local entry = { document_id = 'file', path = 'demo.rs', ack = { text = text.from_buffer(buf) } }
   local state = { ready = true, opts = {}, client = {}, workspace = { entries = { [buf] = entry } } }
@@ -379,13 +379,13 @@ local function native_review_choices()
       ['actor.list'] = {
         actors = {
           {
-            actor_id = 'native:a',
+            actor_id = 'a',
             name = 'Code Reviewer',
             model = 'fixture',
             allow_schedules = true,
             allow_drafts = true,
-            peers = { 'native:b' },
-            subagents = { 'native:b' },
+            peers = { 'b' },
+            subagents = { 'b' },
           },
         },
       },
@@ -393,7 +393,7 @@ local function native_review_choices()
         items = {
           {
             responsibility_id = 'plan',
-            actor_id = 'native:a',
+            actor_id = 'a',
             revision = 2,
             prompt = 'Review',
             trigger = { kind = 'on_change' },
@@ -409,19 +409,19 @@ local function native_review_choices()
       ['responsibility.activate'] = { active = true },
       ['thread.fork'] = { thread_id = 'child', version = 'initial' },
       ['agent.start'] = { thread_id = params.thread_id, run_id = 'run' },
-      ['agent.get'] = { status = 'completed', actor_id = 'native:a', answer = 'Done', dependents = {} },
+      ['agent.get'] = { status = 'completed', actor_id = 'a', answer = 'Done', dependents = {} },
     }
     done(nil, assert(responses[method]))
   end
   local select, message, notify = vim.ui.select, require('teammates.ui').message, vim.notify
   vim.ui.select = function(items, _, done)
     check(items[1].label:find('Code Reviewer', 1, true), 'review choice shows the profile name')
-    check(#items == 2 and items[2].label:find('native:b', 1, true), 'review choice identifies additional recipients')
+    check(#items == 2 and items[2].label:find('b', 1, true), 'review choice identifies additional recipients')
     done(items[selection], selection)
   end
   require('teammates.ui').message, vim.notify = function() end, function() end
   require('teammates.review').open(state, buf, 'Review')
-  same(requests['agent.start'].actor_id, 'native:a', 'route by profile ID')
+  same(requests['agent.start'].actor_id, 'a', 'route by profile ID')
   same(requests['agent.start'].thread_id, 'child', 'single reviewer operates on a fresh child')
   check(not requests['agent.start'].limits, 'single reviewer does not enable delegation')
   requests, selection = {}, 2
@@ -482,7 +482,7 @@ local function service()
   teammates.setup({ root = project, db = database, binary = binary })
   for _, command in ipairs({
     'TeammatesAttach',
-    'TeammatesNativeReview',
+    'TeammatesAgentReview',
     'TeammatesReviewIntegration',
     'TeammatesApproveIntegration',
     'TeammatesResolveIntegration',
@@ -776,7 +776,7 @@ end
 
 local ok, failure = xpcall(function()
   unit()
-  native_review_choices()
+  agent_review_choices()
   service()
 end, debug.traceback)
 for _, ws in ipairs(workspaces) do

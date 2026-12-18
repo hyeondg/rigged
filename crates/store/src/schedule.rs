@@ -3,7 +3,7 @@ use chrono_tz::Tz;
 use protocol::Method;
 use serde::{Deserialize, Serialize};
 
-use super::native::{Command, NativeInput};
+use super::task::{Command, TaskInput};
 use super::*;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -391,7 +391,7 @@ impl Store {
         &mut self,
         occurrence: &Occurrence<'_>,
         command: Option<&Command<'_>>,
-        execution: Result<(NativeInput<'_>, Option<StagedFork>), &'static str>,
+        execution: Result<(TaskInput<'_>, Option<StagedFork>), &'static str>,
     ) -> Result<(Value, Option<Run>)> {
         let tx = self
             .connection
@@ -426,7 +426,7 @@ impl Store {
                     .as_str()
                     .context("missing run thread")?;
                 (
-                    Some(Self::create_native_in(&tx, &self.root, input)?),
+                    Some(Self::create_task_in(&tx, &self.root, input)?),
                     Some(thread),
                     None,
                 )

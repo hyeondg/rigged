@@ -60,7 +60,8 @@ impl Thread {
         if draft["parent"]["kind"] == "spawn_agent" {
             let parent = super::string(&draft["parent"], "actor_id")?;
             let id = agent
-                .strip_prefix("native:subagent:")
+                .strip_prefix("subagent:")
+                .or_else(|| agent.strip_prefix("native:subagent:"))
                 .ok_or_else(|| anyhow::anyhow!("invalid delegated agent route"))?;
             return Ok(Actor {
                 kind: protocol::ActorKind::Agent {

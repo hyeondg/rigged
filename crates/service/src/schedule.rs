@@ -51,7 +51,6 @@ fn fields(input: &Value, extra: &[&str]) -> Result<()> {
 
 struct Prepared {
     profile: Profile,
-    key: String,
     context: Value,
     capture: store::WorkspaceCapture,
     fork: Option<StagedFork>,
@@ -100,9 +99,8 @@ impl Service {
     }
 
     fn scheduled_profile(&self, actor: &str) -> Result<&Profile> {
-        actor
-            .strip_prefix("native:")
-            .and_then(|id| self.profiles.profiles.get(id))
+        self.agents
+            .get(actor)
             .filter(|profile| profile.allow_schedules)
             .context("permission_denied: profile does not permit scheduled work")
     }
@@ -158,7 +156,7 @@ impl Service {
             _ => bail!("unknown_method: unsupported responsibility command"),
         }
         let command = command(request, thread)?;
-        if let Some(saved) = self.store.native_replay(&command)? {
+        if let Some(saved) = self.store.task_replay(&command)? {
             return Ok(saved);
         }
         let expected = input["expected_revision"]
@@ -284,9 +282,7 @@ impl Service {
         let (receipt, cancelled) = self.store.save_plan(&command, &plan, method, now)?;
         if let Some(id) = cancelled {
             self.forget_confirmations(&id);
-            if let Some(worker) = self.tasks.remove(&id) {
-                worker.abort();
-            }
+            self.tasks.remove(&id);
             let context = self.store.run_context(&id)?;
             self.progress(&id, string(&context, "thread_id")?, "run.cancelled")
                 .await?;
@@ -326,7 +322,7 @@ impl Service {
                     .0);
             }
         };
-        let input = NativeInput {
+        let input = TaskInput {
             capture: prepared.capture,
             actor_id: plan.actor_id.clone(),
             prompt: plan.prompt.clone(),
@@ -335,14 +331,13 @@ impl Service {
         let (receipt, run) =
             self.store
                 .admit_occurrence(&occurrence, command, Ok((input, prepared.fork)))?;
-        self.launch_native(
+        self.launch_task(
             run.context("missing scheduled run")?,
             prepared.profile,
-            prepared.key,
             plan.file_id.clone(),
             8,
             16,
-        );
+        )?;
         Ok(receipt)
     }
 
@@ -357,7 +352,7 @@ impl Service {
         if profile.revision()? != plan.profile_revision {
             return Ok(Err("profile_changed"));
         }
-        let Some(key) = profile.credential() else {
+        if !profile.available() {
             return Ok(Err("credential_unavailable"));
         };
         let mut profile = profile.clone();
@@ -400,7 +395,6 @@ impl Service {
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});
         Ok(Ok(Prepared {
             profile,
-            key,
             context,
             capture: Self::workspace_capture(&document, fork.as_ref())?,
             fork,

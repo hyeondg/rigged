@@ -15,7 +15,7 @@ Run :TeammatesAttach for each buffer. Clients under the same trusted account
 receive automatic updates. Use a separate outbox for each active client and
 reuse it for recovery. Submitted comments and edits are journaled offline.
 Use :lua print(vim.inspect(require('teammates').status().workspace)) for queue
-and error details. Parser settings and ACP commands belong on the owner.
+and error details. Parser settings and ACP profiles belong on the owner.
 The same endpoint accepts teammates acp --socket PATH --root DIR.
 
 STANDALONE MODE                                            *teammates-standalone*
@@ -28,7 +28,7 @@ Then configure the sidecar as follows.
 Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
 path. `root` and `db` override the project root and local SQLite state file.
 Agent tasks use the owner's ~/.config/teammates/agents.json or TEAMMATES_ACP_CONFIG.
-Agent permissions default to false. Register trusted ACP commands on the
+Agent permissions default to false. Register trusted ACP profiles on the
 owner and restart it. This example allows reading files and discussions.
 >json
     {
@@ -64,7 +64,7 @@ SHARED DOCUMENTS                                            *teammates-workspace
 :TeammatesCommentSelection     Comment on a characterwise visual selection.
 :TeammatesThreadHistory        Browse recent Threads, fork points and changes.
 :TeammatesForkThread           Fork the synchronized files and discussions.
-:TeammatesNativeReview {text}  Start a single review in a child Thread or select
+:TeammatesAgentReview {text}  Start a single review in a child Thread or select
                             Coordinate for up to three additional runs.
                             Check the providers listed before submitting.
                             Review Subagent drafts from the parent file.
@@ -76,7 +76,7 @@ SHARED DOCUMENTS                                            *teammates-workspace
 :TeammatesReviewIntegration    Compare a child edit or draft with its parent.
 :TeammatesResolveIntegration   Submit the right pane as a new resolution.
 :TeammatesApproveIntegration   Confirm the verified diff from the right pane.
-:TeammatesRejectIntegration    Decline the native draft in this preview.
+:TeammatesRejectIntegration    Decline the agent draft in this preview.
                             Keep the current editor on its existing Thread.
                             To open the child, pass its thread_id alongside
                             socket in setup. A separate journal is used.

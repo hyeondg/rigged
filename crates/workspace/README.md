@@ -130,7 +130,7 @@ include a fork in a larger transaction. To integrate a file, call
 `Workspace::integration` with the store for this workspace.
 
 1. `integration.prepare` compares the fork base, current parent and direct
-   child, optionally using a completed native run's pending draft.
+   child, optionally using a completed task run's pending draft.
    [integration_merge.rs](src/integration_merge.rs) performs a line-based
    three-way merge and preserves overlapping alternatives.
 2. Inspect the candidate with `integration.get`. Resolve conflicts with

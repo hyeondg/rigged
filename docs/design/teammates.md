@@ -6,7 +6,7 @@ Baseline [b3d0756](https://github.com/hyeondg/rigged/tree/b3d0756981e8b7df2f4fa3
 
 A person should be able to select a function, ask a teammate to investigate it every week, leave the editor, and return to a reviewable change. Another person should be able to ask why that function behaves as it does and reach the exact edit, discussion and evidence, even after a rename or a rejected alternative.
 
-**The durable unit of collaboration is the Thread.** Actors contribute to it. A Workspace supplies the directories. Memory finds the relevant Threads. Teammates owns the execution loop and commits every authorized effect. Rig supplies model calls, message formats and tool contracts inside the Rust service. Closing a chat, replacing a model or restarting a worker leaves the work intact.
+**The durable unit of collaboration is the Thread.** Actors contribute to it. A Workspace supplies the directories. Memory finds the relevant Threads. Teammates owns agent sessions and commits every authorized effect. Rig supplies model calls inside an ACP endpoint. Closing a chat, replacing a model or restarting a worker leaves the work intact.
 
 This document proposes changes. [The current workspace](replicated-workspace.md) and [protocol v1](../protocol.md) describe shipped behavior. Names, wire examples, limits and migration stages below are proposals unless explicitly marked current.
 
@@ -263,7 +263,7 @@ Initially accept full-history fork cost and measure it by bytes retained, peak m
 
 **Implemented in milestone 5.** The [review protocol](../protocol.md#reviewed-thread-integration)
 supports one existing file per direct child, manual edits or a completed
-native draft, conflict resolution, verification and approval in both editors.
+agent draft, conflict resolution, verification and approval in both editors.
 Verification stages an isolated Loro snapshot. Project test execution,
 per-hunk attribution and multi-file integration remain future work.
 
@@ -407,7 +407,7 @@ Templates contain no credentials. Adapt the first template to the Teammates doma
 
 ### Communication and delegation
 
-**Implemented in milestone 6.** The [coordination protocol](../protocol.md#native-coordination)
+**Implemented in milestone 6.** The [coordination protocol](../protocol.md#agent-coordination)
 supports parallel peer questions, isolated Subagent drafts, explicit
 owner-mediated handoff and a shared per-file review inbox in both editors.
 Each top-level request authorizes up to three additional runs at one level.
@@ -427,7 +427,7 @@ Track mailbox delivery, acknowledgement and reply separately. Deduplicate by eve
 **Implemented in milestone 7.** The [owner protocol](../protocol.md#recurring-responsibilities)
 supports manual checks, fixed intervals, weekly local times and monitored
 file changes. An owner transaction admits one Task for the latest due
-slot, then starts a generation-fenced native Run. The owner lock provides
+slot, then starts a generation-fenced ACP Run. The owner lock provides
 exclusive dispatch. The current implementation records interrupted Runs
 without redispatch and keeps notifications in the owner database. Both
 editors expose activation, pause, results and explicit prompt revisions.
@@ -466,30 +466,35 @@ For browser, terminal or desktop work, allocate a separately isolated execution 
 
 ## Agent API and Rig
 
-**Implemented in milestone 4.** The [native API](../protocol.md#native-teammates)
-runs one inline prompt against one pinned file using Rig 0.47.2. Each run
-creates a dedicated session. A human can approve a default Thread draft.
-Child drafts use the integration path above. The Task-based request below
+The [agent API](../protocol.md#agent-tasks) and editor assignments share
+an ACP client. Each recipient gets a fresh session. A task pins one file
+at a retained Thread version. A human can approve a default Thread draft.
+Child drafts use the integration path above. The extended task API below
 remains a design target.
 
 ### Component ownership
 
 ```mermaid
 flowchart TD
-    UI["Neovim and VS Code"] --> Owner["Teammates owner"]
-    Trigger["Schedules and authorized events"] --> Owner
-    Owner --> Journal["Thread history and execution journal"]
-    Owner --> Memory["Pinned Memory projections"]
-    Owner --> Runner["Teammates Run coordinator"]
-    Runner --> Model["Rig model calls"]
-    Runner --> Tools["Rig typed tools"]
-    Tools --> Broker["Owner permission and effect broker"]
+    UI["Editors and schedules"] --> Owner["Teammates owner"]
+    Owner --> Journal["Run journal"]
+    Owner --> Client["ACP v1 client"]
+    Client <-->|stdio| Command["Configured command"]
+    Client <-->|duplex stream| Rig["Rig ACP server"]
+    Rig --> Provider["Chat Completions"]
+    Client --> Broker["Owner tool authorization"]
     Broker --> Journal
+    Broker --> Workspace["Pinned workspace"]
 ```
 
-Add a native Rust execution path in the existing service. Retain ACP for existing client and external-agent interoperability. The new teammate path must function with no configured ACP command, no child agent binary and no provider key in an editor. Keep native profiles and existing ACP command IDs in distinct namespaces. Ambiguity is an error. Existing ACP agents retain their current behavior.
+[Registry entries](../../crates/agent/src/registry.rs) determine the
+transport. The [Rig ACP server](../../crates/agent/src/rig_agent.rs)
+receives negotiated capabilities and prompt blocks, constructs model
+requests and returns tool batches through ACP. It has no access to
+workspace or store handles. The owner enforces grants, pins and receipts
+regardless of which endpoint requests a tool.
 
-**Rig boundary.** Evaluate `rig` 0.47.2 against the project toolchain and lockfile as the initial library baseline. Pin the tested revision. The following source links refer to that release’s source commit. The runtime owns its domain records and converts them at a small Rust boundary.
+**Rig boundary.** The following references describe the Rig 0.47.2 APIs.
 
 | Requirement | Rig primitive | Teammates responsibility |
 | --- | --- | --- |
@@ -498,7 +503,7 @@ Add a native Rust execution path in the existing service. Retain ACP for existin
 | Define a tool | [`Tool`, `ToolContext`, `tool_definition` and `DynamicTool`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/tool/contextual.rs) | Register typed handlers, validate arguments, inject trusted Run context and enforce side-effect policy |
 | Pair requests and results | [`ToolCall` and `ToolResult`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/completion/message.rs#L411-L520) | Preserve provider identifiers and order, store receipts, map to durable invocation IDs |
 
-Use one owner-driven loop. A tool implemented with Rig’s `Tool::call` sends a typed request to the owner broker and awaits the recorded result. For runtime registrations, constrain schema and callback origin. Treat declared annotations and footprints as scheduling hints. The owner derives the allowed read and write sets from authenticated state. Keep grants, credentials, run generation and writable root handles out of model-generated arguments. Never let a second autonomous loop issue the same effect.
+The endpoint owns the completion loop. The [ACP broker](../../crates/agent/src/task.rs) forwards each call to the owner and waits for a recorded result. The owner derives allowed reads and writes from authenticated state. Keep grants, credentials, run generation and writable root handles out of model-generated arguments. Never let a second autonomous loop issue the same effect.
 
 ### Model-facing tools
 
@@ -604,13 +609,13 @@ Count every model attempt, including retries, against an explicit model-call bud
 For the current Rust crate boundaries, see the [repository guide](../../README.md#repository-guide).
 The [workspace](../../crates/workspace/src/thread.rs) builds an isolated Loro checkpoint.
 The [store](../../crates/store/src/fork.rs) persists it in the transaction that admits
-the dependent Run. The [service](../../crates/service/src/native.rs) dispatches the
+the dependent Run. The [service](../../crates/service/src/coordinator.rs) dispatches the
 worker only after commit. The implementation stages below describe the original plan.
 
 | Existing implementation | Change to make | Invariant to preserve |
 | --- | --- | --- |
-| [Service](../../crates/service/src/service.rs) initializes the selected ACP command in `start_run` and receives generation-tagged events | Introduce a native coordinator alongside the external route. Move shared policy checks behind one broker. | The writer never waits on model I/O. Late events cannot commit. |
-| [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage process calls, snapshot reads and drafts | Extract reusable permission, read-before-write and durable result logic from transport callbacks. Keep ACP configuration optional for native profiles. | Existing external agents and proposal reviews still work. |
+| [Service](../../crates/service/src/service.rs) starts generation-tagged ACP workers | Route interactive and scheduled runs through `launch_acp`. | The writer never waits on model I/O. Late events cannot commit. |
+| [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage endpoints, snapshot reads and drafts | Use the same session lifecycle and permission checks across transports. | Every agent request crosses ACP. |
 | [Workspace](../../crates/workspace/src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
 | [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/annotation.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Use `AnnotationSpan` for resolved Discussion ranges. | A child cannot borrow a parent’s current spans or parser results. |
 | [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
@@ -647,7 +652,7 @@ Treat native Loro history as authoritative for file contents and shared records.
 3. **Adopt the root.** Create a deterministic default Thread ID from the Workspace identity and a fixed migration namespace. Map the current directory to its first Root ID. Retain all existing Loro bytes, document IDs, version tokens, annotations, replies and source anchors. Accept old tokens only on the default Thread. Expose existing annotations as Discussions. Never merge distinct objects by title or path.
 4. **Backfill honestly.** Index historical changes by stable source identity using a migration namespace. Preserve known authors and mark unknown or unverified attribution explicitly. A bulk import with insufficient attribution remains an import record. Never fabricate one Human per native peer or one Delta per keystroke. Preserve legacy Run sources. Leave inherited grants confined to their original scope.
 5. **Make branch scope explicit.** Include Thread IDs in the client operation namespace, previous-operation chain, per-document sequence, undo ledger, view token, subscriptions, snapshot bindings, grants, proposals and cache keys. Keep v1 clients on the default Thread. Expose a separate scoped change feed for new clients. Avoid placing child records or counts into legacy feeds.
-6. **Verify before activation.** Compare replayed old and new default views at multiple historical versions, including retired files, concurrent rebindings and pending proposals. Rebuild secondary indexes. No trigger may fire during backfill. Enable capabilities separately for reads, forks, native model calls, effects and scheduling.
+6. **Verify before activation.** Compare replayed old and new default views at multiple historical versions, including retired files, concurrent rebindings and pending proposals. Rebuild secondary indexes. No trigger may fire during backfill. Enable capabilities separately for reads, forks, ACP requests, effects and scheduling.
 7. **Rollback.** Disable new dispatch, fence workers, reconcile pending effects and preserve all new history. Before any new writes, restore the verified backup if needed. After new writes, keep a compatible reader and use forward repair or verified lossless export. Restoring only the pre-upgrade backup would discard accepted Deltas.
 
 ### Synchronization and editor experience
@@ -660,15 +665,15 @@ Bound transport by the existing [protocol limits](../../crates/protocol/src/prot
 
 ## Delivery plan
 
-Build a narrow working path first. The first demonstration ends when a Human can ask a native Rig-backed teammate to explain an earlier edit, inspect a proposed alternative in a child Thread and approve it from the other editor. Delay autonomous scheduling until the same workflow survives interruption and duplicate delivery.
+Build a narrow working path first. The first demonstration ends when a Human can ask a Rig-backed ACP agent to explain an earlier edit, inspect a proposed alternative in a child Thread and approve it from the other editor. Delay autonomous scheduling until the same workflow survives interruption and duplicate delivery.
 
 | Order | Changes to land together | Acceptance gate |
 | --- | --- | --- |
-| 0. Baseline and dependency spike | Lock down current v1 fixtures. Verify the pinned Rig release with a loopback model and one typed tool. Test Loro fork isolation and measure history growth. | No ACP subprocess or provider key required for the fixture. Existing server and client suites remain green. |
+| 0. Baseline and dependency spike | Lock down current v1 fixtures. Verify the pinned Rig release with a loopback model and one ACP file callback. Test Loro fork isolation and measure history growth. | No ACP subprocess or provider key required for the fixture. Existing server and client suites remain green. |
 | 1. Actor and Delta attribution | Add identity resolution, default Thread, schema gates, durable origin links and historical reader. | Reopen an upgraded database twice. Old IDs and evidence resolve. New Human writes from two editors carry one Actor and distinct journal scopes. |
 | 2. Thread tree and Worktrees | Fork at retained versions, branch-scoped state, subscriptions, offline edits and read-only inherited history. | A three-level tree survives restart. Parent, siblings and children advance independently. Reordered same-branch operations converge. |
 | 3. Memory without embeddings | Add exact maps, reverse associations, FTS5, symbol expansion, source citations and index replay. | From an old name and a fresh path reach the same File ID. A same-path replacement stays distinct. Restricted edges never appear. |
-| 4. Native teammate | Introduce Actor profiles, `agent.start`, the Rig model boundary, typed reads, activity events, cancellation and drafts. | A deterministic provider requests two reads and a draft. The owner records all receipts and stops a late write after cancellation. |
+| 4. ACP task | Introduce Actor profiles, `agent.start`, the Rig model boundary, typed reads, activity events, cancellation and drafts. | A deterministic provider requests two reads and a draft. The owner records all receipts and stops a late write after cancellation. |
 | 5. Review and integration | Add candidate preview, three-way merge, stale approval fencing, verification and both editor surfaces. | Complete the opening walkthrough through recall, including rename, conflict, review and restart. |
 | 6. Multi-Actor coordination | Add peer messaging, scoped Subagents, handoff, waiting, bounded parallel work and a shared review inbox. | Two peers reply in parallel. A child reports a patch. Parent integration remains explicit. A revoked child cannot publish. |
 | 7. Recurring work | Add templates, schedule activation, monitored events, missed-run behavior, notifications and feedback revisions. | Restart across a scheduled occurrence, produce one Task, handle denial and apply an approved correction on the next run. |
@@ -681,7 +686,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 | [Workspace tests](../../crates/workspace/src/workspace.rs) and [hardening](../../crates/workspace/src/thread.rs) | Random causal histories, duplicate deliveries, Unicode boundaries, undo, concurrent rename, rename versus retirement, fork and revert | Equal native operation sets yield equal visible states. Every earlier authorized view still opens. |
 | [Upgrade](../../tests/upgrade.py) and [workspace](../../tests/workspace.py) | Legacy imports with unknown authors, process kill before and after commit, duplicate operation with changed body | Stable provenance, one receipt per intent, zero dispatch during replay |
 | [Shared server](../../tests/shared.py) and [protocol](../../tests/protocol.py) | Two clients, stale connection, concurrent branch switch, offline journals and invalidation gaps | No cross-branch writes, duplicate edits or lost acknowledged changes |
-| New native Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |
+| New ACP Run fixtures | Stream fragmentation, malformed arguments, reversed tool completion order, retry budget, interrupted model call, reused ID, cancellation during approval | Valid call/result pairs, bounded retries, explicit ambiguity and no late effect |
 | New Memory fixtures | Same identifier in multiple roots, missing parser, renamed symbol, stale LSP, rejected fork, access revocation and delayed index | Explainable ranked evidence or explicit uncertainty. Zero unauthorized snippets, counts or graph paths. |
 | New scheduling fixtures | Fake clock, duplicate event, cyclic delegation, lease loss, crash after external dispatch and resume after denial | At most one admitted occurrence per key. Irreversible uncertain outcomes require reconciliation. |
 | [Cross-editor tests](../../tests/cross.lua) and [Neovim recovery](../../tests/neovim_offline.lua) | Comment in VS Code, fork in Neovim, approve in VS Code, reconnect and inspect authorship | Both clients agree on text, branch, author, source version and decision. |
@@ -698,7 +703,7 @@ For Memory, create a reviewed query set of known File–Thread–Delta triples. 
 | One active file binding with multiple authorized related Threads | Usage shows a need for multiple simultaneous active views in one editor. Scope maps per pane before changing identity. |
 | Whole candidate approval and one integration per child | Real review workflows need partial integration. Add per-file bases and duplicate-hunk detection first. |
 | Existing registered files first, multi-root catalog from the start | Both editors can preview additional roots, exclusion rules and checkout collisions safely. |
-| Native model calls and bounded tools first | A particular workflow requires browser or desktop effects and has a tested isolation boundary. |
+| ACP agents and bounded tools first | A particular workflow requires browser or desktop effects and has a tested isolation boundary. |
 
 ## References
 

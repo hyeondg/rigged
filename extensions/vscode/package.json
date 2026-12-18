@@ -148,8 +148,8 @@
         "category": "Teammates"
       },
       {
-        "command": "teammates.nativeReview",
-        "title": "Ask Native Teammate",
+        "command": "teammates.agentReview",
+        "title": "Ask Teammate",
         "category": "Teammates"
       },
       {
@@ -169,7 +169,7 @@
       },
       {
         "command": "teammates.rejectIntegration",
-        "title": "Reject Native Draft",
+        "title": "Reject Agent Draft",
         "category": "Teammates"
       },
       {

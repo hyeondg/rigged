@@ -58,7 +58,7 @@ impl StagedFork {
             "INSERT INTO workspace_views VALUES(?,?)",
             params![initial, created_at],
         )?;
-        let kind = if operation.starts_with("native-fork:") {
+        let kind = if operation.starts_with("subagent-fork:") {
             "subagent"
         } else if operation.starts_with("scheduled:") {
             "scheduled"

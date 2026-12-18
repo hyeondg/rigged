@@ -3,8 +3,8 @@
 This crate exposes Teammates as an **Agent Client Protocol v1 agent** over
 stdio. An editor sends ACP JSON-RPC requests. The adapter translates them
 to the owner's [v1 protocol](../../docs/protocol.md) and turns owner
-events into ACP session updates. For the subprocess that performs an
-assigned review, see [agent](../agent/README.md).
+events into ACP session updates. The owner routes each assigned review through the
+[outbound ACP client](../agent/README.md), including reviews delegated to Rig.
 
 ## Starting the adapter
 
@@ -85,7 +85,7 @@ presents a diff and handles approval, rejection or cancellation separately.
 Keep JSON-RPC request IDs unique. Identical in-flight retries can share a
 reply. Reusing an ID with different content or after its cached reply
 expires produces an error. Extension requests prefixed with `_teammates/`
-forward recognized native methods subject to the owner's access checks.
+forward recognized owner methods subject to the owner's access checks.
 
 ## Verification
 

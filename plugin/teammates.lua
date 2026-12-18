@@ -29,7 +29,7 @@ action('TeammatesThreads', 'threads')
 action('TeammatesThreadHistory', 'thread_history')
 action('TeammatesForkThread', 'fork_thread')
 action('TeammatesResponsibilities', 'responsibilities')
-action('TeammatesNativeReview', 'native_review', { nargs = '+' })
+action('TeammatesAgentReview', 'agent_review', { nargs = '+' })
 action('TeammatesReviewIntegration', 'review_integration')
 for _, decision in ipairs({ 'Resolve', 'Approve', 'Reject' }) do
   vim.api.nvim_create_user_command('Teammates' .. decision .. 'Integration', function()

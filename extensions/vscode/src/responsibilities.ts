@@ -40,10 +40,11 @@ async function create(target: Target, thread_id: string) {
   const profiles = actors
     .filter((a) => a.allow_schedules)
     .flatMap((a) => {
+      const profile = [a.actor_id, a.model].filter(Boolean).join(" · ");
       const read = {
         label: a.name ?? a.actor_id,
         actor_id: a.actor_id,
-        description: a.actor_id + " · " + a.model + " · read only",
+        description: profile + " · read only",
         allow_drafts: false,
       };
       return a.allow_drafts
@@ -51,17 +52,16 @@ async function create(target: Target, thread_id: string) {
             read,
             {
               ...read,
-              description:
-                a.actor_id + " · " + a.model + " · draft in a child Thread",
+              description: profile + " · draft in a child Thread",
               allow_drafts: true,
             },
           ]
         : [read];
     });
   if (!profiles.length)
-    throw Error("Set allow_schedules on a native profile on the owner first.");
+    throw Error("Set allow_schedules on an agent profile on the owner first.");
   const actor = await v.window.showQuickPick(profiles, {
-    title: "Choose the provider and permissions",
+    title: "Choose the agent and permissions",
   });
   if (!actor) return;
   const { items }: { items: { template_id: string; prompt: string }[] } =
