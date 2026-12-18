@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use anyhow::Result;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -53,8 +54,9 @@ impl PartialEq for Rule {
 impl Eq for Rule {}
 
 impl TryFrom<Pattern> for Rule {
-    type Error = regex::Error;
-    fn try_from(pattern: Pattern) -> Result<Self, Self::Error> {
+    type Error = anyhow::Error;
+
+    fn try_from(pattern: Pattern) -> Result<Self> {
         let regex = RegexBuilder::new(&pattern.pattern)
             .case_insensitive(!pattern.case_sensitive)
             .build()?;
@@ -220,7 +222,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policy_precedence_and_case_sensitivity() -> anyhow::Result<()> {
+    fn policy_precedence_and_case_sensitivity() -> Result<()> {
         use serde_json::json;
         let grants: Grants = serde_json::from_value(json!({"tool_permissions":{
             "default":"deny",

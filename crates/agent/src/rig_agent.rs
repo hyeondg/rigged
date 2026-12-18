@@ -6,6 +6,15 @@ use rig::providers::openai::OpenAIConfig;
 use std::collections::HashSet;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("cancelled")
+    }
+}
+
 struct Server {
     input: FramedRead<ReadHalf<DuplexStream>, LinesCodec>,
     output: WriteHalf<DuplexStream>,
@@ -44,14 +53,14 @@ pub(super) async fn serve(stream: DuplexStream, profile: Profile) -> Result<()> 
                 .send(json!({"id":id,"result":{"stopReason":"end_turn"}}))
                 .await
         }
-        Err("cancelled") => {
+        Err(error) if error.is::<Cancelled>() => {
             server
                 .send(json!({"id":id,"result":{"stopReason":"cancelled"}}))
                 .await
         }
-        Err(code) => {
+        Err(error) => {
             server
-                .send(json!({"id":id,"error":{"code":-32603,"message":code}}))
+                .send(json!({"id":id,"error":{"code":-32603,"message":error.to_string()}}))
                 .await
         }
     }
@@ -90,19 +99,19 @@ impl Server {
         Ok(())
     }
 
-    async fn callback(&mut self, method: &str, mut params: Value) -> Result<Value, &'static str> {
+    async fn callback(&mut self, method: &str, mut params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
         params["sessionId"] = json!("rig");
         self.send(json!({"method":method,"params":params,"id":id}))
             .await
-            .map_err(|_| "callback_failed")?;
-        let mut response = self.receive().await.map_err(|_| "owner_error")?;
+            .context("callback_failed")?;
+        let mut response = self.receive().await.context("owner_error")?;
         if response["method"] == "session/cancel" && response["params"]["sessionId"] == "rig" {
-            return Err("cancelled");
+            bail!(Cancelled);
         }
         if response["id"] != id || response.get("result").is_none() {
-            return Err("tool_receipt_error");
+            bail!("tool_receipt_error");
         }
         Ok(response["result"].take())
     }
@@ -112,20 +121,20 @@ impl Server {
         profile: Profile,
         params: &Value,
         capabilities: &Value,
-    ) -> Result<String, &'static str> {
-        let key = profile.credential().ok_or("missing Rig credential")?;
-        let blocks = params["prompt"].as_array().ok_or("missing_prompt")?;
+    ) -> Result<String> {
+        let key = profile.credential().context("missing Rig credential")?;
+        let blocks = params["prompt"].as_array().context("missing_prompt")?;
         let prompt = blocks
             .last()
             .and_then(|b| b["text"].as_str())
-            .ok_or("missing_prompt")?;
+            .context("missing_prompt")?;
         let context: Value = serde_json::from_str(
             blocks
                 .get(1)
                 .and_then(|b| b["text"].as_str())
-                .ok_or("missing_context")?,
+                .context("missing_context")?,
         )
-        .map_err(|_| "invalid_context")?;
+        .context("invalid_context")?;
         let task = &params["_meta"]["teammates"]["task"];
         let turns = task["limits"]["max_model_calls"].as_u64().unwrap_or(8) as usize;
         let mut remaining = task["limits"]["max_tool_calls"].as_u64().unwrap_or(16) as usize;
@@ -134,7 +143,7 @@ impl Server {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
-            .map_err(|_| "transport_error")?;
+            .context("transport_error")?;
         let model = OpenAIConfig::new(key)
             .with_base_url(profile.base_url)
             .connect(rig_reqwest::ReqwestClient::from(http))
@@ -161,20 +170,20 @@ impl Server {
             )
             .await?;
             let response = tokio::select! {
-                response = model.call(request) => response.map_err(|_| "provider_error")?,
+                response = model.call(request) => response.context("provider_error")?,
                 notification = self.receive() => {
-                    let frame = notification.map_err(|_| "owner_error")?;
+                    let frame = notification.context("owner_error")?;
                     if frame["method"] == "session/cancel" && frame["params"]["sessionId"] == "rig" {
-                        return Err("cancelled");
+                        bail!(Cancelled);
                     }
-                    return Err("unexpected_request");
+                    bail!("unexpected_request");
                 }
             };
             if response.error.is_some()
                 || response.aborted.is_some()
                 || response.unfinished_calls().next().is_some()
             {
-                return Err("incomplete_response");
+                bail!("incomplete_response");
             }
             let mut ids = HashSet::new();
             let mut calls = Vec::new();
@@ -182,14 +191,14 @@ impl Server {
                 let call_id = call
                     .id
                     .provider()
-                    .ok_or("missing_call_id")?
+                    .context("missing_call_id")?
                     .as_str()
                     .to_owned();
                 if call_id.len() > 256
                     || !ids.insert(call_id.clone())
                     || call.function.invalid_arguments.is_some()
                 {
-                    return Err("invalid_tool_call");
+                    bail!("invalid_tool_call");
                 }
                 calls.push(json!({
                     "call_id": call_id,
@@ -203,7 +212,7 @@ impl Server {
                 "usage":response.usage,"finish_reason":response.finish_reason()
             });
             if event.to_string().len() > 1024 * 1024 {
-                return Err("response_too_large");
+                bail!("response_too_large");
             }
 
             self.callback(
@@ -216,15 +225,15 @@ impl Server {
                     return Ok(text);
                 }
                 Some(FinishReason::ToolCalls) if !calls.is_empty() => {}
-                _ => return Err("incomplete_response"),
+                _ => bail!("incomplete_response"),
             }
             remaining = remaining
                 .checked_sub(calls.len())
-                .ok_or("budget_exceeded")?;
+                .context("budget_exceeded")?;
 
             let replies: Vec<Value> = if task.is_object() {
                 let result = self.callback(TASK_TOOLS, json!({"calls":calls})).await?;
-                serde_json::from_value(result).map_err(|_| "invalid_tool_results")?
+                serde_json::from_value(result).context("invalid_tool_results")?
             } else {
                 let mut replies = Vec::new();
                 for call in calls {
@@ -252,17 +261,17 @@ impl Server {
                 replies
             };
             if replies.len() != response.tool_calls().count() {
-                return Err("invalid_tool_results");
+                bail!("invalid_tool_results");
             }
             let mut results = Vec::new();
             for (call, reply) in response.tool_calls().zip(replies) {
                 results.push(call.result(vec![ToolResultContent::text(reply.to_string())]));
             }
             history.push(prompt);
-            history.push(response.message().ok_or("incomplete_response")?);
+            history.push(response.message().context("incomplete_response")?);
             prompt = Message::tool_results(results);
         }
-        Err("budget_exceeded")
+        bail!("budget_exceeded")
     }
 }
 
@@ -281,21 +290,16 @@ impl Access {
         }
     }
 
-    fn definitions(
-        &self,
-        task: &Value,
-        preamble: &mut String,
-    ) -> Result<Vec<ToolDefinition>, &'static str> {
+    fn definitions(&self, task: &Value, preamble: &mut String) -> Result<Vec<ToolDefinition>> {
         let mut tools = Vec::new();
-        let mut define =
-            |name: &str, description: &str, parameters: Value| -> Result<(), &'static str> {
-                tools.push(ToolDefinition::new(
-                    ToolName::new(name).map_err(|_| "invalid_tool")?,
-                    description,
-                    parameters,
-                ));
-                Ok(())
-            };
+        let mut define = |name: &str, description: &str, parameters: Value| -> Result<()> {
+            tools.push(ToolDefinition::new(
+                ToolName::new(name).context("invalid_tool")?,
+                description,
+                parameters,
+            ));
+            Ok(())
+        };
         if task.is_object() {
             if let Some(file) = task["file_id"].as_str() {
                 preamble.push_str(&format!("\nAssigned file_id is {file}."));

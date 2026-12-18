@@ -18,6 +18,15 @@ use workspace::Document;
 
 use super::{Config, Snapshot};
 
+#[derive(Debug)]
+pub(super) struct ContentModified;
+
+impl std::fmt::Display for ContentModified {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("content modified")
+    }
+}
+
 struct Frames;
 
 impl Decoder for Frames {
@@ -183,7 +192,7 @@ impl Server {
             }
             ensure!(message["id"] == self.sequence, "unexpected LSP response ID");
             if message["error"]["code"] == -32801 {
-                bail!("content modified");
+                bail!(ContentModified);
             }
             if message.get("error").is_some() {
                 return Ok(None);

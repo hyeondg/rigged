@@ -72,7 +72,7 @@ pub(super) struct Job {
 pub(super) struct Completion {
     answer: Value,
     snapshot: Snapshot,
-    report: std::result::Result<Report, &'static str>,
+    report: Result<Report>,
 }
 
 impl Manager {
@@ -236,21 +236,13 @@ impl Job {
         })
         .await;
         let report = match result {
-            Ok(Ok(report)) => Ok(report),
-            Ok(Err(error)) => {
-                *self.session = None;
-                Err(if error.to_string() == "content modified" {
-                    "stale"
-                } else {
-                    "unavailable"
-                })
-            }
-            Err(_) => {
-                // Cancellation can leave a partial frame on either pipe.
-                *self.session = None;
-                Err("timeout")
-            }
+            Ok(report) => report,
+            Err(timeout) => Err(timeout.into()),
         };
+        if report.is_err() {
+            // Cancellation can leave a partial frame on either pipe.
+            *self.session = None;
+        }
         Completion {
             answer,
             snapshot: self.snapshot,
@@ -272,7 +264,9 @@ impl Completion {
             "stale"
         } else {
             match self.report {
-                Err(status) => status,
+                Err(error) if error.is::<transport::ContentModified>() => "stale",
+                Err(error) if error.is::<tokio::time::error::Elapsed>() => "timeout",
+                Err(_) => "unavailable",
                 Ok(report) => match report.expand(service, snapshot) {
                     Ok(value) => {
                         let status = if value["partial"] == true {

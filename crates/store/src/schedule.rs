@@ -386,12 +386,18 @@ pub struct Occurrence<'a> {
     pub now: i64,
 }
 
+/// A denial is a durable scheduling outcome. An error rolls back the occurrence.
+pub enum Admission<T> {
+    Approved(T),
+    Denied(&'static str),
+}
+
 impl Store {
     pub fn admit_occurrence(
         &mut self,
         occurrence: &Occurrence<'_>,
         command: Option<&Command<'_>>,
-        execution: Result<(TaskInput<'_>, Option<StagedFork>), &'static str>,
+        execution: Admission<(TaskInput<'_>, Option<StagedFork>)>,
     ) -> Result<(Value, Option<Run>)> {
         let tx = self
             .connection
@@ -414,7 +420,7 @@ impl Store {
             "busy: responsibility already running"
         );
         let (run, run_thread, denial) = match execution {
-            Ok((input, fork)) => {
+            Admission::Approved((input, fork)) => {
                 if let Some(child) = fork {
                     child.persist(
                         &tx,
@@ -431,7 +437,7 @@ impl Store {
                     None,
                 )
             }
-            Err(code) => (None, None, Some(code)),
+            Admission::Denied(code) => (None, None, Some(code)),
         };
         tx.execute("INSERT INTO responsibility_occurrences
             (id,responsibility_id,revision,slot,task_id,run_id,run_thread_id,source_version,scheduled_at,admitted_at,delta_id,coalesced,denial)

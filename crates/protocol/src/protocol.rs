@@ -4,6 +4,7 @@ mod method;
 
 mod permission;
 pub use actor::{Actor, ActorKind};
+use anyhow::Result;
 pub use identity::*;
 pub use method::Method;
 pub use permission::{Grants, Permission, ToolPermissionMode, ToolPermissions};
@@ -13,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::ops::Range;
 use uuid::{Builder, Uuid};
 
-pub fn parse_uuid(value: &str, field: &str) -> anyhow::Result<Uuid> {
+pub fn parse_uuid(value: &str, field: &str) -> Result<Uuid> {
     let invalid = || anyhow::anyhow!("invalid_params: {field} must be a canonical UUID");
     let id = Uuid::parse_str(value).map_err(|_| invalid())?;
     if id.is_nil() || id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != value {
@@ -66,7 +67,7 @@ pub struct Run {
 
 impl Run {
     /// Missing historical attribution and human identities cannot authorize agent tools.
-    pub fn agent(&self) -> anyhow::Result<&Actor> {
+    pub fn agent(&self) -> Result<&Actor> {
         self.actor
             .as_ref()
             .filter(|actor| matches!(actor.kind, ActorKind::Agent { .. }))

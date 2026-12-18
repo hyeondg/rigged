@@ -1114,9 +1114,7 @@ impl Service {
                             .await;
                     }
                     AgentEvent::Lookup { query, reply } => {
-                        let result = self
-                            .lookup(&run_id, &generation, query)
-                            .map_err(|error| format!("{error:#}"));
+                        let result = self.lookup(&run_id, &generation, query);
                         // The receiver can disappear when the user cancels the run.
                         drop(reply.send(result));
                         return Ok(());
@@ -1151,7 +1149,7 @@ impl Service {
                                 }
                             }
                             Err(error) => {
-                                drop(acknowledgement.send(Err(format!("{error:#}"))));
+                                drop(acknowledgement.send(Err(error)));
                             }
                         }
                         return Ok(());

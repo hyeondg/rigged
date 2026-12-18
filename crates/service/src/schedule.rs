@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use protocol::Method;
 use store::StagedFork;
-use store::schedule::{Occurrence, Plan, Slot, Trigger};
+use store::schedule::{Admission, Occurrence, Plan, Slot, Trigger};
 use tokio::time::{Interval, MissedTickBehavior};
 use uuid::Uuid;
 
@@ -314,11 +314,11 @@ impl Service {
             now,
         };
         let prepared = match self.prepare_occurrence(&occurrence)? {
-            Ok(prepared) => prepared,
-            Err(code) => {
+            Admission::Approved(prepared) => prepared,
+            Admission::Denied(code) => {
                 return Ok(self
                     .store
-                    .admit_occurrence(&occurrence, command, Err(code))?
+                    .admit_occurrence(&occurrence, command, Admission::Denied(code))?
                     .0);
             }
         };
@@ -328,9 +328,11 @@ impl Service {
             prompt: plan.prompt.clone(),
             context: &prepared.context,
         };
-        let (receipt, run) =
-            self.store
-                .admit_occurrence(&occurrence, command, Ok((input, prepared.fork)))?;
+        let (receipt, run) = self.store.admit_occurrence(
+            &occurrence,
+            command,
+            Admission::Approved((input, prepared.fork)),
+        )?;
         self.launch_task(
             run.context("missing scheduled run")?,
             prepared.profile,
@@ -341,19 +343,16 @@ impl Service {
         Ok(receipt)
     }
 
-    fn prepare_occurrence(
-        &mut self,
-        occurrence: &Occurrence<'_>,
-    ) -> Result<Result<Prepared, &'static str>> {
+    fn prepare_occurrence(&mut self, occurrence: &Occurrence<'_>) -> Result<Admission<Prepared>> {
         let plan = occurrence.plan;
         let Ok(profile) = self.scheduled_profile(&plan.actor_id) else {
-            return Ok(Err("permission_denied"));
+            return Ok(Admission::Denied("permission_denied"));
         };
         if profile.revision()? != plan.profile_revision {
-            return Ok(Err("profile_changed"));
+            return Ok(Admission::Denied("profile_changed"));
         }
         if !profile.available() {
-            return Ok(Err("credential_unavailable"));
+            return Ok(Admission::Denied("credential_unavailable"));
         };
         let mut profile = profile.clone();
         profile.restrict(0);
@@ -364,10 +363,10 @@ impl Service {
             || document.path_candidates.len() != 1
             || document.byte_length() > 256 * 1024
         {
-            return Ok(Err("file_unavailable"));
+            return Ok(Admission::Denied("file_unavailable"));
         }
         if validate_source_path(&self.root, document.path_str()?).is_err() {
-            return Ok(Err("path_unavailable"));
+            return Ok(Admission::Denied("path_unavailable"));
         }
         profile.grants.scope_to_path(document.path_str()?);
         let actor = branch
@@ -393,7 +392,7 @@ impl Service {
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
                 "occurrence_id":occurrence.id,"source_version":occurrence.source_version,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});
-        Ok(Ok(Prepared {
+        Ok(Admission::Approved(Prepared {
             profile,
             context,
             capture: Self::workspace_capture(&document, fork.as_ref())?,

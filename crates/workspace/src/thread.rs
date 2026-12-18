@@ -2362,13 +2362,13 @@ mod history_tests {
                 page = workspace.request(Method::ContextPage, page["next"].take())?;
             }
             assert_eq!(ids.len(), integer(&page, "total")?);
-            let mut expected = expected
-                .iter()
-                .map(serde_json::to_value)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut expected_matches = Vec::with_capacity(expected.len());
+            for span in expected {
+                expected_matches.push(serde_json::to_value(span)?);
+            }
             matches.sort_by_cached_key(Value::to_string);
-            expected.sort_by_cached_key(Value::to_string);
-            assert_eq!(matches, expected, "{version} {start}..{end}");
+            expected_matches.sort_by_cached_key(Value::to_string);
+            assert_eq!(matches, expected_matches, "{version} {start}..{end}");
         }
         Ok(())
     }

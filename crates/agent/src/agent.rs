@@ -70,7 +70,7 @@ pub enum AgentEvent {
     },
     Lookup {
         query: ContextRead,
-        reply: oneshot::Sender<std::result::Result<Value, String>>,
+        reply: oneshot::Sender<Result<Value>>,
     },
     ToolCalled {
         name: String,
@@ -79,7 +79,7 @@ pub enum AgentEvent {
     Durable {
         kind: String,
         payload: Value,
-        acknowledgement: oneshot::Sender<std::result::Result<String, String>>,
+        acknowledgement: oneshot::Sender<Result<String>>,
     },
 }
 
@@ -101,19 +101,7 @@ pub async fn record(
     receiver
         .await
         .context("durable event acknowledgement lost")?
-        .map_err(anyhow::Error::msg)
 }
-
-#[derive(Debug)]
-struct ToolError(String);
-
-impl std::fmt::Display for ToolError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ToolError {}
 
 #[derive(Default)]
 struct ToolState {
@@ -159,36 +147,32 @@ async fn authorize(
 }
 
 impl RunTools {
-    fn require(&self, permission: Permission) -> Result<(), ToolError> {
-        if self.actor.grants.enabled(permission) {
-            Ok(())
-        } else {
-            Err(ToolError(
-                "permission_denied: agent lacks permission for this tool".into(),
-            ))
-        }
-    }
-
-    fn validate_target(&self, path: &str, base_hash: &str) -> Result<(), ToolError> {
-        if path != self.snapshot.path.as_str() {
-            return Err(ToolError(
-                "path does not match the one captured buffer for this run".into(),
-            ));
-        }
-        if base_hash != self.snapshot.blob_hash().as_str() {
-            return Err(ToolError(
-                "base_hash does not match the immutable snapshot for this run".into(),
-            ));
-        }
+    fn require(&self, permission: Permission) -> Result<()> {
+        ensure!(
+            self.actor.grants.enabled(permission),
+            "permission_denied: agent lacks permission for this tool"
+        );
         Ok(())
     }
 
-    fn read(&self, args: &ReadArgs) -> Result<Value, ToolError> {
+    fn validate_target(&self, path: &str, base_hash: &str) -> Result<()> {
+        ensure!(
+            path == self.snapshot.path.as_str(),
+            "path does not match the one captured buffer for this run"
+        );
+        ensure!(
+            base_hash == self.snapshot.blob_hash().as_str(),
+            "base_hash does not match the immutable snapshot for this run"
+        );
+        Ok(())
+    }
+
+    fn read(&self, args: &ReadArgs) -> Result<Value> {
         self.require(Permission::ReadFile)?;
         self.validate_target(&args.path, &args.base_hash)?;
         self.state
             .lock()
-            .map_err(|_| ToolError("snapshot state lock was poisoned".into()))?
+            .map_err(|_| anyhow::anyhow!("snapshot state lock was poisoned"))?
             .read = true;
         Ok(json!({
             "snapshot_id": self.snapshot.id,
@@ -200,27 +184,26 @@ impl RunTools {
         }))
     }
 
-    fn propose(&self, args: ProposeArgs) -> Result<Value, ToolError> {
+    fn propose(&self, args: ProposeArgs) -> Result<Value> {
         self.require(Permission::ProposeEdit)?;
         self.validate_target(&args.path, &args.base_hash)?;
         validate_lines(&args.replacement_lines)?;
-        if args.reason.trim().is_empty() {
-            return Err(ToolError("an edit proposal needs a nonempty reason".into()));
-        }
+        ensure!(
+            !args.reason.trim().is_empty(),
+            "an edit proposal needs a nonempty reason"
+        );
         let mut state = self
             .state
             .lock()
-            .map_err(|_| ToolError("proposal state lock was poisoned".into()))?;
-        if !state.read {
-            return Err(ToolError(
-                "read_buffer must successfully inspect this snapshot before propose_edit".into(),
-            ));
-        }
-        if state.proposal.is_some() {
-            return Err(ToolError(
-                "this run already has a proposal; it cannot be replaced by a later call".into(),
-            ));
-        }
+            .map_err(|_| anyhow::anyhow!("proposal state lock was poisoned"))?;
+        ensure!(
+            state.read,
+            "read_buffer must successfully inspect this snapshot before propose_edit"
+        );
+        ensure!(
+            state.proposal.is_none(),
+            "this run already has a proposal; it cannot be replaced by a later call"
+        );
         let line_count = args.replacement_lines.len();
         state.proposal = Some(Draft {
             replacement_lines: args.replacement_lines,
@@ -235,44 +218,32 @@ impl RunTools {
         }))
     }
 
-    async fn lookup(
-        &self,
-        name: &str,
-        args: Value,
-        query: ContextRead,
-    ) -> Result<Value, ToolError> {
+    async fn lookup(&self, name: &str, args: Value, query: ContextRead) -> Result<Value> {
         self.require(Permission::ReadContext)?;
         self.called(name, args).await?;
         let (reply, receiver) = oneshot::channel();
         self.events
             .send(AgentEvent::Lookup { query, reply })
             .await
-            .map_err(|_| ToolError("owner disconnected".into()))?;
-        let result = receiver
-            .await
-            .map_err(|_| ToolError("owner disconnected".into()))?
-            .map_err(ToolError);
+            .context("owner disconnected")?;
+        let result = receiver.await.context("owner disconnected")?;
         self.finished(name, result).await
     }
 
-    async fn called(&self, name: &str, arguments: Value) -> Result<(), ToolError> {
+    async fn called(&self, name: &str, arguments: Value) -> Result<()> {
         self.events
             .send(AgentEvent::ToolCalled {
                 name: name.into(),
                 arguments,
             })
             .await
-            .map_err(|_| ToolError("the agent event receiver closed".into()))
+            .context("the agent event receiver closed")
     }
 
-    async fn finished(
-        &self,
-        name: &str,
-        result: Result<Value, ToolError>,
-    ) -> Result<Value, ToolError> {
+    async fn finished(&self, name: &str, result: Result<Value>) -> Result<Value> {
         let recorded = match &result {
             Ok(value) => json!({"ok": true, "output": value}),
-            Err(error) => json!({"ok": false, "error": error.to_string()}),
+            Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
         };
         let receipt = record(
             &self.events,
@@ -280,8 +251,7 @@ impl RunTools {
             json!({"name":name,"result":recorded,
             "view":self.workspace_context["version"],"snapshot_id":self.snapshot.id}),
         )
-        .await
-        .map_err(|error| ToolError(error.to_string()))?;
+        .await?;
         result.map(|mut value| {
             if let Some(object) = value.as_object_mut() {
                 object.insert("receipt_id".into(), receipt.into());
@@ -314,27 +284,24 @@ pub enum ContextRead {
     },
 }
 
-fn validate_lines(lines: &[String]) -> Result<(), ToolError> {
-    if lines.is_empty() {
-        return Err(ToolError(
-            "replacement_lines must be nonempty; use [\"\"] for an empty buffer".into(),
-        ));
-    }
+fn validate_lines(lines: &[String]) -> Result<()> {
+    ensure!(
+        !lines.is_empty(),
+        "replacement_lines must be nonempty; use [\"\"] for an empty buffer"
+    );
     let mut bytes = lines.len() - 1;
     for line in lines {
-        if line.contains(['\n', '\0']) {
-            return Err(ToolError(
-                "buffer lines must not contain embedded LF or NUL characters".into(),
-            ));
-        }
+        ensure!(
+            !line.contains(['\n', '\0']),
+            "buffer lines must not contain embedded LF or NUL characters"
+        );
         bytes = bytes
             .checked_add(line.len())
-            .ok_or_else(|| ToolError("buffer exceeds the size limit".into()))?;
-        if bytes > MAX_BUFFER_BYTES {
-            return Err(ToolError(format!(
-                "buffer exceeds the {MAX_BUFFER_BYTES}-byte UTF-8 size limit"
-            )));
-        }
+            .context("buffer exceeds the size limit")?;
+        ensure!(
+            bytes <= MAX_BUFFER_BYTES,
+            "buffer exceeds the {MAX_BUFFER_BYTES}-byte UTF-8 size limit"
+        );
     }
     Ok(())
 }
@@ -645,7 +612,7 @@ impl Connection {
                     name,
                 )
                 .await?;
-                Ok(tools.lookup(name, args, query).await?)
+                tools.lookup(name, args, query).await
             }
             Permission::Message | Permission::SpawnAgent => bail!("unsupported ACP request"),
         }
@@ -998,6 +965,32 @@ mod tests {
             replacement_lines: lines,
             reason: "Explain the entry point".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn durable_acknowledgement_preserves_the_error_source() -> Result<()> {
+        let (events, mut receiver) = mpsc::channel(1);
+        let worker = tokio::spawn(async move { record(&events, "tool.result", json!({})).await });
+        let Some(AgentEvent::Durable {
+            acknowledgement, ..
+        }) = receiver.recv().await
+        else {
+            bail!("expected a durable event");
+        };
+        let cause = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let error = anyhow::Error::new(cause).context("cannot persist receipt");
+        ensure!(
+            acknowledgement.send(Err(error)).is_ok(),
+            "worker disconnected"
+        );
+
+        let error = worker.await?.err().context("expected a storage error")?;
+        assert_eq!(error.to_string(), "cannot persist receipt");
+        let source = error
+            .downcast_ref::<std::io::Error>()
+            .context("lost I/O source")?;
+        assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        Ok(())
     }
 
     #[test]

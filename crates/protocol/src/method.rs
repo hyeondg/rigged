@@ -1,5 +1,6 @@
 use std::fmt;
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 // These names are also part of stored request fingerprints and replicated history.
@@ -225,7 +226,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn methods_round_trip_on_the_wire_and_in_storage() -> anyhow::Result<()> {
+    fn methods_round_trip_on_the_wire_and_in_storage() -> Result<()> {
         for &(method, wire) in METHODS {
             assert_eq!(Method::from_wire(wire), method);
             assert_eq!(method.as_str(), wire);
@@ -236,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_methods_can_be_rejected_with_the_request_id() -> anyhow::Result<()> {
+    fn unknown_methods_can_be_rejected_with_the_request_id() -> Result<()> {
         let request: crate::Request =
             serde_json::from_str(r#"{"v":1,"id":"42","method":"document.unsupported"}"#)?;
         assert_eq!(request.id, "42");

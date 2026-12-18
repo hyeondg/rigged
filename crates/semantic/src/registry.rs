@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use coordinates::syntax::range as node_range;
 use libloading::Library;
 use serde::Deserialize;
@@ -153,7 +153,14 @@ impl SemanticIndex {
             let parser_path = resolve_path(base, &config.parser);
             let (grammar, status, diagnostic) = match load_grammar(&config, base, &parser_path) {
                 Ok(grammar) => (Some(grammar), "ready", None),
-                Err((status, message)) => (None, status, Some(message)),
+                Err(error) => {
+                    let status = match error.downcast_ref::<GrammarContext>() {
+                        Some(GrammarContext::ReadParser(_)) => "parser_unavailable",
+                        Some(GrammarContext::Query(_)) => "query_error",
+                        None => "parser_error",
+                    };
+                    (None, status, Some(format!("{error:#}")))
+                }
             };
             entries.insert(
                 config.name.clone(),
@@ -304,9 +311,9 @@ impl SemanticIndex {
         let language = match self.selected_language(document_id, path) {
             Ok(Some(language)) => language,
             Ok(None) => return Ok(Arc::new(blank())),
-            Err(message) => {
+            Err(error) => {
                 return Ok(Arc::new(ParsedDocument {
-                    diagnostic: Some(message),
+                    diagnostic: Some(error.to_string()),
                     ..blank()
                 }));
             }
@@ -469,11 +476,7 @@ impl SemanticIndex {
         Ok(output)
     }
 
-    fn selected_language(
-        &self,
-        id: &str,
-        path: &str,
-    ) -> std::result::Result<Option<String>, String> {
+    fn selected_language(&self, id: &str, path: &str) -> Result<Option<String>> {
         if let Some(language) = self.bindings.get(id).or_else(|| self.paths.get(path)) {
             return Ok(Some(language.clone()));
         }
@@ -501,16 +504,13 @@ impl SemanticIndex {
         match matches.as_slice() {
             [] => Ok(None),
             [entry] => Ok(Some(entry.config.name.clone())),
-            _ => Err(
-                "Several configured languages match this path; bind a language explicitly".into(),
-            ),
+            _ => bail!("Several configured languages match this path; bind a language explicitly"),
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture(name: &str, language: Language, query: Option<&str>) -> Result<Self> {
-        let grammar = finish_grammar(language, None, "test-artifact", "test-symbol", query)
-            .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        let grammar = finish_grammar(language, None, "test-artifact", "test-symbol", query)?;
         let config = LanguageConfig {
             name: name.into(),
             parser: PathBuf::new(),
@@ -534,7 +534,20 @@ impl SemanticIndex {
     }
 }
 
-type LoadResult<T> = std::result::Result<T, (&'static str, String)>;
+#[derive(Debug)]
+enum GrammarContext {
+    ReadParser(PathBuf),
+    Query(String),
+}
+
+impl std::fmt::Display for GrammarContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadParser(path) => write!(formatter, "Cannot read parser {}", path.display()),
+            Self::Query(message) => formatter.write_str(message),
+        }
+    }
+}
 
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
@@ -547,6 +560,7 @@ fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
+
 fn resolve_path(base: &Path, path: &Path) -> PathBuf {
     let path = if path.is_absolute() {
         path.to_owned()
@@ -555,36 +569,25 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
     };
     fs::canonicalize(&path).unwrap_or(path)
 }
-fn load_grammar(config: &LanguageConfig, base: &Path, path: &Path) -> LoadResult<LoadedGrammar> {
-    let artifact = fs::read(path).map_err(|e| {
-        (
-            "parser_unavailable",
-            format!("Cannot read parser {}: {e}", path.display()),
-        )
-    })?;
+
+fn load_grammar(config: &LanguageConfig, base: &Path, path: &Path) -> Result<LoadedGrammar> {
+    let artifact = fs::read(path).with_context(|| GrammarContext::ReadParser(path.to_owned()))?;
     let symbol = config
         .symbol
         .clone()
         .unwrap_or_else(|| format!("tree_sitter_{}", config.name.replace('-', "_")));
     // SAFETY: this entry comes only from trusted local startup configuration.
     // Loading native code is intentionally never reachable through replication.
-    let library = unsafe { Library::new(path) }
-        .map_err(|e| ("parser_error", format!("Cannot load native parser: {e}")))?;
+    let library = unsafe { Library::new(path) }.context("Cannot load native parser")?;
     let language = {
         let builder: libloading::Symbol<'_, unsafe extern "C" fn() -> *const ()> =
-            unsafe { library.get(symbol.as_bytes()) }.map_err(|e| {
-                (
-                    "parser_error",
-                    format!("Missing grammar symbol {symbol}: {e}"),
-                )
-            })?;
+            unsafe { library.get(symbol.as_bytes()) }
+                .with_context(|| format!("Missing grammar symbol {symbol}"))?;
         let pointer = unsafe { builder() };
-        if pointer.is_null() {
-            return Err((
-                "parser_error",
-                format!("Grammar symbol {symbol} returned a null language"),
-            ));
-        }
+        ensure!(
+            !pointer.is_null(),
+            "Grammar symbol {symbol} returned a null language"
+        );
         // SAFETY: the configured export must be a Tree-sitter grammar function.
         // The owning Library remains live until after Query and Language drop.
         unsafe { Language::from_raw(pointer.cast()) }
@@ -593,7 +596,7 @@ fn load_grammar(config: &LanguageConfig, base: &Path, path: &Path) -> LoadResult
         (Some(source), _) => Some(source.clone()),
         (_, Some(path)) => Some(
             fs::read_to_string(resolve_path(base, path))
-                .map_err(|e| ("query_error", format!("Cannot read extraction query: {e}")))?,
+                .with_context(|| GrammarContext::Query("Cannot read extraction query".into()))?,
         ),
         _ => None,
     };
@@ -605,13 +608,14 @@ fn load_grammar(config: &LanguageConfig, base: &Path, path: &Path) -> LoadResult
         query.as_deref(),
     )
 }
+
 fn finish_grammar(
     language: Language,
     library: Option<Library>,
     artifact_hash: &str,
     symbol: &str,
     source: Option<&str>,
-) -> LoadResult<LoadedGrammar> {
+) -> Result<LoadedGrammar> {
     // Establish the owning drop order immediately, including all early errors.
     // Independent function parameters would otherwise drop in reverse order.
     let mut grammar = LoadedGrammar {
@@ -630,69 +634,57 @@ fn finish_grammar(
         _library: library,
     };
     let abi = grammar.language.abi_version();
-    if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
-        .contains(&abi)
-    {
-        return Err((
-            "parser_error",
-            format!(
-                "Parser ABI {abi} is unsupported; supported {}..={}",
-                tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
-                tree_sitter::LANGUAGE_VERSION
-            ),
-        ));
-    }
-    Parser::new()
-        .set_language(&grammar.language)
-        .map_err(|e| ("parser_error", e.to_string()))?;
+    ensure!(
+        (tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
+            .contains(&abi),
+        "Parser ABI {abi} is unsupported; supported {}..={}",
+        tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
+        tree_sitter::LANGUAGE_VERSION
+    );
+    Parser::new().set_language(&grammar.language)?;
     grammar.query = source
         .map(|source| compile_query(&grammar.language, source))
         .transpose()?;
     grammar.fingerprint = hash(
         serde_json::to_string(&json!({"adapter":ADAPTER,"artifact":artifact_hash,
-        "symbol":symbol,"query":grammar.query_hash,"mode":grammar.mode}))
-        .unwrap()
+        "symbol":symbol,"query":grammar.query_hash,"mode":grammar.mode}))?
         .as_bytes(),
     );
     Ok(grammar)
 }
-fn compile_query(language: &Language, source: &str) -> LoadResult<Query> {
+
+fn compile_query(language: &Language, source: &str) -> Result<Query> {
     for line in source.lines().map(str::trim) {
         if line.starts_with(';')
             && (line.trim_start_matches(';').trim().starts_with("inherits:")
                 || line.trim_start_matches(';').trim() == "extends")
         {
-            return Err((
-                "query_error",
-                "Editor query inheritance must be resolved into the startup manifest before loading".into(),
+            bail!(GrammarContext::Query(
+                "Editor query inheritance must be resolved into the startup manifest before loading".into()
             ));
         }
     }
     let query = Query::new(language, source)
-        .map_err(|e| ("query_error", format!("Invalid extraction query: {e}")))?;
-    if !query
-        .capture_names()
-        .iter()
-        .any(|name| name.starts_with("definition.") && name.len() > 11)
-        || !query.capture_names().contains(&"name")
-    {
-        return Err((
-            "query_error",
-            "Extraction query requires @definition.<kind> and @name captures".into(),
-        ));
-    }
+        .with_context(|| GrammarContext::Query("Invalid extraction query".into()))?;
+    ensure!(
+        query
+            .capture_names()
+            .iter()
+            .any(|name| name.starts_with("definition.") && name.len() > 11)
+            && query.capture_names().contains(&"name"),
+        GrammarContext::Query(
+            "Extraction query requires @definition.<kind> and @name captures".into()
+        )
+    );
     for pattern in 0..query.pattern_count() {
-        if !query.general_predicates(pattern).is_empty()
-            || !query.property_predicates(pattern).is_empty()
-            || !query.property_settings(pattern).is_empty()
-        {
-            return Err((
-                "query_error",
-                format!(
-                    "Unsupported query predicate/directive in pattern {pattern}; only standard text predicates are supported"
-                ),
-            ));
-        }
+        ensure!(
+            query.general_predicates(pattern).is_empty()
+                && query.property_predicates(pattern).is_empty()
+                && query.property_settings(pattern).is_empty(),
+            GrammarContext::Query(format!(
+                "Unsupported query predicate/directive in pattern {pattern}; only standard text predicates are supported"
+            ))
+        );
     }
     Ok(query)
 }
