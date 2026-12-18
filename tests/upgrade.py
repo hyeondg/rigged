@@ -11,13 +11,12 @@ import shared
 
 def upgrade_history(root: Path, baseline: Path):
     db = root / "old.sqlite3"
-    protocol.BINARY = baseline.resolve()
     config = root / "legacy-agents.json"
     config.write_text(
         '{"default":"test","agents":{"test":{"command":"/bin/false","args":[]}}}'
     )
     seed = dict(op_id=protocol.fixture_uuid("open"), path="a.txt", text="original\n")
-    old = protocol.Client(root, db, acp_config=config)
+    old = protocol.Client(root, db, acp_config=config, binary=baseline.resolve())
     try:
         view = old.request("document.open", seed)
         comment = dict(
@@ -41,7 +40,6 @@ def upgrade_history(root: Path, baseline: Path):
     finally:
         old.close()
 
-    protocol.BINARY = shared.BIN
     rejected = subprocess.run(
         [shared.BIN, "serve", "--db", db, "--root", root],
         input=b"",
@@ -51,7 +49,7 @@ def upgrade_history(root: Path, baseline: Path):
     assert rejected.returncode != 0 and b"unsupported_format" in rejected.stderr, (
         rejected
     )
-    replica = protocol.Client(root, root / "replica.sqlite3")
+    replica = protocol.Client(root, root / "replica.sqlite3", binary=shared.BIN)
     try:
         before = replica.request("thread.read")
         result = replica.request_raw(
@@ -63,8 +61,7 @@ def upgrade_history(root: Path, baseline: Path):
     finally:
         replica.close()
 
-    protocol.BINARY = baseline.resolve()
-    original = protocol.Client(root, db, acp_config=config)
+    original = protocol.Client(root, db, acp_config=config, binary=baseline.resolve())
     try:
         assert original.request("document.open", seed) == view
         assert original.request("annotation.create", comment) == thread

@@ -13,10 +13,11 @@ from protocol import fixture_uuid
 import uuid
 import sqlite3
 from protocol import Client
+from shared import BIN, LEGACY
 from parser_fixtures import RUST_QUERY, rust_language, write_config
 
 
-class WorkspaceTests(unittest.TestCase):
+class WorkspaceFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="teammates-workspace-")
         self.addCleanup(self.temp.cleanup)
@@ -33,6 +34,7 @@ class WorkspaceTests(unittest.TestCase):
             root,
             self.root / (name + ".sqlite3"),
             treesitter_config=self.treesitter_config,
+            binary=self.binary,
         )
         self.addCleanup(client.close)
         client.request("hello")
@@ -98,6 +100,10 @@ class WorkspaceTests(unittest.TestCase):
             **extra,
         )
         return self.a.request("annotation.assign", request), request
+
+
+class WorkspaceTests(WorkspaceFixture):
+    binary = BIN
 
     def test_integration_composes_rename_and_disjoint_edits_without_child_discussions(
         self,
@@ -350,34 +356,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(source["text"], original["text"])
         self.assertEqual(source["path"], original["path"])
         self.assertEqual(
-            self.a.request("memory.search", {"query": "backoff"}), {"events": []}
+            self.a.request_raw("memory.search", {"query": "backoff"})["error"]["code"],
+            "unknown_method",
         )
         self.assertEqual(self.a.request("memory.for_thread")["next"], 2)
-
-    def test_assign_two_agents_to_one_thread(self):
-        doc = self.open("fn main() {}\n")
-        note = self.annotate(doc, "main", body="Review this function.")
-        target = {"annotation_id": note["annotation_id"]}
-        rejected = self.a.request_raw(
-            "annotation.assign",
-            dict(target, op_id=fixture_uuid("invalid"), command="./unregistered"),
-        )
-        self.assertEqual(rejected["error"]["code"], "agent_configuration")
-        self.assertEqual(self.a.request("task.list")["tasks"], [])
-        tasks = [
-            self.mutate(self.a, "annotation.assign", dict(target, agent_id=agent))
-            for agent in ("review", "teammates")
-        ]
-        self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
-        self.assertNotEqual(tasks[0]["assignee"]["id"], tasks[1]["assignee"]["id"])
-        self.assertEqual(tasks[0]["assignee"]["name"], "Code Reviewer")
-        for task, status in zip(tasks, ("completed", "awaiting_review")):
-            run = self.a.event("run.completed", task["run_id"])
-            self.assertEqual(run["agent_id"], task["agent_id"])
-            self.assertEqual(run["actor"], task["assignee"])
-            info = self.a.request("task.get", {"task_id": task["id"]})
-            self.assertEqual(info["status"], status)
-        self.assertEqual(self.read(doc)["text"], doc["text"])
 
     def test_two_process_offline_edits_and_annotations_converge_after_restart(self):
         doc = self.open("fn café() { value(); }\n")
@@ -444,6 +426,35 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(ambiguous["semantic_resolution"]["status"], "ambiguous")
         self.assertEqual(ambiguous["original"]["quote"], code)
+
+
+class AssignmentTests(WorkspaceFixture):
+    binary = LEGACY
+
+    def test_assign_two_agents_to_one_thread(self):
+        doc = self.open("fn main() {}\n")
+        note = self.annotate(doc, "main", body="Review this function.")
+        target = {"annotation_id": note["annotation_id"]}
+        rejected = self.a.request_raw(
+            "annotation.assign",
+            dict(target, op_id=fixture_uuid("invalid"), command="./unregistered"),
+        )
+        self.assertEqual(rejected["error"]["code"], "agent_configuration")
+        self.assertEqual(self.a.request("task.list")["tasks"], [])
+        tasks = [
+            self.mutate(self.a, "annotation.assign", dict(target, agent_id=agent))
+            for agent in ("review", "teammates")
+        ]
+        self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
+        self.assertNotEqual(tasks[0]["assignee"]["id"], tasks[1]["assignee"]["id"])
+        self.assertEqual(tasks[0]["assignee"]["name"], "Code Reviewer")
+        for task, status in zip(tasks, ("completed", "awaiting_review")):
+            run = self.a.event("run.completed", task["run_id"])
+            self.assertEqual(run["agent_id"], task["agent_id"])
+            self.assertEqual(run["actor"], task["assignee"])
+            info = self.a.request("task.get", {"task_id": task["id"]})
+            self.assertEqual(info["status"], status)
+        self.assertEqual(self.read(doc)["text"], doc["text"])
 
     def test_plain_comments_do_not_dispatch_and_review_assignment_is_once(self):
         text = "fn main() {}\n"

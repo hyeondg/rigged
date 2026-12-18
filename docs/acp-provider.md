@@ -247,7 +247,11 @@ command agents, historical upgrades, interrupted jobs, schedules and child
 verification. [The original 92 wire names](../tests/v1-methods.txt) and
 [method inventory](design/acp-v2-methods.md) define the compatibility baseline.
 
-The [delivery plan](design/acp-v2-provider.md#delivery-order) keeps v1 editor
-workflows available during migration. Guest access, scheduling migration
-and removal of the chat bridge remain outside this provider release. The binary still links the compatibility
-runtime. The provider does not start it.
+The [production CLI](../crates/teammates/README.md) excludes the
+compatibility runtime and Rig from its dependency graph. Build it alone
+with `cargo build --locked -p teammates`. Use `cargo build --workspace --locked`
+to include both agent executables for process tests. The
+[delivery plan](design/acp-v2-provider.md#delivery-order) tracks direct
+editor conversations, guest provider access and automation migration.
+Only [teammates-legacy](../crates/legacy/README.md) can translate a chat
+prompt into a v1 job.

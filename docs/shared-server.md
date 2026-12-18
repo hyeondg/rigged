@@ -305,12 +305,12 @@ development dependencies. The host test needs a display, or use
 `VSCODE_VERSION=1.96.0` for the minimum host or leave it unset for stable.
 `CODE_BIN` selects an already installed executable. The test invokes native
 extension commands in VS Code and starts real headless Neovim against the
-same owner with a test ACP agent. It verifies a frozen selection, switching editor
-views, reply, Resolve/Reopen, disconnect, overlapping changes, offline
-evidence, convergence, unchanged disk bytes, cross-file rebinding and
-one explicit ACP assignment. To verify database compatibility, build the
-audited revision in another checkout and run
-`python3 tests/upgrade.py /path/to/audited/target/debug/teammates` from this
+same owner. The suite runs once with the production workspace and once
+with the compatibility owner and a test ACP agent. It checks convergence,
+unchanged disk bytes, selection, rebinding, reply, offline recovery, child
+review and the assignment capability boundary. To verify the pre-rename
+format boundary, build revision `ee164ee` in another directory and run
+`python3 tests/upgrade.py /path/to/baseline/target/debug/rigged` from this
 checkout. The test uses a fresh temporary database.
 
 Initial limits are 1 MiB per document, 64 KiB per body or quotation, and

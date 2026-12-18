@@ -105,5 +105,5 @@ cargo test --locked -p protocol delegation_never_expands_either_set_of_grants
 
 The unit tests cover version namespaces, wire spellings, actor decoding
 and policy composition. For a client change, also build the binary with
-`cargo build --locked` and run [tests/protocol.py](../../tests/protocol.py)
+`cargo build --workspace --locked` and run [tests/protocol.py](../../tests/protocol.py)
 with Python 3.

@@ -145,7 +145,7 @@ def serve():
             send({"id": message["id"], "result": result})
 
 
-class LanguageServerTests(unittest.TestCase):
+class LanguageServerFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -162,7 +162,7 @@ class LanguageServerTests(unittest.TestCase):
         manifest.write_text(json.dumps({"schema_version": 1, "servers": [config]}))
         process = subprocess.Popen(
             [
-                LEGACY if "assignment" in self._testMethodName else BIN,
+                self.binary,
                 "serve",
                 "--socket",
                 socket,
@@ -229,6 +229,10 @@ class LanguageServerTests(unittest.TestCase):
             edits=[{"start": 0, "end": 0, "text": " "}],
         )
 
+
+class LanguageServerTests(LanguageServerFixture):
+    binary = BIN
+
     def test_cross_file_source_discussion_positions_and_lenses(self):
         self.assertIn("lsp_selection_context", self.a.hello["capabilities"])
         page = self.select()
@@ -268,63 +272,6 @@ class LanguageServerTests(unittest.TestCase):
             )["original"]["quote"],
             "work",
         )
-
-    def test_assignment_pins_cross_file_context_before_task_record(self):
-        focal = self.a.call(
-            "annotation.create",
-            **self.seed,
-            op_id=fixture_uuid("focal"),
-            body="explain run",
-        )
-        seed = dict(annotation_id=focal["annotation_id"], version=focal["version"])
-        page = self.a.call("context.selection", **seed)
-        task = self.a.call(
-            "annotation.assign",
-            annotation_id=focal["annotation_id"],
-            op_id=fixture_uuid("assign"),
-            agent_id="teammates",
-        )
-        self.assertEqual(task["base_version"], focal["version"])
-        (self.root / "crash").touch()
-        before = (self.root / "methods").read_text()
-        pinned = self.b.call("run.context", run_id=task["run_id"])
-        self.assertEqual(pinned["selection"], page)
-        self.assertEqual(
-            pinned["selection"]["lsp"]["regions"][0]["preview"]["threads"][0][
-                "annotation_id"
-            ],
-            self.note["annotation_id"],
-        )
-        self.assertEqual((self.root / "methods").read_text(), before)
-
-    def test_changed_assignment_rejects_before_recording_task(self):
-        focal = self.a.call(
-            "annotation.create",
-            **self.seed,
-            op_id=fixture_uuid("focal"),
-            body="explain run",
-        )
-        delay = self.root / "delay"
-        delay.touch()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            assignment = pool.submit(
-                self.a.call,
-                "annotation.assign",
-                annotation_id=focal["annotation_id"],
-                op_id=fixture_uuid("assign"),
-                agent_id="teammates",
-            )
-            for _ in range(200):
-                if (self.root / "waiting").exists():
-                    break
-                time.sleep(0.005)
-            self.assertTrue((self.root / "waiting").exists())
-            self.edit()
-            delay.unlink()
-            with self.assertRaisesRegex(ValueError, "unresolved_target"):
-                assignment.result(timeout=4)
-        self.assertEqual(self.b.call("task.list")["tasks"], [])
-        self.assertEqual(self.b.call("session.list")["sessions"], [])
 
     def test_stale_result_does_not_block_edits_or_mix_frontiers(self):
         delay = self.root / "delay"
@@ -421,6 +368,67 @@ class LanguageServerTests(unittest.TestCase):
         self.assertEqual(page["coverage"]["lsp"], "partial")
         self.assertEqual(len(page["lsp"]["links"]), 4)
         self.assertNotIn("outside", json.dumps(page))
+
+
+class AssignmentTests(LanguageServerFixture):
+    binary = LEGACY
+
+    def test_assignment_pins_cross_file_context_before_task_record(self):
+        focal = self.a.call(
+            "annotation.create",
+            **self.seed,
+            op_id=fixture_uuid("focal"),
+            body="explain run",
+        )
+        seed = dict(annotation_id=focal["annotation_id"], version=focal["version"])
+        page = self.a.call("context.selection", **seed)
+        task = self.a.call(
+            "annotation.assign",
+            annotation_id=focal["annotation_id"],
+            op_id=fixture_uuid("assign"),
+            agent_id="teammates",
+        )
+        self.assertEqual(task["base_version"], focal["version"])
+        (self.root / "crash").touch()
+        before = (self.root / "methods").read_text()
+        pinned = self.b.call("run.context", run_id=task["run_id"])
+        self.assertEqual(pinned["selection"], page)
+        self.assertEqual(
+            pinned["selection"]["lsp"]["regions"][0]["preview"]["threads"][0][
+                "annotation_id"
+            ],
+            self.note["annotation_id"],
+        )
+        self.assertEqual((self.root / "methods").read_text(), before)
+
+    def test_changed_assignment_rejects_before_recording_task(self):
+        focal = self.a.call(
+            "annotation.create",
+            **self.seed,
+            op_id=fixture_uuid("focal"),
+            body="explain run",
+        )
+        delay = self.root / "delay"
+        delay.touch()
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            assignment = pool.submit(
+                self.a.call,
+                "annotation.assign",
+                annotation_id=focal["annotation_id"],
+                op_id=fixture_uuid("assign"),
+                agent_id="teammates",
+            )
+            for _ in range(200):
+                if (self.root / "waiting").exists():
+                    break
+                time.sleep(0.005)
+            self.assertTrue((self.root / "waiting").exists())
+            self.edit()
+            delay.unlink()
+            with self.assertRaisesRegex(ValueError, "unresolved_target"):
+                assignment.result(timeout=4)
+        self.assertEqual(self.b.call("task.list")["tasks"], [])
+        self.assertEqual(self.b.call("session.list")["sessions"], [])
 
 
 if __name__ == "__main__":

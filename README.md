@@ -542,7 +542,7 @@ To register executable agents over stdio, follow these steps.
    }
    ```
 
-3. Restart the owner (`just serve`, the F5 session or your private sidecar).
+3. Restart `teammates-legacy serve`. The F5 host and `just serve` run the workspace owner.
    Teammates resolves bare command names on the owner's PATH and relative
    paths such as `./bin/agent` from the configuration directory. Each
    argument is a separate string. IDs accept 1–64 ASCII letters, digits,
@@ -1037,11 +1037,11 @@ Never start a second owner on a running server's database.
 
 ## Development
 
-The [Cargo workspace](Cargo.toml) builds `crates/teammates` by default.
-`cargo build --locked` and `cargo run --locked -- --help` still work from
-the root. Use `--workspace` to include all ten crates in checks and tests.
+The [Cargo workspace](Cargo.toml) builds `teammates` and `teammates-rig` by
+default. Run `cargo run -p teammates --locked -- --help` for owner commands.
+Use `--workspace` to include the compatibility executable in checks and tests.
 For a focused test, run `cargo test --locked -p workspace` or
-`cargo test --locked -p teammates --test rig_acp`. See the
+`cargo test --locked -p teammates-legacy --test rig_acp`. See the
 [crate guide](#repository-guide) for dependency boundaries.
 
 Run the following checks from the repository root with
@@ -1053,7 +1053,7 @@ Set `TEAMMATES_TEST_PARSER_ROOT` to a directory containing
 cargo +nightly fmt --all -- --check
 ./script/clippy
 cargo test --workspace --locked
-cargo build --locked
+cargo build --locked --workspace
 export TEAMMATES_BIN="$PWD/target/debug/teammates"
 python3 tests/protocol.py
 python3 tests/workspace.py
@@ -1082,9 +1082,9 @@ Teammates sidebar opens automatically. Wait for **Local debug server** to show
 Set breakpoints in `extensions/vscode/src` and open a tracked file in the
 new window. To reopen the sidebar, run **Teammates: Configure Connection**.
 
-The development host opens this checkout with a private Unix socket and
-the owner’s configured ACP agents. It uses a temporary database and offline journal. **Stopping
-the host discards its threads, sessions and queued changes.** Files you save
+The development host opens this checkout with a private Unix socket,
+a temporary database and an offline journal. **Stopping the host discards
+its threads and queued changes.** Files you save
 in the editor still change the checkout. Your usual server and VS Code
 settings stay separate.
 
@@ -1162,7 +1162,7 @@ dependencies among members of the root workspace.
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the
-dependent Run. The service starts an [ACP session](crates/agent/src/agent.rs)
+dependent Run. The compatibility executable starts an [ACP session](crates/agent/src/agent.rs)
 after commit. This keeps the store independent of the CRDT and model clients.
 All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.

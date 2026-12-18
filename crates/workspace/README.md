@@ -133,8 +133,11 @@ restart while the undo stacks are session-local.
 ## Reviewing a child Thread
 
 Use `thread.fork` for an independent branch. `stage_fork` lets the store
-include a fork in a larger transaction. To integrate a file, call
-`Workspace::integration` with the store for this workspace.
+include a fork in a larger transaction. The owner calls
+`Workspace::integrate_threads`. Its `integration.list` query discovers
+unintegrated children by file Delta without reading task tables. Only the
+compatibility executable calls `Workspace::integration` with a job store
+to include eligible task drafts.
 
 1. `integration.prepare` compares the fork base, current parent and direct
    child, optionally using a completed task run's pending draft.
@@ -159,7 +162,7 @@ and independent replicas.
 cargo test --locked -p workspace
 cargo test --locked -p workspace version_scope_and_fork_ancestry_are_independent_checks
 cargo test --locked -p workspace failed_checkpoint_keeps_the_published_projection
-cargo build --locked
+cargo build --workspace --locked
 python3 tests/workspace.py
 ```
 
