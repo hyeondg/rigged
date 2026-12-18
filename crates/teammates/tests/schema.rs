@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use assignment::Assignments;
 use protocol::Method;
 use rusqlite::Connection;
 use serde_json::json;
@@ -44,9 +43,8 @@ fn migration_history() -> Result<String> {
 }
 
 fn migrate(path: &Path, root: &Path) -> Result<()> {
-    let _store = Store::open(path, root)?;
+    let _store = Store::open_workspace(path, root)?;
     let _workspace = Workspace::open(path, root)?;
-    let _assignments = Assignments::open(path)?;
     Ok(())
 }
 

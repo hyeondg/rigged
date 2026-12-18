@@ -57,12 +57,13 @@ impl Controller {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        let request = json!({"v":1,"id":method,"method":method,"params":params});
+        let request = json!({"jsonrpc":"2.0","id":method,"method":method,"params":params});
         self.input
             .write_all(format!("{request}\n").as_bytes())
             .await?;
         loop {
             let response = self.next().await?;
+            ensure!(response["jsonrpc"] == "2.0", "{response}");
             if response["id"] == method {
                 ensure!(response.get("result").is_some(), "{response}");
                 return Ok(response["result"].clone());
@@ -109,7 +110,6 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         .arg("--db")
         .arg(db)
         .env("TEAMMATES_ACP_CONFIG", &config)
-        .env_remove("TEAMMATES_NATIVE_CONFIG")
         .env("TEST_RIG_TOKEN", "fixture-token")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -153,7 +153,15 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
             "workspace_id": cursor["workspace_id"],
             "stream_id": cursor["stream_id"]
         });
-        controller.request("hello", enrollment).await?;
+        let init=controller.request("initialize",json!({"protocolVersion":2,"capabilities":{},"info":{"name":"fixture","version":"1"}})).await?;
+        ensure!(
+            init["protocolVersion"] == 2
+                && init["capabilities"]["_meta"]["teammates/jobs"]["version"] == 1,
+            "expected ACP job extension"
+        );
+        controller
+            .request("_teammates/jobs.attach", enrollment)
+            .await?;
         let task = json!({
             "op_id": Uuid::new_v4(),
             "actor_id": "review",
@@ -162,21 +170,25 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
             "file_id": document["document_id"],
             "prompt": "Read the file."
         });
-        let run = controller.request("agent.start", task).await?;
+        let run = controller.request("_teammates/jobs.submit", task).await?;
         let scope = json!({"run_id":run["run_id"],"thread_id":thread});
         loop {
             let event = controller.next().await?;
-            if event["event"] == "agent.progress" && event["data"]["run_id"] == run["run_id"] {
-                let kind = &event["data"]["kind"];
+            if event["method"] == "_teammates/jobs.progress"
+                && event["params"]["run_id"] == run["run_id"]
+            {
+                let kind = &event["params"]["kind"];
                 ensure!(kind != "run.failed" && kind != "run.cancelled", "{event}");
                 if kind == "run.completed" {
                     break;
                 }
             }
         }
-        let task = controller.request("agent.get", scope.clone()).await?;
+        let task = controller
+            .request("_teammates/jobs.get", scope.clone())
+            .await?;
         assert_eq!(task["answer"], "Read the assigned version.");
-        let resumed = controller.request("agent.events", scope).await?;
+        let resumed = controller.request("_teammates/jobs.events", scope).await?;
         let events = resumed["events"].as_array().context("task events")?;
         for kind in [
             "acp.request_prepared",

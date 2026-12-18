@@ -5,7 +5,7 @@ use tokio::sync::oneshot;
 use super::*;
 
 pub(super) enum Invocation {
-    Session(oneshot::Sender<bool>),
+    Context(oneshot::Sender<bool>),
     Task(Box<coordinator::RequestMessage>),
 }
 
@@ -72,7 +72,7 @@ impl Service {
                 drop(sender.send(RuntimeMessage::Expire(id)).await);
             }
         });
-        self.emit("permission.requested", data).await
+        self.emit("jobs.permission", data).await
     }
 
     pub(super) fn forget_confirmations(&mut self, run: &str) {
@@ -113,7 +113,7 @@ impl Service {
             .remove(id)
             .context("missing pending request")?;
         match pending.invocation {
-            Invocation::Session(reply) => drop(reply.send(allowed)),
+            Invocation::Context(reply) => drop(reply.send(allowed)),
             Invocation::Task(message) => self.execute_tool(*message, allowed).await?,
         }
         ensure!(!allow || !expired, "permission_denied: expired request");

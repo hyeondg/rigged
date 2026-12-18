@@ -13,7 +13,7 @@ open tracked text files with that server, including dirty contents.
 The default owner provides document synchronization, discussions, history
 and child review. Use a separate [ACP v2 agent connection](../../docs/acp-provider.md)
 for conversations. Assignment, agent review and scheduling commands require
-the [automation client](../../crates/automation/README.md). Keep the workspace
+the [automation client](../../crates/automation/README.md). The extension negotiates ACP v2 and checks the [jobs capability](../../docs/protocol.md#private-acp-v2-jobs) on a separate connection. Only that connection can deliver tool permission prompts. Keep the workspace
 socket configured and set `teammates.automationSockets` in user settings.
 
 ```json

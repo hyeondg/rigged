@@ -334,6 +334,9 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("acp", self.attached)
         legacy = Path(__file__).with_name("v1-methods.txt").read_text().splitlines()
         for name in legacy + [
+            "jobs.submit",
+            "jobs.attach",
+            "jobs.decide",
             "event",
             "workspace.available",
             "thread.available",

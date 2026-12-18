@@ -51,25 +51,27 @@ the workspace against the database before recovery. A child Memory lookup
 gets a fresh attachment to that Thread. Neither the workspace socket nor
 the automation control channel is handed to the model.
 
-The private editor protocol uses the local [JSONL envelope](../../docs/protocol.md).
-Start with `hello` carrying `client_instance_id`, `workspace_id` and `stream_id`
-from the original workspace enrollment. Never send editor controls to an
-ACP agent. The client rejects `session.*`, `run.*`, generic workspace requests
-and arbitrary provider forwarding.
+[jobs.rs](src/jobs.rs) accepts only the [private ACP v2 jobs extension](../../docs/protocol.md#private-acp-v2-jobs)
+on the automation socket or stdio. Send `initialize`, check the advertised
+`teammates/jobs` methods and call `_teammates/jobs.attach` with the workspace
+identity. Check all three returned IDs before submitting work. The endpoint
+does not accept workspace requests or chat sessions. A job's `op_id` and
+editor identity survive reconnects. The JSON-RPC request ID correlates one
+request and response on one connection.
 
 | Editor operation | Effect |
 | --- | --- |
-| `agent.list`, `actor.list` | Inspect local profiles and effective permissions. |
-| `annotation.assign` | Resolve a single current target and pin the discussion through the provider. Review mode only. |
-| `agent.start` | Submit a pinned file task or a selection question. The response identifies the actual execution Thread. |
-| `task.get`, `task.list` | Inspect one assignment or up to 50 recent assignments, starting at `offset`. |
-| `agent.get`, `agent.events`, `agent.cancel` | Inspect a job, page its durable events or withdraw it at its current generation. |
-| `permission.respond` | Resolve an outstanding one-time tool decision. A late answer or a cancelled job cannot authorize a tool. |
-| `task.handoff`, `task.accept` | Offer and atomically transfer work to an allowed successor. |
-| `responsibility.*` | Manage and inspect plans, occurrences and feedback. |
+| `_teammates/jobs.agents`, `_teammates/jobs.actors` | Inspect local profiles and effective permissions. |
+| `_teammates/jobs.assign` | Resolve a single current target and pin the discussion through the provider. Review mode only. |
+| `_teammates/jobs.submit` | Submit a pinned file task or a selection question. The response identifies the actual execution Thread. |
+| `_teammates/jobs.assignment`, `_teammates/jobs.assignments` | Inspect one assignment or up to 50 recent assignments, starting at `offset`. |
+| `_teammates/jobs.get`, `_teammates/jobs.events`, `_teammates/jobs.cancel` | Inspect a job, page its durable events or withdraw it at its current generation. |
+| `_teammates/jobs.decide` | Resolve an outstanding one-time tool decision. A late answer or a cancelled job cannot authorize a tool. |
+| `_teammates/jobs.handoff`, `_teammates/jobs.accept` | Offer and atomically transfer work to an allowed successor. |
+| `_teammates/jobs.responsibility.*` | Manage and inspect plans, occurrences and feedback. |
 
-Editors receive `task.updated` after assignment completion, failure or
-cancellation. Use its `run_id` and `thread_id` with `agent.get` to read the
+Editors receive `_teammates/jobs.assignment_updated` after assignment completion, failure or
+cancellation. Use its `run_id` and `thread_id` with `_teammates/jobs.get` to read the
 answer. The notification itself contains no prompt or response text.
 
 The [coordinator](src/coordinator.rs) derives the allowed path and recipients

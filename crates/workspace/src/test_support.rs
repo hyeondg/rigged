@@ -16,7 +16,7 @@ impl TestWorkspace {
         let root = directory.path().join("project");
         fs::create_dir(&root).unwrap();
         let db = directory.path().join("state.sqlite3");
-        drop(Store::open(&db, &root).unwrap());
+        drop(Store::open_workspace(&db, &root).unwrap());
         let workspace = Workspace::open(&db, &root).unwrap();
         Self {
             directory,

@@ -159,7 +159,7 @@ elif mode == "review":
         )["outcome"]["outcome"]
         == "cancelled"
     )
-    answer = f"reviewed with {len(context['history'])} prior messages"
+    answer = f"reviewed with {len(context.get('history', []))} prior messages"
 else:
     path = context["path"]
     source = call("_teammates/read_text_file", path=path)["content"]

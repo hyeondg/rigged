@@ -376,7 +376,7 @@ local function agent_review_choices()
     local responses = {
       ['thread.read'] = { thread_id = 'root', version = 'base' },
       ['document.read'] = { path = entry.path, text = entry.ack.text },
-      ['actor.list'] = {
+      ['jobs.actors'] = {
         actors = {
           {
             actor_id = 'a',
@@ -389,7 +389,7 @@ local function agent_review_choices()
           },
         },
       },
-      ['responsibility.list'] = {
+      ['jobs.responsibility.list'] = {
         items = {
           {
             responsibility_id = 'plan',
@@ -404,12 +404,12 @@ local function agent_review_choices()
         },
         done = true,
       },
-      ['responsibility.templates'] = { items = { { template_id = 'reliability', prompt = 'Review' } } },
-      ['responsibility.set'] = { active = false },
-      ['responsibility.activate'] = { active = true },
+      ['jobs.responsibility.templates'] = { items = { { template_id = 'reliability', prompt = 'Review' } } },
+      ['jobs.responsibility.set'] = { active = false },
+      ['jobs.responsibility.activate'] = { active = true },
       ['thread.fork'] = { thread_id = 'child', version = 'initial' },
-      ['agent.start'] = { thread_id = params.thread_id, run_id = 'run' },
-      ['agent.get'] = { status = 'completed', actor_id = 'a', answer = 'Done', dependents = {} },
+      ['jobs.submit'] = { thread_id = params.thread_id, run_id = 'run' },
+      ['jobs.get'] = { status = 'completed', actor_id = 'a', answer = 'Done', dependents = {} },
     }
     done(nil, assert(responses[method]))
   end
@@ -421,9 +421,9 @@ local function agent_review_choices()
   end
   require('teammates.ui').message, vim.notify = function() end, function() end
   require('teammates.review').open(state, buf, 'Review')
-  same(requests['agent.start'].actor_id, 'a', 'route by profile ID')
-  same(requests['agent.start'].thread_id, 'child', 'single reviewer operates on a fresh child')
-  check(not requests['agent.start'].limits, 'single reviewer does not enable delegation')
+  same(requests['jobs.submit'].actor_id, 'a', 'route by profile ID')
+  same(requests['jobs.submit'].thread_id, 'child', 'single reviewer operates on a fresh child')
+  check(not requests['jobs.submit'].limits, 'single reviewer does not enable delegation')
   requests, selection = {}, 2
   require('teammates.review').open(state, buf, 'Review')
   local choices = { 1, 1, 1, 2 }
@@ -431,13 +431,13 @@ local function agent_review_choices()
     done(items[table.remove(choices, 1)])
   end
   require('teammates.review').open(state, buf, nil, true)
-  local plan = requests['responsibility.set']
+  local plan = requests['jobs.responsibility.set']
   same(
     { plan.thread_id, plan.file_id, plan.allow_drafts, plan.expected_revision, plan.trigger.kind },
     { 'root', 'file', false, 0, 'on_change' },
     'schedule defaults to read only and inactive'
   )
-  check(not requests['responsibility.activate'], 'creation does not activate')
+  check(not requests['jobs.responsibility.activate'], 'creation does not activate')
   local confirm = vim.fn.confirm
   for decision = 1, 2 do
     choices = { 2, 2 }
@@ -447,14 +447,14 @@ local function agent_review_choices()
     end
     require('teammates.review').open(state, buf, nil, true)
     if decision == 1 then
-      check(not requests['responsibility.activate'], 'declined activation is inert')
+      check(not requests['jobs.responsibility.activate'], 'declined activation is inert')
     end
   end
   vim.fn.confirm = confirm
-  same(requests['responsibility.activate'].expected_revision, 2, 'activation requires the inspected revision')
+  same(requests['jobs.responsibility.activate'].expected_revision, 2, 'activation requires the inspected revision')
   vim.ui.select, require('teammates.ui').message, vim.notify = select, message, notify
   check(not requests['thread.fork'], 'the owner forks only for scoped subagents')
-  local start = requests['agent.start']
+  local start = requests['jobs.submit']
   same(
     { start.thread_id, start.version, start.delegate_drafts_only, start.limits.max_delegations },
     { 'root', 'base', true, 3 },

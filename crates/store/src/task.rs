@@ -1,5 +1,61 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobMethod {
+    Attach,
+    Submit,
+    Cancel,
+    Events,
+    Get,
+    Agents,
+    Actors,
+    Assignments,
+    Assignment,
+    Handoff,
+    Accept,
+    Decide,
+    Assign,
+    ResponsibilityActivate,
+    ResponsibilityApproveFeedback,
+    ResponsibilityEvents,
+    ResponsibilityGet,
+    ResponsibilityList,
+    ResponsibilityPause,
+    ResponsibilityRun,
+    ResponsibilitySet,
+    ResponsibilityTemplates,
+}
+
+impl JobMethod {
+    // Operation receipts must remain replayable across the transport migration.
+    pub fn fingerprint_name(self) -> &'static str {
+        match self {
+            Self::Attach => "hello",
+            Self::Submit => "agent.start",
+            Self::Cancel => "agent.cancel",
+            Self::Events => "agent.events",
+            Self::Get => "agent.get",
+            Self::Agents => "agent.list",
+            Self::Actors => "actor.list",
+            Self::Assignments => "task.list",
+            Self::Assignment => "task.get",
+            Self::Handoff => "task.handoff",
+            Self::Accept => "task.accept",
+            Self::Decide => "permission.respond",
+            Self::Assign => "annotation.assign",
+            Self::ResponsibilityActivate => "responsibility.activate",
+            Self::ResponsibilityApproveFeedback => "responsibility.approve_feedback",
+            Self::ResponsibilityEvents => "responsibility.events",
+            Self::ResponsibilityGet => "responsibility.get",
+            Self::ResponsibilityList => "responsibility.list",
+            Self::ResponsibilityPause => "responsibility.pause",
+            Self::ResponsibilityRun => "responsibility.run",
+            Self::ResponsibilitySet => "responsibility.set",
+            Self::ResponsibilityTemplates => "responsibility.templates",
+        }
+    }
+}
+
 pub struct Command<'a> {
     pub thread: &'a str,
     pub operation: &'a str,
@@ -145,20 +201,23 @@ impl Store {
         );
         let snapshot = capture.into_snapshot(session.id)?;
         Self::capture_in(transaction, root, &snapshot)?;
-        let input = StartParams {
-            acp_prompt_key: None,
+        let input = TaskStart {
             agent_id: actor_id,
             session_id: session.id,
             snapshot_id: snapshot.id,
             prompt,
-            selection: None,
         };
         let run = Self::start_with_context_in(transaction, &input, context)?;
         transaction.execute("INSERT INTO task_runs(run_id) VALUES (?)", [&run.id])?;
         Ok(run)
     }
 
-    pub fn start_task(&mut self, command: &Command<'_>, input: TaskInput) -> Result<(Run, Value)> {
+    #[cfg(test)]
+    pub(super) fn start_task(
+        &mut self,
+        command: &Command<'_>,
+        input: TaskInput,
+    ) -> Result<(Run, Value)> {
         self.start_scoped_task(command, input, None)
     }
 

@@ -97,7 +97,7 @@ local ok, err = pcall(function()
   local _, run = next(teammates.status().runs)
   local proposal = run.draft
   local pinned
-  teammates.request('agent.events', { thread_id = run.thread_id, run_id = run.id }, function(failure, result)
+  teammates.request('jobs.events', { thread_id = run.thread_id, run_id = run.id }, function(failure, result)
     assert(not failure, vim.inspect(failure))
     for _, event in ipairs(result.events) do
       if event.kind == 'run.context_pinned' then

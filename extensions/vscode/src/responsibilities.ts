@@ -36,7 +36,7 @@ async function create(target: Target, thread_id: string) {
       allow_schedules: boolean;
       allow_drafts: boolean;
     }[];
-  } = await wire.request("actor.list");
+  } = await wire.request("jobs.actors");
   const profiles = actors
     .filter((a) => a.allow_schedules)
     .flatMap((a) => {
@@ -65,7 +65,7 @@ async function create(target: Target, thread_id: string) {
   });
   if (!actor) return;
   const { items }: { items: { template_id: string; prompt: string }[] } =
-    await wire.request("responsibility.templates");
+    await wire.request("jobs.responsibility.templates");
   const template = await v.window.showQuickPick(
     items.map((t) => ({ label: t.template_id, detail: t.prompt })),
     { title: "Choose a responsibility template" },
@@ -101,7 +101,7 @@ async function create(target: Target, thread_id: string) {
     if (!timezone) return;
   }
   check();
-  await wire.request("responsibility.set", {
+  await wire.request("jobs.responsibility.set", {
     op_id: randomUUID(),
     thread_id,
     file_id: file,
@@ -122,7 +122,7 @@ export async function responsibilities(target: Target) {
   const plans: Plan[] = [];
   let after = 0;
   for (;;) {
-    const page = await wire.request("responsibility.list", {
+    const page = await wire.request("jobs.responsibility.list", {
       thread_id,
       file_id: file,
       after,
@@ -173,7 +173,7 @@ export async function responsibilities(target: Target) {
   if (!action) return;
   if (action.method === "inspect" && last) {
     const result = last.run_id
-      ? await wire.request("agent.get", {
+      ? await wire.request("jobs.get", {
           thread_id: last.run_thread_id,
           run_id: last.run_id,
         })
@@ -214,7 +214,7 @@ export async function responsibilities(target: Target) {
     if (confirm !== "Confirm") return;
   }
   check();
-  const receipt = await wire.request("responsibility." + action.method, {
+  const receipt = await wire.request("jobs.responsibility." + action.method, {
     op_id: randomUUID(),
     thread_id,
     responsibility_id: plan.responsibility_id,

@@ -250,7 +250,7 @@ pub fn review(
     })
 }
 
-pub fn normalize(
+fn normalize(
     workspace: &Workspace,
     client: &str,
     uid: u32,
@@ -282,6 +282,25 @@ pub fn normalize(
     ) {
         string(p, "observed_version")?;
     }
+    scope_operation(
+        workspace,
+        client,
+        uid,
+        (method != Method::IntegrationCommit).then_some(principal),
+        p,
+    )
+}
+
+pub fn scope_operation(
+    workspace: &Workspace,
+    client: &str,
+    uid: u32,
+    author: Option<&str>,
+    p: &mut Value,
+) -> Result<()> {
+    let fields = p
+        .as_object_mut()
+        .context("invalid_params: expected object")?;
     for key in [
         "_threads_only",
         "_client",
@@ -296,7 +315,7 @@ pub fn normalize(
         "attachment_epoch",
         "checkout_epoch",
     ] {
-        p.as_object_mut().unwrap().remove(key);
+        fields.remove(key);
     }
     if let Some(expected) = p.get("workspace_id") {
         ensure!(
@@ -316,18 +335,9 @@ pub fn normalize(
             "shared-operation",
             serde_json::to_vec(&issuer)?
         ));
-        if method.is_responsibility()
-            || matches!(
-                method,
-                Method::AgentStart
-                    | Method::AgentCancel
-                    | Method::TaskHandoff
-                    | Method::TaskAccept
-                    | Method::IntegrationCommit
-            )
-        {
+        let Some(principal) = author else {
             return Ok(());
-        }
+        };
         p["_external"] = external.into();
         p["_client"] = client.into();
         p["author"] = principal.into();
@@ -380,7 +390,6 @@ async fn connection(
 
 #[derive(Default)]
 struct Session {
-    automation: bool,
     delegated: bool,
     bound_child: Option<String>,
     subscribed_child: Option<String>,
@@ -394,15 +403,6 @@ impl Session {
     fn accepts(&self, event: &Value) -> bool {
         if self.delegated {
             return false;
-        }
-        if self.automation {
-            return true;
-        }
-        if event["event"] == "agent.progress" || event["event"] == "responsibility.progress" {
-            return match &self.subscribed_child {
-                Some(id) => event["data"]["thread_id"] == *id,
-                None => self.bound_child.is_none() && event["data"]["default_thread"] == true,
-            };
         }
         if event["event"] == "thread.available" {
             return self
@@ -499,9 +499,6 @@ impl Session {
                 if answer["result"].is_null() {
                     self.client.clear();
                 }
-                self.automation = answer["result"]["capabilities"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|item| item == "acp_automation"));
                 self.bound_child = answer["result"]["thread_id"].as_str().map(str::to_owned);
             }
             if (subscribe || enroll) && answer["result"].is_object() {

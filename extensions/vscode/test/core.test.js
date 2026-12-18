@@ -14,6 +14,7 @@ const {
   patch,
   tracked,
   Journal,
+  Wire,
   validThreadId,
 } = require("../dist/core");
 const { avatarUri } = require("../dist/avatar");
@@ -195,4 +196,98 @@ test("a pending journal cannot be replayed under a different Thread", () => {
   assert.equal(resumed.state.queue[0].params.op_id, operation);
   assert.equal(resumed.state.docs.file.text, "queued");
   resumed.close();
+});
+
+test("only a negotiated ACP v2 connection can control jobs or request permissions", async (t) => {
+  const net = require("node:net");
+  const { Duplex } = require("node:stream");
+  const sent = [];
+  const events = [];
+  const owner = {
+    workspace_id: "workspace",
+    stream_id: "replica",
+    primary_thread_id: "thread",
+  };
+  const workspace = new Duplex({
+    read() {},
+    write(chunk, encoding, done) {
+      sent.push(JSON.parse(chunk));
+      done();
+    },
+  });
+  const automation = new Duplex({
+    read() {},
+    write(chunk, encoding, done) {
+      const request = JSON.parse(chunk);
+      sent.push(request);
+      const result =
+        request.method === "initialize"
+          ? {
+              protocolVersion: 2,
+              capabilities: {
+                _meta: {
+                  "teammates/jobs": {
+                    version: 1,
+                    methods: ["jobs.attach", "jobs.submit"],
+                    notifications: ["jobs.permission"],
+                  },
+                },
+              },
+            }
+          : request.method === "_teammates/jobs.attach"
+            ? { ...owner, protocol_version: 2, capabilities: ["agent_tasks"] }
+            : { run_id: "run" };
+      this.push(
+        JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n",
+      );
+      done();
+    },
+  });
+  t.mock.method(net, "createConnection", (endpoint) =>
+    endpoint === "workspace" ? workspace : automation,
+  );
+  const wire = new Wire(
+    "workspace",
+    () => {},
+    () => {},
+    (name) => events.push(name),
+  );
+  t.after(() => wire.close());
+  await assert.rejects(wire.request("jobs.submit"), /agent_configuration/);
+  workspace.push(
+    JSON.stringify({ v: 1, event: "jobs.permission", data: {} }) + "\n",
+  );
+  await wire.attachAutomation("automation", "editor", owner);
+  assert.deepEqual(events, []);
+  automation.push(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      method: "_teammates/jobs.permission",
+      params: {},
+    }) + "\n",
+  );
+  assert.deepEqual(await wire.request("jobs.submit", { prompt: "check" }), {
+    run_id: "run",
+  });
+  assert.deepEqual(events, ["jobs.permission"]);
+  for (const method of [
+    "jobs.cancel",
+    "agent.start",
+    "session.open",
+    "permission.grant",
+    "memory.search",
+    "session/prompt",
+    "proposal.commit",
+  ])
+    await assert.rejects(wire.request(method), /agent_configuration/);
+  assert.deepEqual(
+    sent.map((frame) => frame.method),
+    ["initialize", "_teammates/jobs.attach", "_teammates/jobs.submit"],
+  );
+  assert.equal(sent[0].params.protocolVersion, 2);
+  assert.ok(sent.every((frame) => frame.jsonrpc === "2.0" && !("v" in frame)));
+  automation.destroy();
+  await new Promise((resolve) => automation.once("close", resolve));
+  assert.equal(wire.agentTasks, false);
+  await assert.rejects(wire.request("jobs.submit"), /agent_configuration/);
 });

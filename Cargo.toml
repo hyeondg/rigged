@@ -5,7 +5,6 @@ members = [
     "crates/acp",
     "crates/coordinates",
     "crates/agent",
-    "crates/assignment",
     "crates/protocol",
     "crates/teammates",
     "crates/semantic",
@@ -27,7 +26,6 @@ repository = "https://github.com/hyeondg/teammates"
 coordinates = { path = "crates/coordinates" }
 acp = { path = "crates/acp" }
 agent = { path = "crates/agent" }
-assignment = { path = "crates/assignment" }
 protocol = { path = "crates/protocol" }
 semantic = { path = "crates/semantic" }
 service = { path = "crates/service" }

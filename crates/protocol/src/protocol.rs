@@ -78,7 +78,7 @@ mod snapshot;
 pub use snapshot::*;
 
 mod lifecycle;
-pub use lifecycle::{Event, Proposal, Run, RunSelection, Session, StartParams};
+pub use lifecycle::{Event, Proposal, Run, RunSelection, Session};
 
 #[derive(Debug, Deserialize)]
 pub struct Request {

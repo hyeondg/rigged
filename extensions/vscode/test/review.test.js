@@ -37,7 +37,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
       async request(method, params) {
         requests.push([method, params]);
         switch (method) {
-          case "actor.list":
+          case "jobs.actors":
             return {
               actors: [
                 {
@@ -55,9 +55,9 @@ test("coordination requires a separate choice and keeps draft branches directly 
             return { text: "pinned\n", path: "file.rs" };
           case "thread.fork":
             return { thread_id: "child", version: "initial" };
-          case "agent.start":
+          case "jobs.submit":
             return { run_id: "run" };
-          case "agent.get":
+          case "jobs.get":
             return { status: "completed", answer: "Done" };
           default:
             assert.fail(method);
@@ -78,7 +78,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
       requests.some(([name]) => name === "thread.fork"),
       !coordinated,
     );
-    const start = requests.find(([name]) => name === "agent.start")[1];
+    const start = requests.find(([name]) => name === "jobs.submit")[1];
     assert.equal(start.actor_id, "review");
     assert.equal(start.thread_id, coordinated ? "parent" : "child");
     assert.equal(start.version, coordinated ? "base" : "initial");
@@ -105,9 +105,9 @@ test("responsibilities require explicit activation and revision-bound approval",
     wire: {
       async request(method, params) {
         if (method === "thread.read") return { thread_id: "parent" };
-        if (method === "responsibility.list")
+        if (method === "jobs.responsibility.list")
           return { items: [plan], done: true };
-        if (method === "actor.list")
+        if (method === "jobs.actors")
           return {
             actors: [
               { actor_id: "b" },
@@ -119,7 +119,7 @@ test("responsibilities require explicit activation and revision-bound approval",
               },
             ],
           };
-        if (method === "responsibility.templates")
+        if (method === "jobs.responsibility.templates")
           return { items: [{ template_id: "reliability", prompt: "Review" }] };
         calls.push([method, params]);
         return {};
@@ -131,7 +131,7 @@ test("responsibilities require explicit activation and revision-bound approval",
   await responsibilities(target);
   assert.equal(calls.length, 1);
   const [method, params] = calls[0];
-  assert.equal(method, "responsibility.set");
+  assert.equal(method, "jobs.responsibility.set");
   assert.equal(params.actor_id, "a");
   assert.equal(params.expected_revision, 0);
   assert.equal(params.allow_drafts, false);
@@ -142,10 +142,10 @@ test("responsibilities require explicit activation and revision-bound approval",
     await responsibilities(target);
     assert.equal(calls.length, confirm ? 2 : 1);
   }
-  assert.equal(calls[1][0], "responsibility.activate");
+  assert.equal(calls[1][0], "jobs.responsibility.activate");
   choices = [1, 3];
   await responsibilities(target);
-  assert.equal(calls[2][0], "responsibility.approve_feedback");
+  assert.equal(calls[2][0], "jobs.responsibility.approve_feedback");
   assert.equal(calls[2][1].expected_revision, 2);
   assert.equal(calls[2][1].occurrence_id, "slot");
   assert.equal(calls[2][1].prompt, "Review this file");

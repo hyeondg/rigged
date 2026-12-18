@@ -39,10 +39,17 @@ impl Worker {
     ) -> Result<String> {
         let key = profile.credential().context("missing Rig credential")?;
         let blocks = params["prompt"].as_array().context("missing_prompt")?;
-        let legacy = self.embedded
-            && params["_meta"]["teammates"]["access"].is_object()
-            && blocks.len() == 3;
-        let context = if legacy {
+        let task = if self.embedded {
+            let task = &params["_meta"]["teammates"]["task"];
+            ensure!(
+                capabilities["_meta"]["teammates/tools"] == true && task.is_object(),
+                "missing task capability or metadata"
+            );
+            task
+        } else {
+            &Value::Null
+        };
+        let context = if self.embedded {
             serde_json::from_str(
                 blocks
                     .get(1)
@@ -53,12 +60,7 @@ impl Worker {
         } else {
             Value::Null
         };
-        let task = if legacy && capabilities["_meta"]["teammates/tools"] == true {
-            &params["_meta"]["teammates"]["task"]
-        } else {
-            &Value::Null
-        };
-        let prompt = if legacy {
+        let prompt = if self.embedded {
             blocks
                 .last()
                 .and_then(|block| block["text"].as_str())
@@ -96,14 +98,14 @@ impl Worker {
             capabilities,
             grants,
         );
-        let access = if legacy {
+        let access = if self.embedded {
             Access::from_capabilities(capabilities)
         } else {
             scoped.access()
         };
         let mut preamble = profile.instructions;
         let tools = access.definitions(task, &mut preamble)?;
-        let mut prompt = if !legacy || (task.is_object() && context["workspace"].is_null()) {
+        let mut prompt = if context["workspace"].is_null() {
             Message::user(prompt)
         } else {
             Message::user(format!("Context:\n{context}\n\nRequest:\n{prompt}"))
@@ -175,33 +177,8 @@ impl Worker {
             let replies: Vec<Value> = if task.is_object() {
                 let result = self.callback(TASK_TOOLS, json!({"calls":calls})).await?;
                 serde_json::from_value(result).context("invalid_tool_results")?
-            } else if !legacy {
-                scoped.invoke(self, &calls, turn).await?
             } else {
-                let mut replies = Vec::new();
-                for call in calls {
-                    let args = &call["arguments"];
-                    let result = match call["name"].as_str() {
-                        Some("read_file") if access.read => {
-                            self.callback(READ_FILE, json!({"path":context["path"]}))
-                                .await?
-                        }
-                        Some("propose_patch") if access.propose => {
-                            self.callback(
-                                PROPOSE_EDIT,
-                                json!({"path":context["path"],"content":args["text"]}),
-                            )
-                            .await?
-                        }
-                        Some("query_threads") if access.memory => {
-                            self.callback(CONTEXT, json!({"name":"query_threads","arguments":args}))
-                                .await?
-                        }
-                        _ => json!({"error":"permission_denied"}),
-                    };
-                    replies.push(result);
-                }
-                replies
+                scoped.invoke(self, &calls, turn).await?
             };
             if replies.len() != response.tool_calls().count() {
                 bail!("invalid_tool_results");
@@ -515,13 +492,6 @@ impl Access {
                     "propose_patch",
                     "After reading, draft a complete replacement for review.",
                     json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
-                )?;
-            }
-            if self.memory {
-                define(
-                    "query_threads",
-                    "Search discussions at the pinned version.",
-                    json!({"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}),
                 )?;
             }
         }

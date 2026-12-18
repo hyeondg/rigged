@@ -1975,7 +1975,11 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(owner.request(Method::AnnotationAssign, child).is_err());
+        assert!(
+            owner
+                .request(Method::from_wire("annotation.assign"), child)
+                .is_err()
+        );
         Ok(())
     }
 }
@@ -2129,7 +2133,7 @@ mod metadata_tests {
              DROP TABLE thread_metadata;
              UPDATE workspace_meta SET value='5' WHERE key='schema_version';",
         )?;
-        drop(store::Store::open(&instance.db, &instance.root)?);
+        drop(store::Store::open_workspace(&instance.db, &instance.root)?);
         for _ in 0..2 {
             instance.restart();
             let list = instance.request(Method::ThreadList, json!({}));

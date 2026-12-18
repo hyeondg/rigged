@@ -1,7 +1,7 @@
 #[path = "schedule.rs"]
 mod schedule;
 use agent::Profile;
-use protocol::{Method, Run};
+use protocol::Run;
 use store::task::{Command, Invocation, Outcome, TaskInput, handle};
 use tokio::sync::oneshot;
 use workspace::Actor;
@@ -138,7 +138,7 @@ pub(super) struct RequestMessage {
 pub(super) fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
     let operation = string(&request.params, "op_id")?;
     ensure!(operation.len() <= 256, "invalid_params: long operation id");
-    let bytes = serde_json::to_vec(&(&request.method, &request.params))?;
+    let bytes = serde_json::to_vec(&(request.method.fingerprint_name(), &request.params))?;
     Ok(Command {
         thread,
         operation,
@@ -149,11 +149,11 @@ pub(super) fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Comma
 impl Service {
     pub(super) async fn task_request(&mut self, request: &Request) -> Result<Value> {
         let input = &request.params;
-        if request.method == Method::ActorList {
+        if request.method == JobMethod::Actors {
             return self.actors();
         }
         let thread = string(input, "thread_id")?;
-        if request.method == Method::AgentStart {
+        if request.method == JobMethod::Submit {
             let command = command(request, thread)?;
             if let Some(receipt) = self.store.task_replay(&command)? {
                 return Ok(receipt);
@@ -167,8 +167,8 @@ impl Service {
             "thread_mismatch: run belongs to another Thread"
         );
         match request.method {
-            Method::TaskHandoff | Method::TaskAccept => self.handoff(request, &run, &context).await,
-            Method::AgentGet => {
+            JobMethod::Handoff | JobMethod::Accept => self.handoff(request, &run, &context).await,
+            JobMethod::Get => {
                 let mut view = handle(&run, &context);
                 view["answer"] = json!(run.answer);
                 view["limits"] = context["limits"].clone();
@@ -200,7 +200,7 @@ impl Service {
                 }
                 Ok(view)
             }
-            Method::AgentEvents => {
+            JobMethod::Events => {
                 let after = match input.get("after_sequence") {
                     None => "0",
                     Some(value) => value
@@ -222,7 +222,7 @@ impl Service {
                     false,
                 )
             }
-            Method::AgentCancel => {
+            JobMethod::Cancel => {
                 let command = command(request, thread)?;
                 if let Some(receipt) = self.store.task_replay(&command)? {
                     return Ok(receipt);
@@ -373,16 +373,15 @@ impl Service {
             snapshot: self.store.snapshot(&run.snapshot_id)?,
             prompt: run.prompt.clone(),
             agent_id: run.agent_id.clone(),
-            history: json!([]),
             workspace_context: self.store.run_context(&run.id)?["selection"].take(),
-            task: Some(agent::Task {
+            task: agent::Task {
                 run_id: run.id.clone(),
                 file_id,
                 turns,
                 tools,
                 peers: profile.peers.clone(),
                 subagents: profile.subagents.clone(),
-            }),
+            },
         };
         self.launch_acp(&run, profile, input);
         Ok(())
@@ -390,7 +389,7 @@ impl Service {
 
     pub(super) async fn progress(&self, id: &str, thread: &str, kind: &str) -> Result<()> {
         self.emit(
-            "agent.progress",
+            "jobs.progress",
             json!({"thread_id":thread,"default_thread":thread==self.workspace.primary().id().to_string(),
             "run_id":id,"kind":kind}),
         )
@@ -611,7 +610,7 @@ impl Service {
                 .iter()
                 .any(|proposal| proposal.run_id == id && proposal.status == "proposed");
         self.emit(
-            "task.updated",
+            "jobs.assignment_updated",
             json!({
                 "id":context["task_id"],
                 "annotation_id": annotation,
@@ -852,7 +851,7 @@ impl Service {
         if let Some(receipt) = self.store.task_replay(&command)? {
             return Ok(receipt);
         }
-        let accepting = request.method == Method::TaskAccept;
+        let accepting = request.method == JobMethod::Accept;
         ensure!(
             input
                 .as_object()

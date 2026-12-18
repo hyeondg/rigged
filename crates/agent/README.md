@@ -83,7 +83,7 @@ and automatic retries. Credentials remain outside ACP frames.
 ## Following one automation job
 
 1. [run](src/agent.rs) verifies the actor's grants against the `Profile`
-   scoped to the snapshot path. Sending session history and pinned
+   scoped to the snapshot path. Sending pinned
    workspace context can require confirmation.
 2. The transport supplies a reader and a writer to `exchange`. A child
    process starts in the project root with piped stdin and stdout,
@@ -92,8 +92,7 @@ and automatic retries. Credentials remain outside ACP frames.
    Tokio duplex stream and has no workspace or store handle.
 3. `initialize` and `session/new` share a 30-second timeout. The agent
    must select version 2 and advertise `capabilities.session`. Each run
-   starts a new ACP session. Earlier completed messages travel in the
-   context when access permits.
+   starts a new ACP session. The broker binds callbacks to that session and the pinned task.
 4. The prompt contains instructions, serialized context and the user's
    text. `record` waits for the automation client's durable acknowledgement of
    `acp.request_prepared` before sending `session/prompt`. The durable job ID is the prompt idempotency key. The acceptance receipt links the ACP session and message IDs.
@@ -154,9 +153,9 @@ and closes the transport after a bounded wait.
 
 ## Integrating an event consumer
 
-Drain `AgentEvent` concurrently with `run`. `Confirm`, `Invoke`, `Lookup` and
+Drain `AgentEvent` concurrently with `run`. `Confirm`, `Invoke` and
 `Durable` carry one-shot reply channels. Waiting for the run to finish
-before replying can block the run itself. `ToolCalled` reports invocation.
+before replying can block the run itself.
 Child session updates receive stable actors within the connection. An
 unknown parent or a change of parent fails validation.
 
@@ -167,7 +166,7 @@ Run from the repository root.
 ```sh
 cargo test --locked -p agent
 cargo test --locked -p teammates-automation --test rig_acp
-cargo test --locked -p agent proposal_requires_a_read_and_cannot_replace_an_accepted_draft
+cargo test --locked -p store task_draft_and_receipt_roll_back_together_and_cancellation_fences_retries
 ```
 
 The tests cover registry selection, capability advertisement, parentage

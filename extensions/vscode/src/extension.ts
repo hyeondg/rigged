@@ -311,7 +311,8 @@ class Root {
         this.delay = Math.min(15000, this.delay * 2);
       },
       (name, data) => {
-        if (name === "permission.requested") {
+        if (this.stopped || this.fenced || w !== this.wire) return;
+        if (name === "jobs.permission") {
           void v.window
             .showWarningMessage(
               `${data.name} (${data.agent_id}) requests ${data.tool} on ${data.target}`,
@@ -319,18 +320,25 @@ class Root {
               { title: "Allow once" },
               { title: "Deny", isCloseAffordance: true },
             )
-            .then((choice) =>
-              w
-                .request("permission.respond", {
+            .then((choice) => {
+              if (
+                this.stopped ||
+                this.fenced ||
+                w !== this.wire ||
+                !w.agentTasks
+              )
+                return;
+              return w
+                .request("jobs.decide", {
                   request_id: data.request_id,
                   decision:
                     choice?.title === "Allow once" ? "allow_once" : "deny",
                 })
-                .catch(message),
-            );
+                .catch(message);
+            });
           return;
         }
-        if (name === "task.updated" && w.automationThread) {
+        if (name === "jobs.assignment_updated" && w.automationThread) {
           const label = data.has_draft ? "draft ready for review" : data.status;
           void v.window
             .showInformationMessage(
@@ -340,7 +348,7 @@ class Root {
             .then(async (choice) => {
               if (!choice || this.stopped || this.fenced || w !== this.wire)
                 return;
-              const task = await w.request("agent.get", {
+              const task = await w.request("jobs.get", {
                 thread_id: data.thread_id,
                 run_id: data.run_id,
               });
@@ -354,7 +362,7 @@ class Root {
             .then(undefined, message);
           return;
         }
-        if (name === "responsibility.progress") {
+        if (name === "jobs.schedule_progress") {
           if (data.status !== "running") {
             const path = Object.keys(this.j.state.docs).find(
               (key) => this.j.state.docs[key].id === data.file_id,
@@ -407,7 +415,6 @@ class Root {
         s.agents = jobs.acp?.agents ?? [];
         this.actors = jobs.acp?.actors ?? {};
         debugSidebar?.showAgents(s.agents ?? []);
-        w.agentTasks = jobs.capabilities.includes("agent_tasks");
         this.selectionRuns =
           w.agentTasks && jobs.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;
@@ -946,7 +953,7 @@ export async function activate(context: v.ExtensionContext) {
     if (!wire.automationThread)
       throw Error("Configure the automation socket for this worktree");
 
-    const run = await wire.request("agent.start", {
+    const run = await wire.request("jobs.submit", {
       op_id: randomUUID(),
       thread_id: wire.automationThread,
       selection,
@@ -963,7 +970,7 @@ export async function activate(context: v.ExtensionContext) {
       },
       async (_, token) => {
         while (!root.stopped && !root.fenced && root.wire === wire) {
-          const current = await wire.request("agent.get", scope);
+          const current = await wire.request("jobs.get", scope);
           if (current.status !== "running") {
             if (current.status !== "completed")
               throw Error("Selection task " + current.status);
@@ -979,7 +986,7 @@ export async function activate(context: v.ExtensionContext) {
             return current;
           }
           if (token.isCancellationRequested)
-            return wire.request("agent.cancel", {
+            return wire.request("jobs.cancel", {
               ...scope,
               op_id: randomUUID(),
               generation: current.generation,
@@ -1044,8 +1051,11 @@ export async function activate(context: v.ExtensionContext) {
       } else params.status = action === "resolve" ? "resolved" : "open";
       m.root.j.submit(
         key,
-        "annotation." +
-          (["resolve", "reopen"].includes(action) ? "set_status" : action),
+        action === "assign"
+          ? "jobs.assign"
+          : action === "rebind"
+            ? "annotation.rebind"
+            : "annotation.set_status",
         params,
         source,
       );

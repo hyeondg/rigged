@@ -77,7 +77,7 @@ just access grant 12345 --thread THREAD_ID --session SESSION_ID --reply
 just access revoke 12345
 ```
 
-Use the actual IDs from `:TeammatesThreads` and `:TeammatesSessions`. Each grant
+Use the actual IDs from `:TeammatesThreads` and [the local archive session list](../crates/teammates/README.md#historical-sessions). Each grant
 replaces the account's entire selection. Repeat `--thread` or `--session`
 for additional items. Omit `--reply` for read-only access. Revocation
 clears all grants immediately. Rerun the editor command to refresh the list.
@@ -91,7 +91,7 @@ needed. The equivalent installed command is
 Legacy bearer tokens can coexist with GitHub sign-in. Skip this section
 when using only GitHub accounts.
 
-Choose existing IDs from the owner's `:TeammatesSessions` and `:TeammatesThreads`
+Choose existing IDs from the owner's [the local archive session list](../crates/teammates/README.md#historical-sessions) and `:TeammatesThreads`
 lists. The [context helper](../README.md#thread-context-for-agents) can
 also list thread IDs. Keep the member file in the private state directory.
 Replace the two IDs below with the items to share. Use an empty array for

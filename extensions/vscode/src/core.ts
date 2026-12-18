@@ -98,7 +98,11 @@ function openServer(endpoint: string, github?: boolean): Duplex {
 }
 
 export class Wire {
-  agentTasks = false;
+  get agentTasks() {
+    return !!this.automation && !this.automation.socket.destroyed;
+  }
+  private methods = new Set<string>();
+  private notifications = new Set<string>();
   private automation?: Wire;
   automationThread?: string;
   private socket;
@@ -113,6 +117,7 @@ export class Wire {
     closed: () => void,
     private readonly event?: (name: string, data: any) => void,
     private readonly threadId?: string,
+    private readonly jobs = false,
   ) {
     const s = (this.socket =
       typeof endpoint === "string"
@@ -132,6 +137,21 @@ export class Wire {
         for (const line of lines) {
           if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
           const msg = JSON.parse(line);
+          if (this.jobs) {
+            if (msg.jsonrpc !== "2.0" || "v" in msg)
+              throw Error("Expected ACP v2");
+            if ("method" in msg) {
+              if ("id" in msg || typeof msg.method !== "string")
+                throw Error("Unexpected ACP request");
+              const name = msg.method.replace(/^_teammates\//, "");
+              if (
+                msg.method === "_teammates/" + name &&
+                this.notifications.has(name)
+              )
+                event?.(name, msg.params);
+              continue;
+            }
+          } else if (msg.v !== 1) throw Error("Expected workspace event");
           if (msg.event === "auth.error" && typeof endpoint !== "string")
             disconnected =
               "GitHub sign-in failed. Check the server URL, OAuth setup and device code, then retry.";
@@ -142,7 +162,8 @@ export class Wire {
               msg.data?.thread_id === threadId)
           )
             available();
-          if (msg.event) event?.(msg.event, msg.data);
+          if (!this.jobs && msg.event?.startsWith("auth."))
+            event?.(msg.event, msg.data);
           const listener = this.pending.get(msg.id);
           this.pending.delete(msg.id);
           if (msg.error) listener?.reject(Error(msg.error.message));
@@ -162,39 +183,69 @@ export class Wire {
       for (const p of this.pending.values()) p.reject(Error(disconnected));
       this.pending.clear();
       this.automation?.close();
+      this.automation = undefined;
+      this.automationThread = undefined;
       closed();
     });
   }
   async attachAutomation(socket: string, client: string, owner: any) {
+    if (
+      this.threadId ||
+      this.jobs ||
+      this.automation ||
+      !owner.workspace_id ||
+      !owner.stream_id ||
+      !owner.primary_thread_id
+    )
+      throw Error("Expected a primary workspace");
     const automation = new Wire(
       socket,
       () => {},
       () => {
         if (this.automation !== automation) return;
-        this.agentTasks = false;
         this.automationThread = undefined;
         this.automation = undefined;
       },
-      this.event,
+      (name, data) => {
+        if (this.automation === automation && !this.socket.destroyed)
+          this.event?.(name, data);
+      },
+      undefined,
+      true,
     );
     try {
-      const hello = await automation.request("hello", {
+      const init = await automation.send("initialize", {
+        protocolVersion: 2,
+        info: { name: "teammates-vscode", version: "1" },
+        capabilities: {},
+      });
+      const jobs = init?.capabilities?._meta?.["teammates/jobs"];
+      if (
+        init?.protocolVersion !== 2 ||
+        jobs?.version !== 1 ||
+        !Array.isArray(jobs.methods) ||
+        !jobs.methods.includes("jobs.attach") ||
+        !Array.isArray(jobs.notifications)
+      )
+        throw Error("Expected an ACP v2 jobs endpoint");
+      automation.methods = new Set(jobs.methods);
+      automation.notifications = new Set(jobs.notifications);
+      const hello = await automation.send("_teammates/jobs.attach", {
         client_instance_id: client,
         workspace_id: owner.workspace_id,
         stream_id: owner.stream_id,
       });
       if (
-        !hello.capabilities?.includes("acp_automation") ||
+        hello?.protocol_version !== 2 ||
+        !hello.capabilities?.includes("agent_tasks") ||
         hello.workspace_id !== owner.workspace_id ||
         hello.stream_id !== owner.stream_id ||
         hello.primary_thread_id !== owner.primary_thread_id ||
         this.socket.destroyed
       )
         throw Error("Wrong automation workspace or incompatible client");
-      automation.agentTasks = true;
       this.automation = automation;
       this.automationThread = hello.primary_thread_id;
-      this.agentTasks = true;
       return hello;
     } catch (error) {
       automation.close();
@@ -203,36 +254,43 @@ export class Wire {
   }
 
   request(method: string, params: object = {}): Promise<any> {
-    if (this.automation) {
-      if (
-        /^(agent|actor|permission|responsibility|task)\.|^annotation\.assign$/.test(
-          method,
-        )
+    if (
+      method.startsWith("jobs.") &&
+      method !== "jobs.attach" &&
+      this.automation?.methods.has(method)
+    )
+      return this.automation.send("_teammates/" + method, params);
+    if (
+      this.jobs ||
+      method.includes("/") ||
+      /^(jobs|agent|actor|buffer|session|run|permission|proposal|responsibility|task)\.|^(annotation\.assign|document\.capture|memory\.search)$/.test(
+        method,
       )
-        return this.automation.request(method, params);
-      if (method.startsWith("integration."))
-        params = { ...params, review_drafts: true };
-      if (/^(session|run|buffer|proposal)\.|^document\.capture$/.test(method))
-        return Promise.reject(Error("Unsupported automation operation"));
-    }
+    )
+      return Promise.reject(
+        Error(
+          "agent_configuration: This operation requires a supported ACP v2 jobs connection",
+        ),
+      );
+    if (this.agentTasks && method.startsWith("integration."))
+      params = { ...params, review_drafts: true };
+    return this.send(method, params);
+  }
+
+  private send(method: string, params: object): Promise<any> {
     return new Promise((resolve, reject) => {
       if (this.socket.destroyed) throw Error("Disconnected");
-      if (
-        !this.agentTasks &&
-        /^(agent|actor|buffer|session|run|permission|proposal|responsibility|task)\.|^(annotation\.assign|document\.capture|memory\.search)$/.test(
-          method,
-        )
-      )
-        throw Error(
-          "agent_configuration: This owner only synchronizes workspaces. Connect your ACP client directly to the agent.",
-        );
       const id = String(++this.seq);
       if (this.threadId) {
         if ("thread_id" in params && params.thread_id !== this.threadId)
           throw Error("The request belongs to a different Thread");
         params = { ...params, thread_id: this.threadId };
       }
-      const line = JSON.stringify({ v: 1, id, method, params });
+      const line = JSON.stringify(
+        this.jobs
+          ? { jsonrpc: "2.0", id, method, params }
+          : { v: 1, id, method, params },
+      );
       if (Buffer.byteLength(line) > 8388608) throw Error("Frame limit");
       this.pending.set(id, { resolve, reject });
       this.socket.write(line + "\n");
@@ -414,7 +472,7 @@ export class Journal {
         if (!mentions.has(agent_id)) continue;
         this.state.queue.push({
           path,
-          method: "annotation.assign",
+          method: "jobs.assign",
           params: { op_id: randomUUID(), agent_id, mode: "review" },
           depends: op_id,
         });
@@ -442,8 +500,9 @@ export class Journal {
   async drain(w: Wire, admitted: (op: string, r: Params) => void) {
     const { queue, docs, receipts } = this.state;
     while (queue.length && !this.failed) {
-      const item = queue[0],
-        d = docs[item.path],
+      const item = queue[0];
+      if (item.method === "annotation.assign") item.method = "jobs.assign";
+      const d = docs[item.path],
         { method, params, capture, depends } = item;
       if (d?.blocked) throw Error(d.blocked);
       if (!item.request) {
@@ -452,8 +511,7 @@ export class Journal {
           p.document_id = d.id;
         if (depends) {
           const receipt = receipts[depends];
-          if (method === "annotation.assign")
-            p.annotation_id = receipt.annotation_id;
+          if (method === "jobs.assign") p.annotation_id = receipt.annotation_id;
           else if (receipt.authored_version) p.previous_op = depends;
           else p.base_version = receipt.version;
         }
@@ -481,7 +539,7 @@ export class Journal {
         if (
           !error.includes("undo_unavailable:") &&
           !(
-            method === "annotation.assign" &&
+            method === "jobs.assign" &&
             /(agent_configuration|unknown_agent|unresolved_target|permission_denied):/.test(
               error,
             )

@@ -101,13 +101,13 @@ local function integration()
   local target = { thread_id = request('thread.read', {}).thread_id, file_id = entry.document_id }
   if child then
     local saved = vim.json.decode(vim.env.TEAMMATES_TEST_SCOPE)
-    local pending = request('agent.get', saved)
+    local pending = request('jobs.get', saved)
     same(pending.status, 'completed', 'fresh editor restores the completed task')
     local inbox = request('integration.list', target).items
     same(#inbox, 1, 'exactly one pending draft')
     same(inbox[1].proposal_id, pending.draft.id, 'draft identity survives reconnect')
     local count = 0
-    for _, event in ipairs(request('agent.events', saved).events) do
+    for _, event in ipairs(request('jobs.events', saved).events) do
       if event.kind == 'acp.prompt_accepted' then
         count = count + 1
       end
@@ -116,7 +116,7 @@ local function integration()
     preview(buf)
     decide('Reject')
     same(#request('integration.list', target).items, 0, 'rejected draft leaves the inbox')
-    same(request('agent.get', saved).draft.status, 'rejected', 'rejection recorded')
+    same(request('jobs.get', saved).draft.status, 'rejected', 'rejection recorded')
     same(vim.fn.readfile(path), disk, 'recovery leaves disk unchanged')
     return
   end
@@ -139,7 +139,7 @@ local function integration()
   await(function()
     return text.from_buffer(buf) == replacement
   end, 'approval updates the parent')
-  same(request('agent.get', scope(first)).draft.status, 'applied', 'durable approval')
+  same(request('jobs.get', scope(first)).draft.status, 'applied', 'durable approval')
   vim.cmd('tabclose')
   vim.api.nvim_set_current_win(vim.fn.bufwinid(buf))
   same(vim.fn.readfile(path), disk, 'review leaves the file untouched')
@@ -167,7 +167,7 @@ local function integration()
       end
     end
   end, 'mention dispatches a review assignment')
-  local tasks = request('task.list', {}).tasks
+  local tasks = request('jobs.assignments', {}).tasks
   same(#tasks, 1, 'one assignment')
   local pending = tasks[1]
   same(pending.mode, 'review', 'mention requires human review')
@@ -180,7 +180,7 @@ local function integration()
   teammates.assign(pending.annotation_id, { mode = 'direct' }, true)
   ui.error = report
   check(denial and denial:find('require review', 1, true), 'direct edit denied')
-  same(#request('task.list', {}).tasks, 1, 'denied request starts no work')
+  same(#request('jobs.assignments', {}).tasks, 1, 'denied request starts no work')
   same(text.from_buffer(buf), replacement, 'unapproved draft cannot change source')
 
   local fork

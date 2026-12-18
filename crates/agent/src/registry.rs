@@ -103,28 +103,6 @@ impl Registry {
         } else {
             Self::default()
         };
-        // Preserve existing actor UUIDs and stored delegation targets on upgrade.
-        if let Some(path) = std::env::var_os("TEAMMATES_NATIVE_CONFIG") {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Legacy {
-                profiles: BTreeMap<String, Profile>,
-            }
-            let legacy: Legacy = serde_json::from_slice(&std::fs::read(path)?)?;
-            for (id, profile) in legacy.profiles {
-                ensure!(
-                    profile.command.is_none(),
-                    "legacy profiles cannot launch commands"
-                );
-                ensure!(
-                    registry
-                        .agents
-                        .insert(format!("native:{id}"), profile)
-                        .is_none(),
-                    "duplicate agent profile"
-                );
-            }
-        }
         registry.validate()?;
         Ok(registry)
     }

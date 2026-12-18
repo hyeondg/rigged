@@ -15,6 +15,7 @@ end
 function Transport.new(opts)
   return setmetatable({
     socket = opts.socket,
+    jobs = opts.jobs,
     thread_id = opts.thread_id,
     cmd = assert(opts.cmd or opts.socket, 'sidecar command is required'),
     on_event = opts.on_event,
@@ -58,8 +59,15 @@ end
 
 function Transport:_frame(line)
   local ok, frame = pcall(vim.json.decode, line)
-  if not ok or type(frame) ~= 'table' or frame.v ~= 1 then
+  if not ok or type(frame) ~= 'table' or (self.jobs and (frame.jsonrpc ~= '2.0' or frame.v ~= nil)) or (not self.jobs and frame.v ~= 1) then
     self:_protocol_error('Invalid sidecar protocol frame')
+    return
+  end
+  if self.jobs and frame.method then
+    local event = type(frame.method) == 'string' and frame.method:match('^_teammates/(jobs%..+)$')
+    if not frame.id and event and vim.tbl_contains(self.notifications or {}, event) then
+      call(self.on_event, event, frame.params)
+    end
     return
   end
   if type(frame.id) == 'string' then
@@ -67,10 +75,15 @@ function Transport:_frame(line)
     if callback then
       self.pending[frame.id] = nil
       local err = frame.error ~= vim.NIL and frame.error or nil
+      if self.jobs and err then
+        err = { code = type(err.data) == 'table' and err.data.code or 'acp_error', message = err.message }
+      end
       call(callback, err, frame.result)
     end
-  elseif type(frame.event) == 'string' then
-    call(self.on_event, frame.event, frame.data)
+  elseif not self.jobs and type(frame.event) == 'string' then
+    if not frame.event:match('^jobs%.') then
+      call(self.on_event, frame.event, frame.data)
+    end
   else
     self:_protocol_error('Sidecar frame has neither a request ID nor an event')
   end
@@ -192,26 +205,48 @@ local execution = {
   ['memory.search'] = true,
 }
 
+function Transport:attach_jobs(identity, callback)
+  assert(self.jobs)
+  self:_send(
+    'initialize',
+    { protocolVersion = 2, capabilities = vim.empty_dict(), info = { name = 'teammates-neovim', version = '1' } },
+    function(err, response)
+      local jobs = type(response) == 'table' and vim.tbl_get(response, 'capabilities', '_meta', 'teammates/jobs')
+      if
+        err
+        or type(jobs) ~= 'table'
+        or response.protocolVersion ~= 2
+        or jobs.version ~= 1
+        or type(jobs.methods) ~= 'table'
+        or type(jobs.notifications) ~= 'table'
+        or not vim.tbl_contains(jobs.methods, 'jobs.attach')
+      then
+        call(callback, err or { code = 'agent_configuration', message = 'Expected an ACP v2 jobs endpoint' })
+        return
+      end
+      self.methods = jobs.methods
+      self.notifications = jobs.notifications
+      self:_send('_teammates/jobs.attach', identity, callback)
+    end
+  )
+end
+
 function Transport:request(method, params, callback)
-  if self.automation then
-    local family = method:match('^([^.]+)%.')
-    if family == 'agent' or family == 'actor' or family == 'permission' or family == 'responsibility' or family == 'task' or method == 'annotation.assign' then
-      return self.automation:request(method, params, callback)
-    end
-    if family == 'integration' then
-      params = vim.tbl_extend('force', params or {}, { review_drafts = true })
-    elseif execution[method] or execution[family] then
-      call(callback, { code = 'unknown_method', message = 'Unsupported automation operation' }, nil)
-      return nil
-    end
+  if method:match('^jobs%.') and method ~= 'jobs.attach' and self.automation and vim.tbl_contains(self.automation.methods, method) then
+    return self.automation:_send('_teammates/' .. method, params, callback)
   end
-  if self.agent_tasks == false and (execution[method] or execution[method:match('^([^.]+)%.')]) then
-    call(callback, {
-      code = 'agent_configuration',
-      message = 'This owner only synchronizes workspaces. Connect your ACP client directly to the agent.',
-    }, nil)
+  local family = method:match('^([^.]+)%.')
+  if self.jobs or execution[method] or execution[family] or family == 'jobs' or method:find('/') then
+    call(callback, { code = 'agent_configuration', message = 'This operation requires a supported ACP v2 jobs connection' }, nil)
     return nil
   end
+  if self.automation and family == 'integration' then
+    params = vim.tbl_extend('force', params or {}, { review_drafts = true })
+  end
+  return self:_send(method, params, callback)
+end
+
+function Transport:_send(method, params, callback)
   if self.closed or not self.process then
     call(callback, { code = 'transport_closed', message = 'Sidecar is not running' }, nil)
     return nil
@@ -229,7 +264,8 @@ function Transport:request(method, params, callback)
     params = vim.tbl_extend('force', params, { thread_id = self.thread_id })
   end
   local ok, encoded = pcall(vim.json.encode, {
-    v = 1,
+    v = not self.jobs and 1 or nil,
+    jsonrpc = self.jobs and '2.0' or nil,
     id = id,
     method = method,
     params = params,

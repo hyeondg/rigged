@@ -1,9 +1,7 @@
 local M = {}
-local text = require('teammates.text')
 local uv = vim.uv or vim.loop
 local attachments = {}
 local next_generation = 0
-local admitted = {}
 local max_bytes = 1024 * 1024
 local seed = vim.fn.sha256(tostring(uv.hrtime()) .. ':' .. vim.fn.getpid() .. ':' .. tostring({}))
 M.editor_id = table.concat({ seed:sub(1, 8), seed:sub(9, 12), seed:sub(13, 16), seed:sub(17, 20), seed:sub(21, 32) }, '-')
@@ -72,10 +70,6 @@ local function validate_lines(lines)
     return nil, 'The buffer exceeds the 1 MiB capture limit'
   end
   return true
-end
-
-function M.content_hash(lines)
-  return vim.fn.sha256(table.concat(lines, '\n'))
 end
 
 function M.path(buf, root)
@@ -183,96 +177,6 @@ function M.capture(buf, root)
       changedtick = counter(vim.api.nvim_buf_get_changedtick(buf)),
     },
   }
-end
-
-local function equal_lines(left, right)
-  if #left ~= #right then
-    return false
-  end
-  for index, line in ipairs(left) do
-    if line ~= right[index] then
-      return false
-    end
-  end
-  return true
-end
-
-local function preflight(proposal, root, is_current)
-  if not is_current(proposal.run_id, proposal.run_generation) then
-    return nil, 'The run was cancelled, disconnected, or replaced'
-  end
-  local base = proposal.base
-  local lease = base and base.lease
-  if not lease or lease.editor_id ~= M.editor_id then
-    return nil, 'This proposal belongs to another editor instance; start a fresh run'
-  end
-  local buf = lease.bufnr
-  local entry = attachments[buf]
-  if not entry or not entry.active or entry.generation ~= lease.generation then
-    return nil, 'The source buffer was reloaded, detached, or reattached'
-  end
-  local current, err = M.capture(buf, root)
-  if not current then
-    return nil, err
-  end
-  if not vim.bo[buf].modifiable then
-    return nil, 'The source buffer is not modifiable'
-  end
-  if
-    current.path ~= base.path
-    or current.lease.changedtick ~= lease.changedtick
-    or current.lease.generation ~= lease.generation
-    or current.endofline ~= base.endofline
-    or current.fileformat ~= base.fileformat
-    or not equal_lines(current.lines, base.lines)
-  then
-    return nil, 'The source buffer changed after capture; the proposal is stale'
-  end
-  return buf
-end
-
--- This function must run as one non-yielding editor callback. It never saves.
-function M.apply(proposal, root, is_current)
-  local token = proposal.apply_token
-  if type(token) ~= 'string' or token == '' or proposal.status ~= 'applying' then
-    return { status = 'failed', detail = 'The sidecar has not prepared this proposal' }
-  end
-  if admitted[token] then
-    if admitted[token].proposal_id ~= proposal.id then
-      return { status = 'failed', detail = 'Apply token belongs to another proposal' }
-    end
-    return vim.deepcopy(admitted[token].receipt)
-  end
-  local valid, err = validate_lines(proposal.replacement_lines)
-  if not valid then
-    return { status = 'failed', detail = err }
-  end
-  local buf, reason = preflight(proposal, root, is_current)
-  if not buf then
-    return { status = 'stale', detail = reason }
-  end
-  local receipt
-  local ok, failure = pcall(vim.api.nvim_buf_call, buf, function()
-    -- Close the preceding undo block without changing the option's value.
-    -- Revalidate afterwards because option/window hooks can run synchronously.
-    vim.cmd('let &g:undolevels = &g:undolevels')
-    local checked, changed = preflight(proposal, root, is_current)
-    if not checked then
-      receipt = { status = 'stale', detail = changed }
-      return
-    end
-    admitted[token] = { proposal_id = proposal.id, receipt = { status = 'unknown', detail = 'Application outcome is unresolved' } }
-    text.set_buffer(buf, table.concat(proposal.replacement_lines, '\n') .. (proposal.base.endofline and '\n' or ''))
-    local observed = vim.api.nvim_buf_get_lines(buf, 0, -1, true)
-    receipt = { status = 'applied', observed_hash = M.content_hash(observed), detail = 'Applied to the unsaved Neovim buffer' }
-  end)
-  if not ok then
-    receipt = { status = admitted[token] and 'unknown' or 'failed', detail = tostring(failure) }
-  end
-  if admitted[token] then
-    admitted[token].receipt = vim.deepcopy(receipt)
-  end
-  return receipt
 end
 
 return M

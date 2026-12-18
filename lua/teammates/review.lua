@@ -153,7 +153,7 @@ local function watch(target, run)
   if target.client ~= target.state.client or target.client.closed then
     return
   end
-  request(target, 'agent.get', { thread_id = run.thread_id, run_id = run.run_id }, function(result)
+  request(target, 'jobs.get', { thread_id = run.thread_id, run_id = run.run_id }, function(result)
     if result.status == 'running' then
       vim.defer_fn(function()
         watch(target, run)
@@ -175,7 +175,7 @@ local function watch(target, run)
 end
 
 local function start(target, prompt)
-  request(target, 'actor.list', {}, function(result)
+  request(target, 'jobs.actors', {}, function(result)
     if #result.actors == 0 then
       return ui.error('Configure TEAMMATES_ACP_CONFIG on the owner first.')
     end
@@ -214,7 +214,7 @@ local function start(target, prompt)
           params.limits = { max_delegations = 3 }
           params.delegate_drafts_only = true
         end
-        request(target, 'agent.start', params, function(run)
+        request(target, 'jobs.submit', params, function(run)
           ui.message('Agent review started', run.run_id .. '\n' .. run.thread_id)
           watch(target, run)
         end)
@@ -242,7 +242,7 @@ local function select_item(title, items, done)
 end
 
 local function create_plan(target)
-  request(target, 'actor.list', {}, function(profiles)
+  request(target, 'jobs.actors', {}, function(profiles)
     local choices = {}
     for _, actor in ipairs(profiles.actors) do
       if actor.allow_schedules then
@@ -257,7 +257,7 @@ local function create_plan(target)
       return ui.error('Set allow_schedules on an agent profile on the owner first.')
     end
     select_item('Choose the agent and permissions', choices, function(actor)
-      request(target, 'responsibility.templates', {}, function(templates)
+      request(target, 'jobs.responsibility.templates', {}, function(templates)
         for _, item in ipairs(templates.items) do
           item.label = item.template_id .. ' · ' .. item.prompt
         end
@@ -273,7 +273,7 @@ local function create_plan(target)
               if not current(target) then
                 return
               end
-              request(target, 'responsibility.set', {
+              request(target, 'jobs.responsibility.set', {
                 op_id = operation(),
                 thread_id = target.thread,
                 file_id = target.file,
@@ -318,7 +318,7 @@ local function inspect_result(target, plan)
   if type(last.run_id) ~= 'string' then
     return show(last.denial)
   end
-  request(target, 'agent.get', { thread_id = last.run_thread_id, run_id = last.run_id }, function(run)
+  request(target, 'jobs.get', { thread_id = last.run_thread_id, run_id = last.run_id }, function(run)
     show(type(run.answer) == 'string' and run.answer or '', run.draft)
   end)
 end
@@ -351,7 +351,7 @@ local function manage_plan(target, plan)
       if not current(target) then
         return
       end
-      request(target, 'responsibility.' .. action.method, params, function(result)
+      request(target, 'jobs.responsibility.' .. action.method, params, function(result)
         local status = type(result.blocked) == 'string' and result.blocked or result.status or (result.active and 'active' or 'inactive')
         vim.notify('Teammates · ' .. (type(result.denial) == 'string' and result.denial or status))
       end)
@@ -386,7 +386,7 @@ local function manage_plan(target, plan)
 end
 
 local function responsibilities(target, items, after)
-  request(target, 'responsibility.list', { thread_id = target.thread, file_id = target.file, after = after }, function(page)
+  request(target, 'jobs.responsibility.list', { thread_id = target.thread, file_id = target.file, after = after }, function(page)
     for _, plan in ipairs(page.items) do
       local status = type(plan.blocked) == 'string' and plan.blocked or (plan.active and 'active' or 'inactive')
       local next_at = type(plan.next_at) == 'number' and type(plan.blocked) ~= 'string' and ' · next ' .. os.date('%c', plan.next_at) or ''

@@ -1,21 +1,24 @@
 mod confirmation;
 mod coordinator;
+mod jobs;
 mod provider;
 
 use agent::{AgentEvent, AgentInput, AgentOutput};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use futures_util::StreamExt;
-use protocol::{MAX_FRAME_BYTES, Method, Permission, Request, string};
+use jobs::{Call, Request};
+use protocol::{MAX_FRAME_BYTES, Permission, string};
 use provider::Provider;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use service::shared::{Call, accept_connections, bind_owner, local_connection, normalize};
+use service::shared::{bind_owner, scope_operation};
 use service::validate_source_path;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use store::Store;
+use store::task::JobMethod;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -31,7 +34,7 @@ struct Options {
     /// Connect to an existing workspace provider. Omit for an isolated local provider.
     #[arg(long)]
     workspace_socket: Option<PathBuf>,
-    /// Private editor control socket. Omit for stdio.
+    /// Private ACP v2 jobs socket. Omit for ACP over stdio.
     #[arg(long)]
     socket: Option<PathBuf>,
 }
@@ -71,7 +74,8 @@ fn params<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T> {
 
 impl Service {
     async fn emit(&self, event: &str, data: impl serde::Serialize) -> Result<()> {
-        let notification = protocol::notification(event, data);
+        let notification =
+            json!({"method":format!("_teammates/{event}"),"params":serde_json::to_value(data)?});
         ensure!(
             serde_json::to_vec(&notification)?.len() <= MAX_FRAME_BYTES,
             "notification too large"
@@ -209,85 +213,51 @@ impl Service {
                 run_id,
                 generation,
                 event,
-            } => {
-                let (kind, payload) = match event {
-                    AgentEvent::Invoke { call, turn, reply } => {
-                        return self.invoke(run_id, generation, call, turn, reply).await;
-                    }
-                    AgentEvent::Confirm {
-                        permission,
-                        target,
-                        detail,
-                        reply,
-                    } => {
-                        return self
-                            .confirm(
-                                run_id,
-                                generation,
-                                permission,
-                                target,
-                                detail,
-                                confirmation::Invocation::Session(reply),
-                            )
-                            .await;
-                    }
-                    AgentEvent::Lookup { reply, .. } => {
-                        let result =
-                            Err(anyhow::anyhow!("permission_denied: use scoped task tools"));
-                        // The receiver can disappear when the user cancels the run.
-                        drop(reply.send(result));
-                        return Ok(());
-                    }
-                    AgentEvent::ToolCalled { name, arguments } => {
-                        ("tool.called", json!({"name": name, "arguments": arguments}))
-                    }
-                    AgentEvent::Durable {
-                        kind,
-                        payload,
-                        acknowledgement,
-                    } => {
-                        let result =
-                            self.store
-                                .record_tool_event(&run_id, &generation, &kind, &payload);
-                        match result {
-                            Ok(record) => {
-                                drop(acknowledgement.send(Ok(record.id.clone())));
-                                if matches!(kind.as_str(), "model.requested" | "model.responded")
-                                    && self.store.is_task_run(&run_id)?
-                                {
-                                    let context = self.store.run_context(&run_id)?;
-                                    self.progress(&run_id, string(&context, "thread_id")?, &kind)
-                                        .await?;
-                                }
-                                if matches!(kind.as_str(), "tool.result" | "acp.subagent_update") {
-                                    let mut data = payload;
-                                    data["run_id"] = json!(run_id);
-                                    data["session_id"] = json!(record.session_id);
-                                    data["receipt_id"] = json!(record.id);
-                                    self.emit(&kind, data).await?;
-                                }
-                            }
-                            Err(error) => {
-                                drop(acknowledgement.send(Err(error)));
+            } => match event {
+                AgentEvent::Invoke { call, turn, reply } => {
+                    return self.invoke(run_id, generation, call, turn, reply).await;
+                }
+                AgentEvent::Confirm {
+                    permission,
+                    target,
+                    detail,
+                    reply,
+                } => {
+                    return self
+                        .confirm(
+                            run_id,
+                            generation,
+                            permission,
+                            target,
+                            detail,
+                            confirmation::Invocation::Context(reply),
+                        )
+                        .await;
+                }
+                AgentEvent::Durable {
+                    kind,
+                    payload,
+                    acknowledgement,
+                } => {
+                    let result =
+                        self.store
+                            .record_tool_event(&run_id, &generation, &kind, &payload);
+                    match result {
+                        Ok(record) => {
+                            drop(acknowledgement.send(Ok(record.id)));
+                            if matches!(kind.as_str(), "model.requested" | "model.responded") {
+                                let context = self.store.run_context(&run_id)?;
+                                self.progress(&run_id, string(&context, "thread_id")?, &kind)
+                                    .await?;
                             }
                         }
-                        return Ok(());
+                        Err(error) => {
+                            drop(acknowledgement.send(Err(error)));
+                        }
                     }
-                };
-                match self
-                    .store
-                    .record_tool_event(&run_id, &generation, kind, &payload)
-                {
-                    Ok(record) => {
-                        let mut data = payload;
-                        data["run_id"] = json!(run_id);
-                        data["session_id"] = json!(record.session_id);
-                        self.emit(kind, data).await?;
-                    }
-                    Err(error) if is_fenced(&error) => {}
-                    Err(error) => return Err(error),
+                    return Ok(());
                 }
-            }
+            },
             RuntimeMessage::Finished {
                 run_id,
                 generation,
@@ -426,14 +396,10 @@ impl Service {
     }
 
     async fn dispatch(&mut self, request: &Request) -> Result<Value> {
-        ensure!(
-            request.v == 1,
-            "unsupported_protocol: expected editor control version 1"
-        );
         workspace::validate_ids(&request.params)?;
         match request.method {
-            Method::AnnotationAssign => self.assign(request).await,
-            Method::TaskList => {
+            JobMethod::Assign => self.assign(request).await,
+            JobMethod::Assignments => {
                 let offset = request
                     .params
                     .get("offset")
@@ -442,26 +408,26 @@ impl Service {
                     .unwrap_or(0);
                 Ok(json!({"tasks":self.store.assigned_tasks(None,offset)?}))
             }
-            Method::TaskGet => self
+            JobMethod::Assignment => self
                 .store
                 .assigned_tasks(Some(string(&request.params, "task_id")?), 0)?
                 .into_iter()
                 .next()
                 .context("not_found: unknown assignment"),
-            Method::AgentStart if request.params.get("selection").is_some() => {
+            JobMethod::Submit if request.params.get("selection").is_some() => {
                 self.selection(request).await
             }
-            Method::AgentList => Ok(self.agents.info_for(&self.workspace.primary().replica_id())),
-            Method::AgentStart
-            | Method::AgentGet
-            | Method::AgentCancel
-            | Method::AgentEvents
-            | Method::ActorList
-            | Method::TaskHandoff
-            | Method::TaskAccept => self.task_request(request).await,
-            Method::PermissionRespond => self.respond(&request.params).await,
-            method if method.is_responsibility() => self.responsibility_request(request).await,
-            _ => bail!("unknown_method: expected an automation command"),
+            JobMethod::Agents => Ok(self.agents.info_for(&self.workspace.primary().replica_id())),
+            JobMethod::Submit
+            | JobMethod::Get
+            | JobMethod::Cancel
+            | JobMethod::Events
+            | JobMethod::Actors
+            | JobMethod::Handoff
+            | JobMethod::Accept => self.task_request(request).await,
+            JobMethod::Decide => self.respond(&request.params).await,
+            JobMethod::Attach => bail!("invalid_request: already attached"),
+            _ => self.responsibility_request(request).await,
         }
     }
 
@@ -475,7 +441,7 @@ impl Service {
             "workspace_mismatch: expected the enrolled workspace and replica"
         );
         Ok(json!({
-            "protocol_version":1,
+            "protocol_version":2,
             "workspace_id":identity["workspace_id"],
             "stream_id":identity["stream_id"],
             "primary_thread_id":identity["thread_id"],
@@ -491,7 +457,7 @@ impl Service {
         uid: u32,
         principal: &str,
     ) -> Result<()> {
-        let result = if call.request.method == Method::Hello {
+        let result = if call.request.method == JobMethod::Attach {
             let hello = self.enroll(&call);
             if hello.is_ok() {
                 connections.retain(|_, weak| weak.strong_count() > 0);
@@ -510,19 +476,18 @@ impl Service {
             Err(anyhow::anyhow!("fenced: reconnect to automation"))
         } else {
             self.refresh().await?;
-            match normalize(
+            match scope_operation(
                 &self.workspace,
                 &call.client,
                 uid,
-                principal,
-                &mut call.request,
+                (call.request.method == JobMethod::Assign).then_some(principal),
+                &mut call.request.params,
             ) {
                 Ok(()) => self.dispatch(&call.request).await,
                 Err(error) => Err(error),
             }
         };
-        let reply = service::response(&call.request, result, &service::lsp::Manager::default());
-        if call.reply.send(reply).is_err() {
+        if call.reply.send(result).is_err() {
             eprintln!("automation client disconnected before acknowledgement");
         }
         Ok(())
@@ -622,12 +587,12 @@ async fn run(options: Options, endpoint: provider::Endpoint) -> Result<()> {
     };
     let transport = async {
         match listener {
-            Some((listener, uid)) => accept_connections(listener, uid, tx, output).await,
+            Some((listener, uid)) => jobs::accept_connections(listener, uid, tx, output).await,
             None => {
-                local_connection(
+                jobs::serve(
                     tokio::io::join(tokio::io::stdin(), tokio::io::stdout()),
                     tx,
-                    output.subscribe(),
+                    output,
                 )
                 .await
             }

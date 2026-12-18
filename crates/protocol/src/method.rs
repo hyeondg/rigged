@@ -57,18 +57,7 @@ methods! {
         AccessList => "access.list",
         AccessRevoke => "access.revoke",
     }
-    is_actor {
-        ActorList => "actor.list",
-    }
-    is_agent {
-        AgentCancel => "agent.cancel",
-        AgentEvents => "agent.events",
-        AgentGet => "agent.get",
-        AgentList => "agent.list",
-        AgentStart => "agent.start",
-    }
     is_annotation {
-        AnnotationAssign => "annotation.assign",
         AnnotationCreate => "annotation.create",
         AnnotationList => "annotation.list",
         AnnotationRead => "annotation.read",
@@ -77,16 +66,12 @@ methods! {
         AnnotationResolve => "annotation.resolve",
         AnnotationSetStatus => "annotation.set_status",
     }
-    is_buffer {
-        BufferCapture => "buffer.capture",
-    }
     is_context {
         ContextPage => "context.page",
         ContextRead => "context.read",
         ContextSelection => "context.selection",
     }
     is_document {
-        DocumentCapture => "document.capture",
         DocumentEdit => "document.edit",
         DocumentEditLocal => "document.edit_local",
         DocumentList => "document.list",
@@ -128,57 +113,16 @@ methods! {
         MemoryForFile => "memory.for_file",
         MemoryForThread => "memory.for_thread",
         MemoryRelated => "memory.related",
-        MemorySearch => "memory.search",
-    }
-    is_permission {
-        PermissionRespond => "permission.respond",
-        PermissionGrant => "permission.grant",
-        PermissionRevoke => "permission.revoke",
-    }
-    is_proposal {
-        ProposalCommit => "proposal.commit",
-        ProposalGet => "proposal.get",
-        ProposalPrepare => "proposal.prepare",
-        ProposalRecord => "proposal.record",
-        ProposalReject => "proposal.reject",
-    }
-    is_responsibility {
-        ResponsibilityActivate => "responsibility.activate",
-        ResponsibilityApproveFeedback => "responsibility.approve_feedback",
-        ResponsibilityEvents => "responsibility.events",
-        ResponsibilityGet => "responsibility.get",
-        ResponsibilityList => "responsibility.list",
-        ResponsibilityPause => "responsibility.pause",
-        ResponsibilityRun => "responsibility.run",
-        ResponsibilitySet => "responsibility.set",
-        ResponsibilityTemplates => "responsibility.templates",
-    }
-    is_run {
-        RunCancel => "run.cancel",
-        RunContext => "run.context",
-        RunStart => "run.start",
     }
     is_semantic {
         SemanticBind => "semantic.bind",
         SemanticStatus => "semantic.status",
         SemanticSymbols => "semantic.symbols",
     }
-    is_session {
-        SessionEvents => "session.events",
-        SessionList => "session.list",
-        SessionOpen => "session.open",
-        SessionResume => "session.resume",
-    }
     is_shared {
         SharedList => "shared.list",
         SharedRead => "shared.read",
         SharedReply => "shared.reply",
-    }
-    is_task {
-        TaskAccept => "task.accept",
-        TaskGet => "task.get",
-        TaskHandoff => "task.handoff",
-        TaskList => "task.list",
     }
     is_thread {
         ThreadAncestry => "thread.ancestry",
@@ -215,18 +159,12 @@ impl Method {
         self.is_thread()
             || self.is_workspace()
             || matches!(self, Self::WorktreeList)
-            || (self.is_document() && !matches!(self, Self::DocumentCapture))
-            || (self.is_annotation() && !matches!(self, Self::AnnotationAssign))
+            || self.is_document()
+            || self.is_annotation()
     }
 
     pub const fn is_evidence(self) -> bool {
-        self.is_context()
-            || self.is_lsp()
-            || self.is_treesitter()
-            || matches!(
-                self,
-                Self::MemoryForFile | Self::MemoryForThread | Self::MemoryRelated
-            )
+        self.is_context() || self.is_lsp() || self.is_treesitter() || self.is_memory()
     }
 
     pub const fn is_thread_query(self) -> bool {
@@ -272,7 +210,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_wire_names_are_stable() {
+    fn retired_commands_are_unknown_and_retained_names_are_stable() {
+        let retired = [
+            "agent.start",
+            "agent.cancel",
+            "agent.events",
+            "agent.get",
+            "agent.list",
+            "actor.list",
+            "task.list",
+            "task.get",
+            "task.handoff",
+            "task.accept",
+            "permission.respond",
+            "annotation.assign",
+            "responsibility.activate",
+            "responsibility.approve_feedback",
+            "responsibility.events",
+            "responsibility.get",
+            "responsibility.list",
+            "responsibility.pause",
+            "responsibility.run",
+            "responsibility.set",
+            "responsibility.templates",
+            "buffer.capture",
+            "document.capture",
+            "memory.search",
+            "permission.grant",
+            "permission.revoke",
+            "proposal.commit",
+            "proposal.get",
+            "proposal.prepare",
+            "proposal.record",
+            "proposal.reject",
+            "run.cancel",
+            "run.context",
+            "run.start",
+            "session.events",
+            "session.list",
+            "session.open",
+            "session.resume",
+        ];
+        for name in retired {
+            assert_eq!(Method::from_wire(name), Method::Unknown);
+        }
         let names = METHODS
             .iter()
             .filter(|(method, _)| {
@@ -284,6 +265,7 @@ mod tests {
             names,
             include_str!("../../../tests/v1-methods.txt")
                 .lines()
+                .filter(|name| !retired.contains(name))
                 .collect::<Vec<_>>()
         );
     }

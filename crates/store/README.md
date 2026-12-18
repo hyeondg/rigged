@@ -3,8 +3,8 @@
 `Store` persists sessions, immutable captures, event history, agent runs and
 proposal receipts in SQLite. It also records agent coordination, scheduled
 work and GitHub sharing grants. The [workspace](../workspace/README.md)
-manages Loro history in the same database. The [assignment](../assignment/README.md)
-crate owns local execution grants and the canonical commit journal.
+manages Loro history in the same database. Old assignment receipts remain readable through `historical_assignment`.
+A fresh database has no direct-edit grants or legacy assignment journal.
 
 [Archive](src/archive.rs) exposes root-bound, read-only historical queries.
 The [local CLI](../teammates/README.md#historical-sessions) opens a read
@@ -21,7 +21,7 @@ a bounded source and provenance to [integration](../workspace/src/integration.rs
 ## Opening a database
 
 The [CLI](../teammates/src/main.rs) acquires an exclusive owner lock before
-calling [Store::open](src/store.rs). Supply an absolute database path and
+calling [Store::open_workspace](src/store.rs). Supply an absolute database path and
 an existing project directory. The store canonicalizes the root and checks
 the stored project binding before startup recovery. Opening a second owner
 can interrupt active runs, so use the existing socket for another client.
@@ -31,23 +31,18 @@ writes and a three-second busy timeout. On a new file the store installs
 [001_initial.sql](../../migrations/001_initial.sql). An unrecognized
 nonempty database with user version zero is rejected. SQLite `user_version`
 and the workspace's `workspace_meta.schema_version` are checked separately.
-Use the migration conditions in `Store::open` and `Workspace::open` when
+Use the migration conditions in `Store::open_workspace` and `Workspace::open` when
 changing a schema. File numbering alone does not define execution order.
 
 [Migration 015](../../migrations/015_task_runs.sql) upgrades SQLite
 `user_version` to 7. It preserves command, invocation and delegation
 receipts and backfills `task_runs` from historical agent IDs. New tasks
-insert their membership row in the run transaction. The same agent can
-now hold an editor session and a task session with independent visibility
-and approval rules. `reviewable_task_drafts` checks membership, generation
+insert their membership row in the run transaction. The store checks membership, generation
 and parent completion before exposing a draft for integration.
 
-[Migration 016](../../migrations/016_acp_prompts.sql) adds the `acp_prompts`
-receipt table when the store opens. For an ACP v2 prompt carrying an
-`idempotencyKey`, the run transaction records the session ID, SHA-256 digest
-of the key and run ID. The session and digest form the primary key.
-`acp_prompt_run` lets the adapter acknowledge a retry without starting a
-second worker. Existing sessions and the SQLite version marker are unchanged.
+[Migration 016](../../migrations/016_acp_prompts.sql) retains the historical
+prompt key table. New command receipts use `task_commands`. Rig owns its
+ACP session idempotency keys in its separate database.
 
 [Migration 017](../../migrations/017_workspace_reviews.sql) creates the
 workspace review and integration rejection tables. The workspace applies
@@ -64,7 +59,7 @@ Rig opens its own persistent file and Memory builds a temporary index.
 
 For each migration, update the appropriate startup code, run `just schema`
 and commit the generated file in the same change. The generator opens a
-clean database through Store, Workspace and Assignments. It records both
+clean database through Store and Workspace. It records both
 version markers and a digest of the numbered files so data-only migrations
 also require a refresh. The [schema test](../teammates/tests/schema.rs)
 replays the script, compares the database objects, opens the workspace,
@@ -78,63 +73,24 @@ TEAMMATES_WRITE_SCHEMA=1 cargo test --locked -p teammates --test schema
 cargo test --locked -p teammates --test schema
 ```
 
-## Following a session through storage
+## Following a job through storage
 
-| Step | API | Durable evidence |
-| --- | --- | --- |
-| Open | `create_session` | Root-bound session and opening event. |
-| Capture | `capture` or `capture_workspace` | Snapshot, content blob and source metadata. |
-| Start | `start_with_context` | Run, request manifest, pinned context and event dependencies. |
-| Execute | `record_tool_event` | Event associated with a running generation. |
-| Finish | `complete_run`, `fail_run` or `cancel_run` | Terminal state and event. Only completed structured messages enter later history. |
-
-A partial unique index permits one active run per session.
-Generation checks prevent a late worker from completing a cancelled run. When adding
-a side effect, keep its receipt and state transition in the same transaction
-where possible. A model call can outlive a database transaction, so record
-enough information to distinguish a retry from new work.
-
-### Captures and history
-
-`capture` validates an editor lease, project path and line representation.
-`capture_workspace` pins a document UUID and version. The
-[source migration](../../migrations/013_snapshot_sources.sql) records this
-distinction. The [protocol snapshot](../protocol/src/snapshot.rs) preserves
-the difference between the stored body and complete LF text.
-
-Event payloads reference SHA-256 blobs. The sequence orders display and
-reconnection. `event_parents` records dependencies within a session.
-Use `event_page` for bounded replay, `run_context` to recover the input
-context and `history` for the completed conversation. Replaying every
-diagnostic and tool event as a chat message would duplicate information
-and include unfinished work.
-
-`search` quotes each whitespace-separated term and combines terms with
-AND in FTS5. It ranks by BM25 and then descending event sequence. It
-accepts limits from 1 to 100 and excludes sessions containing task runs.
-For file relationships and citations at a pinned Thread version use
-[workspace Memory](../workspace/src/memory.rs).
-
-## Proposal application and recovery
-
-An unprepared proposal can be rejected or prepared. `prepare_proposal`
-moves it to `applying` with an apply token. For shared documents,
-`prepare_canonical_proposal` also inserts the canonical journal intent in
-the same transaction. `record_proposal` validates the token and receipt.
-An `applied` receipt must include the SHA-256 digest of the replacement
-lines joined by LF. A repeated receipt must agree with the stored one.
-
-Consider a crash after an editor applied a change but before it acknowledged
-the write. `reconcile_startup` performs the following transitions.
-
-| Before restart | After restart | Consequence |
-| --- | --- | --- |
-| Running run | `interrupted`, generation advanced | Old workers lose authority. No automatic relaunch occurs. |
-| Applying proposal | `unknown`, token retained | A genuine late receipt may resolve the outcome. Do not issue the edit again. |
-
-The canonical broker can separately resume a recorded intent using its
-stable workspace operation ID. Inspect the journal before concluding that
-a missing final result means no mutation occurred.
+1. `start_scoped_task` checks the durable operation receipt and commits the
+   source snapshot, job record, context and any staged fork together. A retry
+   uses the original method fingerprint even after an editor upgrade.
+2. Automation records ACP prompt preparation and acceptance before processing
+   the result. The store keeps the pinned document and version alongside the
+   text. Older snapshots may include an editor lease for archival decoding.
+3. A tool invocation must belong to the active generation. Only a successful
+   earlier read can authorize a draft. The invocation receipt and draft commit
+   atomically. A repeated call ID with changed arguments fails.
+4. A completed child draft enters human review through
+   [workspace integration](../workspace/src/integration.rs). Verification
+   and commit recheck the source, target and generation. The receipt and
+   canonical edit commit together. No job authorizes an editor write.
+5. Recovery interrupts unfinished runs and advances their generations. An
+   older proposal left in `applying` becomes `unknown` with its token retained.
+   Inspect the saved evidence before resolving any ambiguous effect manually.
 
 ## Other transaction boundaries
 
@@ -156,10 +112,10 @@ Run from the repository root.
 
 ```sh
 cargo test --locked -p store
-cargo test --locked -p store canonical_prepare_and_journal_admission_are_atomic
+cargo test --locked -p store older_assignments_are_read_only_and_never_redispatched
 cargo test --locked -p store startup_interrupts_run_and_preserves_unknown_effect_without_replay
 ```
 
-The focused tests inject a journal failure and reopen a database with
+The focused tests check historical replay and reopen a database with
 unfinished work. For a migration change also inspect the baseline binary
 requirements in [upgrade.py](../../tests/upgrade.py).

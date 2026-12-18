@@ -472,11 +472,11 @@ class AssignmentTests(WorkspaceFixture):
             annotation_id=note["annotation_id"],
             agent_id="teammates",
         )
-        task = self.jobs.call("annotation.assign", **request)
+        task = self.jobs.call("_teammates/jobs.assign", **request)
         result = self.jobs.finish(task)
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(task["mode"], "review")
-        self.assertEqual(self.jobs.call("annotation.assign", **request), task)
+        self.assertEqual(self.jobs.call("_teammates/jobs.assign", **request), task)
         self.assertEqual(self.jobs.pinned(task)["annotation_id"], note["annotation_id"])
         return task, result["draft"]
 
@@ -501,15 +501,18 @@ class AssignmentTests(WorkspaceFixture):
         target = {"annotation_id": note["annotation_id"]}
         with self.assertRaisesRegex(ValueError, "agent_configuration"):
             self.jobs.call(
-                "annotation.assign",
+                "_teammates/jobs.assign",
                 **target,
                 op_id=fixture_uuid("invalid"),
                 command="./unregistered",
             )
-        self.assertEqual(self.jobs.call("task.list")["tasks"], [])
+        self.assertEqual(self.jobs.call("_teammates/jobs.assignments")["tasks"], [])
         tasks = [
             self.jobs.call(
-                "annotation.assign", **target, agent_id=name, op_id=fixture_uuid(name)
+                "_teammates/jobs.assign",
+                **target,
+                agent_id=name,
+                op_id=fixture_uuid(name),
             )
             for name in ("review", "teammates")
         ]
@@ -520,7 +523,7 @@ class AssignmentTests(WorkspaceFixture):
             result = self.jobs.finish(task)
             self.assertEqual(result["status"], "completed", result)
             self.assertEqual(bool(result.get("draft")), task["actor_id"] == "teammates")
-            info = self.jobs.call("task.get", task_id=task["id"])
+            info = self.jobs.call("_teammates/jobs.assignment", task_id=task["id"])
             self.assertEqual(info["actor"], task["actor"])
             self.assertEqual(info["status"], "completed")
         self.assertEqual(self.read(doc)["text"], doc["text"])
@@ -528,9 +531,9 @@ class AssignmentTests(WorkspaceFixture):
     def test_plain_comments_do_not_dispatch_and_review_assignment_is_once(self):
         doc = self.open("fn main() {}\n")
         note = self.annotate(doc, "main", body="@teammates Add a comment.")
-        self.assertEqual(self.jobs.call("task.list")["tasks"], [])
+        self.assertEqual(self.jobs.call("_teammates/jobs.assignments")["tasks"], [])
         task, draft = self.assign(note, ["// reviewed", "fn main() {}", ""])
-        self.assertEqual(len(self.jobs.call("task.list")["tasks"]), 1)
+        self.assertEqual(len(self.jobs.call("_teammates/jobs.assignments")["tasks"]), 1)
         self.assertEqual(self.read(doc)["text"], doc["text"])
         command = self.verify(task, draft)
         receipt = self.a.request("integration.commit", command)
@@ -562,7 +565,7 @@ class AssignmentTests(WorkspaceFixture):
         ):
             with self.assertRaisesRegex(ValueError, "permission_denied"):
                 self.jobs.call(
-                    "annotation.assign",
+                    "_teammates/jobs.assign",
                     op_id=str(uuid.uuid4()),
                     annotation_id=note["annotation_id"],
                     agent_id="teammates",
@@ -572,7 +575,7 @@ class AssignmentTests(WorkspaceFixture):
             for endpoint in (self.jobs, self.a):
                 with self.assertRaises(ValueError):
                     endpoint.call(method)
-        self.assertFalse(self.jobs.call("task.list")["tasks"])
+        self.assertFalse(self.jobs.call("_teammates/jobs.assignments")["tasks"])
         self.assertEqual(self.read(doc)["text"], doc["text"])
 
     def test_stale_review_cannot_overwrite_newer_text(self):

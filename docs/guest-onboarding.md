@@ -261,7 +261,7 @@ entry means nothing has been shared yet.
    `README.md` and run `:TeammatesAttach`. For a new test thread, run
    `:TeammatesComment Hello from the host!` on a line you can share.
 2. Run `:TeammatesThreads` on that file and copy the annotation UUID. For
-   a session, use `:TeammatesSessions` and copy its ID.
+   a session, use [the local archive session list](../crates/teammates/README.md#historical-sessions) and copy its ID.
 3. Review the content before granting access. A thread includes the file
    path, original quote, source version and replies. A session includes
    prompts and answers. Sharing includes future messages on those items.

@@ -385,19 +385,6 @@ CREATE TABLE thread_metadata (
     inherited_through INTEGER NOT NULL DEFAULT 0 CHECK (inherited_through >= 0)
 );
 
-CREATE TABLE execution_grants (
-                id TEXT PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
-                document_id TEXT NOT NULL, agent_id TEXT NOT NULL,
-                expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
-
-CREATE TABLE task_assignments (
-                id TEXT PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
-                run_id TEXT UNIQUE, record TEXT NOT NULL);
-
-CREATE TABLE canonical_commits (
-                op_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL UNIQUE,
-                fingerprint TEXT NOT NULL, intent TEXT NOT NULL, result TEXT);
-
 -- Owner indexes
 
 CREATE UNIQUE INDEX one_running_run_per_session ON runs(session_id)
@@ -631,43 +618,6 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
         updated_at=NEW.created_at, version=NEW.after_version
     WHERE branch_id IS NEW.branch_id;
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
-END;
-
-CREATE TRIGGER publish_assignment AFTER INSERT ON task_assignments
-BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'task.created',version,NEW.id FROM workspace_state;
-END;
-
-CREATE TRIGGER publish_task AFTER UPDATE ON task_assignments
-BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'task.updated',version,NEW.id FROM workspace_state;
-END;
-
-CREATE TRIGGER publish_permission AFTER INSERT ON execution_grants
-BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'permission.granted',version,NEW.id FROM workspace_state;
-END;
-
-CREATE TRIGGER publish_revocation AFTER UPDATE ON execution_grants
-WHEN NEW.revoked != OLD.revoked
-BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'permission.revoked',version,NEW.id FROM workspace_state;
-END;
-
-CREATE TRIGGER publish_prepare AFTER INSERT ON canonical_commits
-BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'proposal.prepared',version,NEW.proposal_id FROM workspace_state;
-END;
-
-CREATE TRIGGER publish_commit AFTER UPDATE ON canonical_commits
-BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'proposal.committed',version,NEW.proposal_id FROM workspace_state;
 END;
 
 -- Owner version markers

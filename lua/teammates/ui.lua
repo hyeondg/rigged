@@ -1,6 +1,5 @@
 local M = {}
 local activity_buf
-local review_buffers = {}
 
 local function scratch(name, lines, filetype)
   local buf = vim.api.nvim_create_buf(false, true)
@@ -21,7 +20,7 @@ local function ensure()
       '# Teammates',
       '',
       'Use :TeammatesAsk <prompt> from a source buffer.',
-      'Review proposals with :TeammatesReview; apply with :TeammatesApply or reject with :TeammatesReject.',
+      'Inspect drafts with :TeammatesReviewIntegration before approving or rejecting changes.',
       'Use :TeammatesAttach to join shared editing; :TeammatesComment and :TeammatesThreads manage annotations.',
       'Exchange replica packets with :TeammatesSyncExport / :TeammatesSyncImport.',
       '',
@@ -87,37 +86,6 @@ function M.error(message)
   vim.notify('Teammates: ' .. tostring(message), vim.log.levels.ERROR)
 end
 
-function M.proposal(proposal)
-  local before = table.concat(proposal.base.lines, '\n') .. (proposal.base.endofline and '\n' or '')
-  local after = table.concat(proposal.replacement_lines, '\n') .. (proposal.base.endofline and '\n' or '')
-  local ok, diff = pcall(vim.diff, before, after, { result_type = 'unified', ctxlen = 3 })
-  M.message('Proposal ' .. proposal.id, proposal.base.path .. '\n' .. proposal.reason)
-  M.append({ 'Status: ' .. proposal.status, '', '```diff' })
-  M.append(ok and diff ~= '' and diff or '(No textual difference)')
-  M.append({ '```', '', ':TeammatesReview ' .. proposal.id, ':TeammatesApply ' .. proposal.id, ':TeammatesReject ' .. proposal.id, '' })
-end
-
-function M.review(proposal)
-  local key = proposal.id
-  local pair = review_buffers[key]
-  if not pair or not vim.api.nvim_buf_is_valid(pair[1]) or not vim.api.nvim_buf_is_valid(pair[2]) then
-    local extension = vim.fn.fnamemodify(proposal.base.path, ':e')
-    local filetype = vim.filetype.match({ filename = proposal.base.path }) or extension
-    pair = {
-      scratch('teammates://proposal/' .. key .. '/before', proposal.base.lines, filetype),
-      scratch('teammates://proposal/' .. key .. '/after', proposal.replacement_lines, filetype),
-    }
-    review_buffers[key] = pair
-  end
-  vim.cmd('tabnew')
-  vim.api.nvim_win_set_buf(0, pair[1])
-  vim.cmd('diffthis')
-  vim.cmd('rightbelow vsplit')
-  vim.api.nvim_win_set_buf(0, pair[2])
-  vim.cmd('diffthis')
-  vim.notify('Review ' .. proposal.base.path .. '. Use :TeammatesApply ' .. key .. ' or :TeammatesReject ' .. key)
-end
-
 function M.thread_history(head, ancestry, history)
   local lines = { 'Thread ' .. head.thread_id, 'Version ' .. head.version, '', 'Fork ancestry · nearest first' }
   if #ancestry.items == 0 then
@@ -164,33 +132,6 @@ function M.review_text(path, local_text, shared_text)
     'Reconcile ' .. path,
     'Left: preserved local text. Right: shared text. Edit the source buffer, then :TeammatesReconcile submits your explicit resolution.'
   )
-end
-
-function M.event(event)
-  local payload = event.payload
-  local text
-  if type(payload) == 'table' then
-    if payload.truncated and type(payload.summary) == 'string' then
-      text = payload.summary .. '\n(Stored event is larger than this display.)'
-    elseif type(payload.answer) == 'string' then
-      text = payload.answer
-    elseif type(payload.prompt) == 'string' then
-      text = payload.prompt
-    elseif type(payload.message) == 'string' then
-      text = payload.message
-    elseif type(payload.name) == 'string' then
-      text = payload.name
-    end
-  end
-  if not text then
-    local ok, json = pcall(vim.json.encode, payload)
-    text = ok and json or tostring(payload)
-    if #text > 1400 then
-      text = text:sub(1, 1400) .. ' …'
-    end
-  end
-  local title = tostring(event.sequence) .. ' · ' .. event.kind
-  M.message(event.kind == 'run.started' and M.author(title, 'User') or title, text)
 end
 
 return M

@@ -26,27 +26,6 @@ local function source(lines)
   return vim.api.nvim_get_current_buf(), path
 end
 
-local function proposal(base, replacement, token)
-  base.id = 'snapshot-test'
-  base.session_id = 'session-test'
-  base.content_hash = buffers.content_hash(base.lines)
-  return {
-    id = 'proposal-' .. token,
-    session_id = 'session-test',
-    run_id = 'run-test',
-    run_generation = '1',
-    base = base,
-    replacement_lines = replacement,
-    status = 'applying',
-    apply_token = token,
-    reason = 'test fixture',
-  }
-end
-
-local function admitted()
-  return true
-end
-
 local function run()
   do
     local sent
@@ -78,24 +57,77 @@ local function run()
     same(lines, { 'Quote', 'Ⓑ member:bob', 'Reply', 'github:alice', '' }, 'only author rows receive icons')
   end
   do
-    local buf = source({ 'original' })
-    local base = assert(buffers.capture(buf, root))
-    vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'human change' })
-    local result = buffers.apply(proposal(base, { 'agent change' }, 'stale'), root, admitted)
-    same(result.status, 'stale', 'stale proposal is rejected')
-    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), { 'human change' }, 'stale apply preserves human text')
+    vim.cmd('runtime plugin/teammates.lua')
+    for _, name in ipairs({ 'Sessions', 'Resume', 'Review', 'Apply', 'Reject', 'Search', 'AssignDirect', 'Revoke' }) do
+      same(vim.api.nvim_get_commands({})['Teammates' .. name], nil, 'retired command ' .. name)
+    end
+    same(buffers.apply, nil, 'editor cannot apply an agent proposal directly')
+    local events = {}
+    local client = Transport.new({
+      socket = 'workspace',
+      on_event = function(event)
+        table.insert(events, event)
+      end,
+    })
+    client.process = {
+      write = function()
+        error('unexpected workspace write')
+      end,
+    }
+    client:_frame(vim.json.encode({ v = 1, event = 'jobs.permission', data = {} }))
+    same(events, {}, 'workspace cannot issue permission prompts')
+    local sent
+    local automation = Transport.new({ socket = 'jobs', jobs = true })
+    automation.process = {
+      write = function(_, data)
+        sent = vim.json.decode(data)
+      end,
+    }
+    automation:attach_jobs({ workspace_id = 'workspace' }, function(err)
+      assert(not err)
+      client.automation = automation
+    end)
+    same(sent.params.protocolVersion, 2, 'negotiate ACP v2')
+    automation:_frame(vim.json.encode({
+      jsonrpc = '2.0',
+      id = sent.id,
+      result = {
+        protocolVersion = 2,
+        capabilities = { _meta = { ['teammates/jobs'] = { version = 1, methods = { 'jobs.attach', 'jobs.submit' }, notifications = {} } } },
+      },
+    }))
+    same(sent.method, '_teammates/jobs.attach', 'bind the job connection')
+    automation:_frame(vim.json.encode({ jsonrpc = '2.0', id = sent.id, result = {} }))
+    client:request('jobs.submit', { prompt = 'question' })
+    same(sent.method, '_teammates/jobs.submit', 'submission uses ACP extension')
+    same(sent.jsonrpc, '2.0', 'ACP JSON-RPC')
+    same(sent.v, nil, 'no v1 on jobs socket')
+    for _, method in ipairs({
+      'agent.start',
+      'jobs.cancel',
+      'run.cancel',
+      'proposal.prepare',
+      'permission.grant',
+      'session.open',
+      'memory.search',
+      'session/prompt',
+    }) do
+      local refusal
+      client:request(method, {}, function(err)
+        refusal = err.code
+      end)
+      same(refusal, 'agent_configuration', 'refuse unsupported operation ' .. method)
+    end
   end
-
   do
     local buf = source({ 'first', 'unchanged', 'last' })
     local base = assert(buffers.capture(buf, root))
-    local ns = vim.api.nvim_create_namespace('teammates-granular-proposal-test')
+    local ns = vim.api.nvim_create_namespace('teammates-granular-workspace-test')
     local mark = vim.api.nvim_buf_set_extmark(buf, ns, 1, 3, {})
-    local result = buffers.apply(proposal(base, { 'FIRST', 'unchanged', 'LAST' }, 'granular'), root, admitted)
-    same(result.status, 'applied', 'a proposal with separate edits applies successfully')
-    same(vim.api.nvim_buf_get_extmark_by_id(buf, ns, mark, {}), { 1, 3 }, 'proposal splices preserve marks in unchanged lines')
+    require('teammates.text').set_buffer(buf, 'FIRST\nunchanged\nLAST\n')
+    same(vim.api.nvim_buf_get_extmark_by_id(buf, ns, mark, {}), { 1, 3 }, 'workspace splices preserve marks in unchanged lines')
     vim.cmd('undo')
-    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), base.lines, 'all proposal splices form one undo unit')
+    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), base.lines, 'all workspace splices form one undo unit')
   end
 
   do
@@ -104,43 +136,11 @@ local function run()
     vim.cmd('edit!')
     local renewed = assert(buffers.capture(buf, root))
     check(base.lease.generation ~= renewed.lease.generation, 'reload invalidates attachment generation')
-    local result = buffers.apply(proposal(base, { 'changed' }, 'reload'), root, admitted)
-    same(result.status, 'stale', 'old attachment cannot apply after reload')
+    local text = require('teammates.text')
+    text.set_buffer(buf, '한😀\nsecond')
+    same(text.from_buffer(buf), '한😀\nsecond', 'project Unicode and missing end of line')
+    check(vim.bo[buf].modified, 'changes remain unsaved')
   end
-
-  do
-    local buf, path = source({ 'let 이름 = "처음";' })
-    vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'let 이름 = "사람";' })
-    local base = assert(buffers.capture(buf, root))
-    local patch = proposal(base, { 'let 이름 = "안녕 🌍";', 'println!("{}", 이름);' }, 'unicode')
-    local result = buffers.apply(patch, root, admitted)
-    same(result.status, 'applied', 'Unicode replacement is applied')
-    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), patch.replacement_lines, 'Unicode bytes remain intact')
-    same(result.observed_hash, buffers.content_hash(patch.replacement_lines), 'receipt hashes actual buffer content')
-    same(vim.fn.readfile(path), { 'let 이름 = "처음";' }, 'applying does not write the file')
-    check(vim.bo[buf].modified, 'source remains an unsaved modified buffer')
-    local tick = vim.api.nvim_buf_get_changedtick(buf)
-    same(buffers.apply(patch, root, admitted), result, 'duplicate apply token returns its existing receipt')
-    same(vim.api.nvim_buf_get_changedtick(buf), tick, 'duplicate apply does not edit again')
-    vim.cmd('undo')
-    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), base.lines, 'one undo removes only the agent edit')
-    vim.cmd('undo')
-    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), { 'let 이름 = "처음";' }, 'previous human edit remains a separate undo step')
-  end
-
-  do
-    local buf = source({ 'original' })
-    local base = assert(buffers.capture(buf, root))
-    local result = buffers.apply(proposal(base, { 'cancelled output' }, 'cancel'), root, function()
-      return false
-    end)
-    same(result.status, 'stale', 'local cancellation fence rejects a delayed apply')
-    same(vim.api.nvim_buf_get_lines(buf, 0, -1, true), base.lines, 'cancelled apply preserves text')
-    vim.bo[buf].endofline = not base.endofline
-    result = buffers.apply(proposal(base, { 'changed' }, 'eof'), root, admitted)
-    same(result.status, 'stale', 'final-newline precondition is checked independently')
-  end
-
   do
     local buf = source({ 'valid' })
     vim.api.nvim_buf_set_lines(buf, 0, -1, true, { string.char(0xFF) })

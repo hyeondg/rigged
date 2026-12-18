@@ -11,7 +11,14 @@ import sys
 import tempfile
 import time
 import unittest
-from protocol import AUTOMATION, BINARY as BIN, fixture_uuid
+from protocol import (
+    AUTOMATION,
+    BINARY as BIN,
+    fixture_uuid,
+    INITIALIZE,
+    job_request,
+    job_response,
+)
 from pathlib import Path
 
 
@@ -46,12 +53,18 @@ def connect_socket(endpoint, server=None):
 
 
 class Client:
+    jobs = False
+
     def __init__(self, endpoint, client, *, server=None, **scope):
         self.sock = connect_socket(endpoint, server)
         self.io = self.sock.makefile("rwb")
         self.seq = 0
+        if self.jobs:
+            assert self.call("initialize", **INITIALIZE)["protocolVersion"] == 2
         self.hello = self.call(
-            "hello", client_instance_id=fixture_uuid(client), **scope
+            "_teammates/jobs.attach" if self.jobs else "hello",
+            client_instance_id=fixture_uuid(client),
+            **scope,
         )
 
     def call(self, method, **params):
@@ -65,7 +78,12 @@ class Client:
         self.seq += 1
         rid = str(self.seq)
         self.io.write(
-            json.dumps(dict(v=1, id=rid, method=method, params=params)).encode() + b"\n"
+            json.dumps(
+                job_request(rid, method, params)
+                if self.jobs
+                else dict(v=1, id=rid, method=method, params=params)
+            ).encode()
+            + b"\n"
         )
         self.io.flush()
         while True:
@@ -73,6 +91,8 @@ class Client:
             if not line:
                 raise EOFError(method)
             result = json.loads(line)
+            if self.jobs:
+                result = job_response(result)
             if result.get("id") == rid:
                 return result
 
@@ -92,11 +112,13 @@ class WorkspaceClient(Client):
 
 
 class Jobs(Client):
+    jobs = True
+
     def run_scope(self, task):
         return dict(run_id=task["run_id"], thread_id=task["thread_id"])
 
     def pinned(self, task):
-        events = self.call("agent.events", **self.run_scope(task))["events"]
+        events = self.call("_teammates/jobs.events", **self.run_scope(task))["events"]
         return next(
             event["payload"]
             for event in events
@@ -106,7 +128,7 @@ class Jobs(Client):
     def finish(self, task):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            result = self.call("agent.get", **self.run_scope(task))
+            result = self.call("_teammates/jobs.get", **self.run_scope(task))
             if result["status"] != "running":
                 return result
             time.sleep(0.02)
@@ -341,10 +363,10 @@ class Shared(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             self.a.call("annotation.assign", **params)
-        receipt = jobs.call("annotation.assign", **params)
+        receipt = jobs.call("_teammates/jobs.assign", **params)
         scope = dict(run_id=receipt["run_id"], thread_id=receipt["thread_id"])
         for _ in range(150):
-            task = jobs.call("agent.get", **scope)
+            task = jobs.call("_teammates/jobs.get", **scope)
             if task["status"] != "running":
                 break
             time.sleep(0.05)
@@ -398,7 +420,7 @@ class Shared(unittest.TestCase):
         view = self.open()
         thread = self.a.call("thread.read")["thread_id"]
         plan = self.jobs.call(
-            "responsibility.set",
+            "_teammates/jobs.responsibility.set",
             op_id=fixture_uuid("set"),
             expected_revision=0,
             actor_id="reviewer",
@@ -408,9 +430,11 @@ class Shared(unittest.TestCase):
             trigger=dict(kind="on_change", debounce_seconds=0),
         )
         identity = dict(thread_id=thread, responsibility_id=plan["responsibility_id"])
-        self.assertEqual(self.other_jobs.call("responsibility.get", **identity), plan)
+        self.assertEqual(
+            self.other_jobs.call("_teammates/jobs.responsibility.get", **identity), plan
+        )
         active = self.other_jobs.call(
-            "responsibility.activate",
+            "_teammates/jobs.responsibility.activate",
             **identity,
             op_id=fixture_uuid("activate"),
             expected_revision=1,
@@ -423,18 +447,22 @@ class Shared(unittest.TestCase):
             text="new",
         )
         while True:
-            message = json.loads(self.other_jobs.io.readline())
-            if message.get("event") == "responsibility.progress":
-                denial = message["data"]
+            message = job_response(json.loads(self.other_jobs.io.readline()))
+            if message.get("method") == "_teammates/jobs.schedule_progress":
+                denial = message["params"]
                 break
         self.assertEqual(denial["denial"], "credential_unavailable")
         self.assertEqual(denial["revision"], active["revision"])
         self.automation.stop()
         self.automate(env=env, config=config)
-        (item,) = self.jobs.call("responsibility.events", **identity)["items"]
+        (item,) = self.jobs.call("_teammates/jobs.responsibility.events", **identity)[
+            "items"
+        ]
         self.assertEqual(item["task_id"], denial["task_id"])
         self.assertEqual(
-            self.other_jobs.call("responsibility.get", **identity)["blocked"],
+            self.other_jobs.call("_teammates/jobs.responsibility.get", **identity)[
+                "blocked"
+            ],
             denial["denial"],
         )
 
@@ -688,14 +716,14 @@ echo octo-test
             selection=seed,
         )
         run = self.jobs.call(
-            "agent.start",
+            "_teammates/jobs.submit",
             op_id=fixture_uuid("public-job"),
             prompt="review prefix",
             **args,
         )
         session = run["session_id"]
         other = self.jobs.call(
-            "agent.start",
+            "_teammates/jobs.submit",
             op_id=fixture_uuid("private-job"),
             prompt="hidden prompt",
             **args,
@@ -867,8 +895,8 @@ echo octo-test
             selection=seed,
         )
         with self.assertRaisesRegex(ValueError, "source_mismatch"):
-            self.jobs.call("agent.start", **args, source_hash="mismatch")
-        run = self.jobs.call("agent.start", **args)
+            self.jobs.call("_teammates/jobs.submit", **args, source_hash="mismatch")
+        run = self.jobs.call("_teammates/jobs.submit", **args)
         pinned = self.jobs.pinned(run)
         self.assertEqual(pinned["selection"], page)
         self.assertEqual(
@@ -896,7 +924,9 @@ echo octo-test
         self.automation.process.wait(5)
         self.automate()
         self.assertEqual(self.jobs.pinned(run), pinned)
-        events = self.jobs.call("agent.events", **self.jobs.run_scope(run))["events"]
+        events = self.jobs.call("_teammates/jobs.events", **self.jobs.run_scope(run))[
+            "events"
+        ]
         self.assertEqual(
             [event["kind"] for event in events if event["kind"].startswith("run.")],
             ["run.started", "run.context_pinned", "run.interrupted"],
@@ -1103,10 +1133,10 @@ echo octo-test
             op_id=fixture_uuid("explain"),
             selection=seed,
         )
-        run = self.jobs.call("agent.start", **args)
+        run = self.jobs.call("_teammates/jobs.submit", **args)
         self.assertEqual(self.jobs.finish(run)["status"], "completed")
         self.assertEqual(self.jobs.pinned(run)["selection"], page)
-        self.assertEqual(self.jobs.call("agent.start", **args), run)
+        self.assertEqual(self.jobs.call("_teammates/jobs.submit", **args), run)
         self.assertEqual(self.other_jobs.pinned(run), self.jobs.pinned(run))
 
     def test_context_skill(self):
@@ -1415,7 +1445,7 @@ echo octo-test
             op_id=fixture_uuid("assign"),
             agent_id="teammates",
         )
-        task = self.jobs.call("annotation.assign", **params)
+        task = self.jobs.call("_teammates/jobs.assign", **params)
         self.jobs.close()
         self.a.close()
         adapter.close()
@@ -1423,8 +1453,10 @@ echo octo-test
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["draft"]["mode"], "review")
         jobs = self.automation.connect(self.connect("a"), "a")
-        self.assertEqual(jobs.call("annotation.assign", **params), task)
-        self.assertEqual(len(self.other_jobs.call("task.list")["tasks"]), 1)
+        self.assertEqual(jobs.call("_teammates/jobs.assign", **params), task)
+        self.assertEqual(
+            len(self.other_jobs.call("_teammates/jobs.assignments")["tasks"]), 1
+        )
         changes = self.b.call(
             "workspace.changes", stream_id=self.b.hello["stream_id"], after=0
         )

@@ -31,7 +31,7 @@ local function persist(self)
   return ok
 end
 
-function Shared:enroll(hello)
+function Shared:enroll(hello, registry)
   local s = self.shared
   if
     s.thread_id ~= hello.thread_id
@@ -44,7 +44,7 @@ function Shared:enroll(hello)
     return false
   end
   s.workspace, s.stream = hello.workspace_id, hello.stream_id
-  s.agents = hello.acp and hello.acp.agents or {}
+  s.agents = registry and registry.agents or {}
   return persist(self)
 end
 
@@ -189,7 +189,7 @@ function Shared:queue(method, params, path, callback, source, dependency)
     end
     for _, agent in ipairs(s.agents or {}) do
       if mentions[agent] then
-        table.insert(s.queue, { method = 'annotation.assign', dependency = id, params = { op_id = uuid(), mode = 'review', agent_id = agent } })
+        table.insert(s.queue, { method = 'jobs.assign', dependency = id, params = { op_id = uuid(), mode = 'review', agent_id = agent } })
       end
     end
   end
@@ -231,6 +231,9 @@ function Shared:pump()
     end
     return
   end
+  if item.method == 'annotation.assign' then
+    item.method = 'jobs.assign'
+  end
   local d = item.path and s.docs[item.path]
   if d and d.blocked then
     return
@@ -242,7 +245,7 @@ function Shared:pump()
     end
     if item.dependency then
       local prev = s.receipts[item.dependency]
-      if item.method == 'annotation.assign' then
+      if item.method == 'jobs.assign' then
         p.annotation_id = prev.annotation_id
       elseif prev.authored_version then
         p.previous_op = item.dependency
@@ -272,7 +275,7 @@ function Shared:pump()
       and (
         err.code == 'undo_unavailable'
         or (
-          item.method == 'annotation.assign'
+          item.method == 'jobs.assign'
           and (err.code == 'agent_configuration' or err.code == 'unknown_agent' or err.code == 'unresolved_target' or err.code == 'permission_denied')
         )
       )

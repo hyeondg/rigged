@@ -1,6 +1,5 @@
 local M = {}
 local Transport = require('teammates.transport')
-local buffers = require('teammates.buffers')
 local ui = require('teammates.ui')
 local Workspace = require('teammates.workspace')
 local Treesitter = require('teammates.treesitter')
@@ -13,8 +12,6 @@ local state = {
   runs = {},
   fences = {},
   cancel_sent = {},
-  proposals = {},
-  applying = {},
 }
 
 local function error_text(err)
@@ -53,12 +50,12 @@ local cancel_run
 local request
 
 local function notification(event, data)
-  if event == 'permission.requested' then
+  if event == 'jobs.permission' then
     local client = state.client
     local label = string.format('Teammates · %s (%s) requests %s on %s · %s', data.name, data.agent_id, data.tool, data.target, data.detail)
     vim.ui.select({ 'Deny', 'Allow once' }, { prompt = label:gsub('%c', ' ') }, function(choice)
       if state.client == client and not client.closed then
-        client:request('permission.respond', { request_id = data.request_id, decision = choice == 'Allow once' and 'allow_once' or 'deny' }, function(err)
+        client:request('jobs.decide', { request_id = data.request_id, decision = choice == 'Allow once' and 'allow_once' or 'deny' }, function(err)
           if err then
             ui.error(err.message)
           end
@@ -67,7 +64,7 @@ local function notification(event, data)
     end)
     return
   end
-  if event == 'responsibility.progress' then
+  if event == 'jobs.schedule_progress' then
     if data.status ~= 'running' then
       local file = data.file_id
       for _, entry in pairs(state.workspace and state.workspace.entries or {}) do
@@ -88,50 +85,11 @@ local function notification(event, data)
   if state.workspace then
     state.workspace:on_event(event, data)
   end
-  if event == 'run.started' then
-    remember_run(data)
-    if not state.fences[data.id] then
-      state.active_run = data.id
-    end
-    ui.message('Run started', data.id .. '\n' .. data.agent_id)
-    if state.starting and state.starting.cancelled then
-      cancel_run(data.id)
-    end
-  elseif event == 'run.proposal' then
-    state.proposals[data.id] = data
-    if data.document_id or (state.session and state.session.id == data.session_id) then
-      state.latest_proposal = data.id
-      ui.proposal(data)
-    end
-  elseif event == 'run.completed' then
-    remember_run(data)
-    if type(data.answer) == 'string' then
-      ui.message('Assistant', data.answer)
-    end
-  elseif event == 'run.cancelled' then
-    remember_run(data)
-    state.fences[data.id] = true
-    ui.message('Run cancelled', data.id)
-  elseif event == 'run.failed' then
-    local run = state.runs[data.run_id]
-    if run then
-      run.status = 'failed'
-    end
-    if state.active_run == data.run_id then
-      state.active_run = nil
-    end
-    ui.error(data.message)
-  elseif event == 'tool.called' then
-    local ok, args = pcall(vim.json.encode, data.arguments)
-    ui.message('Tool · ' .. data.name, ok and args or '')
-  elseif event == 'tool.result' then
-    local ok, result = pcall(vim.json.encode, data.result)
-    ui.message('Tool result · ' .. data.name, ok and result or '')
-  elseif event == 'task.updated' then
+  if event == 'jobs.assignment_updated' then
     state.tasks[data.id] = data
     if state.client and state.client.automation and data.run_id then
       local client = state.client
-      client:request('agent.get', { thread_id = data.thread_id, run_id = data.run_id }, function(err, task)
+      client:request('jobs.get', { thread_id = data.thread_id, run_id = data.run_id }, function(err, task)
         if client ~= state.client then
           return
         end
@@ -222,14 +180,12 @@ function M.setup(opts)
     cmd = cmd,
     agent_id = opts.agent_id,
   }
-  state.client, state.session, state.active_run, state.starting = nil, nil, nil, nil
+  state.client, state.active_run, state.starting = nil, nil, nil
   state.ready, state.connecting = false, false
   state.shutting_down = false
   state.waiters, state.runs, state.fences, state.cancel_sent = {}, {}, {}, {}
-  state.proposals, state.applying, state.latest_proposal = {}, {}, nil
-  state.commit_ids, state.last_assignment = {}, nil
   state.tasks = {}
-  state.last_grant = nil
+  state.last_assignment = nil
   local endpoint_dir = opts.socket and (db .. '.pending/' .. vim.fn.sha256(opts.socket):sub(1, 16))
   state.workspace = Workspace.new({
     root = root,
@@ -372,7 +328,7 @@ local function service(callback)
           end
         end, opts.delay)
       elseif not state.shutting_down then
-        ui.message('Sidecar connection closed', message .. '\nSaved sessions can be reopened with :TeammatesSessions.')
+        ui.message('Sidecar connection closed', message)
       end
       if state.connecting then
         finish_connect({ code = 'transport_closed', message = message })
@@ -404,17 +360,15 @@ local function service(callback)
       if state.client ~= client or client.closed then
         return
       end
-      hello.acp = jobs.acp
-      if state.opts.socket and not state.workspace:enroll(hello) then
+      if state.opts.socket and not state.workspace:enroll(hello, jobs.acp) then
         finish_connect({ code = 'wrong_service', message = 'Workspace enrollment failed' })
         client:stop()
         return
       end
-      client.agent_tasks = vim.tbl_contains(jobs.capabilities or {}, 'agent_tasks')
-      state.selection_runs = client.agent_tasks and vim.tbl_contains(jobs.capabilities or {}, 'run_selection_context')
+      state.selection_runs = client.automation and vim.tbl_contains(jobs.capabilities or {}, 'run_selection_context')
       state.username = hello.username
-      state.agents = hello.acp and hello.acp.agents or {}
-      state.default_agent = hello.acp and type(hello.acp.default) == 'string' and hello.acp.default or nil
+      state.agents = jobs.acp and jobs.acp.agents or {}
+      state.default_agent = jobs.acp and type(jobs.acp.default) == 'string' and jobs.acp.default or nil
       state.ready = true
       state.opts.delay = nil
       if state.opts.socket then
@@ -425,20 +379,29 @@ local function service(callback)
       state.treesitter:bind_all()
     end
     if not state.opts.automation_socket or not state.opts.socket or state.opts.thread_id then
-      ready(state.opts.socket and {} or hello)
+      ready({})
       return
     end
     local automation
     automation = Transport.new({
       socket = state.opts.automation_socket,
-      on_event = client.on_event,
+      jobs = true,
+      on_event = function(event, data)
+        if state.client == client and client.automation == automation and not client.closed then
+          notification(event, data)
+        end
+      end,
       on_error = client.on_error,
       on_exit = function()
         if client.automation == automation and not client.closed then
           client.automation = nil
-          client.agent_tasks = false
+          client.automation_thread = nil
+          state.default_agent = nil
+          state.active_run = nil
+          state.starting = nil
           state.selection_runs = false
           state.agents = {}
+          state.workspace.shared.agents = {}
           ui.error('Automation disconnected. Reconnect to resume agent work.')
         end
       end,
@@ -447,14 +410,16 @@ local function service(callback)
       ready({})
       return
     end
-    automation:request('hello', { client_instance_id = identity, workspace_id = hello.workspace_id, stream_id = hello.stream_id }, function(failure, jobs)
+    automation:attach_jobs({ client_instance_id = identity, workspace_id = hello.workspace_id, stream_id = hello.stream_id }, function(failure, jobs)
       if client.closed or state.client ~= client then
         automation:stop()
         return
       end
       if
         failure
-        or not vim.tbl_contains(jobs.capabilities or {}, 'acp_automation')
+        or type(jobs) ~= 'table'
+        or jobs.protocol_version ~= 2
+        or not vim.tbl_contains(jobs.capabilities or {}, 'agent_tasks')
         or jobs.workspace_id ~= hello.workspace_id
         or jobs.stream_id ~= hello.stream_id
         or jobs.primary_thread_id ~= hello.primary_thread_id
@@ -495,11 +460,11 @@ function M.open()
   ui.open()
 end
 
-local function start_prompt(prompt, capture, selection)
+local function start_prompt(prompt, selection)
   if type(prompt) ~= 'string' or prompt:match('^%s*$') then
     vim.ui.input({ prompt = 'Teammates prompt: ' }, function(value)
       if value and not value:match('^%s*$') then
-        start_prompt(value, capture, selection)
+        start_prompt(value, selection)
       end
     end)
     return
@@ -518,7 +483,7 @@ local function start_prompt(prompt, capture, selection)
     end
     ui.error(error_text(err))
   end
-  if state.client and state.client.automation then
+  if state.client and state.client.automation and state.selection_runs then
     local client = state.client
     if not selection then
       fail('Wait for the synchronized selection before asking a teammate')
@@ -531,12 +496,12 @@ local function start_prompt(prompt, capture, selection)
       selection = selection,
       prompt = prompt,
     }
-    client:request('agent.start', params, function(err, run)
-      if err then
-        fail(err)
+    client:request('jobs.submit', params, function(err, run)
+      if client ~= state.client or state.starting ~= start then
         return
       end
-      if state.client ~= client then
+      if err then
+        fail(err)
         return
       end
       state.starting = nil
@@ -551,7 +516,7 @@ local function start_prompt(prompt, capture, selection)
         if state.client ~= client or client.closed or state.fences[run.id] then
           return
         end
-        client:request('agent.get', { thread_id = run.thread_id, run_id = run.id }, function(failure, result)
+        client:request('jobs.get', { thread_id = run.thread_id, run_id = run.id }, function(failure, result)
           if state.client ~= client or state.fences[run.id] then
             return
           end
@@ -576,75 +541,7 @@ local function start_prompt(prompt, capture, selection)
     end)
     return
   end
-  if state.opts.socket then
-    fail('Configure automation_socket for this worktree to ask an agent')
-    return
-  end
-  local function capture_begin(session)
-    if start.cancelled then
-      if state.starting == start then
-        state.starting = nil
-      end
-      return
-    end
-    capture.session_id = session.id
-    request('buffer.capture', capture, function(err, snapshot)
-      if err then
-        fail(err)
-        return
-      end
-      if start.cancelled then
-        if state.starting == start then
-          state.starting = nil
-        end
-        return
-      end
-      if selection and not state.selection_runs then
-        fail('The owner does not support selection runs')
-        return
-      end
-      local params = {
-        session_id = session.id,
-        snapshot_id = snapshot.id,
-        prompt = prompt,
-        selection = selection,
-        agent_id = state.opts.agent_id,
-      }
-      request('run.start', params, function(run_error, run)
-        if run_error then
-          fail(run_error)
-          return
-        end
-        remember_run(run)
-        if state.starting == start then
-          state.starting = nil
-        end
-        if start.cancelled then
-          cancel_run(run.id)
-        elseif not terminal(state.runs[run.id].status) and not state.fences[run.id] then
-          state.active_run = run.id
-        end
-      end)
-    end)
-  end
-  local function begin(session)
-    state.treesitter:bind_all(function()
-      capture_begin(session)
-    end)
-  end
-  if state.session then
-    begin(state.session)
-  else
-    request('session.open', { title = prompt:sub(1, 80) }, function(err, session)
-      if err then
-        fail(err)
-        return
-      end
-      state.session = session
-      ui.message('Session', session.id)
-      begin(session)
-    end)
-  end
+  fail('Configure automation_socket for this worktree to ask an agent')
 end
 
 local function with_selection(buf, range, callback)
@@ -686,19 +583,14 @@ function M.ask(prompt, range)
     ui.error('Select a named file buffer before asking Teammates')
     return
   end
-  local capture, err = buffers.capture(buf, state.opts.root)
-  if not capture then
-    ui.error(error_text(err))
+  if not state.opts.socket or not state.opts.automation_socket or state.opts.thread_id then
+    ui.error('Configure an ACP automation socket on the primary Thread to ask an agent')
     return
   end
-  if range or state.opts.automation_socket then
-    range = range or { line1 = 1, line2 = vim.api.nvim_buf_line_count(buf) }
-    with_selection(buf, range, function(selection)
-      start_prompt(prompt, capture, selection)
-    end)
-  else
-    start_prompt(prompt, capture)
-  end
+  range = range or { line1 = 1, line2 = vim.api.nvim_buf_line_count(buf) }
+  with_selection(buf, range, function(selection)
+    start_prompt(prompt, selection)
+  end)
 end
 
 function M.context(range, callback)
@@ -783,234 +675,6 @@ function M.shared()
   end)
 end
 
-function M.sessions()
-  ensure_setup()
-  if state.opts.server then
-    return M.shared()
-  end
-  request('session.list', {}, function(err, result)
-    if err then
-      ui.error(error_text(err))
-      return
-    end
-    local choices = { { id = '', title = 'Create a new session' } }
-    for _, session in ipairs(result.sessions) do
-      table.insert(choices, session)
-    end
-    vim.ui.select(choices, {
-      prompt = 'Teammates sessions',
-      format_item = function(item)
-        return item.title .. (item.id ~= '' and ('  [' .. item.id .. ']') or '')
-      end,
-    }, function(choice)
-      if not choice then
-        return
-      end
-      if choice.id == '' then
-        if state.active_run or state.starting then
-          ui.error('Finish or cancel the active run first')
-          return
-        end
-        request('session.open', {}, function(open_error, session)
-          if open_error then
-            ui.error(error_text(open_error))
-            return
-          end
-          state.session, state.latest_proposal = session, nil
-          ui.reset(session.title)
-          ui.message('Session', session.id)
-          M.open()
-        end)
-      else
-        M.resume(choice.id)
-      end
-    end)
-  end)
-end
-
-function M.resume(id)
-  if state.active_run or state.starting then
-    ui.error('Finish or cancel the active run before switching sessions')
-    return
-  end
-  request('session.resume', { session_id = id }, function(err, result)
-    if err then
-      ui.error(error_text(err))
-      return
-    end
-    state.session, state.latest_proposal = result.session, nil
-    ui.reset(result.session.title)
-    ui.message('Session', result.session.id)
-    if result.events_truncated or result.proposals_truncated then
-      ui.message('Recent history', 'This view is bounded. Earlier records remain saved; fetch a proposal by its ID to review its complete content.')
-    end
-    for _, event in ipairs(result.events) do
-      ui.event(event)
-    end
-    for _, proposal in ipairs(result.proposals) do
-      state.proposals[proposal.id] = proposal
-      if proposal.status == 'pending' or proposal.status == 'proposed' then
-        state.latest_proposal = proposal.id
-        ui.proposal(proposal)
-      elseif proposal.status == 'unknown' or proposal.status == 'applying' then
-        ui.message('Unresolved proposal ' .. proposal.id, 'Outcome is unknown. It will not be automatically reapplied.')
-      end
-    end
-    M.open()
-  end)
-end
-
-local function proposal_id(id)
-  if id and id ~= '' then
-    return id
-  end
-  return state.latest_proposal
-end
-
-function M.review(id)
-  id = proposal_id(id)
-  if not id then
-    ui.error('No proposal is selected')
-    return
-  end
-  request('proposal.get', { proposal_id = id }, function(err, proposal)
-    if err then
-      ui.error(error_text(err))
-      return
-    end
-    state.proposals[id] = proposal
-    ui.review(proposal)
-  end)
-end
-
-function M.apply(id)
-  id = proposal_id(id)
-  if not id then
-    ui.error('No proposal is selected')
-    return
-  end
-  if state.applying[id] then
-    ui.error('This proposal is already being applied')
-    return
-  end
-  local known = state.proposals[id]
-  if not known then
-    request('proposal.get', { proposal_id = id }, function(err, proposal)
-      if err then
-        ui.error(error_text(err))
-        return
-      end
-      state.proposals[id] = proposal
-      M.apply(id)
-    end)
-    return
-  end
-  if known.document_id then
-    if state.fences[known.run_id] then
-      ui.error('This run is locally fenced; its proposal cannot be applied')
-      return
-    end
-    state.applying[id] = true
-    state.commit_ids[id] = state.commit_ids[id] or Workspace.operation_id()
-    request(
-      'proposal.commit',
-      { proposal_id = id, document_id = known.document_id, expected_version = known.base_version, op_id = state.commit_ids[id] },
-      function(err, result)
-        state.applying[id] = nil
-        if err then
-          ui.error(error_text(err))
-          return
-        end
-        state.proposals[id] = result.proposal
-        ui.message('Shared proposal applied', id .. '\nThe canonical document was updated; attached buffers will reconcile the result.')
-        state.workspace:on_event('workspace.changed')
-      end
-    )
-    return
-  end
-  state.applying[id] = true
-  request('proposal.prepare', { proposal_id = id }, function(err, proposal)
-    if err then
-      state.applying[id] = nil
-      ui.error(error_text(err))
-      return
-    end
-    state.proposals[id] = proposal
-    -- prepare is the authoritative admission for resumed runs; a local fence
-    -- remains authoritative even if a delayed prepare response arrives later.
-    if not state.runs[proposal.run_id] then
-      state.runs[proposal.run_id] = { id = proposal.run_id, generation = proposal.run_generation, status = 'completed' }
-    end
-    local receipt = buffers.apply(proposal, state.opts.root, function(run_id, generation)
-      local run = state.runs[run_id]
-      return not state.fences[run_id]
-        and run
-        and run.generation == generation
-        and run.status ~= 'cancelled'
-        and run.status ~= 'interrupted'
-        and run.status ~= 'failed'
-    end)
-    receipt.proposal_id, receipt.apply_token = proposal.id, proposal.apply_token
-    -- Use this connection only. Reconnecting must not imply retrying an effect.
-    state.client:request('proposal.record', receipt, function(record_error, saved)
-      state.applying[id] = nil
-      if record_error then
-        ui.error(
-          'Buffer outcome: '
-            .. receipt.status
-            .. '. The receipt was not durably acknowledged: '
-            .. error_text(record_error)
-            .. '. Reconcile the proposal before retrying.'
-        )
-        return
-      end
-      state.proposals[id] = saved
-      ui.message('Proposal ' .. saved.status, receipt.detail or id)
-    end)
-  end)
-end
-
-function M.reject(id)
-  id = proposal_id(id)
-  if not id then
-    ui.error('No proposal is selected')
-    return
-  end
-  request('proposal.reject', { proposal_id = id }, function(err, proposal)
-    if err then
-      ui.error(error_text(err))
-      return
-    end
-    state.proposals[id] = proposal
-    ui.message('Proposal rejected', id)
-  end)
-end
-
-function M.search(query)
-  if type(query) ~= 'string' or query:match('^%s*$') then
-    vim.ui.input({ prompt = 'Search Teammates project memory: ' }, function(value)
-      if value and not value:match('^%s*$') then
-        M.search(value)
-      end
-    end)
-    return
-  end
-  request('memory.search', { query = query, limit = 20 }, function(err, result)
-    if err then
-      ui.error(error_text(err))
-      return
-    end
-    state.last_search = { query = query, event_ids = {} }
-    ui.message('Project memory search', query .. '\n' .. #result.events .. ' matching events')
-    for _, event in ipairs(result.events) do
-      table.insert(state.last_search.event_ids, event.id)
-      ui.message('Source', 'Session: ' .. event.session_id .. '\nEvent: ' .. event.id)
-      ui.event(event)
-    end
-    M.open()
-  end)
-end
-
 function M.attach()
   ensure_setup()
   local buf = source_buffer()
@@ -1060,21 +724,10 @@ function M.comment(body, range)
         return
       end
       ui.message('Comment created', annotation.annotation_id)
-      local agents = {}
-      for position, agent in body:gmatch('()@([%w_%-]+)') do
-        if position == 1 or not body:sub(position - 1, position - 1):match('[%w_@]') then
-          if vim.tbl_contains(state.agents, agent) then
-            agents[agent] = true
-          end
-        end
-      end
-      for agent in pairs(agents) do
-        M.assign(annotation.annotation_id, { agent_id = agent })
-      end
     end)
   end
   if type(body) ~= 'string' or body:match('^%s*$') then
-    vim.ui.input({ prompt = 'Comment (use @agent-id to assign): ' }, function(value)
+    vim.ui.input({ prompt = 'Comment: ' }, function(value)
       if value and not value:match('^%s*$') then
         submit(value)
       end
@@ -1249,7 +902,7 @@ end
 
 function M.agent(id)
   ensure_setup()
-  request('agent.list', {}, function(err, result)
+  request('jobs.agents', {}, function(err, result)
     if err then
       ui.error(error_text(err))
       return
@@ -1302,77 +955,26 @@ function M.assign(id, opts, bound)
     ui.error('Select an annotation ID to assign')
     return
   end
-  local function assign(grant_id)
-    local params = {
-      op_id = Workspace.operation_id(),
-      annotation_id = id,
-      agent_id = agent,
-      mode = opts.mode or 'review',
-      grant_id = grant_id,
-    }
-    local send = state.opts.socket and function(_, p, cb)
-      state.workspace:queue('annotation.assign', p, nil, cb)
-    end or request
-    send('annotation.assign', params, function(err, task)
-      if err then
-        ui.error(error_text(err))
-        return
-      end
-      state.last_assignment = task
-      ui.message('Annotation assigned', id .. '\nTask: ' .. task.id .. '\nMode: ' .. (task.mode or params.mode))
-    end)
-  end
-  if opts.mode == 'direct' and state.client and state.client.automation then
+  if (opts.mode and opts.mode ~= 'review') or opts.grant_id then
     ui.error('ACP assignments require review. Use :TeammatesAssign and :TeammatesReviewIntegration.')
     return
   end
-  if opts.mode == 'direct' then
-    request('annotation.read', { annotation_id = id }, function(err, annotation)
-      if err then
-        ui.error(error_text(err))
-        return
-      end
-      local targets = Workspace.resolution(annotation).targets or {}
-      if #targets ~= 1 then
-        ui.error('Direct assignment requires one resolved annotation target')
-        return
-      end
-      request('permission.grant', { op_id = Workspace.operation_id(), document_id = targets[1].document_id, agent_id = agent }, function(grant_error, grant)
-        if grant_error then
-          ui.error(error_text(grant_error))
-          return
-        end
-        state.last_grant = grant.grant_id or grant.id
-        if type(state.last_grant) ~= 'string' then
-          ui.error('The service returned an invalid permission grant')
-          return
-        end
-        ui.message('Direct edit permission granted', state.last_grant .. '\nRevoke with :TeammatesRevoke ' .. state.last_grant)
-        assign(state.last_grant)
-      end)
-    end)
-  else
-    assign()
-  end
-end
-
-function M.revoke(id)
-  ensure_setup()
-  local recent = state.last_assignment and state.last_assignment.grant_id
-  id = id and id ~= '' and id or (type(recent) == 'string' and recent) or state.last_grant
-  if not id then
-    ui.error('Use :TeammatesRevoke <grant_id>')
+  if not state.client or not state.client.automation then
+    ui.error('Configure an ACP automation socket to assign an agent')
     return
   end
-  request('permission.revoke', { grant_id = id }, function(err)
+  local client = state.client
+  local params = { op_id = Workspace.operation_id(), annotation_id = id, agent_id = agent, mode = 'review' }
+  state.workspace:queue('jobs.assign', params, nil, function(err, task)
+    if state.client ~= client then
+      return
+    end
     if err then
       ui.error(error_text(err))
       return
     end
-    ui.message('Direct edit permission revoked', id)
-    if state.last_grant == id then
-      state.last_grant = nil
-    end
+    state.last_assignment = task
+    ui.message('Annotation assigned', id .. '\nTask: ' .. task.id .. '\nMode: review')
   end)
 end
 
@@ -1478,19 +1080,17 @@ cancel_run = function(id)
     ui.message('Run fenced', 'The connection is closed; the service outcome requires reconciliation.')
     return
   end
-  local method, params = 'run.cancel', { run_id = id }
-  if state.client.automation then
-    local current = state.runs[id]
-    if not current then
-      ui.error('Unknown task')
+  local client = state.client
+  local current = state.runs[id]
+  if not client.automation or not current then
+    ui.error('Cannot cancel without a connected ACP task')
+    return
+  end
+  local params = { run_id = id, thread_id = current.thread_id, generation = current.generation, op_id = Workspace.operation_id() }
+  client:request('jobs.cancel', params, function(err, run)
+    if state.client ~= client then
       return
     end
-    method = 'agent.cancel'
-    params.thread_id = current.thread_id
-    params.generation = current.generation
-    params.op_id = Workspace.operation_id()
-  end
-  state.client:request(method, params, function(err, run)
     if run then
       run.id = id
     end
@@ -1557,18 +1157,13 @@ function M.status()
     thread_id = state.opts and state.opts.thread_id,
     username = state.ready and state.username or nil,
     sidecar_pid = state.client and state.client.process and state.client.process.pid,
-    session_id = state.session and state.session.id,
     active_run = state.active_run,
     starting = state.starting ~= nil,
-    latest_proposal = state.latest_proposal,
-    proposals = vim.deepcopy(state.proposals),
     runs = vim.deepcopy(state.runs),
     root = state.opts and state.opts.root,
-    last_search = vim.deepcopy(state.last_search),
     workspace = state.workspace and state.workspace:status(),
     last_assignment = vim.deepcopy(state.last_assignment),
     tasks = vim.deepcopy(state.tasks or {}),
-    last_grant = state.last_grant,
     treesitter = state.treesitter and state.treesitter:status(),
   }
 end

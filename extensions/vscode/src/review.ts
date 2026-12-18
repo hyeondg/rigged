@@ -82,7 +82,7 @@ export class Reviews implements v.TextDocumentContentProvider {
         peers?: string[];
         subagents?: string[];
       }[];
-    } = await wire.request("actor.list");
+    } = await wire.request("jobs.actors");
     if (!actors.length)
       throw Error("Configure TEAMMATES_ACP_CONFIG on the owner first.");
     const actor = await v.window.showQuickPick(
@@ -140,7 +140,7 @@ export class Reviews implements v.TextDocumentContentProvider {
           version: head.version,
         });
     check();
-    const run = await wire.request("agent.start", {
+    const run = await wire.request("jobs.submit", {
       thread_id: scopeHead.thread_id,
       version: scopeHead.version,
       ...(actor.coordinated
@@ -160,7 +160,7 @@ export class Reviews implements v.TextDocumentContentProvider {
       },
       async (_, token) => {
         for (;;) {
-          const current = await wire.request("agent.get", scope);
+          const current = await wire.request("jobs.get", scope);
           if (current.status !== "running") {
             if (current.status !== "completed")
               throw Error("Agent run " + run.run_id + " " + current.status);
@@ -194,7 +194,7 @@ export class Reviews implements v.TextDocumentContentProvider {
             return run.run_id;
           }
           if (token.isCancellationRequested) {
-            await wire.request("agent.cancel", {
+            await wire.request("jobs.cancel", {
               ...scope,
               generation: current.generation,
               op_id: randomUUID(),

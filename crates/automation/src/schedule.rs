@@ -1,6 +1,5 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use protocol::Method;
 use store::StagedFork;
 use store::schedule::{Admission, Occurrence, Plan, Slot, Trigger};
 use tokio::time::{Interval, MissedTickBehavior};
@@ -89,7 +88,7 @@ impl Service {
                 let mut event = event.clone();
                 event["default_thread"] =
                     json!(event["thread_id"] == self.workspace.primary().id().to_string());
-                self.emit("responsibility.progress", event).await?;
+                self.emit("jobs.schedule_progress", event).await?;
             }
             *cursor = page["next"]
                 .as_i64()
@@ -108,7 +107,7 @@ impl Service {
     pub(crate) async fn responsibility_request(&mut self, request: &Request) -> Result<Value> {
         let input = &request.params;
         let method = request.method;
-        if method == Method::ResponsibilityTemplates {
+        if method == JobMethod::ResponsibilityTemplates {
             return Ok(
                 json!({"items":TEMPLATES.iter().map(|(id,prompt)|json!({"template_id":id,"prompt":prompt})).collect::<Vec<_>>() }),
             );
@@ -124,7 +123,7 @@ impl Service {
                 .context("invalid_params: invalid cursor")
         })?;
         match method {
-            Method::ResponsibilityList => {
+            JobMethod::ResponsibilityList => {
                 return self.store.plans(
                     thread,
                     input
@@ -134,10 +133,10 @@ impl Service {
                     after,
                 );
             }
-            Method::ResponsibilityEvents => {
+            JobMethod::ResponsibilityEvents => {
                 return self.store.schedule_events(Some(thread), id, after);
             }
-            Method::ResponsibilityGet => {
+            JobMethod::ResponsibilityGet => {
                 let id = id.context("invalid_params: missing responsibility_id")?;
                 if let Some(rev) = input.get("revision") {
                     return self.store.plan_revision(
@@ -148,11 +147,11 @@ impl Service {
                 }
                 return self.store.plan_view(&self.store.plan(thread, id)?);
             }
-            Method::ResponsibilitySet
-            | Method::ResponsibilityActivate
-            | Method::ResponsibilityPause
-            | Method::ResponsibilityRun
-            | Method::ResponsibilityApproveFeedback => {}
+            JobMethod::ResponsibilitySet
+            | JobMethod::ResponsibilityActivate
+            | JobMethod::ResponsibilityPause
+            | JobMethod::ResponsibilityRun
+            | JobMethod::ResponsibilityApproveFeedback => {}
             _ => bail!("unknown_method: unsupported responsibility command"),
         }
         let command = command(request, thread)?;
@@ -168,7 +167,7 @@ impl Service {
             "stale_revision: responsibility changed"
         );
         let now = clock()?;
-        let mut plan = if method == Method::ResponsibilitySet {
+        let mut plan = if method == JobMethod::ResponsibilitySet {
             fields(
                 input,
                 &[
@@ -239,7 +238,7 @@ impl Service {
             }
         } else {
             let mut plan = existing.context("invalid_params: responsibility_id required")?;
-            if method == Method::ResponsibilityApproveFeedback {
+            if method == JobMethod::ResponsibilityApproveFeedback {
                 fields(input, &["occurrence_id", "prompt"])?;
                 plan.prompt = prompt(input)?;
                 plan.template_id = None;
@@ -247,7 +246,7 @@ impl Service {
             } else {
                 fields(input, &[])?;
                 match method {
-                    Method::ResponsibilityRun => {
+                    JobMethod::ResponsibilityRun => {
                         ensure!(
                             self.store.schedule_capacity()? > 0,
                             "busy: scheduled worker capacity reached"
@@ -259,7 +258,7 @@ impl Service {
                             Some(&command),
                         );
                     }
-                    Method::ResponsibilityActivate => {
+                    JobMethod::ResponsibilityActivate => {
                         ensure!(
                             !plan.active && !matches!(plan.trigger, Trigger::Manual),
                             "invalid_state: expected an inactive automatic schedule"
@@ -271,7 +270,7 @@ impl Service {
                         );
                         plan.active = true;
                     }
-                    Method::ResponsibilityPause => plan.active = false,
+                    JobMethod::ResponsibilityPause => plan.active = false,
                     _ => bail!("unknown_method: unsupported responsibility command"),
                 }
             }

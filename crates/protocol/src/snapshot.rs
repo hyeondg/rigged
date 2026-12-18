@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-/// Preconditions for applying a proposal to a live editor buffer.
+/// Editor attachment metadata retained in historical snapshots.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BufferLease {
     /// Editor instance that owns the attachment.
@@ -14,18 +14,6 @@ pub struct BufferLease {
     pub generation: String,
     /// Decimal editor change counter at capture time.
     pub changedtick: String,
-}
-
-/// Unvalidated input to `buffer.capture`. See [`Snapshot`] for field semantics.
-/// The store computes the content hash and assigns a fresh capture ID.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CaptureParams {
-    pub session_id: SessionId,
-    pub path: ProjectPath,
-    pub lines: Vec<String>,
-    pub endofline: bool,
-    pub fileformat: FileFormat,
-    pub lease: BufferLease,
 }
 
 /// A lexical project-relative path. The store separately checks filesystem symlinks.

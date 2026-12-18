@@ -1,5 +1,5 @@
 //! Local durable storage. The caller must hold the database's external owner
-//! lock before `open`, including startup reconciliation. No method performs
+//! lock before automation startup and reconciliation. No method performs
 //! agent calls or applies file/editor changes.
 
 mod archive;
@@ -17,9 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{
-    BufferLease, CaptureParams, DocumentId, Event, FileFormat, MAX_BUFFER_BYTES, MAX_FRAME_BYTES,
-    ProjectPath, Proposal, Run, Session, SessionId, Snapshot, SnapshotId, SnapshotSource,
-    StartParams, Version,
+    BufferLease, DocumentId, Event, FileFormat, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, ProjectPath,
+    Proposal, Run, Session, SessionId, Snapshot, SnapshotId, SnapshotSource, Version,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -29,6 +28,24 @@ use uuid::Uuid;
 // Persist only values that can subsequently be returned over the JSONL channel.
 // Leave room for the response envelope, request ID, and a later apply token.
 const MAX_STORED_RESULT_BYTES: usize = MAX_FRAME_BYTES - 1024;
+
+#[cfg(test)]
+struct CaptureParams {
+    session_id: SessionId,
+    path: ProjectPath,
+    lines: Vec<String>,
+    endofline: bool,
+    fileformat: FileFormat,
+    lease: BufferLease,
+}
+
+#[cfg_attr(test, derive(serde::Deserialize))]
+struct TaskStart {
+    agent_id: String,
+    session_id: SessionId,
+    snapshot_id: SnapshotId,
+    prompt: String,
+}
 
 pub struct Store {
     connection: Connection,
@@ -61,7 +78,8 @@ impl WorkspaceCapture {
 impl Store {
     /// Opens a database bound to one canonical project root and reconciles
     /// unfinished work. Requires the service's external owner lock.
-    pub fn open(db: &Path, root: &Path) -> Result<Self> {
+    #[cfg(test)]
+    fn open(db: &Path, root: &Path) -> Result<Self> {
         let mut store = Self::migrate(db, root)?;
         store.reconcile_startup()?;
         Ok(store)
@@ -204,7 +222,8 @@ impl Store {
         Ok(Self { connection, root })
     }
 
-    pub fn create_session(&mut self, title: &str) -> Result<Session> {
+    #[cfg(test)]
+    fn create_session(&mut self, title: &str) -> Result<Session> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -257,17 +276,6 @@ impl Store {
             .query_map([], session_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(values)
-    }
-
-    pub fn acp_prompt_run(&self, session: &SessionId, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT run_id FROM acp_prompts WHERE session_id=? AND key_hash=?",
-                params![session.to_string(), key],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     pub fn get_session(&self, id: &SessionId) -> Result<Session> {
@@ -357,7 +365,8 @@ impl Store {
     }
 
     /// Validates and persists an editor capture without a workspace binding.
-    pub fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
+    #[cfg(test)]
+    fn capture(&mut self, input: CaptureParams) -> Result<Snapshot> {
         validate_lines(&input.lines)?;
         validate_lease(&input.lease)?;
         let snapshot = Snapshot::from_blob(
@@ -375,7 +384,8 @@ impl Store {
     }
 
     /// Atomically records the document and version with its complete text.
-    pub fn capture_workspace(
+    #[cfg(test)]
+    fn capture_workspace(
         &mut self,
         session: SessionId,
         capture: WorkspaceCapture,
@@ -383,6 +393,7 @@ impl Store {
         self.persist_capture(capture.into_snapshot(session)?)
     }
 
+    #[cfg(test)]
     fn persist_capture(&mut self, snapshot: Snapshot) -> Result<Snapshot> {
         let tx = self
             .connection
@@ -443,7 +454,8 @@ impl Store {
 
     /// Starts a run after checking that the requested snapshot belongs to the session.
     /// The run and its input context are recorded in the same transaction.
-    pub fn start_with_context(&mut self, input: &StartParams, context: &Value) -> Result<Run> {
+    #[cfg(test)]
+    fn start_with_context(&mut self, input: &TaskStart, context: &Value) -> Result<Run> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -454,7 +466,7 @@ impl Store {
 
     fn start_with_context_in(
         tx: &Transaction<'_>,
-        input: &StartParams,
+        input: &TaskStart,
         context: &Value,
     ) -> Result<Run> {
         validate_text(&input.prompt, MAX_BUFFER_BYTES, "prompt")?;
@@ -532,16 +544,6 @@ impl Store {
                 now()
             ],
         )?;
-        if let Some(key) = &input.acp_prompt_key {
-            ensure!(
-                key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid_params: invalid ACP prompt key digest"
-            );
-            tx.execute(
-                "INSERT INTO acp_prompts(session_id,key_hash,run_id) VALUES(?,?,?)",
-                params![run.session_id.to_string(), key, run.id],
-            )?;
-        }
         let capture_parent: String = tx.query_row(
             "SELECT capture_event_id FROM snapshots WHERE id=?",
             [snapshot.id.to_string()],
@@ -620,7 +622,8 @@ impl Store {
         load_run(&self.connection, id)
     }
 
-    pub fn history(&self, session: &SessionId) -> Result<Value> {
+    #[cfg(test)]
+    fn history(&self, session: &SessionId) -> Result<Value> {
         load_session(&self.connection, session)?;
         load_history(&self.connection, session)
     }
@@ -801,7 +804,8 @@ impl Store {
         Ok(event)
     }
 
-    pub fn create_proposal(
+    #[cfg(test)]
+    fn create_proposal(
         &mut self,
         id: &str,
         generation: &str,
@@ -883,111 +887,6 @@ impl Store {
         ids.iter()
             .map(|id| load_proposal(&self.connection, id))
             .collect()
-    }
-
-    pub fn prepare_proposal(&mut self, id: &str) -> Result<Proposal> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = prepare_proposal_in(&tx, id)?;
-        tx.commit()?;
-        Ok(result)
-    }
-
-    /// Admission token and recoverable canonical intent share one SQLite commit.
-    /// A failed journal insert must not leave a prepared proposal behind.
-    pub fn prepare_canonical_proposal(
-        &mut self,
-        id: &str,
-        op_id: &str,
-        input: &Value,
-        edit: &Value,
-    ) -> Result<Value> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let proposal = prepare_proposal_in(&tx, id)?;
-        let intent = json!({"proposal_id":id,"apply_token":proposal.apply_token,"edit":edit});
-        tx.execute(
-            "INSERT INTO canonical_commits(op_id,proposal_id,fingerprint,intent) VALUES (?,?,?,?)",
-            params![
-                op_id,
-                id,
-                hash_bytes(&serde_json::to_vec(input)?),
-                serde_json::to_string(&intent)?
-            ],
-        )?;
-        tx.commit()?;
-        Ok(intent)
-    }
-
-    pub fn record_proposal(
-        &mut self,
-        id: &str,
-        token: &str,
-        status: &str,
-        observed_hash: Option<&str>,
-        detail: Option<&str>,
-    ) -> Result<Proposal> {
-        if !matches!(status, "applied" | "stale" | "failed" | "unknown") {
-            bail!("invalid_params: receipt status must be applied, stale, failed or unknown");
-        }
-        if let Some(hash) = observed_hash {
-            validate_hash(hash)?;
-        }
-        if let Some(detail) = detail {
-            validate_text(detail, 64 * 1024, "receipt detail")?;
-        }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let proposal = load_proposal(&tx, id)?;
-        if proposal.apply_token.as_deref() != Some(token) {
-            bail!("receipt_mismatch: apply token does not match the prepared proposal");
-        }
-        let replacement_hash = hash_bytes(proposal.replacement_lines.join("\n").as_bytes());
-        if status == "applied" && observed_hash != Some(replacement_hash.as_str()) {
-            bail!(
-                "receipt_mismatch: applied receipt must report the proposed resulting content hash"
-            );
-        }
-        let receipt = json!({"apply_token": token, "status": status, "observed_hash": observed_hash, "detail": detail});
-        let old: Option<String> =
-            tx.query_row("SELECT receipt_json FROM proposals WHERE id=?", [id], |r| {
-                r.get(0)
-            })?;
-        if let Some(old) = old {
-            if serde_json::from_str::<Value>(&old)? == receipt {
-                return Ok(proposal);
-            }
-            bail!("receipt_mismatch: this apply token already has a different durable receipt");
-        }
-        if !matches!(proposal.status.as_str(), "applying" | "unknown") {
-            bail!("invalid_state: proposal has no pending receipt");
-        }
-        // A receipt can arrive after cancellation or restart: an admitted editor
-        // effect may have finished. This records its report, never reapplies it.
-        let event_id = new_id();
-        append_event(
-            &tx,
-            &event_id,
-            &proposal.session_id,
-            Some(&proposal.run_id),
-            &format!("proposal.{status}"),
-            &json!({
-                "proposal_id": id, "receipt": receipt,
-                "interpretation": "editor-reported outcome; token deduplicates receipt, not physical effects"
-            }),
-            &[proposal_last_event(&tx, id)?],
-        )?;
-        require_cas(tx.execute(
-            "UPDATE proposals SET status=?,receipt_json=?,last_event_id=? \
-             WHERE id=? AND apply_token=? AND receipt_json IS NULL AND status IN ('applying','unknown')",
-            params![status, serde_json::to_string(&receipt)?, event_id, id, token],
-        )?)?;
-        let result = load_proposal(&tx, id)?;
-        tx.commit()?;
-        Ok(result)
     }
 
     pub fn reject_proposal(&mut self, id: &str) -> Result<Proposal> {
@@ -1488,16 +1387,6 @@ fn validate_lines(lines: &[String]) -> Result<()> {
     }
     Ok(())
 }
-fn validate_hash(hash: &str) -> Result<()> {
-    if hash.len() != 64
-        || !hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        bail!("invalid_params: content hash must be lowercase SHA-256 hexadecimal");
-    }
-    Ok(())
-}
 fn validate_messages(value: &Value) -> Result<()> {
     let Some(messages) = value.as_array() else {
         bail!("invalid_params: completed history must be a structured message array");
@@ -1550,47 +1439,6 @@ fn now() -> String {
         .unwrap_or_default()
         .as_millis()
         .to_string()
-}
-
-fn prepare_proposal_in(tx: &Transaction<'_>, id: &str) -> Result<Proposal> {
-    let proposal = load_proposal(tx, id)?;
-    let run = load_run(tx, &proposal.run_id)?;
-    ensure_generation(&run, parse_generation(&proposal.run_generation)?)?;
-    if !matches!(run.status.as_str(), "running" | "completed") {
-        bail!(
-            "invalid_state: proposals from a {} run cannot be applied",
-            run.status
-        );
-    }
-    if proposal.status == "applying" {
-        // A repeated prepare never creates a second admission token.
-        return Ok(proposal);
-    }
-    if proposal.status != "proposed" {
-        bail!(
-            "invalid_state: proposal is {}; it cannot be prepared again",
-            proposal.status
-        );
-    }
-    let token = new_id();
-    let event_id = new_id();
-    append_event(
-        tx,
-        &event_id,
-        &proposal.session_id,
-        Some(&proposal.run_id),
-        "proposal.prepared",
-        &json!({
-            "proposal_id": id, "apply_token": token, "generation": proposal.run_generation
-        }),
-        &[proposal_last_event(tx, id)?],
-    )?;
-    require_cas(tx.execute(
-        "UPDATE proposals SET status='applying',apply_token=?,last_event_id=? WHERE id=? AND status='proposed'",
-        params![token, event_id, id],
-    )?)?;
-    let result = load_proposal(tx, id)?;
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -1648,9 +1496,7 @@ mod tests {
     fn start(store: &mut Store, session: &Session, snapshot: &Snapshot, prompt: &str) -> Run {
         store
             .start_with_context(
-                &StartParams {
-                    acp_prompt_key: None,
-                    selection: None,
+                &TaskStart {
                     session_id: session.id,
                     snapshot_id: snapshot.id,
                     prompt: prompt.to_owned(),
@@ -1830,7 +1676,7 @@ mod tests {
         let project = Project::new();
         let mut store = project.open();
         let (session, snapshot) = setup(&mut store);
-        let input: StartParams = serde_json::from_value(
+        let input: TaskStart = serde_json::from_value(
             json!({"session_id":session.id,"snapshot_id":snapshot.id,"agent_id":"fixture","prompt":"explain"}),
         )?;
         let count = store.events(&session.id)?.len();
@@ -1864,7 +1710,7 @@ mod tests {
         let project = Project::new();
         let mut store = project.open();
         let (session, snapshot) = setup(&mut store);
-        let input: StartParams = serde_json::from_value(
+        let input: TaskStart = serde_json::from_value(
             json!({"session_id":session.id,"snapshot_id":snapshot.id,"agent_id":"fixture","prompt":"explain"}),
         )?;
         let run = store.start_with_context(&input, &json!({"version":"view"}))?;
@@ -1884,53 +1730,30 @@ mod tests {
     }
 
     #[test]
-    fn canonical_prepare_and_journal_admission_are_atomic() {
+    fn older_assignments_are_read_only_and_never_redispatched() -> Result<()> {
         let project = Project::new();
-        let mut store = project.open();
-        let _assignments = assignment::Assignments::open(&project.db).unwrap();
-        let (session, snapshot) = setup(&mut store);
-        let run = start(&mut store, &session, &snapshot, "change");
-        let proposal = proposal(&mut store, &run);
-        store.connection.execute_batch("CREATE TEMP TRIGGER deny_commit BEFORE INSERT ON canonical_commits BEGIN SELECT RAISE(ABORT,'injected journal failure'); END;").unwrap();
-        let input = json!({"op_id":"commit-1","proposal_id":proposal.id});
-        assert!(
-            store
-                .prepare_canonical_proposal(&proposal.id, "commit-1", &input, &json!({}))
-                .is_err()
-        );
-        let unchanged = store.get_proposal(&proposal.id).unwrap();
-        assert_eq!(unchanged.status, "proposed");
-        assert!(unchanged.apply_token.is_none());
-        assert!(
-            !store
-                .events(&session.id)
-                .unwrap()
-                .iter()
-                .any(|e| e.kind == "proposal.prepared")
-        );
-        store
-            .connection
-            .execute_batch("DROP TRIGGER deny_commit;")
-            .unwrap();
-        let intent = store
-            .prepare_canonical_proposal(&proposal.id, "commit-1", &input, &json!({}))
-            .unwrap();
+        let store = project.open();
+        let input = json!({"annotation_id":"note","agent_id":"writer"});
+        assert!(store.historical_assignment("op", &input)?.is_none());
+        store.connection.execute_batch(
+            "CREATE TABLE task_assignments(op_id TEXT PRIMARY KEY, fingerprint TEXT, record TEXT);",
+        )?;
+        let record = json!({"id":"task","status":"running"});
+        store.connection.execute(
+            "INSERT INTO task_assignments VALUES ('op',?,?)",
+            params![hash_bytes(&serde_json::to_vec(&input)?), record.to_string()],
+        )?;
         assert_eq!(
-            store
-                .get_proposal(&proposal.id)
-                .unwrap()
-                .apply_token
-                .as_deref(),
-            intent["apply_token"].as_str()
+            store.historical_assignment("op", &input)?,
+            Some(json!({"id":"task","status":"interrupted"}))
         );
-        assert_eq!(
+        assert!(store.historical_assignment("op", &json!({})).is_err());
+        let stored: String =
             store
                 .connection
-                .query_row("SELECT count(*) FROM canonical_commits", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
+                .query_row("SELECT record FROM task_assignments", [], |row| row.get(0))?;
+        assert_eq!(stored, record.to_string());
+        Ok(())
     }
 
     #[test]
@@ -2082,9 +1905,7 @@ mod tests {
             .fail_run(&run.id, &run.generation, "agent failed")
             .unwrap();
         assert_eq!(store.history(&a.id).unwrap(), messages());
-        let bad = StartParams {
-            acp_prompt_key: None,
-            selection: None,
+        let bad = TaskStart {
             session_id: a.id,
             snapshot_id: sb.id,
             prompt: "wrong snapshot".into(),
@@ -2105,9 +1926,7 @@ mod tests {
         let mut store = project.open();
         let (session, snapshot) = setup(&mut store);
         let run = start(&mut store, &session, &snapshot, "first");
-        let duplicate = StartParams {
-            acp_prompt_key: None,
-            selection: None,
+        let duplicate = TaskStart {
             session_id: session.id,
             snapshot_id: snapshot.id,
             prompt: "second".into(),
@@ -2142,112 +1961,30 @@ mod tests {
     }
 
     #[test]
-    fn receipt_token_is_idempotent_and_validates_the_reported_hash() {
-        let project = Project::new();
-        let mut store = project.open();
-        let (session, snapshot) = setup(&mut store);
-        let run = start(&mut store, &session, &snapshot, "edit");
-        let p = proposal(&mut store, &run);
-        store
-            .complete_run(&run.id, "0", "proposal ready", &messages())
-            .unwrap();
-        let prepared = store.prepare_proposal(&p.id).unwrap();
-        let token = prepared.apply_token.unwrap();
-        assert_eq!(
-            store
-                .prepare_proposal(&p.id)
-                .unwrap()
-                .apply_token
-                .as_deref(),
-            Some(token.as_str())
-        );
-        assert!(
-            store
-                .record_proposal(&p.id, "wrong", "applied", None, None)
-                .is_err()
-        );
-        assert!(
-            store
-                .record_proposal(&p.id, &token, "applied", Some(&hash_bytes(b"wrong")), None)
-                .is_err()
-        );
-        assert_eq!(store.get_proposal(&p.id).unwrap().status, "applying");
-        let expected = hash_bytes(p.replacement_lines.join("\n").as_bytes());
-        assert_eq!(
-            store
-                .record_proposal(&p.id, &token, "applied", Some(&expected), None)
-                .unwrap()
-                .status,
-            "applied"
-        );
-        let count = store.events(&session.id).unwrap().len();
-        store
-            .record_proposal(&p.id, &token, "applied", Some(&expected), None)
-            .unwrap();
-        assert_eq!(store.events(&session.id).unwrap().len(), count);
-        assert!(
-            store
-                .record_proposal(&p.id, &token, "failed", None, Some("different"))
-                .unwrap_err()
-                .to_string()
-                .starts_with("receipt_mismatch:")
-        );
-    }
-
-    #[test]
-    fn already_admitted_effect_can_report_after_cancellation() {
-        let project = Project::new();
-        let mut store = project.open();
-        let (session, snapshot) = setup(&mut store);
-        let run = start(&mut store, &session, &snapshot, "edit");
-        let p = proposal(&mut store, &run);
-        let token = store.prepare_proposal(&p.id).unwrap().apply_token.unwrap();
-        store.cancel_run(&run.id).unwrap();
-        let expected = hash_bytes(p.replacement_lines.join("\n").as_bytes());
-        assert_eq!(
-            store
-                .record_proposal(&p.id, &token, "applied", Some(&expected), None)
-                .unwrap()
-                .status,
-            "applied"
-        );
-        assert_eq!(store.get_run(&run.id).unwrap().status, "cancelled");
-    }
-
-    #[test]
-    fn startup_interrupts_run_and_preserves_unknown_effect_without_replay() {
+    fn startup_interrupts_run_and_preserves_unknown_effect_without_replay() -> Result<()> {
         let project = Project::new();
         let mut store = project.open();
         let (session, snapshot) = setup(&mut store);
         let run = start(&mut store, &session, &snapshot, "unfinished");
         let p = proposal(&mut store, &run);
-        let token = store.prepare_proposal(&p.id).unwrap().apply_token.unwrap();
+        let token = new_id();
+        store.connection.execute(
+            "UPDATE proposals SET status='applying',apply_token=? WHERE id=?",
+            params![token, p.id],
+        )?;
         drop(store);
-        let mut store = project.open();
-        assert_eq!(store.get_run(&run.id).unwrap().status, "interrupted");
-        assert_eq!(store.history(&session.id).unwrap(), json!([]));
-        let unknown = store.get_proposal(&p.id).unwrap();
+        let store = project.open();
+        assert_eq!(store.get_run(&run.id)?.status, "interrupted");
+        assert_eq!(store.history(&session.id)?, json!([]));
+        let unknown = store.get_proposal(&p.id)?;
         assert_eq!(unknown.status, "unknown");
         assert_eq!(unknown.apply_token.as_deref(), Some(token.as_str()));
-        assert!(store.prepare_proposal(&p.id).is_err());
-        let count = store.events(&session.id).unwrap().len();
+        let count = store.events(&session.id)?.len();
         drop(store);
-        let mut store = project.open();
-        assert_eq!(store.events(&session.id).unwrap().len(), count);
-        let expected = hash_bytes(p.replacement_lines.join("\n").as_bytes());
-        assert_eq!(
-            store
-                .record_proposal(
-                    &p.id,
-                    &token,
-                    "applied",
-                    Some(&expected),
-                    Some("late actual receipt")
-                )
-                .unwrap()
-                .status,
-            "applied"
-        );
+        let store = project.open();
+        assert_eq!(store.events(&session.id)?.len(), count);
+        assert_eq!(store.get_proposal(&p.id)?.status, "unknown");
+        Ok(())
     }
 
     #[test]

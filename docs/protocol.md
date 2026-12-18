@@ -1,4 +1,4 @@
-# Teammates protocol v1
+# Teammates workspace protocol v1 and ACP v2
 
 This reference covers the private owner protocol and its compatibility workflows.
 For the separate workspace and agent connections see the [ACP v2 provider reference](acp-provider.md).
@@ -8,8 +8,7 @@ record the cutover criteria for existing clients.
 For ACP reads of Thread Memory, context and language information, use the
 [versioned extension methods](acp-provider.md#pinned-evidence). The provider
 uses the same owner projections and restricts queries to the attached Thread.
-The private `memory.search` method searches conversation history and has no
-workspace extension.
+Use `teammates archive` to search historical conversation records locally.
 
 ## Endpoint availability
 
@@ -19,22 +18,42 @@ guest projections when enabled. The command never starts a registry or
 recovers execution jobs. Older execution publications appear as
 `workspace.checkpoint` with their original sequence and version.
 
-The private [automation client](../crates/automation/README.md) reuses
-the local JSONL envelope for editor controls. Enroll separately with
-`hello`, sending the editor's `client_instance_id`, `workspace_id` and
-`stream_id` from the workspace connection. Require `acp_automation` and
-matching IDs. Send `agent.list`, `actor.list`, `agent.start/get/events/cancel`,
-`annotation.assign`, `task.get/list/handoff/accept`, `permission.respond` and
-`responsibility.*` only to this endpoint. These operations reference jobs.
-Every actual agent connection, prompt, update, cancellation and close uses
-ACP v2. No profile or provider command can be supplied by a job request.
+## Private ACP v2 jobs
 
-The original `session.*`, `run.*`, `buffer.*`, `proposal.*`, `document.capture`,
-`memory.search` and direct-edit commands below are historical contracts.
-The [negative surface tests](../tests/acp.py) check that the provider rejects
-private editor commands. Start conversations on the chosen
-ACP agent. The provider's `_teammates/document.capture` issues a scoped source
-grant. Use the [local archive](../crates/teammates/README.md#historical-sessions)
+Connect separately to the [automation endpoint](../crates/automation/README.md).
+Neovim and VS Code use its private Unix socket. A local controller may use
+stdio. Both use newline-delimited JSON-RPC 2.0 with an 8 MiB frame limit.
+The endpoint provides a jobs extension only. Use the selected agent for
+interactive ACP sessions and the [workspace provider](acp-provider.md) for
+scoped source and language requests.
+
+Send these requests in order, waiting for each result. Replace the sample
+IDs with the editor's persistent UUID and the two IDs from workspace enrollment.
+
+```json
+{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":2,"info":{"name":"editor","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","id":"attach","method":"_teammates/jobs.attach","params":{"client_instance_id":"f63d46ef-301a-4ff8-a243-9429db16ccf9","workspace_id":"07fb6287-e80d-472c-b74b-b18bfac9f7dd","stream_id":"0c597c3b-160d-4e55-979f-d9611a186f81"}}
+```
+
+Require `protocolVersion: 2` and `capabilities._meta["teammates/jobs"]`.
+The extension advertises revision `1` and lists supported `methods` and
+`notifications` without the `_teammates/` prefix. Check for `jobs.attach`
+before attaching. Verify `workspace_id`, `stream_id` and `primary_thread_id`
+in the attachment result. A new attachment with the same client ID fences
+requests from the previous connection. On failure, keep the workspace
+connection and disable job commands. Never retry a job on the workspace socket.
+
+[The command list](../crates/automation/README.md#request-boundaries) covers
+assignments, file and selection tasks, permissions, handoffs and schedules.
+Notifications carry their data in `params`. Application errors have a numeric
+JSON-RPC error code and a symbolic `error.data.code`. Preserve `op_id` on retry.
+The job receipt identifies an execution Thread and a local audit record.
+Automation opens a separate ACP v2 session for each agent and dispatches
+`session/prompt` only after the job transaction commits.
+
+The [negative surface tests](../tests/acp.py) check that the workspace
+provider rejects private commands. Its `_teammates/document.capture` issues
+a scoped source grant. Use the [local archive](../crates/teammates/README.md#historical-sessions)
 to read old transcripts.
 
 On the private workspace socket set `review_drafts: true` on integration
@@ -431,14 +450,14 @@ a retrieval limit was reached. Pagination covers the resulting set.
 
 The automation socket advertises `agent_tasks`. Each [configured profile](../README.md#agent-tasks)
 selects an ACP endpoint. Requests cannot override credentials, command,
-provider, instructions or policy. A selection request uses `agent.start`
+provider, instructions or policy. A selection request uses `_teammates/jobs.submit`
 with `op_id`, `thread_id`, `selection`, `prompt` and optional `agent_id`
 and `source_hash`. The selection contains `document_id`, `version`, `start` and
-`end` in UTF-8 bytes. `annotation.assign` accepts review mode only.
+`end` in UTF-8 bytes. `_teammates/jobs.assign` accepts review mode only.
 Both return the actual execution Thread, which may be a new child.
 Use the following steps for a file task.
 
-1. Call `actor.list` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
+1. Call `_teammates/jobs.actors` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
    `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
 2. Use `thread.read` to get `thread_id` and `version`. Take the `file_id`
    from `memory.for_thread` or the `document_id` of a known document.
@@ -446,9 +465,9 @@ Use the following steps for a file task.
 
 ```json
 {
-  "v": 1,
+  "jsonrpc": "2.0",
   "id": "request-17",
-  "method": "agent.start",
+  "method": "_teammates/jobs.submit",
   "params": {
     "op_id": "bb4787c6-a6fb-5c57-8ed0-a24942da81ac",
     "actor_id": "review",
@@ -464,26 +483,25 @@ Use the following steps for a file task.
 The owner can set a display `name` on an agent profile. It defaults to the
 profile key. Send the profile route in `actor_id` (for example, `review`)
 for routing and permission checks. The `id` field is the actor ID. The start
-receipt and `agent.get` include the `actor` captured at launch. An approved
+receipt and `_teammates/jobs.get` include the `actor` captured at launch. An approved
 draft retains that identity even if the profile changes before approval.
 
 The start receipt includes `run_id`, `session_id`, `generation` (initially
 `"0"`), `status` (initially `running`), the pinned identifiers and the profile
-revision. Each run has a dedicated session. Task sessions are omitted from
-`session.list` and `memory.search`. Save the handle or retry the original start
+revision. Each run has a dedicated session. The local audit session cannot be resumed as an ACP conversation. Save the handle or retry the original start
 command. The session, pinned capture, manifest and command receipt commit
 before the first ACP prompt.
 
 | Request | Parameters | Result |
 | --- | --- | --- |
-| `agent.get` | `thread_id`, `run_id` | Current handle, limits, answer and optional `draft` with base snapshot, replacement lines and reason |
-| `agent.events` | `thread_id`, `run_id`, optional decimal string `after_sequence` and integer `limit` from 1 to 100 | Ordered `events`, `next_sequence` and `done` for the current tail |
-| `agent.cancel` | `thread_id`, `run_id`, `generation`, fresh `op_id` | Cancellation receipt with incremented generation |
+| `_teammates/jobs.get` | `thread_id`, `run_id` | Current handle, limits, answer and optional `draft` with base snapshot, replacement lines and reason |
+| `_teammates/jobs.events` | `thread_id`, `run_id`, optional decimal string `after_sequence` and integer `limit` from 1 to 100 | Ordered `events`, `next_sequence` and `done` for the current tail |
+| `_teammates/jobs.cancel` | `thread_id`, `run_id`, `generation`, fresh `op_id` | Cancellation receipt with incremented generation |
 
-Retry `agent.start` or `agent.cancel` with identical parameters and a fresh
+Retry `_teammates/jobs.submit` or `_teammates/jobs.cancel` with identical parameters and a fresh
 transport ID. Reusing an operation ID in the same Thread and client journal
 with different input fails with `idempotency_conflict`. Replays return the
-original receipt even after a restart. Use `agent.get` for current status.
+original receipt even after a restart. Use `_teammates/jobs.get` for current status.
 
 A request accepts one live, unambiguous file of up to 256 KiB at a retained
 version and a prompt of up to 64 KiB. The optional limits default to 8 model
@@ -539,8 +557,8 @@ from an earlier turn of that run and generation. An identical repeated call
 ID returns the saved result. Changed arguments fail the run. The draft,
 result event and receipt commit together. No tool applies edits.
 
-`agent.progress` is a notification with `thread_id`, `default_thread`,
-`run_id` and `kind`. Use `agent.events` to inspect `acp.request_prepared`,
+`_teammates/jobs.progress` is a notification with `thread_id`, `default_thread`,
+`run_id` and `kind`. Use `_teammates/jobs.events` to inspect `acp.request_prepared`,
 `acp.request_outcome`, tool receipts and terminal events. The Rig server
 also sends `_teammates/model_event` with `sessionId`, `kind` and `payload`.
 It records `model.requested` before inference and `model.responded` with
@@ -549,17 +567,14 @@ text, calls and usage before tool dispatch. These events confer no grants.
 before aborting the worker. An outstanding provider call may still incur
 charges. Restart marks unfinished runs `interrupted` and never resends them.
 
-Inspect `agent.get.draft` and use `proposal.reject` to decline. For a
-completed default Thread run, send `proposal.commit` with `proposal_id`,
-`document_id`, `expected_version` equal to the draft's `base_version` and
-a fresh `op_id`. The owner rechecks the generation, Thread, file identity,
-path and text history. Approval updates the shared document. Disk remains
-unchanged. Editor-side `proposal.prepare` is disabled for task drafts.
-Use the reviewed integration path below for a child draft.
+Inspect the `draft` field of `_teammates/jobs.get`. Use
+[reviewed Thread integration](#reviewed-thread-integration) on the private
+workspace connection to verify, approve or reject a child draft. Automation
+cannot apply a replacement to an editor buffer.
 
 ### Agent coordination
 
-The automation client advertises `agent_coordination`. A new `agent.start`
+The automation client advertises `agent_coordination`. A new `_teammates/jobs.submit`
 receipt contains a stable `task_id` and integer `revision` starting at zero.
 Older runs may have null values. Existing clients can continue to run a
 single reviewer. Configure eligible recipients on the owner and explicitly
@@ -567,9 +582,9 @@ enable additional runs in the start request.
 
 ```json
 {
-  "v": 1,
+  "jsonrpc": "2.0",
   "id": "request-18",
-  "method": "agent.start",
+  "method": "_teammates/jobs.submit",
   "params": {
     "op_id": "a79327f9-19ec-55f5-9875-525b583431fb",
     "actor_id": "review",
@@ -583,7 +598,7 @@ enable additional runs in the start request.
 }
 ```
 
-`actor.list` returns the configured `peers`, `subagents` and
+`_teammates/jobs.actors` returns the configured `peers`, `subagents` and
 `accept_handoffs_from` arrays of agent IDs. All three default to
 empty. The owner validates each name on startup and rejects self references.
 Only listed targets are eligible. Allow a provider only when it may receive
@@ -624,9 +639,9 @@ arrival order. The ACP client returns paired results in request order.
 Identical retries reuse the receipt without consuming another slot.
 A changed call body under the same ID fails the run.
 
-Use `agent.get` on the parent to inspect `dependents` and the active run IDs
+Use `_teammates/jobs.get` on the parent to inspect `dependents` and the active run IDs
 in `waiting_for`. Each dependent has a handle, `kind`, `call_id` and
-`profile_actor_id`. Inspect its own `agent.get` with its Thread and run IDs
+`profile_actor_id`. Inspect its own `_teammates/jobs.get` with its Thread and run IDs
 for the `parent` link. Cancelling a dependent returns a `dependent_cancelled`
 tool error to the caller. Cancelling or failing a coordinator fences every
 running dependent in the same transaction. A restart interrupts active
@@ -643,11 +658,11 @@ the current Actor in `accept_handoffs_from`. For example, put
 owner accepts on behalf of that configured profile. Neither tool calls
 nor WebSocket guests can authorize a transfer.
 
-1. Send `task.handoff` with the active `thread_id`, `run_id`, `generation`,
+1. Send `_teammates/jobs.handoff` with the active `thread_id`, `run_id`, `generation`,
    `task_id`, `revision`, the proposed recipient `actor_id` and a fresh
    `op_id`. Save the returned `offer_id`. Another offer supersedes it.
    The original run remains active while the offer is pending.
-2. Send `task.accept` with the same identifiers, the selected `offer_id`
+2. Send `_teammates/jobs.accept` with the same identifiers, the selected `offer_id`
    and a new `op_id`. The owner checks the current run, generation, revision,
    latest offer and recipient profile revision. The transaction cancels the
    predecessor and its live dependents and records the successor before
@@ -655,7 +670,7 @@ nor WebSocket guests can authorize a transfer.
 3. Use the returned handle. The successor keeps the task ID, original
    prompt, file and version. Its revision increases by one. It receives a
    fresh per-run budget, no delegation, and draft permission only if both
-   runs allow it. `agent.get` exposes `handoff` on the old run and
+   runs allow it. `_teammates/jobs.get` exposes `handoff` on the old run and
    `predecessor` on the successor. Dependent runs cannot transfer tasks.
    Retry either command with its original operation ID for the saved receipt.
 
@@ -666,16 +681,16 @@ socket. WebSocket members cannot create, inspect or activate rules. A rule
 belongs to one Thread, one File ID and one configured Agent. Forking
 a Thread or exporting a workspace carries no schedule or credential.
 Set `allow_schedules` on the owner profile to opt in. It defaults to false.
-`actor.list` reports this permission, `allow_drafts` and the profile revision.
+`_teammates/jobs.actors` reports this permission, `allow_drafts` and the profile revision.
 
 Save a definition with `expected_revision: 0`. This example uses Friday
 at 09:00 in Seoul. Substitute the IDs from `thread.read` and `document.read`.
 
 ```json
 {
-  "v": 1,
+  "jsonrpc": "2.0",
   "id": "save-1",
-  "method": "responsibility.set",
+  "method": "_teammates/jobs.responsibility.set",
   "params": {
     "op_id": "6b46a005-7373-5420-a7a9-ef1c63bcabce",
     "expected_revision": 0,
@@ -697,23 +712,23 @@ fails with `stale_revision`. All times are Unix seconds unless noted.
 
 | Method | Input and effect |
 | --- | --- |
-| `responsibility.templates` | Returns `items` with `template_id` and `prompt` for `reliability` and `explain_change`. |
-| `responsibility.set` | Save an inactive revision. Include `responsibility_id` to replace an existing definition. Supply exactly one template ID or a nonblank `prompt` of at most 64 KiB. The file must be live, unambiguous and at most 256 KiB. Drafts default to disabled. |
-| `responsibility.run` | Run once at the current head, including while inactive. Returns the admission or denial receipt. Leaves the automatic cursor and activation unchanged. |
-| `responsibility.activate` | Activate an inactive interval, weekly or change rule. Sets its next time or begins observing future committed edits. |
-| `responsibility.pause` | Create an inactive revision. Atomically cancel any active run and fence late completions, including manual runs. |
-| `responsibility.approve_feedback` | Supply a finished or denied `occurrence_id` of the current revision and the full replacement `prompt`. Records `feedback_from` and preserves activation, next time, cursor and any blocker. The model cannot approve feedback. |
-| `responsibility.get` | Supply Thread and responsibility IDs. The current definition includes `next_at`, `running_run_id`, `blocked` and the latest notification when available. Add `revision` to read an immutable definition with action and change time. |
-| `responsibility.list` | Supply `thread_id` and optional `file_id`. Returns up to 16 current definitions. |
-| `responsibility.events` | Supply `thread_id` and optional `responsibility_id`. Returns up to 32 durable notifications. |
+| `_teammates/jobs.responsibility.templates` | Returns `items` with `template_id` and `prompt` for `reliability` and `explain_change`. |
+| `_teammates/jobs.responsibility.set` | Save an inactive revision. Include `responsibility_id` to replace an existing definition. Supply exactly one template ID or a nonblank `prompt` of at most 64 KiB. The file must be live, unambiguous and at most 256 KiB. Drafts default to disabled. |
+| `_teammates/jobs.responsibility.run` | Run once at the current head, including while inactive. Returns the admission or denial receipt. Leaves the automatic cursor and activation unchanged. |
+| `_teammates/jobs.responsibility.activate` | Activate an inactive interval, weekly or change rule. Sets its next time or begins observing future committed edits. |
+| `_teammates/jobs.responsibility.pause` | Create an inactive revision. Atomically cancel any active run and fence late completions, including manual runs. |
+| `_teammates/jobs.responsibility.approve_feedback` | Supply a finished or denied `occurrence_id` of the current revision and the full replacement `prompt`. Records `feedback_from` and preserves activation, next time, cursor and any blocker. The model cannot approve feedback. |
+| `_teammates/jobs.responsibility.get` | Supply Thread and responsibility IDs. The current definition includes `next_at`, `running_run_id`, `blocked` and the latest notification when available. Add `revision` to read an immutable definition with action and change time. |
+| `_teammates/jobs.responsibility.list` | Supply `thread_id` and optional `file_id`. Returns up to 16 current definitions. |
+| `_teammates/jobs.responsibility.events` | Supply `thread_id` and optional `responsibility_id`. Returns up to 32 durable notifications. |
 
 For either list, start with `after: 0` and pass `next` as `after` until `done`.
 Retain the event cursor for the same filter after reconnecting. Use
-`responsibility.progress` as a live hint on the source Thread. A notification
+`_teammates/jobs.schedule_progress` as a live hint on the source Thread. A notification
 identifies the occurrence, Task, revision, slot, scheduled and admission
 times, pinned `source_version`, optional `delta_id` and `coalesced` count.
 It also includes `sequence`, `status`, and either `denial` or a Run handle.
-For the answer, use `agent.get` with `run_id` and `run_thread_id` as its
+For the answer, use `_teammates/jobs.get` with `run_id` and `run_thread_id` as its
 `thread_id`. Its `responsibility` field links back to the source Thread.
 
 | Trigger kind | Policy |
@@ -855,113 +870,17 @@ Request IDs are deduplicated within one connection. The client never retries an
 uncertain legacy mutation automatically after reconnect; it resumes durable state.
 Workspace mutations additionally use durable `op_id` receipts, permitting exact
 retries across connections without executing the operation twice.
-Proposal and completion admission also checks encoded JSON size, with envelope
-headroom. An oversized result fails its run without terminating the sidecar.
+## Job evidence and authority
 
-## Shared values
+Each task pins a complete LF-normalized document to a document UUID and
+Thread version. The stored snapshot, actor, prompt and `run.context_pinned`
+event preserve the evidence available at admission. Inspect them with
+`_teammates/jobs.events`. The `context_hash` covers the exact stored context.
+The 2 MiB context limit applies before dispatch. Narrow the selection if needed.
+A historical editor snapshot may carry a buffer lease. Reading it gives no
+authority to write a buffer or restart an agent.
 
-`BufferLease = {editor_id:string, bufnr:integer, generation:string, changedtick:string}`.
-The two counters use decimal strings. `generation` is an attachment epoch.
-
-Snapshot IDs and session IDs are canonical, non-nil UUID strings. A proposal's
-`base` contains `id`, `session_id`, `path`, `lines`, `content_hash`, `endofline`
-and `fileformat`. Editor captures also contain `lease`. Workspace captures carry
-`document_id` and `version` instead. The compact `document.capture` response
-remains `{id,document_id,version,content_hash}`.
-
-`path` is normalized relative to the service root. `lines` is a nonempty list of
-UTF-8 lines with no LF or NUL characters. SHA-256 hashes `lines.join("\n")` as UTF-8,
-without an implicit final newline. Final newline and fileformat are separate
-preconditions. MVP supports UTF-8, unix/dos line endings and regular named files.
-Symlinks, binary buffers, non-UTF-8 encodings, unnamed and special buffers are
-rejected.
-
-A snapshot pins the input to a run. Each capture gets a fresh ID in its session,
-even if the store reuses a content blob. A proposal retains that capture as its
-base. The store can reload the base after the editor closes or the document changes.
-
-| Capture method | Representation of `"a\n"` | Application checks |
-|---|---|---|
-| `buffer.capture` | `lines=["a"]`, `endofline=true` | Neovim checks the live lease, path, exact lines, final newline and file format. |
-| `document.capture` | `lines=["a",""]`, `endofline=false` | The store binds the capture to a document ID and version. The canonical broker checks the requested base and current text and path. |
-
-Workspace captures use `unix`. The store recognizes older workspace records by
-their `snapshot_sources` binding and ignores their synthetic lease. Approval
-requires the bound document ID and version. The two examples reconstruct identical LF text but hash
-different blobs. Conversely, changing only the flag preserves the blob hash and
-changes the text. Use `Snapshot::text()` and `Proposal::replacement_text()` for LF
-text. The snapshot field `content_hash` and the ACP `base_hash` identify the stored
-body (`Snapshot::blob_hash()`). The `text_hash` in newly recorded capture events,
-request manifests and pinned context covers the complete LF text
-(`Snapshot::text_hash()`). Neither a digest nor a path alone establishes that an
-edit is safe to apply.
-
-Rust callers use `Store::capture(CaptureParams)` for editor input and
-`Store::capture_workspace(SessionId, WorkspaceCapture)` for retained documents.
-`Store::snapshot(&SnapshotId)` loads both text and provenance. Use
-`Snapshot::source()` to distinguish the two variants, `binding()` for a workspace
-document and version, or `lease()` for an editor attachment. The store validates
-paths against the root at capture time. Loading a capture never rereads the file.
-
-`Session = {id,title,root,created_at}`.
-`Grants = {allow_read_file:bool,allow_read_context:bool,allow_drafts:bool}`.
-The v1 `access` object reports the role and three capability flags. A true
-flag can still require approval. `actor.grants` additionally carries the
-optional `tool_permissions` policy and any `inherited_permissions` from
-delegation or handoff. A run pins the effective policy to its snapshot.
-`Run = {id,session_id,snapshot_id,prompt,agent_id,actor?,access?,status,generation,answer}`.
-`generation` is a decimal string. `Proposal = {id,session_id,run_id,run_generation,
-base:Snapshot,replacement_lines,reason,status,apply_token}`. Nullable fields use null.
-`Event = {sequence,id,session_id,run_id,kind,payload,created_at}`; sequence is a decimal
-string for reconnect/display, not causal order. Parent event identities are stored
-separately. An agent request identifies its actual snapshot, prompt and prior messages.
-
-## Requests
-
-| Method | Params | Result |
-| --- | --- | --- |
-| `hello` | `{}` | `{name:"teammates",protocol_version:1,version,root,username,acp}` |
-| `agent.list` | `{}` | `{agents:[string],default:string|null,actors:{[agent_id]:Actor},access:{[agent_id]:Access}}` |
-| `session.open` | `{title?:string}` | Session |
-| `session.list` | `{}` | `{sessions:[Session]}` |
-| `session.resume` | `{session_id}` | `{session:Session,events:[Event],proposals:[Proposal]}` |
-| `session.events` | `{session_id,after_sequence?:string,limit?:1..100,conversation_only?:bool}` | `{events,next_sequence,done}`; oldest-first, untruncated selected events |
-| `buffer.capture` | `{session_id,path,lines,endofline,fileformat,lease}` | Snapshot |
-| `run.start` | `{session_id,snapshot_id,prompt,selection?,agent_id?:string}` | Run; execution continues asynchronously |
-| `run.context` | `{run_id}` | Exact stored context at run admission, including the selection page when available |
-| `run.cancel` | `{run_id}` | Run, with incremented generation and durable cancellation |
-| `proposal.get` | `{proposal_id}` | Proposal |
-| `proposal.prepare` | `{proposal_id}` | Proposal, with persisted `applying` state and fresh apply_token |
-| `proposal.record` | `{proposal_id,apply_token,status:"applied"|"stale"|"failed"|"unknown",observed_hash?:string,detail?:string}` | Proposal |
-| `proposal.reject` | `{proposal_id}` | Proposal |
-| `proposal.commit` | `{op_id,proposal_id,document_id,expected_version}` | `{proposal,document}`; checked canonical application |
-| `memory.search` | `{query,limit?:integer}` | `{events:[Event]}` using project-scoped FTS |
-
-`session.resume` returns a bounded recent view (at most 200 events and 16 proposals,
-subject to a byte budget), with `events_truncated` and `proposals_truncated` flags.
-Very large event payloads are summarized in that view. Original records remain in
-SQLite. `proposal.get` retrieves the exact proposal, including its captured base.
-
-Check private `hello` for `run_selection_context` before a selected run.
-For `run.start`, pass `selection` as `{document_id,version,start,end}` with
-half-open UTF-8 byte offsets in the canonical document. The owner checks
-the complete captured path and materialized text, including the final LF.
-A `document.capture` also fixes the document ID and version. A conflicting
-selection fails with `source_mismatch`. Without an explicit selection the
-owner uses the whole bound document or an unambiguous current path and text
-match. Unmatched buffers retain `captured_buffer_only` scope.
-
-The owner pins the first `context.selection` page and its continuation handles
-at admission. The request manifest and stored `run.started` event carry `context_hash`,
-the SHA-256 digest of the stored `run.context_pinned` event payload. SQLite
-commits the run, manifest, evidence and events together. The context limit
-is 2 MiB. Use a narrower selection if it exceeds that limit. `run.context`
-returns the stored payload even after an edit, cancellation or restart.
-The `selection` field holds the native page, and `annotations` mirrors its first
-page of direct thread summaries. Additional tool results are available in
-`session.events`. Replaying evidence makes no new language server requests.
-
-Private clients receive the same registry through `hello.acp` and `agent.list`.
+The `acp` field of `_teammates/jobs.attach` and `_teammates/jobs.agents` expose the same registry.
 The `actors` map associates each configured agent key with its display name,
 role, UUID and effective grants. The `access` map mirrors those permissions.
 At admission the owner pins the actor in the manifest and run context.
@@ -969,7 +888,7 @@ For older records the store recovers missing actor grants from the ACP
 manifest’s `access.grants` or the historical task context’s `grants`. Later changes
 to names or grants leave the run's attribution and recorded permissions intact.
 Older runs may omit `access`. Historical values confer no authority.
-Only the owner loads [agent profiles](../README.md#agent-tasks).
+The automation process loads [agent profiles](../README.md#agent-tasks).
 Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
@@ -988,10 +907,9 @@ for these extensions. Agents can ignore them.
 
 The owner checks every callback against the registered profile's policy.
 The `allow_read_context` grant enables pinned context,
-earlier completed turns, context queries and annotation assignments. This
+scoped file Memory and annotation assignments. This
 can expose source excerpts. The `allow_read_file` grant enables snapshot reads.
 The `allow_drafts` grant also requires file access and a successful read.
-Direct assignments additionally require a live document-specific grant.
 `acp.request_prepared` records the prompt before dispatch. The subsequent
 `acp.request_outcome` records success or failure if a result is available.
 The client requires ACP v2 with `capabilities.session`
@@ -1004,23 +922,16 @@ fails the run. The client accepts an idle transition without a stop reason.
 The client assembles root text by `messageId`. Chunks append to that message,
 and a snapshot with `content` replaces its accumulated content. The client
 records `subagent_update` notifications from the root or a
-known child as `acp.subagent_update` events. Each event includes the parent
+known child as `_teammates/jobs.subagent_update` events. Each event includes the parent
 ACP session ID, the ACP update and a local delegated actor. A child session
 keeps its actor UUID within one run, including across title changes.
 Child sessions cannot invoke tools or contribute to the root answer. `session/request_permission` returns a cancelled outcome.
 `_teammates/read_text_file` accepts the full captured path. After reading it,
 `_teammates/propose_edit` accepts `{sessionId,path,content}` and stages one
 full replacement for review. The reply is `{"status":"draft","applied":false}`.
-Agents previously using `fs/write_text_file` for drafts must migrate to this
-extension. Direct file writes are disabled. The optional
-`_teammates/context` request accepts `{sessionId,name,arguments}` for
-`query_threads`, `read_thread`, `find_symbols`, `read_context_region` and
-`expand_symbol` at the captured version.
-
-`conversation_only:true` selects conversation/tool/proposal lifecycle events for
-ACP replay, excluding large internal prepared-request manifests. The default
-includes all event kinds. A single event that cannot fit a frame produces an
-explicit error rather than a silently truncated payload.
+The `_teammates/context` callback accepts `memory_for_file` for the
+assigned file. All managed callbacks pass through the same task broker
+and receipt checks. Direct file writes are disabled.
 
 ## Replicated workspace values
 
@@ -1169,80 +1080,39 @@ a fresh ID and a link to its immediate parent. `delegated_agent(name)` calls
 `fork()` and validates the new name. Human actors cannot fork. Forking never
 copies pending requests, prior approvals, access to a connection or a run.
 
-For `Confirm`, the owner suspends the invocation and emits
-`permission.requested` to private editor connections. The payload includes
+For `Confirm`, automation suspends the invocation and emits
+`_teammates/jobs.permission` to private editor connections. The payload includes
 `request_id`, `session_id`, `run_id`, `generation`, `actor_id`, `agent_id`,
 `name`, `tool`, `target` and `detail`. The ID is the stored request event ID.
-Send `permission.respond` with the received ID and either `allow_once` or `deny`.
+Send `_teammates/jobs.decide` with the received ID and either `allow_once` or `deny`.
 
 ```json
-{"v":1,"id":"reply-1","method":"permission.respond","params":{"request_id":"<request UUID>","decision":"allow_once"}}
+{"jsonrpc":"2.0","id":"reply-1","method":"_teammates/jobs.decide","params":{"request_id":"<request UUID>","decision":"allow_once"}}
 ```
 
-The first valid response consumes that request. The owner records
+The first valid response consumes that request. Automation records
 `permission.resolved` before it resumes the invocation. No response within
 90 seconds means denial. Cancelling a run invalidates its pending requests.
 Replays and restarts cannot reauthorize calls. Shared guests cannot answer.
-The ACP adapter uses `session/request_permission` for each confirmation,
-including the initial disclosure of context when required. Rejecting that
-disclosure stops the run before the outbound ACP session starts. Approval of
-a tool call and approval of a final edit are independent.
+For managed tasks, automation obtains approval over the jobs connection.
+A generic agent permission request cannot replace the configured policy.
+In direct Rig sessions the agent requests permission through
+`session/request_permission`. A tool decision never approves integration.
 
-### Assignment and permission methods
+### Assignment and cancellation
 
-| Method | Params | Result/behavior |
+| Method | Input | Effect |
 | --- | --- | --- |
-| `annotation.assign` | `{op_id,annotation_id,agent_id?:string,mode?:"review"|"direct",grant_id?}` | Durable local task and run identity; explicit dispatch only |
-| `task.get` | `{task_id}` | Local execution state. New assignments retain the `assignee` Actor selected at dispatch alongside the routing `agent_id`. |
-| `task.list` | `{}` | Local tasks and replicated immutable assignment records |
-| `permission.grant` | `{op_id,document_id,agent_id?:string,ttl_seconds?:1..86400}` | Explicit local direct-edit grant, default TTL 3600 seconds |
-| `permission.revoke` | `{grant_id}` | Revoke that local grant |
+| `_teammates/jobs.assign` | `op_id`, `annotation_id`, optional `agent_id`, optional `mode: "review"` | Pin the resolved annotation and create a review task. |
+| `_teammates/jobs.assignment` | `task_id` | Read a single local assignment. |
+| `_teammates/jobs.assignments` | Optional `offset` | Return up to 50 recent assignments. |
 
-The frontend submits an assignment separately when a user creates a comment
-or reply containing a registered `@agent-id`. The storage API does not parse or execute text mentions.
-Imported assignment records never dispatch runs and never import local grants.
-Review is the default mode. Direct permission is checked again at application.
-
-Assigned-run proposals additionally return `document_id`, `base_version`,
-`task_id`, and `mode`. They use `proposal.commit` with the captured document binding. The canonical broker accepts Unix/canonical snapshots, verifies
-the materialized base including final LF, and checks the retained text frontier.
-Its prepare token and intent are atomically journaled, then its native operation
-ID provides recovery across a later crash. An explicit exact retry may finish
-the journal; reconnect alone never applies it.
-
-## Notifications
-
-`run.started` => Run; `tool.called` and `tool.result` =>
-`{run_id,session_id,name,arguments|result}`; `run.proposal` => Proposal;
-`run.completed` => Run; `run.failed` => `{run_id,session_id,message}`;
-`run.cancelled` => Run. Persist domain events before emitting corresponding
-notifications. No notifications should be required to recover a completed session.
-Oversized tool arguments/results are summarized in live notifications with a
-`truncated` marker, encoded byte count, and hash; the complete event remains in SQLite.
-
-`workspace.changed` carries `{version}` and invalidates local document/thread
-projections. It is not an edit operation and must not be echoed as one.
-`task.updated` carries the execution record. Clients refresh canonical text only
-when their local observation sequence permits safe projection.
-
-## Apply and cancellation
-
-The frontend obtains `proposal.prepare` before touching a buffer. In a single
-non-yielding Lua callback it verifies active run generation, editor identity,
-attachment epoch, valid/loaded/modifiable buffer, path, tick, exact base lines,
-endofline and fileformat. It then applies the replacement and reports a receipt.
-It never saves the file automatically. Agent edits form one undo operation.
-Use a local set of admitted apply tokens to prevent an identical request applying
-twice. A lost receipt leaves an unknown outcome; startup must never reapply it.
-
-The frontend fences its run locally before sending `run.cancel`; the sidecar
-updates durable generation and cancels the active ACP session. Apply already admitted
-before cancellation may complete. Cancellation does not undo edits.
-
-On sidecar startup, unfinished agent runs become interrupted; applying proposals
-become unknown. Session resume restores history and proposals but never reruns
-an ambiguous effect. Completed turns persist the prompt, agent ID and
-answer for later requests in the same session.
+An editor converts a recognized mention into a separate assignment after
+the discussion write succeeds. Importing a comment cannot start an agent.
+The `_teammates/jobs.assignment_updated` notification includes the task ID,
+run ID, Thread ID, status and draft availability. Recover details through
+`_teammates/jobs.get`. A cancellation advances the generation and invalidates
+pending tool decisions. Restart interrupts unfinished runs without replay.
 
 ## ACP transport
 
@@ -1266,7 +1136,7 @@ JSON-RPC 2.0 and negotiate ACP v2. The endpoints have separate capabilities.
 Workspace access requires an explicit provider attachment. A scoped client
 forwards only the negotiated callbacks. Read receipts bind a proposed
 change to its captured source. The editor verifies and commits a candidate
-through its own attachment. For automation, `agent.events` returns the
+through its own attachment. For automation, `_teammates/jobs.events` returns the
 pinned selection in `run.context_pinned`. Durable job events remain local
 to the automation client.
 

@@ -102,7 +102,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         .tempdir_in("/tmp")?;
     let path = root.path().join("owner.sock");
     let db = root.path().join("state");
-    let store = Store::open(&db, root.path())?;
+    let store = Store::open_workspace(&db, root.path())?;
     let mut workspace = Workspace::open(&db, root.path())?;
     let doc = workspace.request(
         Method::DocumentOpen,
@@ -257,7 +257,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
 fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("state");
-    let store = Store::open(&db, root.path())?;
+    let store = Store::open_workspace(&db, root.path())?;
     let session = protocol::SessionId::from(uuid::Uuid::new_v4());
     let grant = Grants {
         sessions: vec![session],
@@ -270,7 +270,7 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
         .human_actor("github:42", "before");
     store.set_github_access(42, Some(grant))?;
     drop(store);
-    let store = Store::open(&db, root.path())?;
+    let store = Store::open_workspace(&db, root.path())?;
     store.github_login(42, "renamed")?;
     store.github_login(43, "before")?;
     let workspace = Workspace::open(&db, root.path())?;

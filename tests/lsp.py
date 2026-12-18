@@ -388,7 +388,7 @@ class AssignmentTests(LanguageServerFixture):
         seed = dict(annotation_id=focal["annotation_id"], version=focal["version"])
         page = self.a.call("context.selection", **seed)
         task = self.jobs.call(
-            "annotation.assign",
+            "_teammates/jobs.assign",
             annotation_id=focal["annotation_id"],
             op_id=fixture_uuid("assign"),
             agent_id="teammates",
@@ -418,7 +418,7 @@ class AssignmentTests(LanguageServerFixture):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             assignment = pool.submit(
                 self.jobs.call,
-                "annotation.assign",
+                "_teammates/jobs.assign",
                 annotation_id=focal["annotation_id"],
                 op_id=fixture_uuid("assign"),
                 agent_id="teammates",
@@ -432,7 +432,7 @@ class AssignmentTests(LanguageServerFixture):
             delay.unlink()
             with self.assertRaisesRegex(ValueError, "unresolved_target"):
                 assignment.result(timeout=4)
-        self.assertEqual(self.jobs.call("task.list")["tasks"], [])
+        self.assertEqual(self.jobs.call("_teammates/jobs.assignments")["tasks"], [])
         self.assertEqual(self.b.call("thread.children")["items"], [])
 
 

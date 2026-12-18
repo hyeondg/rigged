@@ -100,18 +100,6 @@ pub struct Event {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartParams {
-    pub acp_prompt_key: Option<String>,
-    pub selection: Option<RunSelection>,
-    pub session_id: SessionId,
-    pub snapshot_id: SnapshotId,
-    pub prompt: String,
-    #[serde(default)]
-    pub agent_id: String,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSelection {

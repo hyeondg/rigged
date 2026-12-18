@@ -21,7 +21,7 @@
 //! # fn main() -> anyhow::Result<()> {
 //! let root = tempfile::tempdir()?;
 //! let db = root.path().join("project.sqlite");
-//! let _store = Store::open(&db, root.path())?;
+//! let _store = Store::open_workspace(&db, root.path())?;
 //! let mut project = Workspace::open(&db, root.path())?;
 //! let initial = project.primary().head().version().clone();
 //! project.request(Method::DocumentOpen, json!({

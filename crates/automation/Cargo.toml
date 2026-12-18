@@ -7,6 +7,8 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+acp.workspace = true
+agent-client-protocol.workspace = true
 agent.workspace = true
 anyhow.workspace = true
 clap.workspace = true

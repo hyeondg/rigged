@@ -347,14 +347,14 @@ An explicit false always disables the corresponding capability.
 | Grant | Access for any ACP agent |
 | --- | --- |
 | `allow_read_file` | Read the captured buffer or pinned Thread file, including unsaved text. |
-| `allow_read_context` | Receive permitted session history and context, query evidence for an assigned file, and accept annotation assignments. |
+| `allow_read_context` | Receive pinned context, query evidence for an assigned file, and accept annotation assignments. |
 | `allow_drafts` | Submit one full replacement for review after a successful read. |
 
 Context can contain source excerpts. Drafting also requires file access
 and a successful read. A draft does not authorize a direct edit. Scheduling,
 delegation and direct edits retain their separate grants and limits.
 
-Use `agent.list` to inspect each ACP agent's effective role and grants.
+Use `_teammates/jobs.agents` to inspect each ACP agent's effective role and grants.
 The automation client checks each callback against the permissions in
 effect when the job began.
 
@@ -375,8 +375,10 @@ export TEAMMATES_STATE="$HOME/.local/state/teammates/demo"
 Keep the existing workspace socket. In VS Code user settings add an entry
 to `teammates.automationSockets` mapping the absolute Git root to the absolute
 automation socket path. In Neovim add `automation_socket` to the same setup
-table as `socket`. Restart the editor. Both editors check the workspace and
-replica IDs before enabling jobs on the default Thread. The automation socket
+table as `socket`. Restart the editor. Both editors negotiate the [private ACP v2 jobs extension](docs/protocol.md#private-acp-v2-jobs)
+and check the workspace, replica and primary Thread before enabling agent commands.
+Upgrade both editor clients and automation together. A missing or incompatible
+endpoint leaves workspace synchronization available and agent commands disabled. The automation socket
 is private and can launch trusted commands. Never expose it to remote guests.
 
 ## Agent tasks
@@ -419,9 +421,9 @@ executable and a provider authorized to see the assigned material.
 }
 ```
 
-Use `agent.list` for selection and `actor.list` for coordination policy.
+Use `_teammates/jobs.agents` for selection and `_teammates/jobs.actors` for coordination policy.
 Both expose the same IDs. Submit a synchronized selection or use
-[`agent.start`](docs/protocol.md#agent-tasks) with a Thread, version and file ID.
+[`_teammates/jobs.submit`](docs/protocol.md#agent-tasks) with a Thread, version and file ID.
 For example, `review` can ask `reader` a question when the request permits
 delegation. Each recipient gets its own ACP session.
 
@@ -434,10 +436,10 @@ An assignment or selection with draft permission runs on an isolated
 child Thread. Review its draft through the integration workflow below.
 Automation never applies it automatically.
 
-**Upgrading an existing installation.** Automation still imports
-`TEAMMATES_NATIVE_CONFIG` into the registry. To consolidate files, move each
+**Upgrading an existing installation.** Automation reads only the ACP registry.
+Move each
 old `profiles` entry into `agents` under its existing route (for example,
-`native:review`), keep references to that route and unset the old variable.
+`native:review`), keep delegation references to that route and unset `TEAMMATES_NATIVE_CONFIG`.
 An ID change creates a different actor. Duplicate IDs fail startup. The
 [storage migration](crates/store/README.md) preserves pending task reviews.
 
@@ -1098,7 +1100,6 @@ dependencies among members of the root workspace.
 | [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `acp`, `protocol` |
 | [`acp`](crates/acp/README.md) | ACP v2 workspace extension endpoint | `protocol` |
 | [`teammates-automation`](crates/automation/README.md) | ACP client, assignments, peer and child coordination, scheduling | `agent`, `coordinates`, `protocol`, `service`, `store`, `teammates`, `workspace` |
-| [`assignment`](crates/assignment/README.md) | Local execution grants, assignments and commit journal | `protocol` |
 | [`semantic`](crates/semantic/README.md) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | `coordinates` |
 | [`coordinates`](crates/coordinates/README.md) | UTF-8 ranges, Loro anchors, rope edits, LSP positions and Tree-sitter coordinates | None |
 | [`protocol`](crates/protocol/README.md) | Shared [actor identity](crates/protocol/src/actor.rs), wire types, limits, responses and notifications | None |
