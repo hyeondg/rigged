@@ -188,6 +188,21 @@ fn master_matches_migrated_databases() -> Result<()> {
     let path = root.join("migrated.sqlite3");
     migrate(&path, root)?;
     let connection = Connection::open(path)?;
+    let columns = connection
+        .prepare("SELECT name FROM pragma_table_info('thread_deltas') ORDER BY cid")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        columns,
+        [
+            "sequence",
+            "thread_id",
+            "position",
+            "delta_id",
+            "change_sequence",
+            "metadata"
+        ]
+    );
     let ddl = snapshot(&connection)?;
     verify(&ddl, root, &connection)?;
     let master = migrations().join("master.sql");
@@ -214,7 +229,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
         row.get::<_, Vec<u8>>(0)
     })?;
     db.execute(
-        "UPDATE workspace_meta SET value='10' WHERE key='schema_version'",
+        "UPDATE workspace_meta SET value='11' WHERE key='schema_version'",
         [],
     )?;
     assert!(Store::open_workspace(&path, root).is_err());
@@ -226,7 +241,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
             [],
             |row| row.get::<_, String>(0)
         )?,
-        "10"
+        "11"
     );
     assert_eq!(
         db.query_row("SELECT snapshot FROM workspace_state", [], |row| row

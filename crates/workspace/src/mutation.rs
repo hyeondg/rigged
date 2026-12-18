@@ -34,7 +34,6 @@ impl WorkspaceSession<'_> {
         input: &Value,
         origin: MutationOrigin<'_>,
         request_hash: &str,
-        before: &Frontiers,
         applied: &AppliedMutation,
     ) -> Result<(Delta, Value)> {
         let op_id = string(input, "op_id")?;
@@ -123,8 +122,6 @@ impl WorkspaceSession<'_> {
         )?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        let frontiers = self.current_frontiers();
-        let content_changed = projection::advances(&self.doc, before, &frontiers)?;
         let delta = Delta {
             delta_id,
             method,
@@ -133,8 +130,7 @@ impl WorkspaceSession<'_> {
             task_id,
             file_id,
             discussion_id,
-            frontiers,
-            content_changed,
+            frontiers: self.current_frontiers(),
         };
         Ok((delta, record))
     }

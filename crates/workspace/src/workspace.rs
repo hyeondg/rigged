@@ -887,14 +887,8 @@ impl WorkspaceSession<'_> {
                 }
                 approval.validate_result(&applied.result)?;
             }
-            let (delta, record) = self.commit_operation(
-                method,
-                &input,
-                origin,
-                &request_hash,
-                &before_frontiers,
-                &applied,
-            )?;
+            let (delta, record) =
+                self.commit_operation(method, &input, origin, &request_hash, &applied)?;
             let mut result = applied.result;
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
                 result = self.view().annotation_view(&self.doc, id)?;
@@ -915,27 +909,28 @@ impl WorkspaceSession<'_> {
             enrich(&mut result)?;
             let result = checked(result)?;
             // A local document command only changes its returned document.
-            let projection = if delta.content_changed {
-                Some(ThreadSnapshot::project(
-                    &self.doc,
-                    self.workspace_id,
-                    self.id(),
-                    delta.frontiers().clone(),
-                    Some(&previous),
-                    staged.as_ref(),
-                    |id| match method {
-                        method if method.is_annotation() => false,
-                        _ => result["document_id"]
-                            .as_str()
-                            .is_none_or(|changed| changed == id),
-                    },
-                )?)
-            } else {
-                None
-            };
+            let projection =
+                if projection::advances(&self.doc, &before_frontiers, delta.frontiers())? {
+                    Some(ThreadSnapshot::project(
+                        &self.doc,
+                        self.workspace_id,
+                        self.id(),
+                        delta.frontiers().clone(),
+                        Some(&previous),
+                        staged.as_ref(),
+                        |id| match method {
+                            method if method.is_annotation() => false,
+                            _ => result["document_id"]
+                                .as_str()
+                                .is_none_or(|changed| changed == id),
+                        },
+                    )?)
+                } else {
+                    None
+                };
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
-            let position = self.deltas.len() + 1;
+            let position = self.deltas().len() + 1;
             let thread_id = self.id();
             let before_frontiers = protocol::encode_frontiers(&before_frontiers);
             let thread = self.id().to_string();
@@ -1026,7 +1021,7 @@ impl WorkspaceSession<'_> {
             }
             tx.commit()?;
             let file = delta.file_id();
-            self.thread.deltas.push(delta);
+            self.thread.append_publication(delta, projection.is_some());
             if let Some(projection) = projection {
                 self.projections.publish(projection, method, file);
             }

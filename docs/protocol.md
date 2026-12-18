@@ -965,7 +965,7 @@ uses normalized LF coordinates and retains local fileformat for disk saves.
 Clients treat `frontiers` as opaque within the selected Thread.
 The former `version` field and compound tokens are rejected. Update the
 owner, agents and editor clients together.
-Workspace schema 11 requires a fresh database and editor journals. Earlier
+Workspace schema 12 requires a fresh database and editor journals. Earlier
 schemas are rejected. Native Loro checkpoints remain private to the owner.
 Do not compare versions as timestamps or ordered counters. A frontier covers
 the local project's text and immutable discussion records at one view.

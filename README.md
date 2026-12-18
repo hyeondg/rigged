@@ -742,7 +742,7 @@ check in the Rust test suite.
   `shared-v3.journal` for the default Thread and adds a separate file per
   child. Finish queued work before updating the editors and owner together.
 - Stop the owner and back up the database, WAL files and journals together.
-  **Store schema 9 and workspace schema 11 require a new database and fresh journals.**
+  **Store schema 9 and workspace schema 12 require a new database and fresh journals.**
   There is no upgrade from earlier workspace schemas. Keep the original
   installation with its data to access earlier history. Editors reconnect to
   the same owner and submit queued edits from their journals. Native checkpoints

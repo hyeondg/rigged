@@ -29,7 +29,7 @@ The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
 [018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 9.
 [019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
-schema 11. The owner rejects previous layouts. Finish pending work on the
+schema 12. The owner rejects previous layouts. Finish pending work on the
 old installation and preserve the original database, WAL and journals with
 the matching binary. Start with a new database and fresh editor journals.
 
@@ -46,6 +46,10 @@ checkouts in `thread_deltas.metadata`. The linked change supplies
 `workspace_changes.after_frontiers`, the only checkout retained in a
 loaded Delta. Restoration validates the authoring checkouts against Loro
 and checks that each publication strictly advances the local chain.
+The owner derives the in-memory content positions from the Loro operations
+between consecutive checkouts, starting at the Thread origin. SQLite stores
+the publication order and the checkpoint used to rebuild that index.
+
 An offline edit can start before the previous publication. Its receipt in
 `shared_operations` preserves the authored result for the next queued edit.
 

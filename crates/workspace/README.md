@@ -59,7 +59,7 @@ renamed, disputed or reused after retirement.
 | Question | API | Detail |
 | --- | --- | --- |
 | Which branch? | `Workspace::primary`, `thread` or `child` | Each returns a `ThreadView`. Only `child` requires a nonprimary Thread. |
-| Which version identifies the latest content? | `Thread::head_frontiers()` | Frontiers of the last local Delta with `content_changed`, or the origin. |
+| Which version identifies the latest content? | `Thread::head_frontiers()` | The latest indexed publication, or the Thread origin if the index is empty. |
 | How do I reconstruct content? | `Thread::snapshot()` or `snapshot_at(&frontiers)` | Build an owned `ThreadSnapshot` from retained Loro history. |
 | How do I share current content? | `ThreadView::cached_snapshot()` | Get an `Arc<ThreadSnapshot>` from the workspace, rebuilding on a miss. |
 | What is the current Loro checkout? | `current_frontiers` | Includes service records that may leave the content head unchanged. |
@@ -109,9 +109,9 @@ writes. The parent may advance later without changing any child's prefix.
 one Thread along with the projection cache in a `WorkspaceSession`.
 Use `session.view()` for reads during the command. On load, the store reconstructs the
 local sequence and checks its positions, identities and version chain
-against the checkpoint. It also verifies that the operations after the last
-content Delta contain no file or annotation changes. No database handle is
-stored in a Thread.
+against the checkpoint. It rebuilds the content index from consecutive
+publications, beginning at the Thread origin. The Thread holds no database
+handle.
 
 For a history query, [WorkspaceStore::history_at](src/history.rs) follows
 the parent links and finds the length of each included local prefix. It places these ranges
@@ -132,7 +132,7 @@ Each [Delta](src/thread.rs) holds one Loro checkout, accessible through
 `Delta::frontiers()`. It identifies the publication after the owner commits
 the operation record. Loro follows the causal dependencies of these operation
 IDs to reconstruct the published state. The Delta also carries its ID, method,
-optional actor and entity links, and the `content_changed` flag.
+optional actor and entity links.
 
 To find the publication immediately before an entry, use the preceding local
 Delta or the Thread origin for the first entry. This includes service records
@@ -149,6 +149,35 @@ identifies four checkouts.
 | `authored_frontiers` | `abV` | The operation record captures the result before reconciliation. |
 | `before_frontiers` | `aNb` | The preceding publication includes Neovim's edit. |
 | `after_frontiers` | `aNbV` | The published checkout identified by `Delta::frontiers()` includes both edits and the operation record. |
+
+## Finding content changes
+
+A Thread keeps a sorted `content_positions: Vec<usize>` of zero-based offsets
+into its local Delta log. For example, a file creation, a second open of that
+file, a task event and an annotation yield four publications. The content
+positions are `[0, 3]`. A new child starts with an empty index even when its
+origin contains files and annotations inherited from its parent.
+
+[Projection](src/projection.rs) compares consecutive published frontiers
+in the Thread's Loro document. It inspects the changed containers for text,
+file records, renames, retirements, annotations, replies, bindings and status
+changes. Replacing text with identical bytes can change insertion identities.
+A second open of an existing file only adds an operation record. Both
+operations advance the published frontiers.
+
+`head_frontiers()` reads the last indexed position in constant time.
+For a historical checkout, the Thread locates the requested publication
+by searching its local log backwards. It then uses binary search on the
+index to find the applicable content prefix. A service-only checkout selects
+the most recent content at or before that publication. Walking back from
+there skips the entire run of service records and stops at the Thread origin.
+
+To measure reopening and navigation with 64 content publications followed
+by 192 task events, run the opt-in benchmark from the repository root.
+
+```sh
+cargo test --locked -p workspace content_history_cost -- --ignored --nocapture
+```
 
 ## Rebuilding and sharing snapshots
 
@@ -187,14 +216,15 @@ Follow `Workspace::request` and `WorkspaceSession::admit` in
 4. In an immediate SQLite transaction, update the head only if the previous
    version still matches. Persist the receipt, retained views, change record,
    Delta and any client chain or approval records.
-5. Append the Delta and publish the projection after SQLite commits. On failure,
-   restore changed Loro state from the checkpoint. Restoration can reset
-   ephemeral undo stacks.
+5. After SQLite commits, append the Delta and index its position if a new
+   content projection was built. Publish that projection. On failure, restore
+   changed Loro state from the checkpoint. Restoration can reset ephemeral
+   undo stacks.
 
 SQLite stores the operation's base and authored checkouts in
 `thread_deltas.metadata`. The publication follows the operation record, so
-its checkout lives in `workspace_changes.after_frontiers`. The flag
-`thread_deltas.content_changed` determines whether the content head advances.
+its checkout lives in `workspace_changes.after_frontiers`. Content positions
+exist only in memory and survive projection cache eviction.
 
 [History restoration](src/history.rs) and [Memory citations](src/memory.rs)
 decode the authoring checkouts temporarily. They verify that the base includes

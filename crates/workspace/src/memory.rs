@@ -387,7 +387,7 @@ impl Workspace {
 impl super::WorkspaceStore {
     fn memory_citation(&self, id: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
         let mut query = self.connection.prepare_cached(
-            "SELECT d.thread_id,d.position,d.metadata,c.after_frontiers,d.content_changed
+            "SELECT d.thread_id,d.position,d.metadata,c.after_frontiers
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE d.delta_id=?",
         )?;
@@ -405,7 +405,6 @@ impl super::WorkspaceStore {
             &self.thread_origin(origin)?,
             row.get_ref(2)?.as_str()?,
             row.get_ref(3)?.as_str()?,
-            row.get(4)?,
         )?;
         ensure!(
             delta.id().to_string() == id,

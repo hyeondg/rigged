@@ -296,21 +296,26 @@ impl ThreadView<'_> {
 impl Thread {
     /// Metadata-only publications leave the last content checkout unchanged.
     pub fn head_frontiers(&self) -> &Frontiers {
-        self.content_through(self.deltas())
+        self.last_content(self.content_positions())
     }
 
-    fn content_through<'a>(&'a self, prefix: &'a [Delta]) -> &'a Frontiers {
-        prefix
-            .iter()
-            .rev()
-            .find(|delta| delta.content_changed)
+    fn last_content(&self, positions: &[usize]) -> &Frontiers {
+        positions
+            .last()
+            .and_then(|&position| self.deltas().get(position))
             .map_or(self.origin(), Delta::frontiers)
+    }
+
+    fn content_through(&self, revision: &Frontiers) -> Result<&[usize]> {
+        let count = self.published_len(revision)?;
+        let positions = self.content_positions();
+        let end = positions.partition_point(|&position| position < count);
+        Ok(&positions[..end])
     }
 
     /// A detached or staged Loro checkout must never read the committed cache.
     pub(super) fn is_head_checkout(&self, revision: &Frontiers) -> bool {
-        revision == self.deltas().last().map_or(self.origin(), Delta::frontiers)
-            || revision == self.head_frontiers()
+        revision == self.last_publication() || revision == self.head_frontiers()
     }
 
     fn project_frontiers(
@@ -348,25 +353,14 @@ impl Thread {
     ///
     /// Rejects a foreign or unpublished revision or inconsistent stored history.
     pub fn previous_frontiers(&self, revision: &Frontiers) -> Result<Option<Frontiers>> {
-        let count = self.published_len(revision)?;
-        let mut content = self.deltas()[..count]
-            .iter()
-            .rev()
-            .filter(|delta| delta.content_changed);
-        if content.next().is_none() {
+        let Some((_, previous)) = self.content_through(revision)?.split_last() else {
             return Ok(None);
-        }
-        Ok(Some(
-            content
-                .next()
-                .map_or(self.origin(), Delta::frontiers)
-                .clone(),
-        ))
+        };
+        Ok(Some(self.last_content(previous).clone()))
     }
 
     fn content_frontiers(&self, revision: &Frontiers) -> Result<&Frontiers> {
-        let count = self.published_len(revision)?;
-        Ok(self.content_through(&self.deltas()[..count]))
+        Ok(self.last_content(self.content_through(revision)?))
     }
 }
 
@@ -434,6 +428,58 @@ mod tests {
 
     use crate::test_support::TestWorkspace;
     use crate::*;
+
+    #[test]
+    #[ignore = "measure Thread restoration and navigation with a service-only suffix"]
+    fn content_history_cost() -> Result<()> {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("file.rs", "a");
+        let id = string(&file, "document_id")?;
+        for _ in 1..64 {
+            owner.edit(id, 0..1, "a");
+        }
+        let content = owner.workspace.primary().current_frontiers();
+        for _ in 0..192 {
+            owner
+                .workspace
+                .edit_primary()
+                .put_record("task_events", &uuid(), json!({}))?;
+        }
+
+        let mut reopen = Vec::new();
+        let mut head = Vec::new();
+        let mut previous = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let workspace = Workspace::open(&owner.db, &owner.root)?;
+            reopen.push(start.elapsed());
+            let thread = workspace.primary();
+            assert_eq!(thread.deltas().len(), 256);
+            assert_eq!(thread.head_frontiers(), &content);
+            let publication = thread.current_frontiers();
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                black_box(black_box(&thread).head_frontiers());
+            }
+            head.push(start.elapsed() / 10_000);
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                black_box(thread.previous_frontiers(black_box(&publication))?);
+            }
+            previous.push(start.elapsed() / 10_000);
+        }
+        reopen.sort_unstable();
+        head.sort_unstable();
+        previous.sort_unstable();
+        eprintln!(
+            "256 publications, 64 content, median reopen {:?}, head {:?}, previous from latest {:?}",
+            reopen[4], head[4], previous[4]
+        );
+        Ok(())
+    }
 
     #[test]
     fn eviction_rebuilds_content_and_indexes_at_the_last_content_delta() -> Result<()> {
@@ -554,6 +600,61 @@ mod tests {
     }
 
     #[test]
+    fn content_positions_skip_service_records_and_reopened_files() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let service_record = |owner: &mut TestWorkspace| {
+            owner
+                .workspace
+                .edit_primary()
+                .put_record("task_events", &uuid(), json!({}))
+        };
+        service_record(&mut owner)?;
+        let origin = owner.workspace.primary().origin().clone();
+        let first = owner.workspace.primary().current_frontiers();
+        assert_eq!(owner.workspace.primary().head_frontiers(), &origin);
+        assert_eq!(owner.workspace.primary().previous_frontiers(&first)?, None);
+
+        let file = owner.create("a.rs", "abc");
+        let opened = owner.workspace.primary().current_frontiers();
+        let reopened = owner.create("a.rs", "abc");
+        assert_eq!(reopened["created"], false);
+        service_record(&mut owner)?;
+        owner.request(
+            Method::DocumentRename,
+            json!({
+                "document_id": file["document_id"], "path": "b.rs"
+            }),
+        );
+        let renamed = owner.workspace.primary().current_frontiers();
+        service_record(&mut owner)?;
+        let check = |thread: &Thread| -> Result<()> {
+            assert_eq!(thread.content_positions(), &[1, 4]);
+            assert_eq!(thread.head_frontiers(), &renamed);
+            let expected = [
+                (&origin, None),
+                (&opened, Some(&origin)),
+                (&opened, Some(&origin)),
+                (&opened, Some(&origin)),
+                (&renamed, Some(&opened)),
+                (&renamed, Some(&opened)),
+            ];
+            assert_eq!(thread.deltas().len(), expected.len());
+            for (delta, (content, previous)) in thread.deltas().iter().zip(expected) {
+                assert_eq!(thread.snapshot_at(delta.frontiers())?.frontiers(), content);
+                assert_eq!(
+                    thread.previous_frontiers(delta.frontiers())?.as_ref(),
+                    previous
+                );
+            }
+            Ok(())
+        };
+        check(&owner.workspace.primary())?;
+        owner.restart();
+        check(&owner.workspace.primary())?;
+        check(&Workspace::observe(&owner.db, &owner.root)?.primary())
+    }
+
+    #[test]
     fn only_file_and_annotation_publications_advance_the_edge() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let root = owner.workspace.primary().head_frontiers().clone();
@@ -606,6 +707,7 @@ mod tests {
         assert_ne!(replaced, replied);
         owner.restart();
         let thread = owner.workspace.primary();
+        assert_eq!(thread.content_positions(), &[0, 3, 4, 5]);
         assert_eq!(
             thread.snapshot_at(&revision)?.frontiers(),
             opened.frontiers()
@@ -648,6 +750,7 @@ mod tests {
         owner.restart();
         let parent = owner.workspace.primary().id();
         let thread = owner.workspace.thread(child_id)?;
+        assert_eq!(thread.content_positions(), &[0]);
         let pin = thread.parent().context("missing parent")?;
         assert_eq!(pin.0, parent);
         assert_eq!(pin.1.context("parent Delta")?.to_string(), file["delta_id"]);

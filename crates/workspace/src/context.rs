@@ -692,7 +692,6 @@ mod benchmark {
             seed.current_frontiers(),
             None,
             seed.doc.clone(),
-            Vec::new(),
         );
         workspace.evict_projections();
         workspace.primary().cached_snapshot()?;

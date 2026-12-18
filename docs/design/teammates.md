@@ -107,8 +107,9 @@ flowchart TD
 ```
 
 A [Thread](../../crates/workspace/src/thread.rs) owns its Loro document,
-local Deltas and undo state. The latest Delta marked `content_changed`
-selects the content frontier. If none exists the Thread uses its origin.
+local Deltas, undo state and a derived index of content positions.
+The last indexed Delta selects the content frontier. An empty index
+selects the Thread origin.
 The [ThreadSnapshot](../../crates/workspace/src/projection.rs) at that
 frontier can be reconstructed from the Loro document. The Thread stores its routing UUID once. Its immutable `origin` contains only Loro frontiers.
 In this example the child’s origin is C0 and its parent
@@ -185,16 +186,22 @@ struct Delta {
     file_id: Option<DocumentId>,
     discussion_id: Option<AnnotationId>,
     frontiers: Frontiers,
-    content_changed: bool,
 }
 ```
 
 The Thread log retains one checkout per Delta. The `frontiers` field identifies
 the published state after reconciliation and the owner's operation commit.
 The previous publication is the preceding local Delta or the Thread origin.
-A service record can advance the publication while leaving `content_changed`
-false. In that case the content head stays at the last content Delta or the
-Thread origin.
+The Thread stores zero-based positions of content publications in
+`content_positions`. The owner inspects the Loro containers touched between
+the previous and current publication. Opening a file for the first time
+changes the document catalog. Opening it again with a new operation ID
+advances history while leaving the index unchanged.
+
+A successful SQLite commit precedes updates to both in-memory vectors.
+Restoration repeats the same container check for every adjacent pair of
+checkouts. Each child rebuilds its index from its own origin. A failed
+transaction or an exact retry adds nothing to either vector.
 
 The durable operation record retains `base_frontiers` and `authored_frontiers`.
 Restoration checks two independent causal relationships before appending each
@@ -640,7 +647,7 @@ Keep Loro, SQLite and the existing serialized owner. Use separate tables for imm
 | `actors`, `actor_revisions` | Actor ID and unique revision | Stable identity and immutable role revisions. Keep personal credentials out of replicated facts. |
 | `workspace_state`, `thread_forks` | Unique child, existing parent and optional local Delta | Genesis, ancestry and seed references. No reparenting or cycles. |
 | `thread_state`, `thread_views` | Thread ID, then Thread ID with frontier | Mutable latest checkpoint and retained historical views. Validate scope on every decode. |
-| `thread_deltas` | Unique Delta ID, unique publication and unique local position per Thread | Actor, method, base and authored versions, entity references and content change flag. |
+| `thread_deltas` | Unique Delta ID, unique publication and unique local position per Thread | Actor, method, base and authored versions, and entity references. |
 | `thread_operations` | Unique qualified operation ID and branch-scoped client chain | Fingerprint, receipt and authored version for offline retries. Prevent sequence reuse across clients. |
 | `thread_publications` | Monotonic local cursor plus Thread ID and version | Post-commit invalidation and index feed, independent of causal order. |
 | `file_thread_edges`, `entity_edges`, `evidence_fts` | Index both `(file, thread)` and `(thread, file)` and edge endpoints | Rebuildable relationships, source evidence, visibility scope and index revision. |
@@ -656,7 +663,7 @@ Treat native Loro history as authoritative for file contents and shared records.
 
 The [store](../../crates/store/README.md#opening-a-database) checks the SQLite
 and workspace versions separately. Back up the stopped database and editor
-journals before upgrading. Workspace schema 11 requires a new database and journals. Opening a database must never dispatch agent requests.
+journals before upgrading. Workspace schema 12 requires a new database and journals. Opening a database must never dispatch agent requests.
 
 
 ### Synchronization and editor experience

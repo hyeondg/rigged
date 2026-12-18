@@ -22,7 +22,9 @@ pub struct Thread {
     origin: Frontiers,
     pub(super) workspace_id: WorkspaceId,
     parent: Option<(ThreadId, Option<DeltaId>)>,
-    pub(super) deltas: Vec<Delta>,
+    deltas: Vec<Delta>,
+    // Zero-based offsets into the local log, excluding inherited publications.
+    content_positions: Vec<usize>,
     pub(super) doc: LoroDoc,
     pub(super) undo: crdt::UndoState,
 }
@@ -40,7 +42,6 @@ pub struct Delta {
     pub(super) discussion_id: Option<AnnotationId>,
     #[serde(with = "protocol::frontiers")]
     pub(super) frontiers: Frontiers,
-    pub(super) content_changed: bool,
 }
 
 impl Delta {
@@ -89,14 +90,14 @@ impl Thread {
         origin: Frontiers,
         parent: Option<(ThreadId, Option<DeltaId>)>,
         doc: LoroDoc,
-        deltas: Vec<Delta>,
     ) -> Self {
         Self {
             id,
             origin,
             workspace_id,
             parent,
-            deltas,
+            deltas: Vec::new(),
+            content_positions: Vec::new(),
             doc,
             undo: Default::default(),
         }
@@ -118,6 +119,22 @@ impl Thread {
 
     pub fn deltas(&self) -> &[Delta] {
         &self.deltas
+    }
+
+    /// During restoration the live document is already at its final checkout.
+    pub(super) fn last_publication(&self) -> &Frontiers {
+        self.deltas.last().map_or(self.origin(), Delta::frontiers)
+    }
+
+    pub(super) fn content_positions(&self) -> &[usize] {
+        &self.content_positions
+    }
+
+    pub(super) fn append_publication(&mut self, delta: Delta, advances_content: bool) {
+        if advances_content {
+            self.content_positions.push(self.deltas.len());
+        }
+        self.deltas.push(delta);
     }
 
     pub(super) fn primary_thread_id(&self) -> ThreadId {
@@ -278,16 +295,9 @@ impl WorkspaceStore {
     ) -> Result<Thread> {
         let origin = self.thread_origin(id)?;
         self.validate_lineage(id, origin.clone(), &doc)?;
-        let revision = doc.state_frontiers();
-        let deltas = self.load_deltas(id, &origin, &doc)?;
-        super::validate_stored_ids(&doc)?;
-        let thread = Thread::from_document(self.workspace_id, id, origin, parent, doc, deltas);
-        // A corrupt metadata-only suffix would silently hide committed files on rebuild.
-        let content = thread.head_frontiers();
-        ensure!(
-            content == &revision || !super::projection::advances(&thread.doc, content, &revision)?,
-            "storage: content changes after the last content Delta"
-        );
+        let mut thread = Thread::from_document(self.workspace_id, id, origin, parent, doc);
+        self.restore_deltas(&mut thread)?;
+        super::validate_stored_ids(&thread.doc)?;
         Ok(thread)
     }
 
@@ -826,7 +836,6 @@ mod tests {
             origin.clone(),
             None,
             doc,
-            Vec::new(),
         );
         assert_eq!(thread.snapshot()?.frontiers(), &origin);
         assert_eq!(thread.id(), workspace.primary_thread_id());
@@ -966,6 +975,7 @@ mod tests {
             "aV!b"
         );
         let check_log = |thread: &Thread| -> Result<()> {
+            assert_eq!(thread.content_positions(), &[0, 1, 2, 3]);
             let log = thread.deltas();
             assert_eq!(log.len(), items.len());
             let mut before = thread.origin();
@@ -1034,7 +1044,6 @@ mod tests {
             "method": Method::DocumentOpen,
             "file_id": file["document_id"],
             "frontiers": file["frontiers"],
-            "content_changed": true,
         });
         let delta: Delta = serde_json::from_value(publication.clone())?;
         assert_eq!(
@@ -1069,6 +1078,7 @@ mod tests {
             let primary = instance.workspace.primary();
             let log = primary.deltas();
             assert_eq!(log.len(), 2);
+            assert_eq!(primary.content_positions(), &[0, 1]);
             let operation = require_record(&primary.doc, "operations", string(&input, "op_id")?)?;
             let stored: String = instance.workspace.store.connection.query_row(
                 "SELECT metadata FROM thread_deltas WHERE delta_id=?",
@@ -1080,7 +1090,6 @@ mod tests {
             assert_eq!(record["delta_id"], file["delta_id"]);
             assert!(record.get("metadata").is_none());
             assert!(record.get("frontiers").is_none());
-            assert!(record.get("content_changed").is_none());
             assert_eq!(log[0].id().to_string(), file["delta_id"]);
             assert_eq!(
                 protocol::encode_frontiers(log[0].frontiers()),
@@ -1142,7 +1151,7 @@ mod tests {
             assert_eq!(event.run_id(), Some(run));
             assert_eq!(event.file_id(), None);
             assert_eq!(event.discussion_id(), None);
-            assert!(!assignment.content_changed && !event.content_changed);
+            assert_eq!(thread.content_positions(), &[0, 1]);
             assert_ne!(assignment.frontiers(), annotated.frontiers());
             assert_ne!(event.frontiers(), assignment.frontiers());
             assert_eq!(thread.head_frontiers(), annotated.frontiers());
@@ -1183,6 +1192,7 @@ mod tests {
         );
         assert!(instance.workspace.primary().documents(None)?.is_empty());
         assert!(instance.workspace.primary().deltas().is_empty());
+        assert!(instance.workspace.primary().content_positions().is_empty());
         instance.restart();
         assert_eq!(
             before,
@@ -1271,26 +1281,6 @@ mod tests {
                 .primary()
                 .document(id, Some(string(item, "authored_frontiers")?))?
                 .retired
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn restore_rejects_a_content_change_marked_as_metadata_only() -> Result<()> {
-        let mut instance = TestWorkspace::new();
-        let file = instance.create("demo", "first");
-        instance.edit(string(&file, "document_id")?, 0..5, "second");
-        instance.workspace.store.connection.execute_batch(
-            "DROP TRIGGER thread_deltas_no_update;
-             UPDATE thread_deltas SET content_changed=0 WHERE position=2;",
-        )?;
-        let error = Workspace::open(&instance.db, &instance.root)
-            .err()
-            .context("restored stale content")?;
-        assert!(
-            error
-                .to_string()
-                .contains("content changes after the last content Delta")
         );
         Ok(())
     }

@@ -82,7 +82,6 @@ CREATE TABLE thread_deltas (
     position INTEGER NOT NULL CHECK (position > 0),
     delta_id TEXT NOT NULL UNIQUE,
     change_sequence INTEGER NOT NULL UNIQUE REFERENCES workspace_changes(sequence),
-    content_changed INTEGER NOT NULL CHECK (content_changed IN (0,1)),
     metadata TEXT NOT NULL CHECK (json_valid(metadata)),
     UNIQUE(thread_id, delta_id)
 );
@@ -204,4 +203,4 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
 
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','11');
+INSERT INTO workspace_meta(key,value) VALUES ('schema_version','12');

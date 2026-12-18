@@ -7,7 +7,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 
 use super::{
-    WorkspaceStore,
+    Thread, WorkspaceStore,
     thread::{Delta, delta_id},
 };
 
@@ -20,10 +20,15 @@ pub(super) fn append_delta(
     record: &Value,
 ) -> Result<()> {
     transaction.execute(
-        "INSERT INTO thread_deltas(thread_id,position,delta_id,change_sequence,content_changed,metadata)
-         VALUES (?,?,?,?,?,?)",
-        params![thread_id.to_string(), i64::try_from(position)?, delta.id().to_string(), change,
-            delta.content_changed, serde_json::to_string(record)?],
+        "INSERT INTO thread_deltas(thread_id,position,delta_id,change_sequence,metadata)
+         VALUES (?,?,?,?,?)",
+        params![
+            thread_id.to_string(),
+            i64::try_from(position)?,
+            delta.id().to_string(),
+            change,
+            serde_json::to_string(record)?
+        ],
     )?;
     Ok(())
 }
@@ -41,11 +46,10 @@ impl Delta {
         origin: &Frontiers,
         record: &str,
         frontiers: &str,
-        content_changed: bool,
     ) -> Result<Self> {
         let mut fields: serde_json::Map<String, Value> = serde_json::from_str(record)?;
         ensure!(
-            !fields.contains_key("frontiers") && !fields.contains_key("content_changed"),
+            !fields.contains_key("frontiers"),
             "storage: publication fields in operation record"
         );
         let mut take_checkout = |key: &str| {
@@ -58,7 +62,6 @@ impl Delta {
         let base = take_checkout("base_frontiers")?;
         let authored = take_checkout("authored_frontiers")?;
         fields.insert("frontiers".into(), frontiers.into());
-        fields.insert("content_changed".into(), content_changed.into());
         let delta: Self = serde_json::from_value(Value::Object(fields))
             .context("storage: invalid Delta record")?;
         // An offline edit may be concurrent with the previous publication.
@@ -74,53 +77,48 @@ impl Delta {
 }
 
 impl WorkspaceStore {
-    pub(super) fn load_deltas(
-        &self,
-        id: ThreadId,
-        origin: &Frontiers,
-        doc: &LoroDoc,
-    ) -> Result<Vec<Delta>> {
+    pub(super) fn restore_deltas(&self, thread: &mut Thread) -> Result<()> {
+        let id = thread.id();
         let mut query = self.connection.prepare_cached(
-            "SELECT d.position,d.delta_id,d.metadata,d.content_changed,
-                    c.op_id,c.method,c.before_frontiers,c.after_frontiers,c.branch_id
+            "SELECT d.position,d.delta_id,d.metadata,c.op_id,c.method,
+                    c.before_frontiers,c.after_frontiers,c.branch_id
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE d.thread_id=? ORDER BY d.position",
         )?;
         let branch = (id != self.workspace_id.primary_thread_id()).then(|| id.to_string());
         let mut rows = query.query([id.to_string()])?;
-        let mut deltas: Vec<Delta> = Vec::new();
         while let Some(row) = rows.next()? {
             let delta = Delta::from_storage(
-                doc,
-                origin,
+                &thread.doc,
+                thread.origin(),
                 row.get_ref(2)?.as_str()?,
-                row.get_ref(7)?.as_str()?,
-                row.get(3)?,
+                row.get_ref(6)?.as_str()?,
             )?;
-            let before = deltas.last().map_or(origin, Delta::frontiers);
+            let before = thread.last_publication();
             ensure!(
-                row.get::<_, i64>(0)? == i64::try_from(deltas.len())? + 1
+                row.get::<_, i64>(0)? == i64::try_from(thread.deltas().len())? + 1
                     && row.get_ref(1)?.as_str()? == delta.id().to_string()
-                    && delta_id(id, row.get_ref(4)?.as_str()?) == delta.id()
-                    && row.get_ref(5)?.as_str()? == delta.method().as_str()
-                    && row.get_ref(6)?.as_str()? == protocol::encode_frontiers(before)
-                    && row.get_ref(8)?.as_str_or_null()? == branch.as_deref(),
+                    && delta_id(id, row.get_ref(3)?.as_str()?) == delta.id()
+                    && row.get_ref(4)?.as_str()? == delta.method().as_str()
+                    && row.get_ref(5)?.as_str()? == protocol::encode_frontiers(before)
+                    && row.get_ref(7)?.as_str_or_null()? == branch.as_deref(),
                 "storage: inconsistent Delta history"
             );
             ensure!(
                 matches!(
-                    doc.cmp_frontiers(before, delta.frontiers()),
+                    thread.doc.cmp_frontiers(before, delta.frontiers()),
                     Ok(Some(Ordering::Less))
                 ),
                 "storage: invalid Delta frontiers"
             );
-            deltas.push(delta);
+            let advances = super::projection::advances(&thread.doc, before, delta.frontiers())?;
+            thread.append_publication(delta, advances);
         }
         ensure!(
-            deltas.last().map_or(origin, Delta::frontiers) == &doc.state_frontiers(),
+            thread.last_publication() == &thread.current_frontiers(),
             "storage: Delta history differs from Thread head"
         );
-        Ok(deltas)
+        Ok(())
     }
 
     pub(super) fn thread_origin(&self, id: ThreadId) -> Result<Frontiers> {
