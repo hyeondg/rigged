@@ -1,12 +1,27 @@
 # acp
 
-This crate exposes Teammates as an **Agent Client Protocol v2 agent** over
-stdio. An editor sends ACP JSON-RPC requests. The adapter translates them
-to the owner's [v1 protocol](../../docs/protocol.md) and turns owner
-events into ACP session updates. The owner routes each assigned review through the
-[outbound ACP client](../agent/README.md), including reviews delegated to Rig.
+This crate serves two ACP v2 endpoints over bounded stdio. They share the Rust
+SDK transport. Their capabilities and authority differ.
 
-## Starting the adapter
+## Workspace provider
+
+[provider.rs](src/provider.rs) advertises a revisioned method list in
+`capabilities._meta` and omits `capabilities.session`. For a single local
+editor, run `teammates provider --root "$PWD" --db /private/state.db`. With
+a running private owner use `teammates provider --socket /private/owner.sock`.
+The editor attaches with its stable journal UUID. A delegated connection
+requires `--delegated` and an expiring single-use grant. It can only read the
+pinned file and stage one draft after attachment.
+
+The [extension reference](../../docs/acp-provider.md) lists requests,
+notifications, approval rules and a complete review sequence. The owner
+serializes the writes. An interrupted client retries with the same operation
+ID. Unrelated session traffic never crosses the provider connection.
+
+## Starting the compatibility adapter
+
+`teammates acp` translates editor conversation requests to the existing v1
+owner. The owner uses the [ACP client](../agent/README.md) for each run.
 
 Build with `cargo build --locked` from the repository root. With the
 [shared owner](../teammates/README.md) already running, configure the ACP
@@ -127,8 +142,8 @@ presents a diff and handles approval, rejection or cancellation separately.
 
 Keep JSON-RPC request IDs unique. Identical in-flight retries can share a
 reply. Reusing an ID with different content or after its cached reply
-expires produces an error. Extension requests prefixed with `_teammates/`
-forward recognized owner methods subject to the owner's access checks.
+expires produces an error. Only the seven [compatibility extensions](../../docs/protocol.md#acp-transport)
+are forwarded. Unrelated owner events are discarded.
 
 ## Verification
 

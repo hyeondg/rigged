@@ -91,6 +91,7 @@ mod legacy;
 mod memory;
 mod mutation;
 mod projection;
+mod review;
 mod thread;
 
 use anchor::{AnchoredRange, validate_anchored_range};
@@ -173,6 +174,9 @@ impl Workspace {
         }
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("../../../migrations/002_workspace.sql"))?;
+        tx.execute_batch(include_str!(
+            "../../../migrations/017_workspace_reviews.sql"
+        ))?;
         let schema: String = tx.query_row(
             "SELECT value FROM workspace_meta WHERE key='schema_version'",
             [],
@@ -576,7 +580,12 @@ impl Thread {
         origin: MutationOrigin<'_>,
         enrich: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
+        let review = match &origin {
+            MutationOrigin::Review { approval, .. } => Some(*approval),
+            _ => None,
+        };
         let (actor, display_author, run_id, approval) = match origin {
+            MutationOrigin::Review { actor, .. } => (Some(actor), None, None, None),
             MutationOrigin::System => (None, None, None, None),
             MutationOrigin::Actor {
                 actor,
@@ -631,8 +640,10 @@ impl Thread {
                 )?)?);
             }
             Method::DocumentList => {
+                let version = optional_string(&input, "version")?;
+                let observed = self.observed_version(version)?;
                 return checked(json!({
-                    "documents": self.document_metadata()?, "version": self.current_version(),
+                    "documents": self.document_metadata(version)?, "version": Version::current(self.scope(), &observed),
                 }));
             }
             Method::WorkspaceExport => return self.export(&input),
@@ -866,6 +877,9 @@ impl Thread {
             if changed != 1 {
                 bail!("stale_version: thread head advanced");
             }
+            if let Some(review) = review {
+                review.record(&tx, &op_id, &result)?;
+            }
             tx.execute(
                 "INSERT INTO workspace_receipts VALUES (?,?,?,?)",
                 params![op_id, request_hash, serde_json::to_string(&result)?, now()],
@@ -1081,9 +1095,9 @@ impl Thread {
         Ok(view)
     }
 
-    fn document_metadata(&self) -> Result<Vec<Value>> {
+    fn document_metadata(&self, version: Option<&str>) -> Result<Vec<Value>> {
         Ok(self
-            .documents(None)?
+            .documents(version)?
             .into_iter()
             .map(|d| {
                 json!({
@@ -1221,7 +1235,7 @@ impl Thread {
         }
         Ok(
             json!({"workspace_id":self.context.workspace_id,"changed":before!=self.doc.oplog_vv(),
-            "documents":self.document_metadata()?}),
+            "documents":self.document_metadata(None)?}),
         )
     }
 

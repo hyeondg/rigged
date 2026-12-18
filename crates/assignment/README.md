@@ -5,6 +5,11 @@ which run it started and whether a direct edit is authorized. A replicated
 discussion can describe a task. Only the owner's local database holds the
 grant that permits automatic application.
 
+`Assignments::effects()` borrows an `Effects` view for grant decisions and
+canonical application intents. Assignment tracking keeps its own methods.
+These tables support legacy jobs. The independent [workspace review](../workspace/src/review.rs)
+stores its grant and receipt within the workspace and disables automatic edits.
+
 ## What persists
 
 [Assignments::open](src/assignment.rs) opens a SQLite connection to the

@@ -6,6 +6,12 @@ work and GitHub sharing grants. The [workspace](../workspace/README.md)
 manages Loro history in the same database. The [assignment](../assignment/README.md)
 crate owns local execution grants and the canonical commit journal.
 
+`Store::initialize_workspace` performs the schema and root checks without
+reconciling interrupted jobs. The workspace-only owner uses this migration
+entry point and drops the connection. It never opens a Rig transcript.
+`Store::reviewable_draft` validates historical task eligibility before exposing
+a bounded source and provenance to [integration](../workspace/src/integration.rs).
+
 ## Opening a database
 
 The [CLI](../teammates/src/main.rs) acquires an exclusive owner lock before

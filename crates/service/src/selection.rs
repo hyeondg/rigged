@@ -200,7 +200,7 @@ impl Service {
             }
             ContextRead::Thread(id) => {
                 let mut thread = self.workspace.primary().annotation(&id, Some(version))?;
-                self.enrich_annotation(&mut thread)?;
+                self.projection().enrich_annotation(&mut thread)?;
                 thread
             }
             ContextRead::Threads(args) => {
@@ -211,10 +211,11 @@ impl Service {
                     .visit_annotations(version, |mut item| {
                         if !item["semantic"].is_null() {
                             if documents.is_none() {
-                                documents = Some(self.parsed_documents(Some(version))?);
+                                documents =
+                                    Some(self.projection().parsed_documents(Some(version))?);
                             }
                             if let Some(parsed) = documents.as_deref() {
-                                Self::enrich_with_documents(&mut item, parsed)?;
+                                Projection::enrich_with_documents(&mut item, parsed)?;
                             }
                         }
                         if (search.query.is_empty()
@@ -244,7 +245,7 @@ impl Service {
                     {
                         continue;
                     }
-                    let parsed = self.parse_document(&document)?;
+                    let parsed = self.projection().parse_document(&document)?;
                     for item in parsed.occurrences {
                         if item.name.to_lowercase().contains(&search.query) {
                             search.push(serde_json::to_value(item)?)?;

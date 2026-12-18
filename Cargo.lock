@@ -21,13 +21,16 @@ dependencies = [
 name = "agent"
 version = "0.1.0"
 dependencies = [
+ "acp",
  "agent-client-protocol",
  "anyhow",
+ "fs2",
  "futures-util",
  "protocol",
  "reqwest",
  "rig-core",
  "rig-reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -35,6 +38,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
 ]
 
 [[package]]

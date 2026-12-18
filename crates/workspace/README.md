@@ -6,6 +6,13 @@ document, an immutable projection of its files and annotations, and a
 local undo history. Editing the workspace leaves project files and editor
 buffers untouched. Clients decide how and when to display or save a change.
 
+[Workspace reviews](src/review.rs) bind a single-use grant to a document,
+Thread, version, path, digest and actor. The [local review tables](../../migrations/017_workspace_reviews.sql)
+retain approval and revocation independently of task state. The canonical
+replacement and its receipt commit in one transaction. A child edit remains
+in its Thread until a separate verified integration. See the
+[provider contract](../../docs/acp-provider.md) for the complete API.
+
 A **Thread** here is a branch of project history. An **annotation** is a
 discussion attached to a selection within that history. A session in
 [store](../store/README.md) tracks a conversation with an agent. Keep these

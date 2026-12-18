@@ -11,6 +11,7 @@ the public methods.
 
 | Entry point | Caller | Scope |
 | --- | --- | --- |
+| `shared::workspace_owner` | A local provider or private socket clients | Workspace synchronization and checked review only. Does not construct `Service`. |
 | `serve` | One stdio JSONL client | Standalone compatibility mode. |
 | `shared::listen` | Local editors and ACP adapters | Private Unix socket with an optional loopback WebSocket endpoint. |
 | `shared::debug_server` | Development host | Temporary owner that reports a socket and exits on stdin closure. |
@@ -27,6 +28,13 @@ or UID. A supplied display name cannot authorize a request.
 looked up by numeric ID for each request. Responses for these connections
 are excluded from the reply cache so revocation takes effect on subsequent
 reads. See [shared-server.md](../../docs/shared-server.md) for deployment.
+
+[domain.rs](src/domain.rs) contains document, discussion and Thread dispatch.
+Both owners normalize shared inputs and qualify journal IDs before entering
+these handlers. The [workspace-only owner](src/shared.rs) runs without a
+registry, scheduler, confirmation queue or conversation store. It checks
+delegated grants on the serialized writer. The other entry points below
+retain the compatibility job lifecycle during migration.
 
 ## Following a shared request
 

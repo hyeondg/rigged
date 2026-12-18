@@ -36,6 +36,31 @@ enum Command {
         #[arg(long)]
         server: String,
     },
+    /// Serve a configured Rig profile directly as an ACP v2 agent.
+    Rig {
+        #[arg(long)]
+        agent_id: String,
+        /// Private session database separate from the workspace.
+        #[arg(long)]
+        state: PathBuf,
+    },
+    /// Expose workspace extensions over ACP v2 stdio. No conversation support.
+    Provider {
+        #[arg(
+            long,
+            required_unless_present = "socket",
+            conflicts_with = "socket",
+            requires = "root"
+        )]
+        db: Option<PathBuf>,
+        #[arg(long, requires = "db")]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Require a single-use source grant and expose only read and stage.
+        #[arg(long)]
+        delegated: bool,
+    },
     /// Expose the supported Agent Client Protocol v2 session/review interface.
     Acp {
         #[arg(long, required_unless_present = "socket", conflicts_with = "socket")]
@@ -55,6 +80,9 @@ enum Command {
     },
     /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
     Serve {
+        /// Run the private editor owner without agent processes, registry or scheduling.
+        #[arg(long, requires="socket",conflicts_with_all=["listen","lsp_config"])]
+        workspace_only: bool,
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
         #[arg(long, requires = "socket")]
         listen: Option<std::net::SocketAddr>,
@@ -85,6 +113,35 @@ async fn main() -> Result<()> {
         Command::DebugServer { root } => service::shared::debug_server(root).await?,
         Command::Access { socket, action } => action.run(&socket).await?,
         Command::Connect { server } => service::shared::websocket::connect(&server).await?,
+        Command::Rig { agent_id, state } => teammates::agent::serve_rig(&agent_id, &state).await?,
+        Command::Provider {
+            socket,
+            db,
+            root,
+            delegated,
+        } => {
+            let access = if delegated {
+                acp::provider::Access::Delegated
+            } else {
+                acp::provider::Access::Editor
+            };
+            if let Some(socket) = socket {
+                acp::provider::serve(tokio::net::UnixStream::connect(socket).await?, access)
+                    .await?;
+            } else {
+                let (root, db, _lock) = lock_workspace(
+                    root.context("missing root")?,
+                    db.context("missing database")?,
+                )?;
+                Store::initialize_workspace(&db, &root)?;
+                let workspace = Workspace::open(&db, &root)?;
+                let (client, owner) = tokio::io::duplex(64 * 1024);
+                tokio::select! {
+                    result=service::shared::workspace_owner(workspace,SemanticIndex::from_config(None)?,service::shared::WorkspaceTransport::Local(owner))=>result?,
+                    result=acp::provider::serve(client,access)=>result?,
+                }
+            }
+        }
         Command::Acp {
             socket,
             db,
@@ -94,6 +151,7 @@ async fn main() -> Result<()> {
             lsp_config,
         } => acp::serve(socket, db, root, agent_id, treesitter_config, lsp_config).await?,
         Command::Serve {
+            workspace_only,
             listen,
             members,
             socket,
@@ -102,36 +160,20 @@ async fn main() -> Result<()> {
             treesitter_config,
             lsp_config,
         } => {
+            let (root, db, owner_lock) = lock_workspace(root, db)?;
+            if workspace_only {
+                Store::initialize_workspace(&db, &root)?;
+                return service::shared::workspace_owner(
+                    Workspace::open(&db, &root)?,
+                    SemanticIndex::from_config(treesitter_config.as_deref())?,
+                    service::shared::WorkspaceTransport::Socket(socket.context("missing socket")?),
+                )
+                .await;
+            }
             let language_services = service::LanguageServices::new(
                 SemanticIndex::from_config(treesitter_config.as_deref())?,
                 lsp_config.as_deref(),
             )?;
-            let root = root.canonicalize().context("project root does not exist")?;
-            anyhow::ensure!(root.is_dir(), "project root must be a directory");
-            if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent).context("cannot create state directory")?;
-            }
-            let db = if db.exists() {
-                db.canonicalize().context("cannot resolve state file")?
-            } else {
-                let parent = db
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(std::path::Path::new("."));
-                parent
-                    .canonicalize()?
-                    .join(db.file_name().context("database file name is missing")?)
-            };
-            let lock_path = db.with_extension("sqlite3.lock");
-            let owner_lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(lock_path)
-                .context("cannot open workspace ownership lock")?;
-            fs2::FileExt::try_lock_exclusive(&owner_lock)
-                .context("another Teammates sidecar owns this state database")?;
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;
@@ -160,4 +202,34 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn lock_workspace(root: PathBuf, db: PathBuf) -> Result<(PathBuf, PathBuf, std::fs::File)> {
+    let root = root.canonicalize().context("project root does not exist")?;
+    anyhow::ensure!(root.is_dir(), "project root must be a directory");
+    if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).context("cannot create state directory")?;
+    }
+    let db = if db.exists() {
+        db.canonicalize().context("cannot resolve state file")?
+    } else {
+        let parent = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        parent
+            .canonicalize()?
+            .join(db.file_name().context("database file name is missing")?)
+    };
+    let lock_path = db.with_extension("sqlite3.lock");
+    let owner_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .context("cannot open workspace ownership lock")?;
+    fs2::FileExt::try_lock_exclusive(&owner_lock)
+        .context("another Teammates sidecar owns this state database")?;
+    Ok((root, db, owner_lock))
 }

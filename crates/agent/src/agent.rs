@@ -1,6 +1,8 @@
 //! ACP v2 client with snapshot-scoped file requests and review-only drafts.
 mod registry;
 mod rig_agent;
+mod rig_session;
+pub use rig_session::serve_stdio as serve_rig;
 mod task;
 pub use task::{Call, Task};
 
@@ -777,7 +779,7 @@ pub async fn run(
             Box::new(reader),
             Box::new(writer),
         );
-        let server = rig_agent::serve(server, profile);
+        let server = rig_session::serve_embedded(server, profile);
         tokio::pin!(client);
         tokio::select! {
             result = &mut client => result,

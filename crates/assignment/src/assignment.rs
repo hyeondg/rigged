@@ -30,6 +30,126 @@ pub struct Assignment {
     pub detail: Option<String>,
 }
 
+/// Local edit permissions and durable application intents have no job lifecycle.
+pub struct Effects<'a> {
+    connection: &'a Connection,
+}
+
+impl Effects<'_> {
+    pub fn grant(&self, value: &Value) -> Result<Value> {
+        let op = string(value, "op_id")?;
+        let document = string(value, "document_id")?;
+        let agent = string(value, "agent_id")?;
+        let ttl = value["ttl_seconds"].as_u64().unwrap_or(3600);
+        ensure!(
+            (1..=86_400).contains(&ttl),
+            "invalid_params: direct-edit grant TTL must be 1..86400 seconds"
+        );
+        let fingerprint =
+            fingerprint(&json!({"document_id":document,"agent_id":agent,"ttl_seconds":ttl}))?;
+        let saved: Option<(String, String, i64, bool)> = self
+            .connection
+            .query_row(
+                "SELECT id,fingerprint,expires,revoked FROM execution_grants WHERE op_id=?",
+                [op],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((id, previous, expires, revoked)) = saved {
+            ensure!(
+                previous == fingerprint,
+                "operation_reused: grant op_id already has different parameters"
+            );
+            return Ok(
+                json!({"id":id,"document_id":document,"agent_id":agent,"mode":"direct","expires_unix_seconds":expires,"revoked":revoked}),
+            );
+        }
+        let id = Uuid::new_v4().to_string();
+        let expires = now() + ttl as i64;
+        self.connection.execute(
+            "INSERT INTO execution_grants (id,op_id,fingerprint,document_id,agent_id,expires) VALUES (?,?,?,?,?,?)",
+            params![id, op, fingerprint, document, agent, expires],
+        )?;
+        Ok(
+            json!({"id":id,"document_id":document,"agent_id":agent,"mode":"direct","expires_unix_seconds":expires,"revoked":false}),
+        )
+    }
+
+    pub fn revoke(&self, id: &str) -> Result<Value> {
+        ensure!(
+            self.connection
+                .execute("UPDATE execution_grants SET revoked=1 WHERE id=?", [id])?
+                > 0,
+            "not_found: direct-edit grant is unknown"
+        );
+        Ok(json!({"id":id,"revoked":true}))
+    }
+
+    pub fn authorize(&self, grant: &str, document: &str, agent: &str) -> Result<()> {
+        let valid: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM execution_grants WHERE id=? AND document_id=? AND agent_id=? AND revoked=0 AND expires>?)", params![grant, document, agent, now()], |r| r.get(0))?;
+        ensure!(
+            valid,
+            "permission_denied: a current local grant for this agent and document is required"
+        );
+        Ok(())
+    }
+
+    pub fn commit_journal(
+        &self,
+        op_id: &str,
+        input: &Value,
+    ) -> Result<Option<(Value, Option<Value>)>> {
+        let saved: Option<(String, String, Option<String>)> = self
+            .connection
+            .query_row(
+                "SELECT fingerprint,intent,result FROM canonical_commits WHERE op_id=?",
+                [op_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match saved {
+            Some((previous, intent, result)) => {
+                ensure!(
+                    previous == fingerprint(input)?,
+                    "operation_reused: commit op_id already has different parameters"
+                );
+                Ok(Some((
+                    serde_json::from_str(&intent)?,
+                    result.map(|s| serde_json::from_str(&s)).transpose()?,
+                )))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn journal_commit(
+        &self,
+        op_id: &str,
+        proposal: &str,
+        input: &Value,
+        intent: &Value,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO canonical_commits(op_id,proposal_id,fingerprint,intent) VALUES (?,?,?,?)",
+            params![
+                op_id,
+                proposal,
+                fingerprint(input)?,
+                serde_json::to_string(intent)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_commit(&self, op_id: &str, result: &Value) -> Result<()> {
+        self.connection.execute(
+            "UPDATE canonical_commits SET result=? WHERE op_id=?",
+            params![serde_json::to_string(result)?, op_id],
+        )?;
+        Ok(())
+    }
+}
+
 pub struct Assignments {
     connection: Connection,
 }
@@ -69,62 +189,10 @@ impl Assignments {
         Ok(value)
     }
 
-    pub fn grant(&mut self, value: &Value) -> Result<Value> {
-        let op = string(value, "op_id")?;
-        let document = string(value, "document_id")?;
-        let agent = string(value, "agent_id")?;
-        let ttl = value["ttl_seconds"].as_u64().unwrap_or(3600);
-        ensure!(
-            (1..=86_400).contains(&ttl),
-            "invalid_params: direct-edit grant TTL must be 1..86400 seconds"
-        );
-        let fingerprint =
-            fingerprint(&json!({"document_id":document,"agent_id":agent,"ttl_seconds":ttl}))?;
-        let saved: Option<(String, String, i64, bool)> = self
-            .connection
-            .query_row(
-                "SELECT id,fingerprint,expires,revoked FROM execution_grants WHERE op_id=?",
-                [op],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        if let Some((id, previous, expires, revoked)) = saved {
-            ensure!(
-                previous == fingerprint,
-                "operation_reused: grant op_id already has different parameters"
-            );
-            return Ok(
-                json!({"id":id,"document_id":document,"agent_id":agent,"mode":"direct","expires_unix_seconds":expires,"revoked":revoked}),
-            );
+    pub fn effects(&self) -> Effects<'_> {
+        Effects {
+            connection: &self.connection,
         }
-        let id = Uuid::new_v4().to_string();
-        let expires = now() + ttl as i64;
-        self.connection.execute(
-            "INSERT INTO execution_grants (id,op_id,fingerprint,document_id,agent_id,expires) VALUES (?,?,?,?,?,?)",
-            params![id, op, fingerprint, document, agent, expires],
-        )?;
-        Ok(
-            json!({"id":id,"document_id":document,"agent_id":agent,"mode":"direct","expires_unix_seconds":expires,"revoked":false}),
-        )
-    }
-
-    pub fn revoke(&mut self, id: &str) -> Result<Value> {
-        ensure!(
-            self.connection
-                .execute("UPDATE execution_grants SET revoked=1 WHERE id=?", [id])?
-                > 0,
-            "not_found: direct-edit grant is unknown"
-        );
-        Ok(json!({"id":id,"revoked":true}))
-    }
-
-    pub fn authorize(&self, grant: &str, document: &str, agent: &str) -> Result<()> {
-        let valid: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM execution_grants WHERE id=? AND document_id=? AND agent_id=? AND revoked=0 AND expires>?)", params![grant, document, agent, now()], |r| r.get(0))?;
-        ensure!(
-            valid,
-            "permission_denied: a current local grant for this agent and document is required"
-        );
-        Ok(())
     }
 
     pub fn previous(&self, op_id: &str, input: &Value) -> Result<Option<Assignment>> {
@@ -211,61 +279,6 @@ impl Assignments {
             .map(|s| serde_json::from_str(&s).map_err(Into::into))
             .collect()
     }
-
-    pub fn commit_journal(
-        &self,
-        op_id: &str,
-        input: &Value,
-    ) -> Result<Option<(Value, Option<Value>)>> {
-        let saved: Option<(String, String, Option<String>)> = self
-            .connection
-            .query_row(
-                "SELECT fingerprint,intent,result FROM canonical_commits WHERE op_id=?",
-                [op_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        match saved {
-            Some((previous, intent, result)) => {
-                ensure!(
-                    previous == fingerprint(input)?,
-                    "operation_reused: commit op_id already has different parameters"
-                );
-                Ok(Some((
-                    serde_json::from_str(&intent)?,
-                    result.map(|s| serde_json::from_str(&s)).transpose()?,
-                )))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub fn journal_commit(
-        &mut self,
-        op_id: &str,
-        proposal: &str,
-        input: &Value,
-        intent: &Value,
-    ) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO canonical_commits(op_id,proposal_id,fingerprint,intent) VALUES (?,?,?,?)",
-            params![
-                op_id,
-                proposal,
-                fingerprint(input)?,
-                serde_json::to_string(intent)?
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn finish_commit(&mut self, op_id: &str, result: &Value) -> Result<()> {
-        self.connection.execute(
-            "UPDATE canonical_commits SET result=? WHERE op_id=?",
-            params![serde_json::to_string(result)?, op_id],
-        )?;
-        Ok(())
-    }
 }
 
 pub fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -295,7 +308,8 @@ mod tests {
     #[test]
     fn grants_are_local_scoped_revocable_and_idempotent() {
         let temp = tempfile::tempdir().unwrap();
-        let mut store = Assignments::open(&temp.path().join("tasks.db")).unwrap();
+        let assignments = Assignments::open(&temp.path().join("tasks.db")).unwrap();
+        let store = assignments.effects();
         let input = json!({"op_id":"grant-1","agent_id":"teammates","document_id":"doc-1"});
         let grant = store.grant(&input).unwrap();
         assert_eq!(grant, store.grant(&input).unwrap());

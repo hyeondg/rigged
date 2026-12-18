@@ -743,6 +743,56 @@ echo octo-test
             ["run.started", "run.context_pinned", "run.interrupted"],
         )
 
+    def test_acp_provider_preserves_journal_and_fences_old_connection(self):
+        from acp import Client as AcpClient
+
+        command = dict(op_id=fixture_uuid("open"), path="file", text="abc\r\n")
+        before = self.a.call("workspace.subscribe")
+        created = self.a.call("document.open", **command)
+        provider = AcpClient(
+            self.root,
+            self.root / "state.sqlite3",
+            endpoint=["provider", "--socket", str(self.path)],
+        )
+        self.addCleanup(provider.close)
+        provider.initialize()
+        provider.request(
+            "_teammates/workspace.attach", {"client_instance_id": fixture_uuid("a")}
+        )
+        with self.assertRaisesRegex(ValueError, "fenced"):
+            self.a.call("document.list")
+        self.assertEqual(provider.request("_teammates/document.open", command), created)
+        self.assertEqual(
+            provider.request("_teammates/workspace.subscribe", {})["sequence"],
+            before["sequence"] + 1,
+        )
+        edit = dict(
+            op_id=fixture_uuid("replace"),
+            document_id=created["document_id"],
+            base_version=created["version"],
+            text="next",
+        )
+        posted = provider.request("_teammates/document.replace", edit)
+        provider.close()
+        replaced = self.connect("a")
+        self.assertEqual(replaced.call("document.replace", **edit), posted)
+        self.assertEqual(
+            replaced.call("workspace.subscribe")["sequence"], before["sequence"] + 2
+        )
+        with self.assertRaisesRegex(ValueError, "idempotency_conflict"):
+            replaced.call("document.replace", **{**edit, "text": "altered"})
+
+    def test_workspace_only_owner_ignores_registry_and_rejects_lifecycle(self):
+        self.stop()
+        self.start("--workspace-only", config=self.root / "missing-config.json")
+        self.open()
+        self.assertNotIn("acp", self.a.hello)
+        with self.assertRaisesRegex(ValueError, "unknown_method"):
+            self.b.call("session.open")
+        self.assertEqual(
+            self.b.call("document.read", document_id=self.doc)["text"], "abc\n"
+        )
+
     def test_acp_and_owner_share_selection_and_replay(self):
         from acp import Client as AcpClient
 

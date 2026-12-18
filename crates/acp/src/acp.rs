@@ -1,6 +1,8 @@
 //! ACP v2 connection to the durable Teammates owner. The SDK handles JSON-RPC,
 //! while the owner serializes document mutations and reviewed commits.
 
+pub mod provider;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -198,6 +200,27 @@ struct Adapter {
     replay_tools: ReplayTools,
 }
 
+pub fn transport(
+    reader: impl tokio::io::AsyncRead + Send,
+    writer: impl AsyncWrite + Unpin + Send,
+) -> (
+    impl futures_util::Sink<String, Error = std::io::Error> + Send,
+    impl futures_util::Stream<Item = std::io::Result<String>> + Send,
+) {
+    let input = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES))
+        .map(|line| line.map_err(std::io::Error::other));
+    let output = futures_util::sink::unfold(writer, async |mut writer, line: String| {
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(std::io::Error::other("ACP frame exceeds the size limit"));
+        }
+        writer.write_all(line.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+        Ok(writer)
+    });
+    (output, input)
+}
+
 /// Connect to a shared owner or use the legacy standalone --db option.
 pub async fn serve(
     socket: Option<PathBuf>,
@@ -252,21 +275,7 @@ pub async fn serve(
     let owner_selection = legacy.is_some();
     let (callbacks, mut inbox) = mpsc::channel(64);
     let incoming = callbacks.clone();
-    let input = FramedRead::new(
-        tokio::io::stdin(),
-        LinesCodec::new_with_max_length(MAX_FRAME_BYTES),
-    )
-    .map(|line| line.map_err(std::io::Error::other));
-    let output =
-        futures_util::sink::unfold(tokio::io::stdout(), async |mut writer, line: String| {
-            if line.len() > MAX_FRAME_BYTES {
-                return Err(std::io::Error::other("ACP frame exceeds the size limit"));
-            }
-            writer.write_all(line.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
-            writer.flush().await?;
-            Ok(writer)
-        });
+    let (output, input) = transport(tokio::io::stdin(), tokio::io::stdout());
     let agent = Agent.v2().name("teammates").on_receive_dispatch(
         async move |message: Dispatch, _| {
             // Never wait for a turn in the dispatch loop. The client can cancel it
@@ -677,16 +686,46 @@ impl Adapter {
                 };
                 self.prompt(id, params).await
             }
-            _ if method.starts_with("_teammates/") => {
-                let native = Method::from_wire(&method["_teammates/".len()..]);
-                if native == Method::Unknown {
-                    return self.error(id, -32601, "Unknown Teammates extension");
-                }
-                self.request_owner(native, params, Pending::Forward(id))
+            "_teammates/document.open" => {
+                self.compatibility_call(id, Method::DocumentOpen, params)
+                    .await
+            }
+            "_teammates/document.read" => {
+                self.compatibility_call(id, Method::DocumentRead, params)
+                    .await
+            }
+            "_teammates/document.edit" => {
+                self.compatibility_call(id, Method::DocumentEdit, params)
+                    .await
+            }
+            "_teammates/semantic.symbols" => {
+                self.compatibility_call(id, Method::SemanticSymbols, params)
+                    .await
+            }
+            "_teammates/context.selection" => {
+                self.compatibility_call(id, Method::ContextSelection, params)
+                    .await
+            }
+            "_teammates/run.context" => {
+                self.compatibility_call(id, Method::RunContext, params)
+                    .await
+            }
+            "_teammates/session.list" => {
+                self.compatibility_call(id, Method::SessionList, params)
                     .await
             }
             _ => self.error(id, -32601, "Method not found"),
         }
+    }
+
+    async fn compatibility_call(
+        &mut self,
+        id: String,
+        method: Method,
+        params: Value,
+    ) -> Result<()> {
+        self.request_owner(method, params, Pending::Forward(id))
+            .await
     }
 
     fn missing_session(&mut self, id: String, session: &str) -> Result<()> {
@@ -1223,12 +1262,6 @@ impl Adapter {
     async fn notice(&mut self, event: &str, data: &Value) -> Result<()> {
         let session = data["session_id"].as_str().unwrap_or("").to_owned();
         if !self.turns.contains_key(&session) {
-            if event != "run.started" {
-                self.client.send_notification(UntypedMessage::new(
-                    "_teammates/event",
-                    json!({"event":event,"data":data}),
-                )?)?;
-            }
             return Ok(());
         }
         let turn = self.turns.get(&session).context("missing active turn")?;
@@ -1344,7 +1377,7 @@ impl Adapter {
         meta.insert(
             "teammates".into(),
             json!({"proposal_id":proposal["id"],"canonical_document":canonical,
-            "actor":turn.actor,"access":turn.actor.as_ref().map(protocol::Actor::access_metadata),"application":"_teammates/proposal.commit"}),
+            "actor":turn.actor,"access":turn.actor.as_ref().map(protocol::Actor::access_metadata)}),
         );
         let tool = ToolCallUpdate::new(tool)
             .title(title)
@@ -1745,7 +1778,7 @@ fn initialize_result() -> schema::InitializeResponse {
     meta.insert("teammates/selectionContext".into(), json!(true));
     meta.insert(
         "teammates/review".into(),
-        json!({"canonicalApply":"_teammates/proposal.commit","clientFilesystemWrites":false}),
+        json!({"clientFilesystemWrites":false}),
     );
     meta.insert("teammates/externalMcp".into(), json!(false));
     let prompt = schema::PromptCapabilities::new()

@@ -160,7 +160,7 @@ impl Member {
                     params: json!({"annotation_id":id,"op_id":super::string(&req.params,"op_id")?,"body":req.params["body"].as_str().context("invalid_params: body is required")?}),
                 };
                 let principal = self.principal();
-                super::normalize(service, client, uid, &principal, &mut reply)?;
+                super::normalize(&service.workspace, client, uid, &principal, &mut reply)?;
                 let author = self.github_id.map(|_| format!("github:{}", self.name));
                 let actor = service
                     .workspace

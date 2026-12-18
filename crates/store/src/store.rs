@@ -60,6 +60,17 @@ impl Store {
     /// Opens a database bound to one canonical project root and reconciles
     /// unfinished work. Requires the service's external owner lock.
     pub fn open(db: &Path, root: &Path) -> Result<Self> {
+        let mut store = Self::migrate(db, root)?;
+        store.reconcile_startup()?;
+        Ok(store)
+    }
+
+    /// Initialize shared storage without taking ownership of any agent jobs.
+    pub fn initialize_workspace(db: &Path, root: &Path) -> Result<()> {
+        Self::migrate(db, root).map(drop)
+    }
+
+    fn migrate(db: &Path, root: &Path) -> Result<Self> {
         if !db.is_absolute() {
             bail!("invalid_params: database path must be absolute");
         }
@@ -156,9 +167,7 @@ impl Store {
             connection.execute_batch(include_str!("../../../migrations/015_task_runs.sql"))?;
         }
         connection.execute_batch(include_str!("../../../migrations/016_acp_prompts.sql"))?;
-        let mut store = Self { connection, root };
-        store.reconcile_startup()?;
-        Ok(store)
+        Ok(Self { connection, root })
     }
 
     pub fn create_session(&mut self, title: &str) -> Result<Session> {

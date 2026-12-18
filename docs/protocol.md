@@ -1,6 +1,9 @@
 # Teammates protocol v1
 
-This reference describes the current implementation. The [ACP v2 migration plan](design/acp-v2-provider.md) and [method inventory](design/acp-v2-methods.md) describe the proposed separation of agent sessions from workspace services.
+This reference covers the private owner protocol and its compatibility workflows.
+For the separate workspace and agent connections see the [ACP v2 provider reference](acp-provider.md).
+The [migration plan](design/acp-v2-provider.md) and [method inventory](design/acp-v2-methods.md)
+record the cutover criteria for existing clients.
 
 ## Workspace identifiers
 
@@ -1241,7 +1244,10 @@ in `capabilities._meta`. The adapter sends `_teammates/read_text_file` with
 `sessionId` and the absolute `path`. The editor returns `{"content":"..."}`.
 Embedded resources and registered documents need no file callback.
 
-`_teammates/<local.method>` forwards workspace requests using their local params.
+The compatibility adapter accepts only `_teammates/document.open`,
+`_teammates/document.edit`, `_teammates/document.read`, `_teammates/semantic.symbols`,
+`_teammates/context.selection`, `_teammates/run.context` and `_teammates/session.list`.
+It discards unrelated owner events. Use the dedicated provider for synchronization.
 `session/prompt` accepts `_meta.teammates.document_id` as a registered-document
 target. For a versioned range, set `_meta.teammates.selection` alongside it.
 
@@ -1257,8 +1263,7 @@ target. For a versioned range, set `_meta.teammates.selection` alongside it.
 ```
 
 The adapter advertises `teammates/selectionContext` and reads that document at
-the requested version before capture. Use `_teammates/context.selection`,
-`_teammates/context.page`, `_teammates/context.read` and `_teammates/run.context` with
+the requested version before capture. Use `_teammates/context.selection` and `_teammates/run.context` with
 their owner API parameters. Allowing a document-bound edit invokes the canonical broker. An attachment
 without a document binding yields a retained reviewed proposal for explicit
 application. Replay never requests permission or applies edits.

@@ -10,6 +10,10 @@ pub(super) enum MutationOrigin<'a> {
         actor: Actor,
         run_id: RunId,
     },
+    Review {
+        actor: Actor,
+        approval: &'a review::Approval<'a>,
+    },
     Integration {
         actor: Actor,
         run_id: Option<RunId>,

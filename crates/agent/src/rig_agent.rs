@@ -1,195 +1,109 @@
-//! Embedded ACP v2 server. Its only route to workspace state is a client callback.
+//! Rig model execution. Workspace access requires a negotiated ACP callback.
 use super::*;
+use agent_client_protocol::{Client, UntypedMessage, v2::ConnectionTo};
 use rig::completion::{CompletionRequest, FinishReason, ToolDefinition};
 use rig::message::{Message, ToolName, ToolResultContent};
 use rig::providers::openai::OpenAIConfig;
 use std::collections::HashSet;
-use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
-#[derive(Debug)]
-struct Cancelled;
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("cancelled")
-    }
+pub(super) struct Worker {
+    pub client: ConnectionTo<Client>,
+    pub session: String,
+    pub embedded: bool,
 }
 
-struct Server {
-    input: FramedRead<ReadHalf<DuplexStream>, LinesCodec>,
-    output: WriteHalf<DuplexStream>,
-    next: u32,
-}
-
-pub(super) async fn serve(stream: DuplexStream, profile: Profile) -> Result<()> {
-    let (reader, output) = tokio::io::split(stream);
-    let mut server = Server {
-        input: FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES)),
-        output,
-        next: 0,
-    };
-    let init = server.request("initialize").await?;
-    let init_params: InitializeRequest = serde_json::from_value(init["params"].clone())?;
-    ensure!(
-        init_params.protocol_version == ProtocolVersion::V2,
-        "expected ACP v2"
-    );
-    let response = InitializeResponse::new(
-        ProtocolVersion::V2,
-        schema::Implementation::new("teammates-rig", env!("CARGO_PKG_VERSION")),
-    )
-    .capabilities(schema::AgentCapabilities::new().session(schema::SessionCapabilities::new()));
-    server
-        .send(json!({"id":init["id"],"result":response}))
-        .await?;
-    let new = server.request("session/new").await?;
-    server
-        .send(json!({"id":new["id"],"result":schema::NewSessionResponse::new("rig")}))
-        .await?;
-    server
-        .update(SessionUpdate::StateUpdate(StateUpdate::Idle(
-            schema::IdleStateUpdate::new(),
-        )))
-        .await?;
-    let prompt = server.request("session/prompt").await?;
-    let request: PromptRequest = serde_json::from_value(prompt["params"].clone())?;
-    ensure!(request.session_id.0.as_ref() == "rig", "invalid session");
-    server
-        .send(json!({"id":prompt["id"],"result":PromptResponse::new("user")}))
-        .await?;
-    server
-        .update(SessionUpdate::UserMessage(
-            schema::UserMessage::new("user").content(request.prompt),
-        ))
-        .await?;
-    server
-        .update(SessionUpdate::StateUpdate(StateUpdate::Running(
-            schema::RunningStateUpdate::new(),
-        )))
-        .await?;
-    let reason = match server
-        .generate(profile, &prompt["params"], &init["params"]["capabilities"])
-        .await
-    {
-        Ok(answer) => {
-            server
-                .update(SessionUpdate::AgentMessage(
-                    schema::AgentMessage::new("answer").content(vec![answer.into()]),
-                ))
-                .await?;
-            StopReason::EndTurn
-        }
-        Err(error) if error.is::<Cancelled>() => StopReason::Cancelled,
-        Err(error) => StopReason::Error(
-            schema::ErrorStopReason::new().error(schema::Error::new(-32603, error.to_string())),
-        ),
-    };
-    let cancelled = matches!(reason, StopReason::Cancelled);
-    server
-        .update(SessionUpdate::StateUpdate(StateUpdate::Idle(
-            schema::IdleStateUpdate::new().stop_reason(reason),
-        )))
-        .await?;
-    if cancelled {
-        return Ok(());
-    }
-    let close = server.request("session/close").await?;
-    ensure!(close["params"]["sessionId"] == "rig", "invalid session");
-    server.send(json!({"id":close["id"],"result":{}})).await
-}
-
-impl Server {
-    async fn update(&mut self, update: SessionUpdate) -> Result<()> {
-        self.send(json!({"method":"session/update","params":schema::UpdateSessionNotification::new("rig", update)})).await
-    }
-
-    async fn receive(&mut self) -> Result<Value> {
-        let line = self
-            .input
-            .next()
+impl Worker {
+    async fn callback(&self, method: &str, mut params: Value) -> Result<Value> {
+        params["sessionId"] = json!(self.session);
+        let request = UntypedMessage::new(method, params)?;
+        self.client
+            .send_request(request)
+            .block_task()
             .await
-            .context("ACP client disconnected")??;
-        let frame: Value = serde_json::from_str(&line)?;
-        ensure!(frame["jsonrpc"] == "2.0", "invalid ACP envelope");
-        Ok(frame)
+            .context("tool_receipt_error")
     }
 
-    async fn request(&mut self, method: &str) -> Result<Value> {
-        let frame = self.receive().await?;
-        ensure!(
-            frame["method"] == method && frame.get("id").is_some(),
-            "expected {method}"
-        );
-        Ok(frame)
-    }
-
-    async fn send(&mut self, mut frame: Value) -> Result<()> {
-        frame["jsonrpc"] = json!("2.0");
-        let mut bytes = serde_json::to_vec(&frame)?;
-        ensure!(
-            bytes.len() <= MAX_FRAME_BYTES,
-            "ACP response exceeds frame limit"
-        );
-        bytes.push(b'\n');
-        self.output.write_all(&bytes).await?;
+    async fn model_event(&self, capabilities: &Value, event: Value) -> Result<()> {
+        if capabilities["_meta"]["teammates/model_event"] == true {
+            self.callback(MODEL_EVENT, event).await?;
+        }
         Ok(())
     }
 
-    async fn callback(&mut self, method: &str, mut params: Value) -> Result<Value> {
-        self.next += 1;
-        let id = self.next;
-        params["sessionId"] = json!("rig");
-        self.send(json!({"method":method,"params":params,"id":id}))
-            .await
-            .context("callback_failed")?;
-        let mut response = self.receive().await.context("owner_error")?;
-        if response["method"] == "session/cancel" && response["params"]["sessionId"] == "rig" {
-            bail!(Cancelled);
-        }
-        if response["id"] != id || response.get("result").is_none() {
-            bail!("tool_receipt_error");
-        }
-        Ok(response["result"].take())
-    }
-
-    async fn generate(
-        &mut self,
+    pub async fn generate(
+        &self,
         profile: Profile,
         params: &Value,
         capabilities: &Value,
+        mut history: Vec<Message>,
     ) -> Result<String> {
         let key = profile.credential().context("missing Rig credential")?;
         let blocks = params["prompt"].as_array().context("missing_prompt")?;
-        let prompt = blocks
-            .last()
-            .and_then(|b| b["text"].as_str())
-            .context("missing_prompt")?;
-        let context: Value = serde_json::from_str(
+        let legacy = self.embedded
+            && params["_meta"]["teammates"]["access"].is_object()
+            && blocks.len() == 3;
+        let context = if legacy {
+            serde_json::from_str(
+                blocks
+                    .get(1)
+                    .and_then(|block| block["text"].as_str())
+                    .context("missing_context")?,
+            )
+            .context("invalid_context")?
+        } else {
+            Value::Null
+        };
+        let task = if legacy && capabilities["_meta"]["teammates/tools"] == true {
+            &params["_meta"]["teammates"]["task"]
+        } else {
+            &Value::Null
+        };
+        let prompt = if legacy {
             blocks
-                .get(1)
-                .and_then(|b| b["text"].as_str())
-                .context("missing_context")?,
-        )
-        .context("invalid_context")?;
-        let task = &params["_meta"]["teammates"]["task"];
-        let turns = task["limits"]["max_model_calls"].as_u64().unwrap_or(8) as usize;
-        let mut remaining = task["limits"]["max_tool_calls"].as_u64().unwrap_or(16) as usize;
+                .last()
+                .and_then(|block| block["text"].as_str())
+                .context("missing_prompt")?
+                .to_owned()
+        } else {
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let turns = task["limits"]["max_model_calls"]
+            .as_u64()
+            .unwrap_or(8)
+            .min(64) as usize;
+        let mut remaining = task["limits"]["max_tool_calls"]
+            .as_u64()
+            .unwrap_or(16)
+            .min(256) as usize;
         // A cross-origin 307 can forward a prompt even if the transport strips the API key.
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
             .context("transport_error")?;
+        let grants = profile.grants();
         let model = OpenAIConfig::new(key)
             .with_base_url(profile.base_url)
             .connect(rig_reqwest::ReqwestClient::from(http))
             .chat(profile.model);
 
-        let access = Access::from_capabilities(capabilities);
+        let mut scoped = ScopedTools::new(
+            &params["_meta"]["teammates"]["source"],
+            capabilities,
+            grants,
+        );
+        let access = if legacy {
+            Access::from_capabilities(capabilities)
+        } else {
+            scoped.access()
+        };
         let mut preamble = profile.instructions;
         let tools = access.definitions(task, &mut preamble)?;
-        let mut history = Vec::new();
-        let mut prompt = if task.is_object() {
+        let mut prompt = if task.is_object() || !legacy {
             Message::user(prompt)
         } else {
             Message::user(format!("Context:\n{context}\n\nRequest:\n{prompt}"))
@@ -200,21 +114,12 @@ impl Server {
                 .preamble(preamble.clone())
                 .max_tokens(8192u64)
                 .tools(tools.clone());
-            self.callback(
-                MODEL_EVENT,
+            self.model_event(
+                capabilities,
                 json!({"kind":"model.requested","payload":{"turn":turn}}),
             )
             .await?;
-            let response = tokio::select! {
-                response = model.call(request) => response.context("provider_error")?,
-                notification = self.receive() => {
-                    let frame = notification.context("owner_error")?;
-                    if frame["method"] == "session/cancel" && frame["params"]["sessionId"] == "rig" {
-                        bail!(Cancelled);
-                    }
-                    bail!("unexpected_request");
-                }
-            };
+            let response = model.call(request).await.context("provider_error")?;
             if response.error.is_some()
                 || response.aborted.is_some()
                 || response.unfinished_calls().next().is_some()
@@ -251,8 +156,8 @@ impl Server {
                 bail!("response_too_large");
             }
 
-            self.callback(
-                MODEL_EVENT,
+            self.model_event(
+                capabilities,
                 json!({"kind":"model.responded","payload":event}),
             )
             .await?;
@@ -270,6 +175,8 @@ impl Server {
             let replies: Vec<Value> = if task.is_object() {
                 let result = self.callback(TASK_TOOLS, json!({"calls":calls})).await?;
                 serde_json::from_value(result).context("invalid_tool_results")?
+            } else if !legacy {
+                scoped.invoke(self, &calls, turn).await?
             } else {
                 let mut replies = Vec::new();
                 for call in calls {
@@ -308,6 +215,188 @@ impl Server {
             prompt = Message::tool_results(results);
         }
         bail!("budget_exceeded")
+    }
+}
+
+#[derive(Deserialize)]
+struct Checkout {
+    document_id: protocol::DocumentId,
+    version: protocol::Version,
+    path: String,
+}
+
+struct ScopedTools {
+    checkout: Option<Checkout>,
+    read: ToolPermissionMode,
+    stage: ToolPermissionMode,
+    receipt: Option<(usize, String)>,
+    staged: bool,
+}
+
+impl ScopedTools {
+    fn new(source: &Value, capabilities: &Value, grants: protocol::Grants) -> Self {
+        let checkout = serde_json::from_value::<Checkout>(source.clone()).ok();
+        let mut tools = Self {
+            checkout,
+            read: ToolPermissionMode::Deny,
+            stage: ToolPermissionMode::Deny,
+            receipt: None,
+            staged: false,
+        };
+        let Some(source) = &tools.checkout else {
+            return tools;
+        };
+        let workspace = &capabilities["_meta"]["teammates/workspace"];
+        let candidate = &capabilities["_meta"]["teammates/candidate"];
+        if workspace["version"] == 1
+            && workspace["methods"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "document.read"))
+        {
+            tools.read = grants.decision(Permission::ReadFile, &source.path);
+        }
+        if tools.read != ToolPermissionMode::Deny
+            && candidate["version"] == 1
+            && candidate["methods"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "candidate.stage"))
+        {
+            tools.stage = grants.decision(Permission::ProposeEdit, &source.path);
+        }
+        tools
+    }
+
+    fn access(&self) -> Access {
+        Access {
+            read: self.read != ToolPermissionMode::Deny,
+            propose: self.stage != ToolPermissionMode::Deny,
+            memory: false,
+        }
+    }
+
+    async fn invoke(
+        &mut self,
+        worker: &Worker,
+        calls: &[Value],
+        turn: usize,
+    ) -> Result<Vec<Value>> {
+        let mut results = Vec::new();
+        for call in calls {
+            let Some(source) = &self.checkout else {
+                results.push(json!({"error":"permission_denied"}));
+                continue;
+            };
+            let result = match call["name"].as_str() {
+                Some("read_file") if self.read != ToolPermissionMode::Deny => {
+                    if !worker.authorize(self.read, call, &source.path).await? {
+                        json!({"error":"permission_denied"})
+                    } else {
+                        let mut result = worker
+                            .callback(
+                                "_teammates/document.read",
+                                json!({"document_id":source.document_id,"version":source.version}),
+                            )
+                            .await?;
+                        ensure!(
+                            result["source"]["document_id"] == source.document_id.to_string()
+                                && result["source"]["version"] == source.version.to_string()
+                                && result["source"]["path"] == source.path
+                                && result["text"].is_string(),
+                            "source_mismatch"
+                        );
+                        let receipt = result["read_receipt"].take();
+                        self.receipt = Some((
+                            turn,
+                            receipt.as_str().context("missing_read_receipt")?.to_owned(),
+                        ));
+                        json!({"text":result["text"]})
+                    }
+                }
+                Some("propose_patch") if self.stage != ToolPermissionMode::Deny && !self.staged => {
+                    let Some((_, receipt)) = self
+                        .receipt
+                        .as_ref()
+                        .filter(|(read_turn, _)| *read_turn < turn)
+                    else {
+                        results.push(json!({"error":"prior_read_required"}));
+                        continue;
+                    };
+                    let text = call["arguments"]["text"]
+                        .as_str()
+                        .context("invalid_patch")?;
+                    if !worker.authorize(self.stage, call, &source.path).await? {
+                        json!({"error":"permission_denied"})
+                    } else {
+                        self.staged = true;
+                        worker
+                            .callback(
+                                "_teammates/candidate.stage",
+                                json!({"read_receipt":receipt,"text":text}),
+                            )
+                            .await?
+                    }
+                }
+                _ => json!({"error":"permission_denied"}),
+            };
+            results.push(result);
+        }
+        Ok(results)
+    }
+}
+
+impl Worker {
+    async fn authorize(&self, mode: ToolPermissionMode, call: &Value, path: &str) -> Result<bool> {
+        match mode {
+            ToolPermissionMode::Allow => return Ok(true),
+            ToolPermissionMode::Deny => return Ok(false),
+            ToolPermissionMode::Confirm => {}
+        }
+        let name = call["name"].as_str().context("invalid_tool")?;
+        let title = format!("Allow {name} on {path}?");
+        let tool = schema::ToolCallUpdate::new(uuid::Uuid::new_v4().to_string())
+            .title(title.clone())
+            .status(schema::ToolCallStatus::Pending)
+            .raw_input(call["arguments"].clone());
+        let permission = schema::RequestPermissionRequest::new(
+            self.session.clone(),
+            title,
+            vec![
+                schema::PermissionOption::new(
+                    "allow-once",
+                    "Allow once",
+                    schema::PermissionOptionKind::AllowOnce,
+                ),
+                schema::PermissionOption::new(
+                    "reject-once",
+                    "Deny",
+                    schema::PermissionOptionKind::RejectOnce,
+                ),
+            ],
+        )
+        .subject(schema::RequestPermissionSubject::from(
+            schema::ToolCallPermissionSubject::new(tool),
+        ));
+        self.state(StateUpdate::RequiresAction(
+            schema::RequiresActionStateUpdate::new(),
+        ))?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            self.client.send_request(permission).block_task(),
+        )
+        .await;
+        self.state(StateUpdate::Running(schema::RunningStateUpdate::new()))?;
+        Ok(
+            matches!(result, Ok(Ok(response)) if matches!(response.outcome,schema::RequestPermissionOutcome::Selected(ref option) if option.option_id.0.as_ref()=="allow-once")),
+        )
+    }
+
+    fn state(&self, state: StateUpdate) -> Result<()> {
+        self.client
+            .send_notification(schema::UpdateSessionNotification::new(
+                self.session.clone(),
+                SessionUpdate::StateUpdate(state),
+            ))?;
+        Ok(())
     }
 }
 

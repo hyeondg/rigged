@@ -574,7 +574,32 @@ process runs with the owner's OS permissions and environment in the project
 directory. ACP checks do not sandbox it. Check where each agent sends data
 before sharing private code or comments.
 
-### ACP sessions
+### Separate ACP v2 endpoints
+
+An ACP client can connect directly to a workspace provider and a selected agent.
+Launch each command on its own stdio connection. The shared owner stays running
+in a separate process. Use a private state directory outside the checkout.
+
+```sh
+state="$HOME/.local/state/teammates/demo"
+install -d -m 700 "$state"
+teammates serve --workspace-only --root "$PWD" --db "$state/workspace.db" --socket "$state/owner.sock"
+```
+
+| Client connection | Command | First call after initialization |
+| --- | --- | --- |
+| Trusted editor | `teammates provider --socket "$state/owner.sock"` | `_teammates/workspace.attach` with a stable `client_instance_id` |
+| Restricted tool callbacks | `teammates provider --delegated --socket "$state/owner.sock"` | `_teammates/workspace.attach` with a single-use source grant |
+| Rig conversation | `teammates rig --agent-id reviewer --state "$state/reviewer.db"` | `session/new` or `session/resume` on the configured Rig profile |
+
+The provider can also own a database exclusively with `provider --root "$PWD" --db "$state/workspace.db"`.
+It requires no agent profile. Keep the agent session database separate. The
+[extension reference](docs/acp-provider.md) describes grants, cancellation,
+source receipts and review. Existing clients that launch agents through v1
+still require the compatibility owner. Memory, LSP and Tree-sitter extension
+queries are scheduled for the next migration phase.
+
+### ACP sessions through the compatibility adapter
 
 Configure an [Agent Client Protocol](https://agentclientprotocol.com/) client
 to launch the adapter with the shared endpoint and its local project root.

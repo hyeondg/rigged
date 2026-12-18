@@ -6,6 +6,13 @@ wire envelope and [the protocol reference](../../docs/protocol.md) for
 endpoint parameters. The [service](../service/README.md) decides which
 requests each connection may execute.
 
+[lifecycle.rs](src/lifecycle.rs) isolates the v1 conversation and job records.
+Their public Rust re-exports and serialized fields remain stable. The
+[baseline](../../tests/v1-methods.txt) freezes the original 92 wire names.
+The additional private review messages are routed through a separate
+[ACP extension registry](../acp/src/provider.rs). Adding a private method
+never publishes it over ACP.
+
 ## Reading a request
 
 A local shared client starts with a JSON line such as this one.

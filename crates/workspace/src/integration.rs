@@ -83,20 +83,47 @@ impl Workspace {
         input: &Value,
         store: &mut Store,
     ) -> Result<Value> {
+        self.integration_request(method, input, Some(store))
+    }
+
+    /// Compare shared Thread heads without access to the legacy proposal store.
+    pub fn integrate_threads(&mut self, method: Method, input: &Value) -> Result<Value> {
+        self.integration_request(method, input, None)
+    }
+
+    fn integration_request(
+        &mut self,
+        method: Method,
+        input: &Value,
+        store: Option<&mut Store>,
+    ) -> Result<Value> {
         validate_ids(input)?;
         let target = string(input, "thread_id")?;
         if method == Method::IntegrationPrepare {
-            return self.prepare_integration(input, store);
+            return self.prepare_integration(input, store.as_deref());
         }
         let parent = self.thread(target)?;
         if method == Method::IntegrationList {
-            return parent.review_sources(input);
+            let file = string(input, "file_id")?;
+            let after = input
+                .get("after")
+                .map_or(Ok(0), |_| integer(input, "after"))?;
+            return store
+                .context("permission_denied: task listings unavailable")?
+                .review_sources(target, file, after);
         }
         let id = string(input, "candidate_id")?;
         let mut candidate = parent.load_candidate(id)?;
+        ensure!(
+            store.is_some() || candidate["draft"].is_null(),
+            "permission_denied: execution drafts unavailable"
+        );
         match method {
             Method::IntegrationGet => {
                 candidate["receipt"] = parent.receipt(id)?.unwrap_or(Value::Null);
+                if parent.rejected(&candidate)? {
+                    candidate["status"] = "rejected".into();
+                }
                 if let Some((verification, evidence)) = parent.verification(id)? {
                     candidate["verification"] =
                         json!({"verification_id":verification,"evidence":evidence});
@@ -104,10 +131,23 @@ impl Workspace {
                 checked(candidate)
             }
             Method::IntegrationReject => {
+                if candidate["draft"].is_null() {
+                    ensure!(
+                        parent.receipt(id)?.is_none(),
+                        "invalid_state: comparison already committed"
+                    );
+                    parent.connection.execute(
+                        "INSERT OR IGNORE INTO rejected_integrations(candidate_id) VALUES (?)",
+                        [id],
+                    )?;
+                    return Ok(json!({"candidate_id":id,"status":"rejected"}));
+                }
                 let proposal = candidate["draft"]["proposal_id"]
                     .as_str()
                     .context("invalid_state: this comparison has no task draft")?;
-                let rejected = store.reject_proposal(proposal)?;
+                let rejected = store
+                    .context("permission_denied: execution drafts unavailable")?
+                    .reject_proposal(proposal)?;
                 Ok(json!({"candidate_id":id,"proposal_id":rejected.id,"status":rejected.status}))
             }
             Method::IntegrationResolve => {
@@ -140,50 +180,8 @@ impl Workspace {
     }
 }
 
-impl Thread {
-    fn review_sources(&self, input: &Value) -> Result<Value> {
-        let file = string(input, "file_id")?;
-        let after = input
-            .get("after")
-            .map_or(Ok(0), |_| integer(input, "after"))?;
-        let mut statement = self.connection.prepare(
-            "WITH drafts AS (
-                SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor_id,
-                    json_extract(CAST(b.bytes AS TEXT),'$.actor') AS actor,
-                    json_extract(CAST(b.bytes AS TEXT),'$.thread_id') AS child
-                FROM reviewable_task_drafts p JOIN events e ON e.run_id=p.run_id
-                JOIN blobs b ON b.hash=e.payload_hash JOIN snapshot_sources s ON s.snapshot_id=p.base_snapshot_id
-                WHERE e.kind='run.context_pinned' AND s.document_id=?1
-            )
-            SELECT f.thread_id,d.proposal,d.run,d.actor_id,d.actor FROM thread_forks f
-            LEFT JOIN drafts d ON d.child=f.thread_id
-            WHERE f.parent_id=?2 AND NOT EXISTS(SELECT 1 FROM integrations WHERE source=f.thread_id)
-            AND (d.proposal IS NOT NULL OR EXISTS(
-                SELECT 1 FROM thread_deltas t WHERE t.thread_id=f.thread_id
-                AND json_extract(t.metadata,'$.file_id')=?1 AND json_extract(t.metadata,'$.method') GLOB 'document.*'))
-            ORDER BY f.ordinal DESC,d.proposal LIMIT 51 OFFSET ?3",
-        )?;
-        let mut rows =
-            statement.query(params![file, self.id().to_string(), i64::try_from(after)?])?;
-        let mut items = Vec::new();
-        while let Some(row) = rows.next()? {
-            let actor = row
-                .get_ref(4)?
-                .as_str_or_null()?
-                .map(serde_json::from_str::<Actor>)
-                .transpose()?;
-            items
-                .push(json!({"source_thread_id":row.get::<_,String>(0)?,"proposal_id":row.get::<_,Option<String>>(1)?,
-                "run_id":row.get::<_,Option<String>>(2)?,"actor_id":row.get::<_,Option<String>>(3)?,"actor":actor}));
-        }
-        let done = items.len() <= 50;
-        items.truncate(50);
-        Ok(json!({"items":items,"done":done,"next":after+items.len()}))
-    }
-}
-
 impl Workspace {
-    fn prepare_integration(&mut self, input: &Value, store: &Store) -> Result<Value> {
+    fn prepare_integration(&mut self, input: &Value, store: Option<&Store>) -> Result<Value> {
         let target = string(input, "thread_id")?;
         let source = string(input, "source_thread_id")?;
         let file = string(input, "file_id")?;
@@ -197,49 +195,18 @@ impl Workspace {
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
-            let proposal = store.get_proposal(id)?;
-            let run = store.get_run(&proposal.run_id)?;
-            ensure!(
-                store.is_task_run(&run.id)?
-                    && run.status == "completed"
-                    && run.generation == proposal.run_generation
-                    && proposal.status == "proposed",
-                "invalid_state: expected a completed task run with a pending draft"
-            );
-            let context = store.run_context(&run.id)?;
-            ensure!(
-                context["thread_id"] == source && context["file_id"] == file,
-                "thread_mismatch: draft scope differs"
-            );
-            let version = string(&context, "version")?;
-            ensure!(
-                proposal
-                    .base
-                    .binding()
-                    .is_some_and(|(document, base)| document.to_string() == file
-                        && base.to_string() == version),
-                "source_mismatch: draft does not match the captured child document"
-            );
+            let preview = store
+                .context("permission_denied: execution drafts unavailable")?
+                .reviewable_draft(id, source, file)?;
+            let version = preview.version.as_str();
             child.validate_text_base(file, version)?;
             ensure!(
-                proposal.base.path.as_str() == incoming.path_str()?
-                    && coordinates::matches_text(incoming.rope(), proposal.base.text()),
+                preview.base.path.as_str() == incoming.path_str()?
+                    && coordinates::matches_text(incoming.rope(), preview.base.text()),
                 "stale_version: draft no longer matches the child"
             );
-            draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
-                "version":context["version"],"reason":proposal.reason,"generation":run.generation});
-            if let Some(actor) = context.get("actor") {
-                draft["actor"] = actor.clone();
-            }
-            if let Some(task) = context.get("task_id") {
-                draft["task_id"] = task.clone();
-                draft["revision"] = context["revision"].clone();
-            }
-            if context["parent"]["kind"] == "spawn_agent" {
-                draft["parent"] = context["parent"].clone();
-                draft["profile_actor_id"] = context["profile_actor_id"].clone();
-            }
-            proposal.replacement_text()
+            draft = preview.provenance;
+            preview.replacement
         } else {
             incoming.text()
         };
@@ -304,7 +271,7 @@ impl Thread {
         Ok(document)
     }
 
-    fn check_destination(&self, file: &str, path: &Path) -> Result<()> {
+    pub(super) fn check_destination(&self, file: &str, path: &Path) -> Result<()> {
         validate_path(path)?;
         ensure!(
             !self
@@ -373,7 +340,22 @@ impl Thread {
         Ok(body)
     }
 
+    fn rejected(&self, candidate: &Value) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rejected_integrations WHERE candidate_id IN (?,?))",
+            params![
+                candidate["candidate_id"].as_str(),
+                candidate["resolved_from"].as_str()
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     fn check_candidate(&self, candidate: &Value) -> Result<()> {
+        ensure!(
+            !self.rejected(candidate)?,
+            "stale_approval: comparison rejected"
+        );
         let source = string(candidate, "source_thread_id")?;
         let (head, closed): (String, bool) = self.connection.query_row(
             "SELECT h.version,EXISTS(SELECT 1 FROM integrations WHERE source=h.thread_id)
@@ -391,11 +373,7 @@ impl Thread {
             "stale_approval: Thread advanced, prepare another comparison"
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
-            let pending: bool = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM reviewable_task_drafts WHERE id=?)",
-                [proposal],
-                |row| row.get(0),
-            )?;
+            let pending = task::draft_is_reviewable(&self.connection, proposal)?;
             ensure!(pending, "stale_approval: draft no longer available");
         }
         Ok(())

@@ -1,10 +1,35 @@
 # agent
 
-This crate is the **ACP v2 client** for every Teammates agent run.
-It also provides the [embedded Rig endpoint](src/rig_agent.rs). The
-[acp crate](../acp/README.md) faces the other direction, exposing
-Teammates to editors that speak ACP. An incoming editor prompt reaches
-the owner and starts the same outbound ACP exchange as an assignment.
+This crate implements an ACP v2 client for compatibility jobs and an independent
+Rig agent. [rig_session.rs](src/rig_session.rs) owns session state and request
+ordering. [rig_agent.rs](src/rig_agent.rs) drives model calls and tool execution.
+
+## Direct Rig sessions
+
+Launch `teammates rig --agent-id review --state /private/review.db` with a Rig
+profile. A command profile is already an ACP endpoint. Launch that command
+directly. Rig accepts ordinary text prompts without workspace metadata.
+The endpoint never opens a workspace or polls a schedule.
+
+The session database is private to one endpoint process. Sessions are scoped
+to the profile ID and configuration digest. A changed profile cannot resume an
+old conversation. A keyed user message and its insertion ID occupy one SQLite
+row. Closing the connection stops live model work. Resume with the same cwd
+and `replayFrom: {"type":"start"}` to recover ordered messages, a completion
+marker and the current state. Replayed messages never run a tool. Turn-local
+model calls and tool results stay out of the persisted text history.
+
+Concurrent sessions run independently. Within a session the endpoint holds
+busy submissions in order. `$/cancel_request` removes one pending request.
+`session/cancel` withdraws held prompts and interrupts the active model or
+callback. `session/close` does the same before detaching. A retained submission
+key always identifies the original inserted message in that session.
+
+To delegate a file, follow the [provider callback contract](../../docs/acp-provider.md).
+A negotiated callback and a configured grant are both required. The agent
+keeps the read receipt outside model arguments and checks its turn. Confirmation
+uses `session/request_permission` with a 90-second timeout. An allow-once
+decision never commits an edit.
 
 ## Registering an agent
 
@@ -53,7 +78,7 @@ ambiguous entries and unknown peers. Provider URLs require HTTPS except
 for HTTP on loopback IP addresses. The HTTP client disables redirects
 and automatic retries. Credentials remain outside ACP frames.
 
-## Following one run
+## Following one compatibility run
 
 1. [run](src/agent.rs) verifies the actor's grants against the `Profile`
    scoped to the snapshot path. Sending session history and pinned

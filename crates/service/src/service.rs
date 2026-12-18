@@ -1,6 +1,8 @@
 mod confirmation;
 mod coordinator;
+mod domain;
 mod identity;
+use domain::{Domain, Projection};
 mod lsp;
 mod selection;
 use protocol::{ActorKind, Method};
@@ -249,39 +251,24 @@ impl Service {
                 .workspace
                 .memory(request.method, &request.params, &self.semantics);
         }
-        if request.method.is_thread_query() {
-            ensure!(
-                remote_actor.is_none(),
-                "permission_denied: thread metadata requires the owner"
-            );
-            return self
-                .workspace
-                .request(request.method, request.params.clone());
-        }
-        if self.workspace.is_child_request(&request.params)? {
-            ensure!(
-                remote_actor.is_none(),
-                "permission_denied: child access requires the owner"
-            );
-            let id = string(&request.params, "thread_id")?;
-            let child = self.workspace.child(id)?;
-            let before = child.cursor()?;
-            let name = child.local_name().to_owned();
-            let result =
-                child.request_child(request.method, request.params.clone(), Some(&name))?;
-            let after = child.cursor()?;
-            if before != after {
-                self.emit("thread.available", after).await?;
+        if request.method.is_workspace_request() {
+            let result = Domain {
+                workspace: &mut self.workspace,
+                semantics: &self.semantics,
+                local_root: matches!(self.output, Output::Single(_)).then_some(&self.root),
             }
-            return Ok(result);
+            .request(request, remote_actor, remote_author)?;
+            if let Some(cursor) = result.child_change {
+                self.emit("thread.available", cursor).await?;
+            } else if result.primary_change {
+                self.workspace_changed().await?;
+            }
+            return Ok(result.value);
         }
         self.workspace
             .primary()
             .check_thread_scope(&request.params)?;
         match request.method {
-            Method::ThreadFork | Method::WorktreeList => self
-                .workspace
-                .request(request.method, request.params.clone()),
             Method::AgentList => Ok(self.agents.info_for(&self.workspace.primary().replica_id())),
             Method::Hello => Ok(json!({
                 "acp":self.agents.info_for(&self.workspace.primary().replica_id()),
@@ -399,10 +386,11 @@ impl Service {
                     self.selected_agent(&args, &["document_id", "ttl_seconds"])?
                         .0
                 );
-                self.assignments.grant(&args)
+                self.assignments.effects().grant(&args)
             }
             Method::PermissionRevoke => self
                 .assignments
+                .effects()
                 .revoke(string(&request.params, "grant_id")?),
             Method::AnnotationAssign => {
                 if let Some(saved) = self
@@ -446,7 +434,8 @@ impl Service {
                 }
                 // A local parser selection changes an index projection only. It
                 // neither rewrites replicated text nor loads executable code.
-                let mut profile = serde_json::to_value(self.parse_document(&document)?)?;
+                let mut profile =
+                    serde_json::to_value(self.projection().parse_document(&document)?)?;
                 profile["binding_revision"] = format!(
                     "{:x}",
                     Sha256::digest(serde_json::to_vec(&json!([
@@ -462,112 +451,10 @@ impl Service {
             }
             Method::SemanticSymbols => {
                 let filter = request.params["document_id"].as_str();
-                let docs = self.parsed_documents(None)?;
+                let docs = self.projection().parsed_documents(None)?;
                 Ok(
                     json!({"documents":docs.into_iter().filter(|d|filter.is_none_or(|id|id==d.document_id)).collect::<Vec<_>>(),"scope":"registered_documents"}),
                 )
-            }
-            method if method.is_document() || method.is_workspace() || method.is_annotation() => {
-                ensure!(
-                    method != Method::WorkspaceRecord,
-                    "permission_denied: service records are not a public mutation method"
-                );
-                let mut input = request.params.clone();
-                if matches!(self.output, Output::Single(_))
-                    && matches!(method, Method::DocumentOpen | Method::DocumentRename)
-                {
-                    validate_source_path(&self.root, string(&input, "path")?)?;
-                }
-                if method == Method::AnnotationCreate {
-                    input
-                        .as_object_mut()
-                        .context("invalid_params: object expected")?
-                        .remove("semantic");
-                    if let Some(saved) = self.workspace.primary().retry_annotation(&input)? {
-                        return Ok(saved);
-                    }
-                    self.attach_semantic_selector(&mut input)?;
-                }
-                let annotation_document_filter = if method == Method::AnnotationList {
-                    input["document_id"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
-                if method == Method::AnnotationList
-                    && let Some(object) = input.as_object_mut()
-                {
-                    object.remove("document_id");
-                }
-                let pinned = input["version"].as_str().map(str::to_owned);
-                let local = match self.output {
-                    Output::Single(_) => input["author"].is_null(),
-                    Output::Shared(_) => input["author"]
-                        .as_str()
-                        .is_some_and(|author| author.starts_with("uid:")),
-                };
-                let actor = remote_actor.unwrap_or_else(|| self.workspace.primary().local_actor());
-                let local_name = local.then(|| actor.name.clone());
-                let author = remote_author.or(local_name.as_deref());
-                let mut result = if method == Method::AnnotationCreate {
-                    let mut documents = if input["semantic"].is_null() {
-                        Vec::new()
-                    } else {
-                        self.parsed_documents(None)?
-                    };
-                    self.workspace.primary_mut().request_with_receipt(
-                        method,
-                        input,
-                        author,
-                        actor,
-                        |value| {
-                            for d in &mut documents {
-                                d.version = string(value, "version")?.to_owned();
-                            }
-                            Self::enrich_with_documents(value, &documents)
-                        },
-                    )?
-                } else {
-                    self.workspace.primary_mut().request_with_receipt(
-                        method,
-                        input,
-                        author,
-                        actor,
-                        |_| Ok(()),
-                    )?
-                };
-                if matches!(
-                    method,
-                    Method::AnnotationRead
-                        | Method::AnnotationResolve
-                        | Method::AnnotationReply
-                        | Method::AnnotationRebind
-                        | Method::AnnotationSetStatus
-                ) {
-                    self.enrich_annotation(&mut result)?;
-                } else if method == Method::AnnotationList
-                    && let Some(items) = result["annotations"].as_array_mut()
-                {
-                    let documents = self.parsed_documents(pinned.as_deref())?;
-                    for item in items.iter_mut() {
-                        Self::enrich_with_documents(item, &documents)?;
-                    }
-                    if let Some(document) = annotation_document_filter {
-                        items.retain(|a| {
-                            a["original"]["document_id"].as_str() == Some(document.as_str())
-                                || ["resolution", "semantic_resolution"].iter().any(|key| {
-                                    a[*key]["targets"].as_array().is_some_and(|targets| {
-                                        targets.iter().any(|t| {
-                                            t["document_id"].as_str() == Some(document.as_str())
-                                        })
-                                    })
-                                })
-                        });
-                    }
-                }
-                if method.is_workspace_mutation() {
-                    self.workspace_changed().await?;
-                }
-                Ok(result)
             }
             _ => bail!("unknown_method: unsupported request method"),
         }
@@ -661,70 +548,11 @@ impl Service {
         self.tasks.insert(run.id.clone(), cancel);
     }
 
-    fn parse_document(&self, document: &workspace::DocumentView) -> Result<ParsedDocument> {
-        self.semantics.extract(
-            &document.id.to_string(),
-            document.path_str()?,
-            &document.version.to_string(),
-            &document.text(),
-        )
-    }
-
-    fn parsed_documents(&self, version: Option<&str>) -> Result<Vec<ParsedDocument>> {
-        self.workspace
-            .primary()
-            .documents(version)?
-            .into_iter()
-            .map(|d| self.parse_document(&d))
-            .collect()
-    }
-
-    fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
-        let document = self.workspace.primary().document(
-            string(input, "document_id")?,
-            Some(string(input, "version")?),
-        )?;
-        let parsed = self.parse_document(&document)?;
-        let selector = semantic::selector(
-            &parsed,
-            string(input, "op_id")?,
-            coordinates::selection(input)?,
-            input["intent"].as_str().unwrap_or("fragment"),
-            input["part"].as_str().unwrap_or("declaration"),
-        )?;
-        // Semantic evidence is extracted by this host, never trusted from
-        // agent/client-supplied hashes or parser node identities.
-        input["semantic"] = serde_json::to_value(selector)?;
-        Ok(())
-    }
-
-    fn enrich_annotation(&self, annotation: &mut Value) -> Result<()> {
-        if annotation["semantic"].is_null() {
-            return Ok(());
+    fn projection(&self) -> Projection<'_> {
+        Projection {
+            workspace: &self.workspace,
+            semantics: &self.semantics,
         }
-        let documents = self.parsed_documents(Some(string(annotation, "version")?))?;
-        Self::enrich_with_documents(annotation, &documents)
-    }
-
-    fn enrich_with_documents(annotation: &mut Value, documents: &[ParsedDocument]) -> Result<()> {
-        if annotation["semantic"].is_null() {
-            return Ok(());
-        }
-        let selector: SemanticSelector = serde_json::from_value(annotation["semantic"].clone())
-            .context("invalid_semantic_record: unsupported annotation selector")?;
-        let explicit = annotation["resolution"]["claim_ids"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty());
-        if explicit {
-            annotation["semantic_resolution"] = json!({"status":annotation["resolution"]["status"],
-                "targets":annotation["resolution"]["targets"],"method":"explicit_binding_claim",
-                "confidence":if annotation["resolution"]["status"]=="ambiguous"{"ambiguous"}else{"confirmed"},
-                "symbol_id":selector.symbol_id,"semantic_equivalence_proven":false});
-        } else {
-            annotation["semantic_resolution"] =
-                semantic::resolve(&selector, documents, &annotation["resolution"]);
-        }
-        Ok(())
     }
 
     fn capture_document(
@@ -835,7 +663,7 @@ impl Service {
             .workspace
             .primary()
             .annotation(string(input, "annotation_id")?, None)?;
-        self.enrich_annotation(&mut annotation)?;
+        self.projection().enrich_annotation(&mut annotation)?;
         let resolution = if annotation["semantic_resolution"].is_object() {
             &annotation["semantic_resolution"]
         } else {
@@ -892,7 +720,7 @@ impl Service {
         };
         let grant_id = input["grant_id"].as_str().map(str::to_owned);
         if mode == "direct" {
-            self.assignments.authorize(
+            self.assignments.effects().authorize(
                 grant_id
                     .as_deref()
                     .context("permission_denied: direct mode needs grant_id")?,
@@ -990,7 +818,7 @@ impl Service {
         let document_id = string(input, "document_id")?;
         let expected_version = string(input, "expected_version")?;
         let intent = if let Some((intent, result)) =
-            self.assignments.commit_journal(op_id, input)?
+            self.assignments.effects().commit_journal(op_id, input)?
         {
             if let Some(result) = result {
                 return Ok(result);
@@ -1066,10 +894,15 @@ impl Service {
             .as_ref()
             .map(|actor| actor.name.as_str())
             .or_else(|| context.as_ref()?.get("actor")?.get("name")?.as_str());
-        let document =
-            self.workspace
-                .primary_mut()
-                .apply_agent_edit(intent["edit"].clone(), &run, name)?;
+        let actor = run
+            .actor
+            .clone()
+            .unwrap_or_else(|| self.workspace.primary().agent_actor(&run.agent_id, name));
+        let document = self.workspace.primary_mut().apply_agent_edit(
+            intent["edit"].clone(),
+            actor,
+            protocol::RunId::parse(&run.id, "run_id")?,
+        )?;
         let result_hash = format!(
             "{:x}",
             Sha256::digest(proposal.replacement_lines.join("\n").as_bytes())
@@ -1083,7 +916,7 @@ impl Service {
         )?;
         let result = json!({"proposal":self.proposal_view(&recorded)?,"document":document});
         self.update_task(&proposal.run_id, "applied", None)?;
-        self.assignments.finish_commit(op_id, &result)?;
+        self.assignments.effects().finish_commit(op_id, &result)?;
         Ok(result)
     }
 
@@ -1222,7 +1055,7 @@ impl Service {
                                         && task.mode == "direct"
                                     {
                                         let result = (|| -> Result<Value> {
-                                            self.assignments.authorize(
+                                            self.assignments.effects().authorize(
                                                 task.grant_id.as_deref().context(
                                                     "permission_denied: direct grant is missing",
                                                 )?,

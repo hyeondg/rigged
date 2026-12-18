@@ -13,6 +13,10 @@ path = "src/agent.rs"
 test-support = []
 
 [dependencies]
+acp.workspace = true
+fs2.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
 agent-client-protocol.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true

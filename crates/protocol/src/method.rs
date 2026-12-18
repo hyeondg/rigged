@@ -39,6 +39,16 @@ macro_rules! methods {
 }
 
 methods! {
+    is_review {
+        SourceCapture => "source.capture",
+        SourceRead => "source.read",
+        SourceRevoke => "source.revoke",
+        CandidateStage => "candidate.stage",
+        CandidateRead => "candidate.read",
+        CandidateSeal => "candidate.seal",
+        CandidateCommit => "candidate.commit",
+        CandidateReject => "candidate.reject",
+    }
     is_hello {
         Hello => "hello",
     }
@@ -183,6 +193,15 @@ impl<'de> Deserialize<'de> for Method {
 }
 
 impl Method {
+    /// Selects workspace dispatch after the transport has enforced its own access rules.
+    pub const fn is_workspace_request(self) -> bool {
+        self.is_thread()
+            || self.is_workspace()
+            || matches!(self, Self::WorktreeList)
+            || (self.is_document() && !matches!(self, Self::DocumentCapture))
+            || (self.is_annotation() && !matches!(self, Self::AnnotationAssign))
+    }
+
     pub const fn is_thread_query(self) -> bool {
         matches!(
             self,
@@ -224,6 +243,21 @@ impl fmt::Display for Method {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_wire_names_are_stable() {
+        let names = METHODS
+            .iter()
+            .filter(|(method, _)| !method.is_review())
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            include_str!("../../../tests/v1-methods.txt")
+                .lines()
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn methods_round_trip_on_the_wire_and_in_storage() -> Result<()> {

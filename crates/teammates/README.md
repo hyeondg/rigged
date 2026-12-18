@@ -42,7 +42,10 @@ owner and its temporary directory is removed on normal shutdown.
 | --- | --- | --- |
 | `serve` | Own one project and database | Requires `--root` and `--db`. Omit `--socket` for standalone JSONL over stdio. |
 | `debug-server` | Temporary local owner for editor development | Requires `--root`. Keep the host's input pipe open. |
-| `acp` | Serve ACP v2 over stdio | Use `--root` and exactly one of `--socket` or `--db`. Optionally select `--agent-id`. |
+| `serve --workspace-only` | Own workspace state without execution services | Requires `--root`, `--db` and a private `--socket`. |
+| `provider` | [ACP v2 workspace extensions](../../docs/acp-provider.md) | Use `--socket` or `--root` with `--db`. Add `--delegated` for restricted callbacks. |
+| `rig` | Reusable ACP v2 sessions | Select a Rig profile with `--agent-id` and a separate private database with `--state`. |
+| `acp` | Compatibility chat and review adapter | Use `--root` and exactly one of `--socket` or `--db`. Optionally select `--agent-id`. |
 | `connect` | Bridge editor JSONL to a remote WebSocket | Pass an origin to `--server`, without an RPC path or credentials. |
 | `access` | Manage remote GitHub access through a private socket | Use `list`, `grant` or `revoke` after `--socket PATH`. |
 

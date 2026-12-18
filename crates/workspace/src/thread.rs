@@ -845,29 +845,16 @@ impl Thread {
 }
 
 impl Thread {
-    /// Submits a document replacement attributed to the run and its recorded actor.
-    /// If the run lacks an actor, derives one from its agent ID and `name`.
-    ///
-    /// # Errors
-    ///
-    /// Fails for an invalid run ID or a rejected or unpersistable replacement.
-    pub fn apply_agent_edit(
-        &mut self,
-        edit: Value,
-        run: &protocol::Run,
-        name: Option<&str>,
-    ) -> Result<Value> {
-        let actor = run
-            .actor
-            .clone()
-            .unwrap_or_else(|| self.agent_actor(&run.agent_id, name));
+    /// The caller verifies the execution generation before providing provenance.
+    pub fn apply_agent_edit(&mut self, edit: Value, actor: Actor, run_id: RunId) -> Result<Value> {
+        ensure!(
+            matches!(actor.kind, protocol::ActorKind::Agent { .. }),
+            "permission_denied: agent attribution required"
+        );
         self.admit(
             Method::DocumentReplace,
             edit,
-            MutationOrigin::Agent {
-                actor,
-                run_id: RunId::parse(&run.id, "run_id")?,
-            },
+            MutationOrigin::Agent { actor, run_id },
             |_| Ok(()),
         )
     }

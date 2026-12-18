@@ -8,6 +8,15 @@
 
 The current implementation already speaks ACP v2 to command and Rig agents. The remaining duplication is in ownership. The editor adapter translates an ACP prompt to `run.start`. The service persists a run, creates another ACP session, injects history and translates the result back. Both editor integrations can also enter the service directly. Replacing method names while retaining that loop would preserve two lifecycles.
 
+### Implementation status
+
+The [separate endpoints](../acp-provider.md) implement the initial P0 path.
+The design below records the pre-migration baseline. The new owner shares the
+database schema while bypassing execution recovery, scheduling and registry loading.
+The compatibility bridge and legacy editor routes remain available. Direct
+application is disabled on the provider. The final cutover still requires
+caller migration and independent interoperability and recovery checks.
+
 ### Decisions at a glance
 
 | Priority | Change | Principal risk |

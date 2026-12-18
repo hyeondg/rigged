@@ -477,3 +477,100 @@ impl Store {
         Ok((successor, receipt))
     }
 }
+
+pub struct ReviewableDraft {
+    pub base: Snapshot,
+    pub version: String,
+    pub provenance: Value,
+    pub replacement: String,
+}
+
+pub fn draft_is_reviewable(connection: &Connection, id: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM reviewable_task_drafts WHERE id=?)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+impl Store {
+    pub fn reviewable_draft(&self, id: &str, source: &str, file: &str) -> Result<ReviewableDraft> {
+        let proposal = self.get_proposal(id)?;
+        let run = self.get_run(&proposal.run_id)?;
+        ensure!(
+            self.is_task_run(&run.id)?
+                && run.status == "completed"
+                && run.generation == proposal.run_generation
+                && proposal.status == "proposed",
+            "invalid_state: expected a completed task run with a pending draft"
+        );
+        let context = self.run_context(&run.id)?;
+        ensure!(
+            context["thread_id"] == source && context["file_id"] == file,
+            "thread_mismatch: draft scope differs"
+        );
+        let version = context["version"]
+            .as_str()
+            .context("missing source version")?;
+        ensure!(
+            proposal.base.binding().is_some_and(
+                |(document, base)| document.to_string() == file && base.to_string() == version
+            ),
+            "source_mismatch: draft does not match the captured child document"
+        );
+        let mut draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
+                "version":context["version"],"reason":proposal.reason,"generation":run.generation});
+        if let Some(actor) = context.get("actor") {
+            draft["actor"] = actor.clone();
+        }
+        if let Some(task) = context.get("task_id") {
+            draft["task_id"] = task.clone();
+            draft["revision"] = context["revision"].clone();
+        }
+        if context["parent"]["kind"] == "spawn_agent" {
+            draft["parent"] = context["parent"].clone();
+            draft["profile_actor_id"] = context["profile_actor_id"].clone();
+        }
+        Ok(ReviewableDraft {
+            replacement: proposal.replacement_text(),
+            base: proposal.base,
+            version: version.to_owned(),
+            provenance: draft,
+        })
+    }
+
+    pub fn review_sources(&self, target: &str, file: &str, after: usize) -> Result<Value> {
+        let mut statement = self.connection.prepare(
+            "WITH drafts AS (
+                SELECT p.id AS proposal,p.run_id AS run,p.agent_id AS actor_id,
+                    json_extract(CAST(b.bytes AS TEXT),'$.actor') AS actor,
+                    json_extract(CAST(b.bytes AS TEXT),'$.thread_id') AS child
+                FROM reviewable_task_drafts p JOIN events e ON e.run_id=p.run_id
+                JOIN blobs b ON b.hash=e.payload_hash JOIN snapshot_sources s ON s.snapshot_id=p.base_snapshot_id
+                WHERE e.kind='run.context_pinned' AND s.document_id=?1
+            )
+            SELECT f.thread_id,d.proposal,d.run,d.actor_id,d.actor FROM thread_forks f
+            LEFT JOIN drafts d ON d.child=f.thread_id
+            WHERE f.parent_id=?2 AND NOT EXISTS(SELECT 1 FROM integrations WHERE source=f.thread_id)
+            AND (d.proposal IS NOT NULL OR EXISTS(
+                SELECT 1 FROM thread_deltas t WHERE t.thread_id=f.thread_id
+                AND json_extract(t.metadata,'$.file_id')=?1 AND json_extract(t.metadata,'$.method') GLOB 'document.*'))
+            ORDER BY f.ordinal DESC,d.proposal LIMIT 51 OFFSET ?3",
+        )?;
+        let mut rows = statement.query(params![file, target, i64::try_from(after)?])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let actor = row
+                .get_ref(4)?
+                .as_str_or_null()?
+                .map(serde_json::from_str::<protocol::Actor>)
+                .transpose()?;
+            items
+                .push(json!({"source_thread_id":row.get::<_,String>(0)?,"proposal_id":row.get::<_,Option<String>>(1)?,
+                "run_id":row.get::<_,Option<String>>(2)?,"actor_id":row.get::<_,Option<String>>(3)?,"actor":actor}));
+        }
+        let done = items.len() <= 50;
+        items.truncate(50);
+        Ok(json!({"items":items,"done":done,"next":after+items.len()}))
+    }
+}
