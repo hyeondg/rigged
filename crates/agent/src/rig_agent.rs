@@ -336,36 +336,42 @@ impl Access {
                     }),
                 )?;
             }
-            for (name, list, field, description) in [
-                (
+
+            if let Some(peers) = task["peers"].as_array()
+                && !peers.is_empty()
+            {
+                define(
                     "message",
-                    "peers",
-                    "question",
                     "Ask a read-only peer the same question on this file.",
-                ),
-                (
-                    "spawn_agent",
-                    "subagents",
-                    "task",
-                    "Delegate a narrower task in an isolated child Thread. Give the subagent a readable name.",
-                ),
-            ] {
-                if let Some(targets) = task[list].as_array().filter(|a| !a.is_empty()) {
-                    let mut schema = json!({
-                        "type":"object",
-                        "properties":{
-                            "actor_id":{"type":"string","enum":targets},
-                            (field):{"type":"string"}
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "actor_id": { "type": "string", "enum": peers },
+                            "question": { "type": "string" }
                         },
-                        "required":["actor_id",field],
-                        "additionalProperties":false
-                    });
-                    if name == "spawn_agent" {
-                        schema["properties"]["name"] =
-                            json!({"type":"string","minLength":1,"maxLength":256});
-                    }
-                    define(name, description, schema)?;
-                }
+                        "required": ["actor_id", "question"],
+                        "additionalProperties": false
+                    }),
+                )?;
+            }
+
+            if let Some(subagents) = task["subagents"].as_array()
+                && !subagents.is_empty()
+            {
+                define(
+                    "spawn_agent",
+                    "Delegate a narrower task in an isolated child Thread. Give the subagent a readable name.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "actor_id": { "type": "string", "enum": subagents },
+                            "task": { "type": "string" },
+                            "name": { "type": "string", "minLength": 1, "maxLength": 256 }
+                        },
+                        "required": ["actor_id", "task"],
+                        "additionalProperties": false
+                    }),
+                )?;
             }
         } else {
             if self.read {
