@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{
     WorkspaceStore,
-    thread::{Delta, DeltaMetadata, delta_id},
+    thread::{Delta, delta_id},
 };
 
 pub(super) fn append_delta(
@@ -14,14 +14,32 @@ pub(super) fn append_delta(
     position: usize,
     change: i64,
     delta: &Delta,
+    record: &Value,
 ) -> Result<()> {
     transaction.execute(
         "INSERT INTO thread_deltas(thread_id,position,delta_id,change_sequence,content_changed,metadata)
          VALUES (?,?,?,?,?,?)",
         params![thread_id.to_string(), i64::try_from(position)?, delta.id().to_string(), change,
-            delta.content_changed, serde_json::to_string(&delta.metadata)?],
+            delta.content_changed, serde_json::to_string(record)?],
     )?;
     Ok(())
+}
+
+impl Delta {
+    pub(super) fn from_storage(
+        record: &str,
+        frontiers: &str,
+        content_changed: bool,
+    ) -> Result<Self> {
+        let mut fields: serde_json::Map<String, Value> = serde_json::from_str(record)?;
+        ensure!(
+            !fields.contains_key("frontiers") && !fields.contains_key("content_changed"),
+            "storage: publication fields in operation record"
+        );
+        fields.insert("frontiers".into(), frontiers.into());
+        fields.insert("content_changed".into(), content_changed.into());
+        serde_json::from_value(Value::Object(fields)).context("storage: invalid Delta record")
+    }
 }
 
 impl WorkspaceStore {
@@ -41,28 +59,26 @@ impl WorkspaceStore {
         let mut rows = query.query([id.to_string()])?;
         let mut deltas: Vec<Delta> = Vec::new();
         while let Some(row) = rows.next()? {
-            let metadata: DeltaMetadata = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+            let delta = Delta::from_storage(
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(7)?.as_str()?,
+                row.get(3)?,
+            )?;
             let before = deltas.last().map_or(origin, Delta::frontiers);
-            let frontiers = protocol::decode_frontiers(row.get_ref(7)?.as_str()?)?;
             ensure!(
                 row.get::<_, i64>(0)? == i64::try_from(deltas.len())? + 1
-                    && row.get_ref(1)?.as_str()? == metadata.delta_id.to_string()
-                    && delta_id(id, row.get_ref(4)?.as_str()?) == metadata.delta_id
-                    && row.get_ref(5)?.as_str()? == metadata.method.as_str()
+                    && row.get_ref(1)?.as_str()? == delta.id().to_string()
+                    && delta_id(id, row.get_ref(4)?.as_str()?) == delta.id()
+                    && row.get_ref(5)?.as_str()? == delta.method().as_str()
                     && row.get_ref(6)?.as_str()? == protocol::encode_frontiers(before)
                     && row.get_ref(8)?.as_str_or_null()? == branch.as_deref(),
                 "storage: inconsistent Delta history"
             );
             // An offline edit can be concurrent with the previous publication.
             // Both its base and its authored result must lie inside this branch.
-            let base = metadata
-                .base_frontiers
-                .as_ref()
-                .context("storage: missing Delta base")?;
-            let authored = metadata
-                .authored_frontiers
-                .as_ref()
-                .context("storage: missing authored frontiers")?;
+            let base = delta.base_frontiers();
+            let authored = delta.authored_frontiers();
+            let frontiers = delta.frontiers();
             let covers = |start: &Frontiers, end: &Frontiers| {
                 matches!(
                     doc.cmp_frontiers(start, end),
@@ -72,16 +88,12 @@ impl WorkspaceStore {
             ensure!(
                 covers(origin, base)
                     && covers(base, authored)
-                    && covers(authored, &frontiers)
-                    && covers(before, &frontiers)
-                    && before != &frontiers,
+                    && covers(authored, frontiers)
+                    && covers(before, frontiers)
+                    && before != frontiers,
                 "storage: invalid Delta frontiers"
             );
-            deltas.push(Delta {
-                metadata,
-                frontiers,
-                content_changed: row.get(3)?,
-            });
+            deltas.push(delta);
         }
         ensure!(
             deltas.last().map_or(origin, Delta::frontiers) == &doc.state_frontiers(),

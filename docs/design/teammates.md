@@ -171,44 +171,36 @@ Effective permissions are the intersection of Workspace policy, Thread membershi
 
 ### Delta contract
 
-Every admitted text edit, file creation, rename, retirement, message, reply, correction, assignment, proposal, approval, integration and revert produces an immutable Delta. The following sketch describes domain types. It deliberately excludes the provider SDK and transport.
+Each admitted workspace mutation produces one immutable [Delta](../../crates/workspace/src/thread.rs).
+The Thread owns a linear sequence of these records. Its Loro document retains
+the operations needed to reconstruct each checkout.
 
 ```rust
 struct Delta {
-    id: DeltaId,
-    author: ActorId,
+    delta_id: DeltaId,
+    method: Method,
+    actor: Option<Actor>,
+    run_id: Option<RunId>,
+    task_id: Option<TaskId>,
+    file_id: Option<DocumentId>,
+    discussion_id: Option<AnnotationId>,
     base_frontiers: Frontiers,
     authored_frontiers: Frontiers,
     frontiers: Frontiers,
-    cause: Option<DeltaId>,
-    run: Option<RunId>,
-    evidence: Vec<EvidenceRef>,
-    payload: Change,
-}
-
-enum Change {
-    Edit { file: FileId, before: Digest, edits: Vec<ByteEdit> },
-    Catalog(FileOperation),
-    Discuss(DiscussionOperation),
-    Message(Message),
-    Decision(ReviewDecision),
-    Integrate {
-        source_thread_id: ThreadId,
-        source_frontiers: Frontiers,
-        base_thread_id: ThreadId,
-        base_frontiers: Frontiers,
-        patch: PatchId,
-    },
-    Revert { target: DeltaId, inverse: PatchId },
-    Task(TaskFact),
+    content_changed: bool,
 }
 ```
+
+All three checkouts are required, including for service records. A service
+record can advance the published checkout while leaving `content_changed`
+false. The content head then remains at the preceding content Delta or the
+Thread origin.
 
 - Derive one `DeltaId` from the Thread ID and operation key per committed mutation. The durable receipt identifies the Delta and its resulting version.
 - Keep `op_id` for idempotent admission. Qualify it with the authenticated writer, client journal and Thread. Bind it to a canonical fingerprint of public intent. A lost acknowledgement returns the stored receipt. Reuse with different input fails.
 - The enclosing Thread supplies the ID for all three frontier sets. `base_frontiers` describes the source checkout. `authored_frontiers` records the result before publication, which can exclude concurrent edits. `frontiers` identifies the merged result after the owner commits operation metadata. A history page derives `before_frontiers` from the previous publication or the Thread origin.
 - Use an initial seed record per file with retained bytes or a verified retrievable blob, content hash, encoding and optional Git OID. A root seed has no predecessor and is stored in the genesis record outside the ordinary Delta stream. A fork pins the parent Thread and optional local Delta and commits a new marker. Subsequent writes use the child ID and its own frontiers.
-- A causal predecessor, an explicit reason and a search correlation are different evidence. A message can motivate an edit even if many other changes were visible. Record `cause` for that explicit link. Never infer causation from a timestamp, similarity score or SQLite sequence.
+- A causal predecessor, an explicit reason and a search correlation are different evidence. A message can motivate an edit even if many other changes were visible. Use an explicit evidence link to record that relationship. Never infer causation from a timestamp, similarity score or SQLite sequence.
 
 ### Admission and convergence
 

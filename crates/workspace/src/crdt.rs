@@ -100,9 +100,8 @@ impl WorkspaceSession<'_> {
         &mut self,
         id: &str,
         edit: LocalEdit<'_>,
-        delta: &mut thread::DeltaMetadata,
         staged: &mut Option<Arc<Document>>,
-    ) -> Result<Value> {
+    ) -> Result<AppliedMutation> {
         let client = edit.client.to_string();
         let seq = edit.sequence;
         let thread_id = self.id().to_string();
@@ -166,8 +165,11 @@ impl WorkspaceSession<'_> {
         let mut view = serde_json::to_value(merged.view(self.id(), self.current_frontiers()))?;
         *staged = Some(merged);
         view["authored_frontiers"] = json!(protocol::encode_frontiers(&authored));
-        delta.record_edit(authored_base, authored);
-        Ok(view)
+        Ok(AppliedMutation {
+            result: view,
+            base_frontiers: authored_base,
+            authored_frontiers: authored,
+        })
     }
 }
 impl WorkspaceSession<'_> {

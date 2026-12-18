@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
 use protocol::{DocumentId, Frontiers, Method, OperationId, RootId, ThreadId, WorkspaceId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use store::StagedFork;
 use uuid::Uuid;
@@ -28,132 +28,72 @@ pub struct Thread {
 }
 
 /// A committed mutation at the resulting Loro checkout.
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Delta {
-    pub(super) metadata: DeltaMetadata,
+    pub(super) delta_id: DeltaId,
+    pub(super) method: Method,
+    pub(super) actor: Option<Actor>,
+    pub(super) run_id: Option<RunId>,
+    pub(super) task_id: Option<TaskId>,
+    pub(super) file_id: Option<DocumentId>,
+    pub(super) discussion_id: Option<AnnotationId>,
+    #[serde(with = "protocol::frontiers")]
+    pub(super) base_frontiers: Frontiers,
+    #[serde(with = "protocol::frontiers")]
+    pub(super) authored_frontiers: Frontiers,
+    #[serde(with = "protocol::frontiers")]
     pub(super) frontiers: Frontiers,
     pub(super) content_changed: bool,
 }
 
 impl Delta {
     pub fn id(&self) -> DeltaId {
-        self.metadata.delta_id
+        self.delta_id
     }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    pub fn actor(&self) -> Option<&Actor> {
+        self.actor.as_ref()
+    }
+
+    pub fn run_id(&self) -> Option<RunId> {
+        self.run_id
+    }
+
+    pub fn task_id(&self) -> Option<TaskId> {
+        self.task_id
+    }
+
+    pub fn file_id(&self) -> Option<DocumentId> {
+        self.file_id
+    }
+
+    pub fn discussion_id(&self) -> Option<AnnotationId> {
+        self.discussion_id
+    }
+
+    /// The author's source checkout can precede the previous publication.
+    pub fn base_frontiers(&self) -> &Frontiers {
+        &self.base_frontiers
+    }
+
+    /// An offline edit has its own result before it rejoins concurrent work.
+    pub fn authored_frontiers(&self) -> &Frontiers {
+        &self.authored_frontiers
+    }
+
+    /// The published checkout includes the owner's operation record.
     pub fn frontiers(&self) -> &Frontiers {
         &self.frontiers
     }
-    pub fn method(&self) -> Method {
-        self.metadata.method
-    }
-    pub fn actor(&self) -> Option<&Actor> {
-        self.metadata.actor.as_ref()
-    }
-    pub fn file_id(&self) -> Option<DocumentId> {
-        self.metadata.file_id
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DeltaMetadata {
-    pub(super) delta_id: DeltaId,
-    pub(super) method: Method,
-    actor: Option<Actor>,
-    run_id: Option<RunId>,
-    pub(super) task_id: Option<TaskId>,
-    file_id: Option<DocumentId>,
-    discussion_id: Option<AnnotationId>,
-    #[serde(with = "protocol::frontiers::optional")]
-    pub(super) base_frontiers: Option<Frontiers>,
-    #[serde(with = "protocol::frontiers::optional")]
-    pub(super) authored_frontiers: Option<Frontiers>,
 }
 
 pub(super) fn delta_id(thread_id: ThreadId, operation: &str) -> DeltaId {
     stable_uuid("delta", format!("{thread_id}/{operation}")).into()
-}
-
-impl DeltaMetadata {
-    pub(super) fn local(
-        thread_id: ThreadId,
-        operation: &str,
-        method: Method,
-        actor: Option<Actor>,
-        run_id: Option<RunId>,
-        base_frontiers: Option<Frontiers>,
-    ) -> Self {
-        Self {
-            delta_id: delta_id(thread_id, operation),
-            method,
-            actor,
-            run_id,
-            task_id: None,
-            file_id: None,
-            discussion_id: None,
-            base_frontiers,
-            authored_frontiers: None,
-        }
-    }
-
-    pub(super) fn record_edit(&mut self, base: Frontiers, authored: Frontiers) {
-        self.base_frontiers = Some(base);
-        self.authored_frontiers = Some(authored);
-    }
-
-    pub(super) fn finish(
-        &mut self,
-        thread: &Thread,
-        before: &Frontiers,
-        input: &Value,
-        result: &Value,
-    ) -> Result<()> {
-        // A detached edit already captured its own base and result before merging.
-        self.base_frontiers.get_or_insert_with(|| before.clone());
-        self.authored_frontiers
-            .get_or_insert_with(|| thread.current_frontiers());
-
-        let record = &input["value"];
-        let (file, discussion) = match self.method {
-            Method::WorkspaceRecord if input["namespace"] == "assignments" => {
-                self.task_id = input["record_id"]
-                    .as_str()
-                    .map(|id| TaskId::parse(id, "record_id"))
-                    .transpose()?;
-                (
-                    record["document_id"].as_str(),
-                    record["annotation_id"].as_str(),
-                )
-            }
-            Method::WorkspaceRecord => {
-                self.task_id = record["task_id"]
-                    .as_str()
-                    .map(|id| TaskId::parse(id, "task_id"))
-                    .transpose()?;
-                self.run_id = record["run_id"]
-                    .as_str()
-                    .map(|id| RunId::parse(id, "run_id"))
-                    .transpose()?;
-                (None, None)
-            }
-            Method::AnnotationRebind => (
-                input["document_id"].as_str(),
-                result["annotation_id"].as_str(),
-            ),
-            _ => (
-                result["document_id"]
-                    .as_str()
-                    .or_else(|| result["original"]["document_id"].as_str()),
-                result["annotation_id"].as_str(),
-            ),
-        };
-        self.file_id = file
-            .map(|id| DocumentId::parse(id, "file_id"))
-            .transpose()?;
-        self.discussion_id = discussion
-            .map(|id| AnnotationId::parse(id, "annotation_id"))
-            .transpose()?;
-        Ok(())
-    }
 }
 
 impl Thread {
@@ -1037,7 +977,32 @@ mod tests {
                 .text(),
             "aV!b"
         );
+        let check_log = |thread: &Thread| -> Result<()> {
+            let log = thread.deltas();
+            assert_eq!(log.len(), items.len());
+            assert_eq!(log[0].base_frontiers(), thread.origin());
+            for (delta, item) in log.iter().zip(items) {
+                assert_eq!(delta.id().to_string(), item["delta_id"]);
+                assert_eq!(
+                    protocol::encode_frontiers(delta.base_frontiers()),
+                    item["base_frontiers"]
+                );
+                assert_eq!(
+                    protocol::encode_frontiers(delta.authored_frontiers()),
+                    item["authored_frontiers"]
+                );
+                assert_eq!(
+                    protocol::encode_frontiers(delta.frontiers()),
+                    item["after_frontiers"]
+                );
+            }
+            assert_eq!(log[3].base_frontiers(), log[2].authored_frontiers());
+            assert_ne!(log[3].base_frontiers(), log[2].frontiers());
+            Ok(())
+        };
+        check_log(&instance.workspace.primary())?;
         instance.restart();
+        check_log(&instance.workspace.primary())?;
         assert_eq!(
             next,
             instance
@@ -1090,6 +1055,18 @@ mod tests {
             let primary = instance.workspace.primary();
             let log = primary.deltas();
             assert_eq!(log.len(), 2);
+            let operation = require_record(&primary.doc, "operations", string(&input, "op_id")?)?;
+            let stored: String = instance.workspace.store.connection.query_row(
+                "SELECT metadata FROM thread_deltas WHERE delta_id=?",
+                [log[0].id().to_string()],
+                |row| row.get(0),
+            )?;
+            let record: Value = serde_json::from_str(&stored)?;
+            assert_eq!(operation["delta"], record);
+            assert_eq!(record["delta_id"], file["delta_id"]);
+            assert!(record.get("metadata").is_none());
+            assert!(record.get("frontiers").is_none());
+            assert!(record.get("content_changed").is_none());
             assert_eq!(log[0].id().to_string(), file["delta_id"]);
             assert_eq!(
                 protocol::encode_frontiers(log[0].frontiers()),
@@ -1105,6 +1082,62 @@ mod tests {
             instance.restart();
         }
         Ok(())
+    }
+
+    #[test]
+    fn service_deltas_keep_their_links_and_leave_the_content_head_unchanged() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("demo", "text");
+        let note = owner.request(
+            Method::AnnotationCreate,
+            json!({
+                "document_id": file["document_id"], "frontiers": file["frontiers"],
+                "start": 0, "end": 1, "body": "review",
+            }),
+        );
+        let task = TaskId::from(Uuid::new_v4());
+        let run = RunId::from(Uuid::new_v4());
+        owner.workspace.edit_primary().put_record(
+            "assignments",
+            &task.to_string(),
+            json!({
+                "document_id": file["document_id"], "annotation_id": note["annotation_id"],
+            }),
+        )?;
+        owner.workspace.edit_primary().put_record(
+            "task_events",
+            &uuid(),
+            json!({
+                "task_id": task, "run_id": run,
+            }),
+        )?;
+
+        let check = |thread: &Thread| -> Result<()> {
+            let [opened, annotated, assignment, event] = thread.deltas() else {
+                bail!("expected four local Deltas")
+            };
+            assert_eq!(assignment.task_id(), Some(task));
+            assert_eq!(assignment.file_id(), opened.file_id());
+            assert_eq!(assignment.discussion_id(), annotated.discussion_id());
+            assert_eq!(json!(assignment.file_id()), file["document_id"]);
+            assert_eq!(json!(assignment.discussion_id()), note["annotation_id"]);
+            assert!(assignment.actor().is_some());
+            assert_eq!(assignment.run_id(), None);
+            assert!(event.actor().is_none());
+            assert_eq!(event.task_id(), Some(task));
+            assert_eq!(event.run_id(), Some(run));
+            assert_eq!(event.file_id(), None);
+            assert_eq!(event.discussion_id(), None);
+            assert!(!assignment.content_changed && !event.content_changed);
+            assert_eq!(event.base_frontiers(), assignment.frontiers());
+            assert_ne!(event.authored_frontiers(), event.frontiers());
+            assert_eq!(thread.head_frontiers(), annotated.frontiers());
+            assert_eq!(&thread.current_frontiers(), event.frontiers());
+            Ok(())
+        };
+        check(&owner.workspace.primary())?;
+        owner.restart();
+        check(&owner.workspace.primary())
     }
 
     #[test]
@@ -1249,6 +1282,38 @@ mod tests {
     }
 
     #[test]
+    fn restore_requires_both_author_checkouts() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        owner.create("demo", "first");
+        let db = &owner.workspace.store.connection;
+        db.execute_batch("DROP TRIGGER thread_deltas_no_update;")?;
+        let record: String =
+            db.query_row("SELECT metadata FROM thread_deltas", [], |row| row.get(0))?;
+        let reject = |damaged: &serde_json::Map<String, Value>| -> Result<()> {
+            db.execute(
+                "UPDATE thread_deltas SET metadata=?",
+                [serde_json::to_string(damaged)?],
+            )?;
+            let error = Workspace::open(&owner.db, &owner.root)
+                .err()
+                .with_context(|| format!("restored invalid Delta {damaged:?}"))?;
+            assert!(
+                error.to_string().contains("invalid Delta record"),
+                "{error:#}"
+            );
+            Ok(())
+        };
+        for field in ["base_frontiers", "authored_frontiers"] {
+            let mut fields: serde_json::Map<String, Value> = serde_json::from_str(&record)?;
+            assert!(fields.remove(field).is_some());
+            reject(&fields)?;
+            fields.insert(field.into(), Value::Null);
+            reject(&fields)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restore_rejects_a_foreign_authored_checkout() -> Result<()> {
         let mut owner = TestWorkspace::new();
         owner.create("demo", "parent");
@@ -1281,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_rejects_inconsistent_delta_metadata() -> Result<()> {
+    fn restore_rejects_a_mismatched_delta_id() -> Result<()> {
         let mut instance = TestWorkspace::new();
         instance.create("demo", "first");
         instance.workspace.store.connection.execute_batch(

@@ -99,7 +99,7 @@ use annotation::AnnotationRecord;
 pub use annotation::{AnnotationSpan, Attachment};
 use document::DocumentRecord;
 pub use document::{Document, DocumentView, Edit};
-use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
+use mutation::{AppliedMutation, Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, Identifier,
     OperationId, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, WorkspaceId,
@@ -731,24 +731,14 @@ impl WorkspaceSession<'_> {
             MutationOrigin::Review { approval, .. } => Some(*approval),
             _ => None,
         };
-        let (actor, display_author, run_id, approval) = match origin {
-            MutationOrigin::Review { actor, .. } => (Some(actor), None, None, None),
-            MutationOrigin::System => (None, None, None, None),
-            MutationOrigin::Actor {
-                actor,
-                display_author,
-            } => (Some(actor), display_author, None, None),
-            MutationOrigin::Agent { actor, run_id } => (Some(actor), None, Some(run_id), None),
-            MutationOrigin::Integration {
-                actor,
-                run_id,
-                approval,
-            } => (
-                Some(actor),
-                Some(approval.approver.name.as_str()),
-                run_id,
-                Some(approval),
-            ),
+        let approval = match &origin {
+            MutationOrigin::Integration { approval, .. } => Some(*approval),
+            _ => None,
+        };
+        let display_author = match &origin {
+            MutationOrigin::Actor { display_author, .. } => *display_author,
+            MutationOrigin::Integration { approval, .. } => Some(approval.approver.name.as_str()),
+            _ => None,
         };
         let input = if input.is_null() { json!({}) } else { input };
         if !input.is_object() {
@@ -883,87 +873,63 @@ impl WorkspaceSession<'_> {
         let outcome = (|| -> Result<Value> {
             let mut staged = None;
             let command = Mutation::parse(method, &input, &before_frontiers)?;
-            let mut delta = thread::DeltaMetadata::local(
-                self.id(),
-                &op_id,
-                method,
-                actor,
-                run_id,
-                command.base().cloned(),
-            );
-            let mut result = self.mutate(command, &mut delta, &mut staged)?;
+            let mut applied = self.mutate(command, &before_frontiers, &mut staged)?;
             if let Some(approval) = approval {
-                if result["path"] != approval.candidate["path"] {
-                    result = self.rename_document(Rename {
+                if applied.result["path"] != approval.candidate["path"] {
+                    applied.result = self.rename_document(Rename {
                         document: DocumentId::parse(string(&input, "document_id")?, "document_id")?,
                         operation: &op_id,
                         path: Path::new(string(approval.candidate, "path")?),
                         observed: before_frontiers.clone(),
                         author: author(&input)?,
                     })?;
+                    applied.authored_frontiers = self.current_frontiers();
                 }
-                approval.validate_result(&result)?;
-                delta.task_id = approval.candidate["draft"]["task_id"]
-                    .as_str()
-                    .map(|id| TaskId::parse(id, "task_id"))
-                    .transpose()?;
+                approval.validate_result(&applied.result)?;
             }
-            delta.finish(self, &before_frontiers, &input, &result)?;
-            insert_record(
-                &self.doc,
-                "operations",
-                &op_id,
-                &json!({"method":method,"request_hash":request_hash,"replica_id":self.store.replica_id,"thread_id":self.id(),"delta":delta,
-                        "document_id":input.get("document_id"),
-                        "origin":optional_string(&input,"origin")?.unwrap_or("editor/unknown")}),
+            let (delta, record) = self.commit_operation(
+                method,
+                &input,
+                origin,
+                &request_hash,
+                &before_frontiers,
+                &applied,
             )?;
-            self.doc
-                .commit_with(CommitOptions::new().origin("teammates/meta"));
+            let mut result = applied.result;
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
                 result = self.view().annotation_view(&self.doc, id)?;
             }
-            // Response frontiers always include their operation's metadata.
-            let after_frontiers = self.current_frontiers();
+            let after_frontiers = protocol::encode_frontiers(delta.frontiers());
             if let Some(object) = result.as_object_mut() {
-                object.insert(
-                    "frontiers".into(),
-                    json!(protocol::encode_frontiers(&after_frontiers)),
-                );
-                object.insert("delta_id".into(), json!(delta.delta_id));
+                object.insert("frontiers".into(), json!(after_frontiers));
+                object.insert("delta_id".into(), json!(delta.id()));
             }
             enrich(&mut result)?;
             let result = checked(result)?;
             // A local document command only changes its returned document.
-            let projection =
-                if projection::advances(&self.doc, &before_frontiers, &after_frontiers)? {
-                    Some(ThreadSnapshot::project(
-                        &self.doc,
-                        self.workspace_id,
-                        self.id(),
-                        after_frontiers.clone(),
-                        Some(&previous),
-                        staged.as_ref(),
-                        |id| match method {
-                            method if method.is_annotation() => false,
-                            _ => result["document_id"]
-                                .as_str()
-                                .is_none_or(|changed| changed == id),
-                        },
-                    )?)
-                } else {
-                    None
-                };
+            let projection = if delta.content_changed {
+                Some(ThreadSnapshot::project(
+                    &self.doc,
+                    self.workspace_id,
+                    self.id(),
+                    delta.frontiers().clone(),
+                    Some(&previous),
+                    staged.as_ref(),
+                    |id| match method {
+                        method if method.is_annotation() => false,
+                        _ => result["document_id"]
+                            .as_str()
+                            .is_none_or(|changed| changed == id),
+                    },
+                )?)
+            } else {
+                None
+            };
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
-            let delta = Delta {
-                metadata: delta,
-                frontiers: after_frontiers.clone(),
-                content_changed: projection.is_some(),
-            };
             let position = self.deltas.len() + 1;
             let thread_id = self.id();
             let before_frontiers = protocol::encode_frontiers(&before_frontiers);
-            let after_frontiers = protocol::encode_frontiers(&after_frontiers);
             let thread = self.id().to_string();
             let child_id = self.child_id();
             let tx = self
@@ -1015,7 +981,7 @@ impl WorkspaceSession<'_> {
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_frontiers,after_frontiers,update_bytes,created_at,branch_id) VALUES (?,?,?,?,?,?,?)",
                 params![op_id,method.as_str(),before_frontiers,after_frontiers,update,now(),child_id.map(|id| id.to_string())])?;
             let change = tx.last_insert_rowid();
-            history::append_delta(&tx, thread_id, position, change, &delta)?;
+            history::append_delta(&tx, thread_id, position, change, &delta, &record)?;
             if let Some(approval) = approval {
                 approval.record(&tx, &op_id, &result)?;
             }
@@ -1083,10 +1049,11 @@ impl WorkspaceSession<'_> {
     fn mutate(
         &mut self,
         command: Mutation<'_>,
-        delta: &mut thread::DeltaMetadata,
+        before: &Frontiers,
         staged: &mut Option<Arc<Document>>,
-    ) -> Result<Value> {
-        match command {
+    ) -> Result<AppliedMutation> {
+        let base = command.base().unwrap_or(before).clone();
+        let result = match command {
             Mutation::Open { path, seed } => self.open_document(path, seed, staged),
             Mutation::Rename(rename) => self.rename_document(rename),
             Mutation::Document { id, change } => {
@@ -1104,7 +1071,7 @@ impl WorkspaceSession<'_> {
                             .commit_with(CommitOptions::new().origin("teammates/meta"));
                         Ok(json!({"document_id":id,"retired":true}))
                     }
-                    TextChange::Local(edit) => self.local_edit(id, edit, delta, staged),
+                    TextChange::Local(edit) => return self.local_edit(id, edit, staged),
                     TextChange::Edit { base, edits, agent } => {
                         let current = self.view().projected(&self.doc, id)?;
                         self.view().validate_base(id, &current, &base)?;
@@ -1172,7 +1139,12 @@ impl WorkspaceSession<'_> {
                     .commit_with(CommitOptions::new().origin("teammates/meta"));
                 Ok(json!({"record_id":id}))
             }
-        }
+        }?;
+        Ok(AppliedMutation {
+            result,
+            base_frontiers: base,
+            authored_frontiers: self.current_frontiers(),
+        })
     }
 }
 impl Thread {

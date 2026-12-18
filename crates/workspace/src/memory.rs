@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::history::History;
 use super::{
-    Workspace, checked, hash, read_map, read_record, string, validate_path, validate_text,
+    Delta, Workspace, checked, hash, read_map, read_record, string, validate_path, validate_text,
 };
 
 const MAX_VIEWS: usize = 4;
@@ -385,31 +385,45 @@ impl Workspace {
 }
 
 impl super::WorkspaceStore {
-    fn memory_citation(&self, delta: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
-        let (origin, frontiers, metadata, position): (String, String, String, i64) =
-            self.connection.query_row(
-                "SELECT d.thread_id,c.after_frontiers,d.metadata,d.position FROM thread_deltas d
-                 JOIN workspace_changes c ON c.sequence=d.change_sequence WHERE d.delta_id=?",
-                [delta],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+    fn memory_citation(&self, id: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
+        let mut query = self.connection.prepare_cached(
+            "SELECT d.thread_id,d.position,d.metadata,c.after_frontiers,d.content_changed
+             FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
+             WHERE d.delta_id=?",
+        )?;
+        let mut rows = query.query([id])?;
+        let row = rows.next()?.context("storage: missing evidence Delta")?;
         // Inherited checkpoints keep the originating Thread ID. Only use
         // frontiers present in this pinned descendant, never the parent's head.
-        let origin = ThreadId::parse(&origin, "thread_id")?;
+        let origin = ThreadId::parse(row.get_ref(0)?.as_str()?, "thread_id")?;
         ensure!(
-            history.contains(origin, position),
+            history.contains(origin, row.get(1)?),
             "storage: evidence outside pinned history"
         );
-        let checkpoint = doc.fork_at(&protocol::decode_frontiers(&frontiers)?)?;
-        let metadata: Value = serde_json::from_str(&metadata)?;
-        let file = string(&metadata, "file_id")?;
-        let document = super::Document::project(&checkpoint, file, None)?;
-        let integration = self.integration_id(delta)?;
-        Ok(
-            json!({"thread_id":origin,"frontiers":frontiers,"path":document.path,"file_id":file,"delta_id":delta,"candidate_id":integration,
-            "method":metadata["method"],"discussion_id":metadata["discussion_id"],
-            "actor":metadata["actor"],"actor_id":metadata["actor"]["id"]}),
-        )
+        let delta = Delta::from_storage(
+            row.get_ref(2)?.as_str()?,
+            row.get_ref(3)?.as_str()?,
+            row.get(4)?,
+        )?;
+        ensure!(
+            delta.id().to_string() == id,
+            "storage: mismatched evidence Delta"
+        );
+        let checkpoint = doc.fork_at(delta.frontiers())?;
+        let file = delta.file_id().context("storage: missing evidence file")?;
+        let document = super::Document::project(&checkpoint, &file.to_string(), None)?;
+        Ok(json!({
+            "thread_id": origin,
+            "frontiers": protocol::encode_frontiers(delta.frontiers()),
+            "path": document.path,
+            "file_id": file,
+            "delta_id": delta.id(),
+            "candidate_id": self.integration_id(id)?,
+            "method": delta.method(),
+            "discussion_id": delta.discussion_id(),
+            "actor": delta.actor(),
+            "actor_id": delta.actor().map(|actor| actor.id),
+        }))
     }
 }
 
@@ -1057,7 +1071,14 @@ mod tests {
                 let page = lookup(instance, Method::MemoryRelated, json!({"query":query}))?;
                 let hit = item(&page, &file)?;
                 assert_eq!(hit["excerpt"]["reply_id"], operation.to_string());
-                assert_eq!(hit["evidence"][0]["delta_id"], result["delta_id"]);
+                let citation = &hit["evidence"][0];
+                assert_eq!(citation["delta_id"], result["delta_id"]);
+                assert_eq!(citation["frontiers"], result["frontiers"]);
+                assert_eq!(citation["file_id"], file["document_id"]);
+                assert_eq!(citation["discussion_id"], note["annotation_id"]);
+                assert_eq!(citation["method"], Method::AnnotationReply.as_str());
+                assert_eq!(citation["actor_id"], citation["actor"]["id"]);
+                assert!(citation["actor_id"].is_string());
             }
         }
         Ok(())

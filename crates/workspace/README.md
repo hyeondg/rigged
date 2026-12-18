@@ -126,13 +126,31 @@ at sequences 4 and 5 in `thread.history`. `thread.read` reports
 `inherited_through = 3` and `through = 5`. Pass `after = 3` to read just
 the two child Deltas. Each item carries `origin_thread_id` and its own frontiers.
 
+## What a Delta records
+
+Each [Delta](src/thread.rs) holds its ID, method, optional actor, run, task,
+file and discussion links, three required Loro checkouts and a `content_changed`
+flag. Each checkout is a set of operation IDs at the tips of the visible
+history. Loro follows their causal dependencies to recover the document state.
+The enclosing Thread supplies the Thread ID and retains the operation history.
+
+| Delta accessor | History field | Meaning |
+| --- | --- | --- |
+| `base_frontiers()` | `base_frontiers` | The source the author worked from. Commands without an explicit base use the current checkout at admission. |
+| `authored_frontiers()` | `authored_frontiers` | The author's result before the operation record commits. Offline edits capture this before merging concurrent work. |
+| `frontiers()` | `after_frontiers` | The published checkout, including the operation record and all previously published work. |
+
+Suppose two clients start with `ab`. Neovim inserts `N` and publishes `aNb`.
+VS Code works offline and appends `V` to its original copy. For the VS Code
+Delta, the base reads `ab`, the authored checkout reads `abV` and the published
+checkout reads `aNbV`. History also reports `before_frontiers`, which reads
+`aNb` and comes from the preceding publication or the Thread origin.
+
 ## Rebuilding and sharing snapshots
 
 The [Delta log](src/thread.rs) identifies published checkouts. The Loro
 history supplies the text, insertion identities, path claims and discussions
-at those frontiers. Replaying Delta metadata alone cannot reproduce them.
-An offline edit can have an older authored base than the previous publication.
-Use the published frontiers to reconstruct its merged content.
+at those frontiers. Use the published frontiers to reconstruct merged content.
 
 The workspace [projection cache](src/projection.rs) keeps at most one
 content snapshot per loaded Thread and builds annotation range indexes
@@ -156,9 +174,11 @@ Follow `Workspace::request` and `WorkspaceSession::admit` in
    response without appending a Delta. Different input with the same key fails with
    `idempotency_conflict`. Receipt keys must be canonical UUIDs.
 2. Save a rollback checkpoint. [mutation.rs](src/mutation.rs) parses typed
-   commands and [crdt.rs](src/crdt.rs) applies text changes. Each new mutation
-   creates one Delta.
-3. Commit operation metadata to Loro, validate the proposed projection
+   commands and [crdt.rs](src/crdt.rs) applies text changes. Capture the
+   base and authored frontiers while both are available.
+3. [Commit the operation record](src/mutation.rs) to Loro. Only then can
+   the owner capture the published frontiers and determine whether content
+   changed. Construct one complete Delta, validate the proposed projection
    and bound the response size. Export the checkpoint and incremental update.
 4. In an immediate SQLite transaction, update the head only if the previous
    version still matches. Persist the receipt, retained views, change record,
@@ -166,6 +186,13 @@ Follow `Workspace::request` and `WorkspaceSession::admit` in
 5. Append the Delta and publish the projection after SQLite commits. On failure,
    restore changed Loro state from the checkpoint. Restoration can reset
    ephemeral undo stacks.
+
+The operation record cannot contain the frontiers of its own commit.
+SQLite stores its Delta fields in `thread_deltas.metadata`, the published
+checkout in `workspace_changes.after_frontiers` and the content flag in
+`thread_deltas.content_changed`. [History restoration](src/history.rs) and
+[Memory citations](src/memory.rs) combine these fields into the same Delta
+type. A missing or null base or authored checkout is a storage error.
 
 ### Concurrent edits and undo
 

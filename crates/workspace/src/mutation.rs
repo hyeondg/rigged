@@ -21,6 +21,127 @@ pub(super) enum MutationOrigin<'a> {
     },
 }
 
+pub(super) struct AppliedMutation {
+    pub result: Value,
+    pub base_frontiers: Frontiers,
+    pub authored_frontiers: Frontiers,
+}
+
+impl WorkspaceSession<'_> {
+    pub(super) fn commit_operation(
+        &self,
+        method: Method,
+        input: &Value,
+        origin: MutationOrigin<'_>,
+        request_hash: &str,
+        before: &Frontiers,
+        applied: &AppliedMutation,
+    ) -> Result<(Delta, Value)> {
+        let op_id = string(input, "op_id")?;
+        let (actor, mut run_id, mut task_id) = match origin {
+            MutationOrigin::System => (None, None, None),
+            MutationOrigin::Actor { actor, .. } | MutationOrigin::Review { actor, .. } => {
+                (Some(actor), None, None)
+            }
+            MutationOrigin::Agent { actor, run_id } => (Some(actor), Some(run_id), None),
+            MutationOrigin::Integration {
+                actor,
+                run_id,
+                approval,
+            } => {
+                let task_id = approval.candidate["draft"]["task_id"]
+                    .as_str()
+                    .map(|id| TaskId::parse(id, "task_id"))
+                    .transpose()?;
+                (Some(actor), run_id, task_id)
+            }
+        };
+        let result = &applied.result;
+        let record = &input["value"];
+        let (file, discussion) = match method {
+            Method::WorkspaceRecord if input["namespace"] == "assignments" => {
+                task_id = Some(TaskId::parse(string(input, "record_id")?, "record_id")?);
+                (
+                    record["document_id"].as_str(),
+                    record["annotation_id"].as_str(),
+                )
+            }
+            Method::WorkspaceRecord => {
+                task_id = record["task_id"]
+                    .as_str()
+                    .map(|id| TaskId::parse(id, "task_id"))
+                    .transpose()?;
+                run_id = record["run_id"]
+                    .as_str()
+                    .map(|id| RunId::parse(id, "run_id"))
+                    .transpose()?;
+                (None, None)
+            }
+            Method::AnnotationRebind => (
+                input["document_id"].as_str(),
+                result["annotation_id"].as_str(),
+            ),
+            _ => (
+                result["document_id"]
+                    .as_str()
+                    .or_else(|| result["original"]["document_id"].as_str()),
+                result["annotation_id"].as_str(),
+            ),
+        };
+        let file_id = file
+            .map(|id| DocumentId::parse(id, "file_id"))
+            .transpose()?;
+        let discussion_id = discussion
+            .map(|id| AnnotationId::parse(id, "annotation_id"))
+            .transpose()?;
+        let delta_id = thread::delta_id(self.id(), op_id);
+        // The operation cannot include the frontiers of its own commit.
+        let record = json!({
+            "delta_id": delta_id,
+            "method": method,
+            "actor": actor,
+            "run_id": run_id,
+            "task_id": task_id,
+            "file_id": file_id,
+            "discussion_id": discussion_id,
+            "base_frontiers": protocol::encode_frontiers(&applied.base_frontiers),
+            "authored_frontiers": protocol::encode_frontiers(&applied.authored_frontiers),
+        });
+        insert_record(
+            &self.doc,
+            "operations",
+            op_id,
+            &json!({
+                "method": method,
+                "request_hash": request_hash,
+                "replica_id": self.store.replica_id,
+                "thread_id": self.id(),
+                "delta": record,
+                "document_id": input.get("document_id"),
+                "origin": optional_string(input, "origin")?.unwrap_or("editor/unknown"),
+            }),
+        )?;
+        self.doc
+            .commit_with(CommitOptions::new().origin("teammates/meta"));
+        let frontiers = self.current_frontiers();
+        let content_changed = projection::advances(&self.doc, before, &frontiers)?;
+        let delta = Delta {
+            delta_id,
+            method,
+            actor,
+            run_id,
+            task_id,
+            file_id,
+            discussion_id,
+            base_frontiers: applied.base_frontiers.clone(),
+            authored_frontiers: applied.authored_frontiers.clone(),
+            frontiers,
+            content_changed,
+        };
+        Ok((delta, record))
+    }
+}
+
 pub(super) struct Capture<'a> {
     document: DocumentId,
     frontiers: Frontiers,
