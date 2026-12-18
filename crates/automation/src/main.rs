@@ -563,7 +563,8 @@ async fn run(options: Options, endpoint: provider::Endpoint) -> Result<()> {
         string(identity, "workspace_id")?,
         string(identity, "stream_id")?,
     )?;
-    let (output, _) = broadcast::channel(64);
+    // The first scheduler tick may run before the stdio client finishes initialization.
+    let (output, notifications) = broadcast::channel(64);
     let (runtime_tx, runtime) = mpsc::channel(64);
     let (tx, calls) = mpsc::channel(64);
     let mut service = Service {
@@ -587,12 +588,15 @@ async fn run(options: Options, endpoint: provider::Endpoint) -> Result<()> {
     };
     let transport = async {
         match listener {
-            Some((listener, uid)) => jobs::accept_connections(listener, uid, tx, output).await,
+            Some((listener, uid)) => {
+                drop(notifications);
+                jobs::accept_connections(listener, uid, tx, output).await
+            }
             None => {
                 jobs::serve(
                     tokio::io::join(tokio::io::stdin(), tokio::io::stdout()),
                     tx,
-                    output,
+                    notifications,
                 )
                 .await
             }

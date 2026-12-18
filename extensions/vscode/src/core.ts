@@ -148,7 +148,8 @@ export class Wire {
                 msg.method === "_teammates/" + name &&
                 this.notifications.has(name)
               )
-                event?.(name, msg.params);
+                // Attachment and the first notification can share one socket read.
+                queueMicrotask(() => event?.(name, msg.params));
               continue;
             }
           } else if (msg.v !== 1) throw Error("Expected workspace event");

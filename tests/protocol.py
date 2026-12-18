@@ -2332,6 +2332,40 @@ class AutomationTests(AgentFixture):
         self.respond()
         self.finish()
 
+    def test_startup_denial_waits_for_verified_attachment(self):
+        self.automate()
+        plan = self.control("activate", self.schedule())
+        self.client.close()
+        profiles = json.loads(self.config.read_text())
+        profiles["agents"]["review"]["allow_schedules"] = False
+        self.config.write_text(json.dumps(profiles))
+        with sqlite3.connect(self.database) as database:
+            database.execute(
+                "UPDATE responsibilities SET next_at=? WHERE id=?",
+                (int(time.time()) - 60, plan["responsibility_id"]),
+            )
+        self.client = Client(
+            self.root, self.database, acp_config=self.config, binary=AUTOMATION
+        )
+        self.addCleanup(self.client.close)
+        deadline = time.monotonic() + TIMEOUT
+        with sqlite3.connect(self.database) as database:
+            while not database.execute(
+                "SELECT 1 FROM responsibility_notifications"
+            ).fetchone():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        wrong = dict(self.enrollment, stream_id=fixture_uuid("wrong"))
+        self.assertIn("error", self.client.request_raw("_teammates/jobs.attach", wrong))
+        self.assertEqual(self.client.pending, [])
+        self.client.request("_teammates/jobs.attach", self.enrollment)
+        denial = self.client.wait_for(
+            lambda message: message.get("method") == "_teammates/jobs.schedule_progress"
+        )["params"]
+        self.assertEqual(denial["denial"], "permission_denied")
+        (saved,) = self.schedule_events()
+        self.assertEqual(saved["occurrence_id"], denial["occurrence_id"])
+
     def test_automation_requires_acp_v2_framing_and_negotiation(self):
         self.client.close()
         for frame, code in [

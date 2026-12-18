@@ -229,7 +229,10 @@ test("only a negotiated ACP v2 connection can control jobs or request permission
                   "teammates/jobs": {
                     version: 1,
                     methods: ["jobs.attach", "jobs.submit"],
-                    notifications: ["jobs.permission"],
+                    notifications: [
+                      "jobs.permission",
+                      "jobs.schedule_progress",
+                    ],
                   },
                 },
               },
@@ -237,9 +240,16 @@ test("only a negotiated ACP v2 connection can control jobs or request permission
           : request.method === "_teammates/jobs.attach"
             ? { ...owner, protocol_version: 2, capabilities: ["agent_tasks"] }
             : { run_id: "run" };
-      this.push(
-        JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n",
-      );
+      let frames =
+        JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n";
+      if (request.method === "_teammates/jobs.attach")
+        frames +=
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "_teammates/jobs.schedule_progress",
+            params: {},
+          }) + "\n";
+      setImmediate(() => this.push(frames));
       done();
     },
   });
@@ -258,7 +268,7 @@ test("only a negotiated ACP v2 connection can control jobs or request permission
     JSON.stringify({ v: 1, event: "jobs.permission", data: {} }) + "\n",
   );
   await wire.attachAutomation("automation", "editor", owner);
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, ["jobs.schedule_progress"]);
   automation.push(
     JSON.stringify({
       jsonrpc: "2.0",
@@ -269,7 +279,7 @@ test("only a negotiated ACP v2 connection can control jobs or request permission
   assert.deepEqual(await wire.request("jobs.submit", { prompt: "check" }), {
     run_id: "run",
   });
-  assert.deepEqual(events, ["jobs.permission"]);
+  assert.deepEqual(events, ["jobs.schedule_progress", "jobs.permission"]);
   for (const method of [
     "jobs.cancel",
     "agent.start",

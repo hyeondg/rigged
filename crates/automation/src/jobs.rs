@@ -171,7 +171,7 @@ pub(super) async fn accept_connections(
             continue;
         }
         let sender = sender.clone();
-        let events = events.clone();
+        let events = events.subscribe();
         tokio::spawn(async move {
             if let Err(error) = serve(stream, sender, events).await {
                 eprintln!("automation connection closed: {error:#}");
@@ -183,7 +183,7 @@ pub(super) async fn accept_connections(
 pub(super) async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     sender: mpsc::Sender<Call>,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Receiver<Value>,
 ) -> Result<()> {
     let (reader, writer) = tokio::io::split(stream);
     let (output, input) = acp::transport(reader, writer);
@@ -214,21 +214,16 @@ pub(super) async fn serve(
 async fn forward(
     client: ConnectionTo<Client>,
     sender: mpsc::Sender<Call>,
-    events: broadcast::Sender<Value>,
+    mut notifications: broadcast::Receiver<Value>,
     mut requests: mpsc::Receiver<(UntypedMessage, Responder)>,
 ) -> Result<()> {
     let connection = Arc::new(uuid::Uuid::new_v4().to_string());
     let mut enrollment = Enrollment::default();
-    let mut notifications = events.subscribe();
     loop {
         tokio::select! {
             _ = client.incoming_closed() => return Ok(()),
             Some((message, responder)) = requests.recv() => {
-                let attached = enrollment.client.is_some();
                 let result = enrollment.request(message, &connection, &sender).await;
-                if !attached && enrollment.client.is_some() {
-                    notifications = events.subscribe();
-                }
                 responder.respond_with_result(result.map_err(failure))?;
             }
             next = notifications.recv(), if enrollment.client.is_some() => {
