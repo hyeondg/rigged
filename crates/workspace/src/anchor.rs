@@ -14,7 +14,7 @@ pub(super) struct AnchoredRange {
     anchors: Anchors,
 }
 
-impl Thread {
+impl ThreadView<'_> {
     pub(super) fn original_range(
         &self,
         doc: &LoroDoc,
@@ -61,7 +61,7 @@ pub(super) fn validate_anchored_range(
     )
 }
 
-impl Thread {
+impl ThreadView<'_> {
     pub(super) fn resolve_range(&self, doc: &LoroDoc, range: &AnchoredRange) -> Result<Value> {
         let view = self.projected(doc, &range.document_id.to_string())?;
         self.resolve_in(doc, range, &view)

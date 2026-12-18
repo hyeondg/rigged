@@ -188,7 +188,15 @@ impl Manager {
         let mut documents = BTreeMap::new();
         let mut source_uri = None;
         let mut bytes = 0;
-        for document in workspace.primary().head().unambiguous_documents() {
+        let snapshot = match workspace.primary().cached_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("failed to prepare LSP workspace snapshot: {error}");
+                page["coverage"]["lsp"] = "unavailable".into();
+                return None;
+            }
+        };
+        for document in snapshot.unambiguous_documents() {
             let path = document.path.to_str()?;
             if !self
                 .provider(path)

@@ -426,7 +426,7 @@ impl Report {
                 let mut region = json!({"document_id":document.id,"path":document.path,"document_hash":document.content_hash,
                     "document_version":link.version,"range":range,"seed":seed});
                 if range.end - range.start <= remaining {
-                    let mut preview = workspace.primary_mut().selection_context(seed, semantics)?;
+                    let mut preview = workspace.primary().selection_context(seed, semantics)?;
                     preview["text"] = preview["root"]["text"].take();
                     preview
                         .as_object_mut()

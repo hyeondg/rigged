@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::cell::RefCell;
 
 use anyhow::ensure;
 use loro::ContainerID;
@@ -10,7 +10,6 @@ use super::*;
 #[derive(Clone)]
 pub struct ThreadSnapshot {
     version: Version,
-    pub(super) annotation_indexes: BTreeMap<DocumentId, super::annotation::AnnotationIndex>,
     pub(super) attachments: super::annotation::AnnotationDirectory,
     pub(super) documents: BTreeMap<DocumentId, Arc<Document>>,
 }
@@ -19,7 +18,7 @@ impl ThreadSnapshot {
     pub(super) fn project(
         doc: &LoroDoc,
         workspace_id: WorkspaceId,
-        thread_id: ThreadId,
+        version: Version,
         previous: Option<&Self>,
         staged: Option<&Arc<Document>>,
         refresh: impl Fn(&str) -> bool,
@@ -88,8 +87,7 @@ impl ThreadSnapshot {
             }
         }
         Ok(Self {
-            version: Version::current(thread_id, doc),
-            annotation_indexes: BTreeMap::new(),
+            version,
             attachments,
             documents,
         })
@@ -125,24 +123,108 @@ impl ThreadSnapshot {
             !doc.retired && doc.path_candidates.len() == 1 && !conflicts.contains(&doc.path)
         })
     }
+}
 
-    pub(super) fn publish(&mut self, mut next: Self, method: Method, document_id: Option<&str>) {
-        next.annotation_indexes = std::mem::take(&mut self.annotation_indexes);
+struct CachedProjection {
+    snapshot: Arc<ThreadSnapshot>,
+    indexes: BTreeMap<DocumentId, annotation::AnnotationIndex>,
+}
+
+/// The workspace owns these entries. A reader can keep its snapshot across
+/// an eviction or publication without retaining mutable annotation indexes.
+#[derive(Default)]
+pub(super) struct ProjectionCache {
+    entries: RefCell<BTreeMap<ThreadId, CachedProjection>>,
+}
+
+impl ProjectionCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.get_mut().clear();
+    }
+
+    fn get(&self, id: ThreadId) -> Option<Arc<ThreadSnapshot>> {
+        self.entries
+            .borrow()
+            .get(&id)
+            .map(|entry| Arc::clone(&entry.snapshot))
+    }
+
+    pub(super) fn snapshot(&self, thread: &Thread) -> Result<Arc<ThreadSnapshot>> {
+        if let Some(snapshot) = self.get(thread.id())
+            && snapshot.version() == thread.head_version()
+        {
+            return Ok(snapshot);
+        }
+        // A resident parent may have advanced since the fork. Use it only as
+        // a sharing hint. Document::project checks each file against the child.
+        let parent = thread.parent().and_then(|(id, _)| self.get(id));
+        let snapshot = Arc::new(thread.project_version(thread.head_version(), parent.as_deref())?);
+        self.entries.borrow_mut().insert(
+            thread.id(),
+            CachedProjection {
+                snapshot: Arc::clone(&snapshot),
+                indexes: BTreeMap::new(),
+            },
+        );
+        Ok(snapshot)
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        next: ThreadSnapshot,
+        method: Method,
+        document_id: Option<DocumentId>,
+    ) {
+        let entries = self.entries.get_mut();
+        let id = next.version.thread_id();
+        let mut indexes = entries
+            .remove(&id)
+            .map(|entry| entry.indexes)
+            .unwrap_or_default();
         match method {
             Method::AnnotationReply | Method::AnnotationSetStatus | Method::DocumentRename => {}
-            // A rebind can supersede any number of claims in different documents.
-            Method::AnnotationRebind => next.annotation_indexes.clear(),
-            _ => {
-                if let Some(id) =
-                    document_id.and_then(|id| DocumentId::parse(id, "document_id").ok())
-                {
-                    next.annotation_indexes.remove(&id);
-                } else {
-                    next.annotation_indexes.clear();
+            // Rebinding can supersede claims in several documents.
+            Method::AnnotationRebind => indexes.clear(),
+            _ => match document_id {
+                Some(id) => {
+                    indexes.remove(&id);
                 }
-            }
+                None => indexes.clear(),
+            },
         }
-        *self = next;
+        entries.insert(
+            id,
+            CachedProjection {
+                snapshot: Arc::new(next),
+                indexes,
+            },
+        );
+    }
+
+    pub(super) fn index(
+        &self,
+        version: &Version,
+        document: DocumentId,
+    ) -> Option<annotation::AnnotationIndex> {
+        let entries = self.entries.borrow();
+        let entry = entries.get(&version.thread_id())?;
+        if entry.snapshot.version() != version {
+            return None;
+        }
+        entry.indexes.get(&document).cloned()
+    }
+
+    pub(super) fn insert_index(
+        &self,
+        version: &Version,
+        document: DocumentId,
+        index: annotation::AnnotationIndex,
+    ) {
+        if let Some(entry) = self.entries.borrow_mut().get_mut(&version.thread_id())
+            && entry.snapshot.version() == version
+        {
+            entry.indexes.insert(document, index);
+        }
     }
 }
 
@@ -179,32 +261,73 @@ pub(super) fn advances(doc: &LoroDoc, before: &Version, after: &Version) -> Resu
     Ok(false)
 }
 
-impl Thread {
-    /// Latest published file and annotation state. Clone it to keep a node across writes.
-    pub fn head(&self) -> &ThreadSnapshot {
-        &self.head
+impl ThreadView<'_> {
+    /// Reuse the workspace's latest published projection, rebuilding it on a miss.
+    pub fn cached_snapshot(&self) -> Result<Arc<ThreadSnapshot>> {
+        self.projections.snapshot(self.thread)
     }
 
-    /// Resolves a published revision to its content node. Service-only revisions
-    /// share the preceding node. Detached edits and foreign revisions are rejected.
-    pub fn snapshot_at(&self, revision: &Version) -> Result<Cow<'_, ThreadSnapshot>> {
-        self.require_published(revision)?;
-        self.snapshot_for_checkout(&self.checkout(revision)?)
-    }
-
-    pub(super) fn snapshot_for_checkout(&self, doc: &LoroDoc) -> Result<Cow<'_, ThreadSnapshot>> {
+    pub(super) fn snapshot_for_checkout(&self, doc: &LoroDoc) -> Result<Arc<ThreadSnapshot>> {
         let revision = Version::current(self.id(), doc);
-        if &revision == self.head.version() || revision == self.current_version() {
-            return Ok(Cow::Borrowed(self.head()));
+        if self.is_head_checkout(&revision) {
+            return self.cached_snapshot();
         }
-        let mut node = self.validate_project_at(doc, None, |_| true)?;
-        node.version = self.content_version(&revision)?;
-        Ok(Cow::Owned(node))
+        Ok(Arc::new(ThreadSnapshot::project(
+            doc,
+            self.workspace_id,
+            self.content_version(&revision)?.clone(),
+            None,
+            None,
+            |_| true,
+        )?))
+    }
+}
+
+impl Thread {
+    /// Metadata-only publications leave the last content checkout unchanged.
+    pub fn head_version(&self) -> &Version {
+        self.content_through(self.deltas())
     }
 
-    pub(super) fn restore_head_version(&mut self) -> Result<()> {
-        self.head.version = self.content_version(self.head.version())?;
-        Ok(())
+    fn content_through<'a>(&'a self, prefix: &'a [Delta]) -> &'a Version {
+        prefix
+            .iter()
+            .rev()
+            .find(|delta| delta.content_changed)
+            .map_or(self.origin(), Delta::version)
+    }
+
+    /// A detached or staged Loro checkout must never read the committed cache.
+    pub(super) fn is_head_checkout(&self, revision: &Version) -> bool {
+        revision == self.deltas().last().map_or(self.origin(), Delta::version)
+            || revision == self.head_version()
+    }
+
+    fn project_version(
+        &self,
+        version: &Version,
+        previous: Option<&ThreadSnapshot>,
+    ) -> Result<ThreadSnapshot> {
+        let doc = self.checkout(version)?;
+        ThreadSnapshot::project(
+            &doc,
+            self.workspace_id,
+            version.clone(),
+            previous,
+            None,
+            |_| true,
+        )
+    }
+
+    /// Reconstruct the last published content using only this Thread's history.
+    pub fn snapshot(&self) -> Result<ThreadSnapshot> {
+        self.project_version(self.head_version(), None)
+    }
+
+    /// Only published versions can select content. A service-only revision
+    /// resolves to the preceding content publication or the Thread origin.
+    pub fn snapshot_at(&self, revision: &Version) -> Result<ThreadSnapshot> {
+        self.project_version(self.content_version(revision)?, None)
     }
 
     /// Returns the previous content publication on this Thread. At the
@@ -227,14 +350,9 @@ impl Thread {
         ))
     }
 
-    fn content_version(&self, revision: &Version) -> Result<Version> {
+    fn content_version(&self, revision: &Version) -> Result<&Version> {
         let count = self.published_len(revision)?;
-        Ok(self.deltas()[..count]
-            .iter()
-            .rev()
-            .find(|delta| delta.content_changed)
-            .map_or(self.origin(), Delta::version)
-            .clone())
+        Ok(self.content_through(&self.deltas()[..count]))
     }
 }
 
@@ -304,12 +422,127 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn only_file_and_annotation_publications_advance_the_edge() -> Result<()> {
+    fn eviction_rebuilds_content_and_indexes_at_the_last_content_delta() -> Result<()> {
         let mut owner = TestWorkspace::new();
-        let root = owner.workspace.primary().head().version().clone();
         let file = owner.create("file.rs", "abc");
         let id = string(&file, "document_id")?;
-        let opened = owner.workspace.primary().head().clone();
+        let note = owner.request(
+            Method::AnnotationCreate,
+            json!({
+                "document_id":id, "version":file["version"], "start":1, "end":2, "body":"question"
+            }),
+        );
+        let annotation = string(&note, "annotation_id")?;
+        let record = uuid();
+        owner.workspace.edit_primary().put_record(
+            "assignments",
+            &record,
+            json!({"assignment_id":record}),
+        )?;
+        let thread = owner.workspace.primary();
+        let revision = thread.current_version();
+        let pinned = thread.cached_snapshot()?;
+        let spans = thread.annotations_in(id, &revision, 0..3)?;
+        let discussion = thread.annotation(annotation, None)?;
+        assert_eq!(spans.len(), 1);
+        assert_ne!(pinned.version(), &revision);
+        let document = owner.read(id);
+        assert!(
+            thread
+                .projections
+                .index(pinned.version(), document.id)
+                .is_some()
+        );
+
+        owner.workspace.evict_projections();
+        let thread = owner.workspace.primary();
+        assert_eq!(thread.snapshot()?.version(), pinned.version());
+        assert_eq!(thread.snapshot_at(&revision)?.version(), pinned.version());
+        assert!(thread.projections.entries.borrow().is_empty());
+        let rebuilt = thread.cached_snapshot()?;
+        assert!(!Arc::ptr_eq(&pinned, &rebuilt));
+        assert_eq!(rebuilt.version(), pinned.version());
+        assert_eq!(owner.read(id).version, revision);
+        assert_eq!(thread.annotation(annotation, None)?, discussion);
+        assert_eq!(thread.annotations_in(id, &revision, 0..3)?, spans);
+        assert!(
+            thread
+                .projections
+                .index(pinned.version(), document.id)
+                .is_some()
+        );
+
+        owner.workspace.evict_projections();
+        owner.request(
+            Method::DocumentEdit,
+            json!({
+                "document_id":id, "base_version":revision,
+                "edits":[{"start":0,"end":1,"text":"X"}]
+            }),
+        );
+        assert_eq!(owner.read(id).text(), "Xbc");
+        assert_eq!(pinned.documents().next().context("file")?.text(), "abc");
+        Ok(())
+    }
+
+    #[test]
+    fn fork_shares_unchanged_documents_but_recovers_from_its_own_history() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("file.rs", "base");
+        let other = owner.create("other.rs", "unchanged");
+        let id = string(&file, "document_id")?;
+        let other_id = string(&other, "document_id")?;
+        let base = owner.read(id);
+        let shared = owner.read(other_id);
+        let fork = owner.request(Method::ThreadFork, json!({}));
+        let child_id = string(&fork, "thread_id")?;
+        let child = owner.workspace.child(child_id)?;
+        assert!(child.deltas().is_empty());
+        assert_eq!(child.cached_snapshot()?.version(), child.origin());
+        let inherited = child.document(id, None)?;
+        assert_ne!(inherited.version, base.version);
+        assert!(Arc::ptr_eq(&inherited.document, &base.document));
+
+        owner.request(
+            Method::DocumentEdit,
+            json!({
+                "thread_id":child_id, "document_id":id, "base_version":fork["version"],
+                "edits":[{"start":0,"end":4,"text":"child"}]
+            }),
+        );
+        let child = owner.workspace.child(child_id)?;
+        assert!(!Arc::ptr_eq(
+            &child.document(id, None)?.document,
+            &base.document
+        ));
+        assert!(Arc::ptr_eq(
+            &child.document(other_id, None)?.document,
+            &shared.document
+        ));
+        assert_eq!(owner.read(id).text(), "base");
+        owner.edit(other_id, 0..9, "parent");
+        owner.workspace.evict_projections();
+        assert_eq!(owner.read(other_id).text(), "parent");
+        let child = owner.workspace.child(child_id)?;
+        assert_eq!(child.document(id, None)?.text(), "child");
+        assert_eq!(child.document(other_id, None)?.text(), "unchanged");
+        assert_eq!(
+            child
+                .document(id, Some(&inherited.version.to_string()))?
+                .text(),
+            "base"
+        );
+        assert_eq!(inherited.text(), "base");
+        Ok(())
+    }
+
+    #[test]
+    fn only_file_and_annotation_publications_advance_the_edge() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let root = owner.workspace.primary().head_version().clone();
+        let file = owner.create("file.rs", "abc");
+        let id = string(&file, "document_id")?;
+        let opened = owner.workspace.primary().cached_snapshot()?;
         assert_eq!(
             owner
                 .workspace
@@ -326,16 +559,16 @@ mod tests {
         )?;
         let revision = owner.workspace.primary().current_version();
         assert_ne!(&revision, opened.version());
-        assert_eq!(owner.workspace.primary().head().version(), opened.version());
+        assert_eq!(owner.workspace.primary().head_version(), opened.version());
         owner.restart();
-        assert_eq!(owner.workspace.primary().head().version(), opened.version());
+        assert_eq!(owner.workspace.primary().head_version(), opened.version());
         let note = owner.request(
             Method::AnnotationCreate,
             json!({
                 "document_id":id, "version":revision, "start":0, "end":1, "body":"question"
             }),
         );
-        let annotated = owner.workspace.primary().head().version().clone();
+        let annotated = owner.workspace.primary().head_version().clone();
         let agent = owner.workspace.store().agent_actor("reviewer", None);
         let reply = owner.workspace.edit_primary().request_with_receipt(
             Method::AnnotationReply,
@@ -346,12 +579,12 @@ mod tests {
         )?;
         let replied = Version::parse(string(&reply, "version")?)?;
         owner.edit(id, 0..1, "a");
-        let replaced = owner.workspace.primary().head().version().clone();
+        let replaced = owner.workspace.primary().head_version().clone();
         assert_ne!(replaced, replied);
         owner.restart();
         let thread = owner.workspace.primary();
         assert_eq!(thread.snapshot_at(&revision)?.version(), opened.version());
-        let mut cursor = Some(thread.head().version().clone());
+        let mut cursor = Some(thread.head_version().clone());
         for expected in [&replaced, &replied, &annotated, opened.version(), &root] {
             let node = thread.snapshot_at(&cursor.context("missing predecessor")?)?;
             assert_eq!(node.version(), expected);
@@ -371,7 +604,7 @@ mod tests {
     fn child_chain_stops_at_its_initial_snapshot() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let file = owner.create("file.rs", "abc");
-        let base = owner.workspace.primary().head().version().clone();
+        let base = owner.workspace.primary().head_version().clone();
         let child = owner.request(Method::ThreadFork, json!({"version":base}));
         let child_id = string(&child, "thread_id")?;
         let initial = Version::parse(string(&child, "version")?)?;
@@ -390,7 +623,7 @@ mod tests {
         assert_eq!(pin.0, parent);
         assert_eq!(pin.1.context("parent Delta")?.to_string(), file["delta_id"]);
         assert_eq!(
-            thread.previous_version(thread.head().version())?,
+            thread.previous_version(thread.head_version())?,
             Some(initial.clone())
         );
         let first = thread.snapshot_at(&initial)?;
@@ -415,9 +648,9 @@ mod tests {
             )
             .expect_err("stale primary advanced");
         assert!(error.to_string().contains("stale_version"));
-        assert_eq!(stale.primary().head().version(), &before);
+        assert_eq!(stale.primary().head_version(), &before);
         owner.restart();
-        let head = owner.workspace.primary().head();
+        let head = owner.workspace.primary().cached_snapshot()?;
         assert_eq!(
             owner.workspace.primary().previous_version(head.version())?,
             Some(before)
@@ -437,11 +670,11 @@ mod tests {
         let version = instance.workspace.primary.current_version().to_string();
         let original = instance
             .workspace
-            .primary
+            .primary()
             .projected(&instance.workspace.primary.doc, id)?;
         let unrelated = instance
             .workspace
-            .primary
+            .primary()
             .projected(&instance.workspace.primary.doc, other)?;
 
         assert_eq!(original.text_in(1..8)?, "한🙂");
@@ -462,7 +695,7 @@ mod tests {
             &original,
             &instance
                 .workspace
-                .primary
+                .primary()
                 .projected(&instance.workspace.primary.doc, id)?
         ));
         instance.edit(id, 1..8, "c");
@@ -470,7 +703,7 @@ mod tests {
             &unrelated,
             &instance
                 .workspace
-                .primary
+                .primary()
                 .projected(&instance.workspace.primary.doc, other)?
         ));
         assert_eq!(instance.read(id).text(), "ac\n");
@@ -482,7 +715,7 @@ mod tests {
         assert_eq!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .document(id, Some(&version))?
                 .text(),
             "a한🙂\n"
@@ -498,7 +731,7 @@ mod tests {
         let id = string(&document, "document_id")?;
         let before = instance
             .workspace
-            .primary
+            .primary()
             .projected(&instance.workspace.primary.doc, id)?;
         instance.workspace.store.connection.execute_batch(
             "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON workspace_receipts
@@ -521,15 +754,17 @@ mod tests {
         );
         assert_eq!(
             &instance.workspace.primary.current_version(),
-            instance.workspace.primary.head().version()
+            instance.workspace.primary.head_version()
         );
         assert!(Arc::ptr_eq(
             &before,
             &instance
                 .workspace
-                .primary
+                .primary()
                 .projected(&instance.workspace.primary.doc, id)?
         ));
+        assert_eq!(instance.read(id).text(), "before");
+        instance.workspace.evict_projections();
         assert_eq!(instance.read(id).text(), "before");
         instance.restart();
         assert_eq!(instance.read(id).text(), "before");

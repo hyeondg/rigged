@@ -25,7 +25,7 @@ pub fn prepare(
     let thread = if input.get("thread_id").is_some() {
         workspace.thread(string(input, "thread_id")?)?
     } else {
-        workspace.primary_mut()
+        workspace.primary()
     };
     let child = thread.parent().is_some();
     let mut fields = input

@@ -77,7 +77,7 @@ scheduling revisions remain numeric where their own contracts require it.
 | Route to a Thread | `ThreadId` | `thread_id` |
 | Select a parent checkout | `Identifier<ThreadId>` | `parent.thread_id`, `parent.version` |
 | Reopen a document | `Identifier<DocumentId>` | `document_id`, `version` on the selected Thread |
-| Read the content node | `ThreadSnapshot` | Pin the corresponding version for file and annotation reads. |
+| Read the content node | `Thread::head_version()` and `ThreadSnapshot` | A service-only Delta can advance `thread.read.version` while files and annotations retain their previous content version. |
 
 A standalone `Identifier` serializes as `{"uuid":"…","version":"…"}`.
 Existing endpoints keep their field names. The owner verifies the version

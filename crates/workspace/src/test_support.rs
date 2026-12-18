@@ -45,7 +45,7 @@ impl TestWorkspace {
     }
 
     pub(super) fn read(&self, id: &str) -> DocumentView {
-        self.workspace.primary.document(id, None).unwrap()
+        self.workspace.primary().document(id, None).unwrap()
     }
 
     pub(super) fn edit(&mut self, id: &str, range: Range<usize>, text: &str) -> Value {

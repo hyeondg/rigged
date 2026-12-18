@@ -107,8 +107,10 @@ flowchart TD
 ```
 
 A [Thread](../../crates/workspace/src/thread.rs) owns its Loro document,
-current [ThreadSnapshot](../../crates/workspace/src/projection.rs) and local
-undo state. Its immutable `origin` combines the routing UUID and starting
+local Deltas and undo state. The latest Delta marked `content_changed`
+selects the content frontier. If none exists the Thread uses its origin.
+The [ThreadSnapshot](../../crates/workspace/src/projection.rs) at that
+frontier can be reconstructed from the Loro document. Its immutable `origin` combines the routing UUID and starting
 Loro frontiers. In this example the child’s origin is C0 and its parent
 link identifies P2. Solid arrows show local snapshot order. The dashed link records ancestry. The child origin has
 no local predecessor. Follow the immutable parent pin to continue traversal.
@@ -122,9 +124,12 @@ neither the log nor the projection.
 The workspace owns the SQLite connection. A `WorkspaceSession` borrows the
 store and a selected Thread while processing a command. The transaction
 compares the previous revision, stores the new checkpoint, Delta and receipt,
-and commits before the Thread appends the Delta and publishes its head.
-On reopen, the owner validates the local log against the checkpoint. Content
-traversal skips Deltas whose `content_changed` flag is false.
+and commits before the Thread appends the Delta and the workspace caches
+the new projection. On reopen, the owner validates the local log against
+the checkpoint and rebuilds the projection. Eviction discards the cache
+entry and its annotation indexes. Existing readers retain their immutable
+snapshots. A child can share an immutable file with its parent only after
+verifying the content and file metadata against the child's own checkout.
 
 Suppose B forks from A at A4, then C forks from B at B2. A later edit advances
 B to B3. C still integrates into B using B2 as the base. C's first checkout
@@ -140,7 +145,7 @@ scope check alone.
 | P0 | Derive `inherited_through` from the local log ranges at the pinned ancestor checkouts. A child stores only its direct parent link. | A later parent edit must stay out of a child. A global sequence includes unrelated Threads. |
 | P1 | Consolidate edge decoding in `parent_of`. Parent ordinals decrease toward the primary. On first load, `validate_lineage` checks every native marker against the stored edge and rejects missing or extra markers before caching. | A cold load reads one edge per generation. It opens no ancestor snapshots. Previously tolerated inconsistent snapshots can now fail to open. |
 | P1 | Keep the transaction boundary. `fork_thread` checks the operation fingerprint and replays an existing receipt before resolving an omitted version. `StagedFork::persist` lets a caller publish a dependent run and its fork atomically. | Re-resolving the head on retry can create a second fork at a different base. Separate commits can leave a partial run. |
-| P2 | Keep publication traversal on `Thread`. `ThreadSnapshot` holds the materialized state at a version. | External Rust callers must call `Thread::previous_version(&version)`. Workspace schema 10 requires a fresh database. |
+| P2 | Keep publication traversal on `Thread` and projection caching on `Workspace`. Reconstruct snapshots from the local content frontier. | A staged edit, historical checkout or later parent revision must never replace the committed view. |
 
 #### Choosing the public thread API
 
@@ -149,11 +154,11 @@ scope check alone.
 | Browse | Use [Workspace::request](../../crates/workspace/src/workspace.rs). `thread.list` is workspace-wide and rejects a thread selector. `thread.read` returns the latest revision, including service records. `thread.children` lists direct descendants. For `thread.ancestry`, pass the returned `next` as the next `thread_id`. These queries read SQLite without loading child documents. |
 | Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `WorkspaceSession::cursor` is for workspace change delivery, a separate sequence. |
 | Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally a published `version`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
-| Open state | `Workspace::primary()` and `primary_mut()` select the primary. `thread(id)` loads either kind. `child(id)` requires a child. `WorkspaceSession::request_child` dispatches a supported operation on a bound child. |
-| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` borrows an `Identifier<ThreadId>` containing the direct parent UUID and its pinned `Version`, or `None` for the primary. |
-| Walk snapshots | Start at `Thread::head()`. Resolve each `Thread::previous_version(&version)` with `Thread::snapshot_at(&version)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
+| Open state | `Workspace::primary()`, `thread(id)` and `child(id)` return a `ThreadView`. Use `edit_primary()` or `select(id)` for a write session. `WorkspaceSession::request_child` dispatches a supported operation on a bound child. |
+| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` returns the direct parent ID and optional Delta ID, or `None` for the primary. |
+| Walk snapshots | Start at `Thread::head_version()`. Use `Thread::snapshot()` for an independent reconstruction or `ThreadView::cached_snapshot()` for a shared snapshot. Resolve each `Thread::previous_version(&version)` with `Thread::snapshot_at(&version)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
 | Inspect a node | `ThreadSnapshot::documents()` includes retired and disputed documents. `unambiguous_documents()` selects active files with unique paths. `annotation_bindings()` yields active file and annotation pairs. |
-| Read an exact revision | Use `Thread::current_version()` for receipts and write preconditions. `Thread::document(id, version)` and `documents(version)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. Save `view.identifier()` and reopen it with `thread.document_at(&pin)`. `Thread::annotations_in` takes the view's version and a UTF-8 byte range. |
+| Read an exact revision | Use `Thread::current_version()` for receipts and write preconditions. `ThreadView::document(id, version)` and `documents(version)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. Save `view.identifier()` and reopen it with `thread.document_at(&pin)`. `ThreadView::annotations_in` takes the view's version and a UTF-8 byte range. |
 
 ### Authority and authorship
 

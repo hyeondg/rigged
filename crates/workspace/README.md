@@ -2,8 +2,8 @@
 
 A `Workspace` owns the shared project state. It opens a primary
 `Thread` and loads child Threads on demand. Each Thread has a Loro
-document, an immutable projection of its files and annotations, and a
-local undo history. Editing the workspace leaves project files and editor
+document, a local Delta log and an undo history. The workspace caches
+immutable views of the published files and annotation bindings. Editing the workspace leaves project files and editor
 buffers untouched. Clients decide how and when to display or save a change.
 
 [Workspace reviews](src/review.rs) bind a single-use grant to a document,
@@ -58,8 +58,10 @@ renamed, disputed or reused after retirement.
 
 | Question | API | Detail |
 | --- | --- | --- |
-| Which branch? | `primary`, `thread` or `child` | `child` requires a nonprimary Thread. |
-| What content is published? | `Thread::head` | A `ThreadSnapshot` shares unchanged documents and tracks annotation indexes. |
+| Which branch? | `Workspace::primary`, `thread` or `child` | Each returns a `ThreadView`. Only `child` requires a nonprimary Thread. |
+| Which version identifies the latest content? | `Thread::head_version()` | The last local Delta with `content_changed`, or the origin. |
+| How do I reconstruct content? | `Thread::snapshot()` or `snapshot_at(&version)` | Build an owned `ThreadSnapshot` from retained Loro history. |
+| How do I share current content? | `ThreadView::cached_snapshot()` | Get an `Arc<ThreadSnapshot>` from the workspace, rebuilding on a miss. |
 | What is the current Loro checkout? | `current_version` | Includes service records that may leave the content head unchanged. |
 | How do I walk back? | `Thread::previous_version(&version)` and `Thread::snapshot_at(&version)` | The local chain ends at the branch origin. Continue through `parent` at its pinned version. |
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
@@ -79,11 +81,13 @@ checkout after publication.
 | `origin()` | B0 | B0 | B0 |
 | `deltas().last().map(Delta::version)` | `None` | B1 | B2 |
 | `current_version()` at rest | B0 | B1 | B2 |
-| `head().version()` for files and annotations | B0 | B1 | B1 |
+| `head_version()` for files and annotations | B0 | B1 | B1 |
 
 B0, B1 and B2 stand for opaque versions on the same child. The parent
 checkout lives on a different Thread. Forking from B0 therefore links
-the new child to B with a null parent Delta.
+the new child to B with a null parent Delta. At B2, `snapshot_at(&B2)`
+returns the B1 content. Use B2 as the current revision for write
+preconditions. A document read at B2 carries B2 even if it shares B1's buffer.
 
 A Thread owns a `Vec<Delta>` in admission order. `Thread::deltas()` borrows
 this local sequence. A new Thread starts empty, even when its initial
@@ -101,9 +105,12 @@ writes. The parent may advance later without changing any child's prefix.
 
 [WorkspaceStore](src/workspace.rs) owns the SQLite connection. For writes,
 `Workspace::edit_primary()` or `Workspace::select(id)` borrows the store and
-one Thread in a `WorkspaceSession`. On load, the store reconstructs the
+one Thread along with the projection cache in a `WorkspaceSession`.
+Use `session.view()` for reads during the command. On load, the store reconstructs the
 local sequence and checks its positions, identities and version chain
-against the checkpoint. No database handle is stored in a Thread.
+against the checkpoint. It also verifies that the operations after the last
+content Delta contain no file or annotation changes. No database handle is
+stored in a Thread.
 
 For a history query, [WorkspaceStore::history_at](src/history.rs) follows
 the parent links and finds the length of each included local prefix. It places these ranges
@@ -118,10 +125,25 @@ at sequences 4 and 5 in `thread.history`. `thread.read` reports
 `inherited_through = 3` and `through = 5`. Pass `after = 3` to read just
 the two child Deltas. Each item retains its original ID and version tokens.
 
-[projection.rs](src/projection.rs) orders local content publications on
-one branch. The content head can remain fixed across a service record.
-An offline edit can have an older authored base than the owner's previous
-head. Consult the Delta's base and authored versions for that distinction.
+## Rebuilding and sharing snapshots
+
+The [Delta log](src/thread.rs) identifies published checkouts. The Loro
+history supplies the text, insertion identities, path claims and discussions
+at those frontiers. Replaying Delta metadata alone cannot reproduce them.
+An offline edit can have an older authored base than the previous publication.
+Use the resulting published version to reconstruct its merged content.
+
+The workspace [projection cache](src/projection.rs) keeps at most one
+content snapshot per loaded Thread and builds annotation range indexes
+on demand. The snapshot contains its content version, shared documents
+and a directory of annotation bindings. Historical reads leave the current
+cache intact. A child may share an unchanged document with a resident
+parent after checking the child's own text, path claims and retirement
+state. The child always resolves annotations against its own Loro history.
+
+`Workspace::evict_projections()` releases the workspace's references and
+indexes. Retained snapshots and document views remain valid. The next read
+reconstructs the same content even if the parent has advanced or is absent.
 
 ## How a mutation becomes visible
 
@@ -207,7 +229,7 @@ and restarts the owner with a pending editor journal entry.
 ```sh
 cargo test --locked -p workspace
 cargo test --locked -p workspace thread_id_and_fork_ancestry_are_independent_checks
-cargo test --locked -p workspace failed_checkpoint_keeps_the_published_projection
+cargo test --locked -p workspace projection::tests
 cargo build --workspace --locked
 python3 tests/workspace.py
 ```

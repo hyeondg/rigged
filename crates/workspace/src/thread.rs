@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::history::History;
 use super::{
-    Actor, AnnotationId, DeltaId, MutationOrigin, RunId, TaskId, ThreadSnapshot, Workspace,
-    checked, crdt, hash, insert_record, optional_string, read_map, stable_uuid, string,
+    Actor, AnnotationId, DeltaId, MutationOrigin, RunId, TaskId, ThreadView, Workspace, checked,
+    crdt, hash, insert_record, optional_string, read_map, stable_uuid, string,
 };
 use super::{WorkspaceSession, WorkspaceStore};
 
@@ -23,7 +23,6 @@ pub struct Thread {
     parent: Option<(ThreadId, Option<DeltaId>)>,
     pub(super) deltas: Vec<Delta>,
     pub(super) doc: LoroDoc,
-    pub(super) head: ThreadSnapshot,
     pub(super) undo: crdt::UndoState,
 }
 
@@ -155,6 +154,23 @@ impl DeltaMetadata {
 }
 
 impl Thread {
+    pub(super) fn from_document(
+        workspace_id: WorkspaceId,
+        origin: Version,
+        parent: Option<(ThreadId, Option<DeltaId>)>,
+        doc: LoroDoc,
+        deltas: Vec<Delta>,
+    ) -> Self {
+        Self {
+            origin,
+            workspace_id,
+            parent,
+            deltas,
+            doc,
+            undo: Default::default(),
+        }
+    }
+
     /// The checkout before any local Delta, including the fork marker on a child.
     pub fn origin(&self) -> &Version {
         &self.origin
@@ -236,13 +252,13 @@ impl Workspace {
     /// # Errors
     ///
     /// Fails if the ID is invalid or the requested branch cannot be restored.
-    pub fn thread(&mut self, id: &str) -> Result<&mut Thread> {
+    pub fn thread(&mut self, id: &str) -> Result<ThreadView<'_>> {
         self.thread_by_id(ThreadId::parse(id, "thread_id")?)
     }
 
-    pub(super) fn thread_by_id(&mut self, id: ThreadId) -> Result<&mut Thread> {
+    pub(super) fn thread_by_id(&mut self, id: ThreadId) -> Result<ThreadView<'_>> {
         if id == self.primary.id() {
-            Ok(&mut self.primary)
+            Ok(self.primary())
         } else {
             self.load_child(id)
         }
@@ -255,16 +271,22 @@ impl Workspace {
     /// # Errors
     ///
     /// Fails if the ID is malformed or does not identify a loadable child.
-    pub fn child(&mut self, id: &str) -> Result<&mut Thread> {
+    pub fn child(&mut self, id: &str) -> Result<ThreadView<'_>> {
         self.load_child(ThreadId::parse(id, "thread_id")?)
     }
 
-    pub(super) fn load_child(&mut self, key: ThreadId) -> Result<&mut Thread> {
-        Ok(match self.branches.entry(key) {
+    pub(super) fn load_child(&mut self, key: ThreadId) -> Result<ThreadView<'_>> {
+        let thread = match self.branches.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(self.store.load_branch(key)?)
+                let thread = self.store.load_branch(key)?;
+                self.projections.snapshot(&thread)?;
+                entry.insert(thread)
             }
+        };
+        Ok(ThreadView {
+            thread,
+            projections: &self.projections,
         })
     }
 }
@@ -323,9 +345,17 @@ impl WorkspaceStore {
     ) -> Result<Thread> {
         let origin = self.thread_origin(id)?;
         self.validate_lineage(origin.clone(), &doc)?;
-        let deltas = self.load_deltas(&origin, &Version::current(id, &doc))?;
+        let revision = Version::current(id, &doc);
+        let deltas = self.load_deltas(&origin, &revision)?;
         super::validate_stored_ids(&doc)?;
-        Thread::from_document(self.workspace_id, origin, parent, doc, deltas)
+        let thread = Thread::from_document(self.workspace_id, origin, parent, doc, deltas);
+        // A corrupt metadata-only suffix would silently hide committed files on rebuild.
+        let content = thread.head_version();
+        ensure!(
+            content == &revision || !super::projection::advances(&thread.doc, content, &revision)?,
+            "storage: content changes after the last content Delta"
+        );
+        Ok(thread)
     }
 
     fn validate_lineage(&self, mut origin: Version, doc: &LoroDoc) -> Result<()> {
@@ -367,30 +397,6 @@ impl WorkspaceStore {
             "storage: unexpected fork marker"
         );
         Ok(())
-    }
-}
-
-impl Thread {
-    fn from_document(
-        workspace_id: WorkspaceId,
-        origin: Version,
-        parent: Option<(ThreadId, Option<DeltaId>)>,
-        doc: LoroDoc,
-        deltas: Vec<Delta>,
-    ) -> Result<Self> {
-        let head =
-            ThreadSnapshot::project(&doc, workspace_id, origin.thread_id(), None, None, |_| true)?;
-        let mut thread = Self {
-            origin,
-            workspace_id,
-            parent,
-            deltas,
-            doc,
-            head,
-            undo: Default::default(),
-        };
-        thread.restore_head_version()?;
-        Ok(thread)
     }
 }
 
@@ -569,7 +575,8 @@ impl Thread {
         )?;
         Ok(StagedFork::new(receipt, snapshot))
     }
-
+}
+impl ThreadView<'_> {
     pub(super) fn worktree_list(&self, input: &Value) -> Result<Value> {
         let root = self.root_id();
         if let Some(requested) = input.get("root_id") {
@@ -880,7 +887,8 @@ mod tests {
         )?;
         doc.commit();
         let origin = Version::current(workspace.primary_thread_id(), &doc);
-        let thread = Thread::from_document(workspace, origin.clone(), None, doc, Vec::new())?;
+        let thread = Thread::from_document(workspace, origin.clone(), None, doc, Vec::new());
+        assert_eq!(thread.snapshot()?.version(), &origin);
         assert_eq!(thread.id(), workspace.primary_thread_id());
         assert_eq!(thread.origin(), &origin);
         assert_eq!(thread.current_version(), origin);
@@ -1009,7 +1017,7 @@ mod tests {
         assert_eq!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .document(doc, Some(string(&items[3], "authored_version")?))?
                 .text(),
             "aV!b"
@@ -1064,7 +1072,8 @@ mod tests {
         );
         for _ in 0..2 {
             assert_eq!(instance.request(Method::DocumentOpen, input.clone()), file);
-            let log = instance.workspace.primary().deltas();
+            let primary = instance.workspace.primary();
+            let log = primary.deltas();
             assert_eq!(log.len(), 2);
             assert_eq!(log[0].id().to_string(), file["delta_id"]);
             assert_eq!(log[0].version().to_string(), file["version"]);
@@ -1104,7 +1113,7 @@ mod tests {
                 .to_string()
                 .contains("injected delta failure")
         );
-        assert!(instance.workspace.primary.documents(None)?.is_empty());
+        assert!(instance.workspace.primary().documents(None)?.is_empty());
         assert!(instance.workspace.primary().deltas().is_empty());
         instance.restart();
         assert_eq!(
@@ -1184,16 +1193,36 @@ mod tests {
         assert_ne!(item["file_id"], replacement["document_id"]);
         let before = instance
             .workspace
-            .primary
+            .primary()
             .document(id, Some(string(item, "base_version")?))?;
         assert!(!before.retired);
         assert_eq!(before.text(), "a");
         assert!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .document(id, Some(string(item, "authored_version")?))?
                 .retired
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_a_content_change_marked_as_metadata_only() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("demo", "first");
+        instance.edit(string(&file, "document_id")?, 0..5, "second");
+        instance.workspace.store.connection.execute_batch(
+            "DROP TRIGGER thread_deltas_no_update;
+             UPDATE thread_deltas SET content_changed=0 WHERE position=2;",
+        )?;
+        let error = Workspace::open(&instance.db, &instance.root)
+            .err()
+            .context("restored stale content")?;
+        assert!(
+            error
+                .to_string()
+                .contains("content changes after the last content Delta")
         );
         Ok(())
     }
@@ -1372,7 +1401,7 @@ mod tests {
         let child_id = string(&child, "thread_id")?;
         let version = string(&parent, "version")?;
         owner
-            .primary_mut()
+            .primary()
             .annotations_in(id, &Version::parse(version)?, 0..6)?;
         let branch = owner.thread(child_id)?;
         let original = branch.current_version();
@@ -1382,17 +1411,17 @@ mod tests {
         assert!(owner.request(Method::DocumentEdit, invalid).is_err());
         let branch = owner.thread(child_id)?;
         assert_eq!(branch.current_version(), original);
-        assert!(branch.head.annotation_indexes.contains_key(&key));
+        assert!(owner.projections.index(&original, key).is_some());
         replace(owner, &child, &file, "updated")?;
-        assert!(
-            !owner
-                .thread(child_id)?
-                .head
-                .annotation_indexes
-                .contains_key(&key)
-        );
+        let updated = owner.thread(child_id)?.current_version();
+        assert!(owner.projections.index(&updated, key).is_none());
         assert_eq!(owner.primary().current_version().to_string(), version);
-        assert!(owner.primary().head.annotation_indexes.contains_key(&key));
+        assert!(
+            owner
+                .projections
+                .index(&Version::parse(version)?, key)
+                .is_some()
+        );
         assert_eq!(owner.primary().document(id, None)?.text(), "한글");
         Ok(())
     }
@@ -2090,7 +2119,7 @@ mod history_tests {
     ) -> Result<()> {
         let all = exhaustive(workspace, version, id)?;
         let text = workspace
-            .primary
+            .primary()
             .document(id, Some(&version.to_string()))?
             .text();
         for &Range { start, end } in ranges {
@@ -2112,7 +2141,9 @@ mod history_tests {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let actual = workspace.primary.annotations_in(id, version, start..end)?;
+            let actual = workspace
+                .primary()
+                .annotations_in(id, version, start..end)?;
             assert_eq!(actual, expected, "{id} {version} {start}..{end} {text:?}");
             let mut page = workspace.request(
                 Method::ContextSelection,
@@ -2178,7 +2209,7 @@ mod history_tests {
         assert_eq!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .document(id, Some(&before.to_string()))?
                 .path,
             original
@@ -2187,7 +2218,7 @@ mod history_tests {
         for version in [&before, &after] {
             let spans = instance
                 .workspace
-                .primary
+                .primary()
                 .annotations_in(id, version, 0..4)?;
             assert_eq!(spans.len(), 1);
             assert_eq!(
@@ -2204,7 +2235,7 @@ mod history_tests {
         assert!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .annotations_in(other, &after, 0..4)?
                 .is_empty()
         );
@@ -2239,7 +2270,7 @@ mod history_tests {
                         threads.push(annotate(&mut instance, id, range)?);
                     }
                     3 => {
-                        let note = instance.workspace.primary.annotation(thread, None)?;
+                        let note = instance.workspace.primary().annotation(thread, None)?;
                         let Range { start, end } = history.range(&instance.read(id).text());
                         instance.request(
                             Method::AnnotationRebind,

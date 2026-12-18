@@ -117,7 +117,7 @@ impl WorkspaceSession<'_> {
                 .filter(|value| (1..=3600).contains(value))
                 .context("invalid_params: ttl_seconds must be 1..3600")?,
         };
-        let document = self.document(file, Some(version))?;
+        let document = self.view().document(file, Some(version))?;
         ensure!(
             !document.retired && document.path_candidates.len() == 1,
             "path_conflict: ambiguous or retired source"
@@ -177,7 +177,7 @@ impl WorkspaceSession<'_> {
                 && string(input, "version")? == source.version.to_string(),
             "permission_denied: wrong source"
         );
-        let document = self.document(
+        let document = self.view().document(
             &source.document_id.to_string(),
             Some(&source.version.to_string()),
         )?;
@@ -327,7 +327,7 @@ impl WorkspaceSession<'_> {
                 && self.current_version() == source.version,
             "stale_version: checkout changed"
         );
-        let current = self.document(&file, None)?;
+        let current = self.view().document(&file, None)?;
         ensure!(
             !current.retired
                 && current.path_candidates.len() == 1
@@ -335,8 +335,8 @@ impl WorkspaceSession<'_> {
                 && current.content_hash == source.content_hash,
             "source_mismatch: changed document"
         );
-        self.check_destination(&file, &source.path)?;
-        self.validate_text_base(&file, &version)?;
+        self.view().check_destination(&file, &source.path)?;
+        self.view().validate_text_base(&file, &version)?;
         let edit = json!({
             "op_id":string(input,"op_id")?,
             "document_id":file,

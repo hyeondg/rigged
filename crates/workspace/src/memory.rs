@@ -386,7 +386,7 @@ impl Workspace {
                 .is_none_or(|index| index.revision != revision)
         {
             let branch = self.thread_by_id(thread_id)?;
-            view.search = Some(Search::build(branch, &view, semantics, revision)?);
+            view.search = Some(Search::build(&branch, &view, semantics, revision)?);
         }
         Ok(self.memory.views.entry(thread_id).or_insert(view))
     }
@@ -424,7 +424,7 @@ impl super::WorkspaceStore {
 impl View {
     fn replay(workspace: &super::WorkspaceSession<'_>, version: Version) -> Result<Self> {
         let doc = workspace.checkout(&version)?;
-        let snapshot = workspace.snapshot_for_checkout(&doc)?;
+        let snapshot = workspace.view().snapshot_for_checkout(&doc)?;
         let mut view = Self {
             history: Arc::new(workspace.store.history_at(&version)?),
             version,
@@ -630,7 +630,7 @@ CREATE VIRTUAL TABLE evidence USING fts5(
 
 impl Search {
     fn build(
-        workspace: &super::Thread,
+        workspace: &super::ThreadView<'_>,
         view: &View,
         semantics: &SemanticIndex,
         revision: &str,
@@ -1078,6 +1078,7 @@ mod tests {
         let edited = instance.edit(string(&file, "document_id")?, 0..6, "after");
         let thread = instance.workspace.primary().id();
         for (pin, matches) in [(&file, true), (&edited, false), (&file, true)] {
+            instance.workspace.evict_projections();
             let result = lookup(
                 &mut instance,
                 Method::MemoryRelated,
@@ -1087,6 +1088,7 @@ mod tests {
                 result["items"].as_array().context("items")?.len(),
                 usize::from(matches)
             );
+            assert_eq!(instance.read(string(&file, "document_id")?).text(), "after");
             let views = &instance.workspace.memory.views;
             assert_eq!(views.len(), 1);
             assert_eq!(

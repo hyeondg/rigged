@@ -17,14 +17,14 @@ pub(super) struct AnnotationRecord {
     pub(super) created_at: String,
 }
 
-impl Thread {
+impl WorkspaceSession<'_> {
     pub(super) fn create_annotation(&mut self, annotation: AnnotationRecord) -> Result<Value> {
         let id = annotation.annotation_id;
         let value = checked(serde_json::to_value(annotation)?)?;
         insert_record(&self.doc, "annotations", &id.to_string(), &value)?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, &id.to_string())
+        self.view().annotation_view(&self.doc, &id.to_string())
     }
 
     pub(super) fn reply(
@@ -52,7 +52,7 @@ impl Thread {
         )?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, id)
+        self.view().annotation_view(&self.doc, id)
     }
 
     pub(super) fn rebind(
@@ -68,7 +68,7 @@ impl Thread {
         let observed = self.checkout(&claim.observed)?;
         require_record(&observed, "annotations", id)?;
         validate_supersedes(&observed, "bindings", id, &supersedes)?;
-        let target = capture.resolve(self)?;
+        let target = capture.resolve(&self.view())?;
         let Claim {
             operation, author, ..
         } = claim;
@@ -84,7 +84,7 @@ impl Thread {
         )?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, id)
+        self.view().annotation_view(&self.doc, id)
     }
 
     pub(super) fn set_status(
@@ -130,9 +130,10 @@ impl Thread {
         )?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        self.annotation_view(&self.doc, id)
+        self.view().annotation_view(&self.doc, id)
     }
-
+}
+impl ThreadView<'_> {
     pub(super) fn annotation_view(&self, doc: &LoroDoc, id: &str) -> Result<Value> {
         let annotation: AnnotationRecord =
             serde_json::from_value(require_record(doc, "annotations", id)?)?;
@@ -216,7 +217,7 @@ pub struct AnnotationSpan {
     pub attachment: Attachment,
 }
 
-/// Identifies one candidate location for a discussion returned by [`Thread::annotations_in`].
+/// Identifies one candidate location for a discussion returned by [`ThreadView::annotations_in`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Attachment {
     /// UUID shared by all candidates for the same discussion.
@@ -374,20 +375,13 @@ impl ThreadSnapshot {
     }
 }
 
-impl Thread {
+impl ThreadView<'_> {
     fn build_annotation_index(
         &self,
         doc: &LoroDoc,
         document: &Document,
-        current: bool,
+        directory: &AnnotationDirectory,
     ) -> Result<AnnotationIndex> {
-        let historical;
-        let directory = if current {
-            &self.head.attachments
-        } else {
-            historical = AnnotationDirectory::historical(doc)?;
-            &historical
-        };
         let mut spans = Vec::new();
         for entry in directory.0.get(&document.id).into_iter().flatten() {
             let value = match &entry.claim_id {
@@ -421,7 +415,7 @@ impl Thread {
     /// Fails for an unavailable document or version, invalid byte boundaries,
     /// or an attachment that cannot be projected.
     pub fn annotations_in(
-        &mut self,
+        &self,
         document_id: &str,
         version: &Version,
         range: Range<usize>,
@@ -436,20 +430,24 @@ impl Thread {
     }
 
     pub(super) fn annotation_index(
-        &mut self,
+        &self,
         doc: &LoroDoc,
         document: &Document,
     ) -> Result<AnnotationIndex> {
-        let current = &Version::current(self.id(), doc) == self.head.version();
-        if current && let Some(index) = self.head.annotation_indexes.get(&document.id) {
-            return Ok(index.clone());
+        if !self.is_head_checkout(&Version::current(self.id(), doc)) {
+            return self.build_annotation_index(
+                doc,
+                document,
+                &AnnotationDirectory::historical(doc)?,
+            );
         }
-        let index = self.build_annotation_index(doc, document, current)?;
-        if current {
-            self.head
-                .annotation_indexes
-                .insert(document.id, index.clone());
+        let snapshot = self.cached_snapshot()?;
+        if let Some(index) = self.projections.index(snapshot.version(), document.id) {
+            return Ok(index);
         }
+        let index = self.build_annotation_index(doc, document, &snapshot.attachments)?;
+        self.projections
+            .insert_index(snapshot.version(), document.id, index.clone());
         Ok(index)
     }
 }

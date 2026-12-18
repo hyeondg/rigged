@@ -40,21 +40,19 @@ Its text snapshot supplies byte offsets and line coordinates. The [GPUI SumTree]
 indexes the rope’s chunks and the separate discussion and symbol intervals.
 Teammates supplies the interval summaries and attachment rules.
 
-```text
-ThreadSnapshot(Thread ID, Loro frontier)
-  document ID -> Document(path claims, retirement, hash, BufferSnapshot)
-                   thread SumTree -> thread and binding IDs
-                   symbol SumTree -> occurrences, syntax ranges
-  thread ID -> original evidence, claims, replies and state
-  symbol catalog -> definition candidates and reverse dependencies
-```
+| Owner | Data used by selection queries |
+| --- | --- |
+| `Thread` | Origin, local Delta versions and Loro history for the checkout |
+| `ThreadSnapshot` | Content version, immutable documents and annotation binding directory |
+| Workspace projection cache | Current snapshot per loaded Thread and lazily built annotation range indexes |
+| Semantic provider | Syntax ranges, occurrences, definition candidates and reverse dependencies |
 
-A version pins a Thread ID and Loro frontier. Use stable document IDs throughout.
-Share unchanged immutable roots between versions. A region owns a snapshot
-reference and a byte range. Slice its Rope on demand. Keep a bounded cache
-and reconstruct evicted historical views from retained Loro history. Fork the
-exact frontier or freeze owned projections before leaving the serialized owner.
-A reference clone of the live Loro document can observe future writes.
+A region pins an immutable document and a byte range. Slice its Rope on
+demand. Use the Thread's local publications to locate a retained content
+frontier and Loro to reconstruct an evicted snapshot. Resolve discussion
+records and claims at the requested checkout. Fork the exact frontier or
+freeze owned projections before leaving the serialized owner. A reference
+clone of the live Loro document can observe future writes.
 
 Construct candidate indexes from actual committed text. Publish only after
 the SQLite transaction succeeds. A failed write must leave the previous

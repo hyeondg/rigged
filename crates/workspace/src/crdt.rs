@@ -41,7 +41,8 @@ impl WorkspaceSession<'_> {
     ) -> Result<Value> {
         validate_path(path)?;
         let found: Vec<_> = self
-            .head()
+            .view()
+            .cached_snapshot()?
             .documents()
             .filter(|d| !d.retired && d.path_candidates.iter().any(|p| p == path))
             .collect();
@@ -150,7 +151,7 @@ impl WorkspaceSession<'_> {
             self.doc.set_detached_editing(true);
             self.doc.checkout(base_frontiers)?;
         }
-        let current = self.projected(&self.doc, id)?;
+        let current = self.view().projected(&self.doc, id)?;
         if current.content_hash != edit.before {
             bail!("preimage: wrong source hash")
         }
@@ -169,7 +170,7 @@ impl WorkspaceSession<'_> {
         Ok(view)
     }
 }
-impl Thread {
+impl WorkspaceSession<'_> {
     pub(super) fn apply_edits(
         &mut self,
         mut edits: Vec<Edit<'_>>,
@@ -196,8 +197,8 @@ impl Thread {
         agent: bool,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
-        let current = self.projected(&self.doc, id)?;
-        self.validate_base(id, &current, base)?;
+        let current = self.view().projected(&self.doc, id)?;
+        self.view().validate_base(id, &current, base)?;
         let normalized = text.replace("\r\n", "\n");
         validate_text(&normalized, MAX_BUFFER_BYTES, "replacement text")?;
         let mut edits = [Edit {
@@ -247,7 +248,8 @@ impl Thread {
         *staged = Some(document);
         Ok(result)
     }
-
+}
+impl ThreadView<'_> {
     pub(super) fn validate_base(
         &self,
         id: &str,
@@ -280,21 +282,22 @@ impl Thread {
         }
         Ok(())
     }
-
+}
+impl WorkspaceSession<'_> {
     pub(super) fn rename_document(&mut self, rename: Rename<'_>) -> Result<Value> {
         let id = rename.document.to_string();
         let id = id.as_str();
         self.require_live(id)?;
-        self.document_view(&self.doc, id)?;
+        self.view().document_view(&self.doc, id)?;
         let path = rename.path;
         validate_path(path)?;
-        if self.head().documents().any(|d| {
+        if self.view().cached_snapshot()?.documents().any(|d| {
             !d.retired && d.id.to_string() != id && d.path_candidates.iter().any(|p| p == path)
         }) {
             bail!("path_conflict: another document uses the destination path");
         }
         let observed = self.checkout(&rename.observed)?;
-        self.document_view(&observed, id)?;
+        self.view().document_view(&observed, id)?;
         self.write_rename(
             &self.doc,
             &observed,
@@ -305,7 +308,9 @@ impl Thread {
         )?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?)
+        Ok(serde_json::to_value(
+            self.view().document_view(&self.doc, id)?,
+        )?)
     }
 
     pub(super) fn write_rename(
@@ -335,8 +340,9 @@ impl Thread {
 
     fn enable_text_undo(&mut self, id: DocumentId) {
         self.pause_undo();
-        let manager = self.undo.documents.entry(id).or_insert_with(|| {
-            let mut manager = UndoManager::new(&self.doc);
+        let thread = &mut *self.thread;
+        let manager = thread.undo.documents.entry(id).or_insert_with(|| {
+            let mut manager = UndoManager::new(&thread.doc);
             manager.set_merge_interval(0);
             manager.set_max_undo_steps(100);
             manager.add_exclude_origin_prefix("teammates/meta");
@@ -357,10 +363,11 @@ impl Thread {
         client: Option<ClientId>,
         redo: bool,
     ) -> Result<Value> {
-        let key = self.document_view(&self.doc, id)?.id;
+        let key = self.view().document_view(&self.doc, id)?.id;
         self.pause_undo();
         if let Some(client) = client {
             let ledger = self
+                .thread
                 .undo
                 .clients
                 .get_mut(&(client, key))
@@ -371,16 +378,19 @@ impl Thread {
                 (&mut ledger.undo, &mut ledger.redo)
             };
             let (a, b) = from.back().context("undo_unavailable: empty stack")?;
-            let head = self.doc.state_frontiers();
+            let head = self.thread.doc.state_frontiers();
             // The recorded interval contains only the merged text effect, never metadata.
-            let mut inverse = self.doc.inner().diff(b, a)?;
-            inverse.transform(&self.doc.inner().diff(b, &head)?, true);
-            self.doc.inner().apply_diff(inverse)?;
-            self.doc
+            let mut inverse = self.thread.doc.inner().diff(b, a)?;
+            inverse.transform(&self.thread.doc.inner().diff(b, &head)?, true);
+            self.thread.doc.inner().apply_diff(inverse)?;
+            self.thread
+                .doc
                 .commit_with(CommitOptions::new().origin("teammates/text"));
             from.pop_back();
-            to.push_back((head, self.doc.state_frontiers()));
-            return Ok(serde_json::to_value(self.document_view(&self.doc, id)?)?);
+            to.push_back((head, self.thread.doc.state_frontiers()));
+            return Ok(serde_json::to_value(
+                self.view().document_view(&self.doc, id)?,
+            )?);
         }
         let manager = self
             .undo
@@ -399,7 +409,7 @@ impl Thread {
         manager.pause();
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        let mut value = serde_json::to_value(self.document_view(&self.doc, id)?)?;
+        let mut value = serde_json::to_value(self.view().document_view(&self.doc, id)?)?;
         value["changed"] = changed.into();
         Ok(value)
     }
@@ -437,7 +447,7 @@ mod tests {
         assert_eq!(a.read(id).text(), "a🙂b");
         assert!(
             a.workspace
-                .primary
+                .primary()
                 .validate_text_base(id, doc["version"].as_str().unwrap())
                 .unwrap_err()
                 .to_string()
@@ -465,7 +475,7 @@ mod tests {
         assert_eq!(a.read(second_id).text(), "Bother");
         assert!(
             a.workspace
-                .primary
+                .primary()
                 .annotation(annotation["annotation_id"].as_str().unwrap(), None)
                 .is_ok()
         );
@@ -503,7 +513,7 @@ mod tests {
         );
         let resolved = a
             .workspace
-            .primary
+            .primary()
             .annotation(annotation["annotation_id"].as_str().unwrap(), None)
             .unwrap();
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");

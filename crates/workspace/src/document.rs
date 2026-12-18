@@ -230,13 +230,13 @@ mod tests {
         let mut replica = TestWorkspace::new();
         let file = replica.create("demo.txt", "a한🙂\n");
         let id = string(&file, "document_id")?;
-        let view = replica.workspace.primary.document(id, None)?;
-        let original = replica.workspace.primary.document(id, None)?.document;
+        let view = replica.workspace.primary().document(id, None)?;
+        let original = replica.workspace.primary().document(id, None)?.document;
         assert!(Arc::ptr_eq(&view.document, &original));
         assert!(Arc::ptr_eq(&view.clone().document, &original));
 
         replica.edit(id, 1..8, "");
-        let head = replica.workspace.primary.document(id, None)?;
+        let head = replica.workspace.primary().document(id, None)?;
         assert!(!Arc::ptr_eq(&view.document, &head.document));
         let pin = view.identifier();
         assert_eq!(pin.uuid, head.id);
@@ -266,7 +266,7 @@ mod tests {
         let input = format!("{prefix}\nlast");
         let file = replica.create("demo.txt", &input);
         let id = string(&file, "document_id")?;
-        let initial = replica.workspace.primary.document(id, None)?.document;
+        let initial = replica.workspace.primary().document(id, None)?.document;
         assert_eq!(initial.id, DocumentId::parse(id, "document_id")?);
         assert!(initial.rope().chunks().count() > 1);
         assert_eq!(
@@ -285,14 +285,14 @@ mod tests {
             }),
         )?;
         let expected = format!("a🙂\n{}\n마지막", "a한🙂".repeat(999));
-        let head = replica.workspace.primary.document(id, None)?.document;
+        let head = replica.workspace.primary().document(id, None)?.document;
         assert_eq!(result["text"], expected);
         assert_eq!(result["line_count"], 3);
         assert_eq!(head.content_hash, hash(expected.as_bytes()));
         assert_eq!(head.id, initial.id);
         assert_eq!(initial.snapshot().text(), input);
         replica.restart();
-        let restored = replica.workspace.primary.document(id, None)?.document;
+        let restored = replica.workspace.primary().document(id, None)?.document;
         assert_eq!(restored.id, head.id);
         assert_eq!(restored.snapshot().text(), expected);
         assert_eq!(restored.rope().max_point(), head.rope().max_point());

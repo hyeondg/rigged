@@ -223,11 +223,11 @@ impl Workspace {
             "budget_exceeded: too many source edits"
         );
         let parent = self.select(target)?;
-        let base = parent.document_at(&Identifier {
+        let base = parent.view().document_at(&Identifier {
             uuid: incoming.id,
             version: fork,
         })?;
-        let current = parent.live_file(file)?;
+        let current = parent.view().live_file(file)?;
         ensure!(
             !base.retired && base.path_candidates.len() == 1 && base.byte_length() <= MAX_FILE,
             "path_conflict: unavailable or ambiguous fork base"
@@ -241,7 +241,7 @@ impl Workspace {
             );
             &current.path
         };
-        parent.check_destination(file, path)?;
+        parent.view().check_destination(file, path)?;
         let base_text = base.text();
         let current_text = current.text();
         let (text, conflicts) = merge::merge(&base_text, &current_text, &incoming_text)?;
@@ -279,7 +279,7 @@ impl WorkspaceSession<'_> {
         Ok(json!({"items":items,"done":done,"next":after+items.len()}))
     }
 }
-impl Thread {
+impl ThreadView<'_> {
     fn live_file(&self, file: &str) -> Result<DocumentView> {
         let document = self.document(file, None)?;
         ensure!(
@@ -298,7 +298,7 @@ impl Thread {
         validate_path(path)?;
         ensure!(
             !self
-                .head
+                .cached_snapshot()?
                 .documents
                 .iter()
                 .any(|(id, other)| id.to_string() != file
@@ -438,7 +438,7 @@ impl WorkspaceSession<'_> {
         let file = string(candidate, "file_id")?;
         let id = string(candidate, "candidate_id")?;
         let path = Path::new(string(candidate, "path")?);
-        self.check_destination(file, path)?;
+        self.view().check_destination(file, path)?;
         let staged = self.doc.fork();
         coordinates::replace(
             &staged.get_text(text_root(file)),

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::annotation::AnnotationIndex;
-use super::{AnnotationSpan, DocumentView, Thread, checked, integer, require_record, string};
+use super::{AnnotationSpan, DocumentView, ThreadView, checked, integer, require_record, string};
 
 const PAGE_BYTES: usize = 128 * 1024;
 const PAGE_SIZE: usize = 64;
@@ -122,7 +122,7 @@ impl Discussions {
     }
 }
 
-impl Thread {
+impl ThreadView<'_> {
     /// Collects context for a versioned selection. Set `max_depth` to `0` to skip
     /// semantic lookup or `1` (the default) to use the supplied index.
     ///
@@ -130,7 +130,7 @@ impl Thread {
     ///
     /// Fails for an unsupported depth, an invalid selection, unavailable history,
     /// or a failure while constructing the response.
-    pub fn selection_context(&mut self, mut input: Value, index: &SemanticIndex) -> Result<Value> {
+    pub fn selection_context(&self, mut input: Value, index: &SemanticIndex) -> Result<Value> {
         let depth = input
             .as_object_mut()
             .and_then(|object| object.remove("max_depth"));
@@ -144,7 +144,7 @@ impl Thread {
     }
 
     pub(super) fn context(
-        &mut self,
+        &self,
         method: Method,
         input: &Value,
         provider: Option<&SemanticIndex>,
@@ -389,7 +389,7 @@ mod tests {
             assert!(
                 instance
                     .workspace
-                    .primary
+                    .primary()
                     .selection_context(invalid, &semantic::SemanticIndex::default())
                     .is_err()
             );
@@ -542,7 +542,7 @@ mod tests {
         let seed = json!({"annotation_id":notes[0],"version":version});
         let result = instance
             .workspace
-            .primary
+            .primary()
             .selection_context(seed.clone(), &provider)?;
         assert_eq!(result["root"]["text"], "retr");
         assert_eq!(result["total"], 1);
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(preview["threads"][0]["original"]["quote"], "work");
         let direct = instance
             .workspace
-            .primary
+            .primary()
             .selection_context(target["seed"].clone(), &provider)?;
         assert_eq!(direct["context"], preview["context"]);
         assert_eq!(direct["threads"], preview["threads"]);
@@ -573,7 +573,7 @@ mod tests {
             json!({"annotation_id":notes[1],"body":"later"}),
         );
         instance.edit(id, 0..0, "fn retry() {}\n");
-        let current = instance.workspace.primary.selection_context(
+        let current = instance.workspace.primary().selection_context(
             json!({"version":instance.workspace.primary.current_version(),"annotation_id":notes[0]}),
             &provider,
         )?;
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .selection_context(seed.clone(), &provider)?,
             result
         );
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .selection_context(seed, &symbol_provider()?)?,
             result
         );
@@ -628,7 +628,7 @@ mod tests {
         let mut seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":start,"end":start});
         let result = instance
             .workspace
-            .primary
+            .primary()
             .selection_context(seed.clone(), &provider)?;
         let target = &result["semantic"]["regions"][1];
         assert_eq!(target["name"], "big");
@@ -636,13 +636,13 @@ mod tests {
         assert_eq!(result["semantic"]["truncated"], true);
         let retrieved = instance
             .workspace
-            .primary
+            .primary()
             .selection_context(target["seed"].clone(), &provider)?;
         assert!(string(&retrieved["root"], "text")?.len() > 140_000);
         assert_eq!(retrieved["total"], 0);
         let native = instance
             .workspace
-            .primary
+            .primary()
             .selection_context(seed.clone(), &semantic::SemanticIndex::default())?;
         assert_eq!(native["coverage"]["semantic"], "unconfigured");
         assert_eq!(native["total"], 1);
@@ -651,7 +651,7 @@ mod tests {
         assert!(
             instance
                 .workspace
-                .primary
+                .primary()
                 .selection_context(seed, &provider)
                 .is_err()
         );
@@ -676,6 +676,20 @@ mod benchmark {
     const DOCUMENTS: usize = 1_000;
     const THREADS: usize = 100_000;
     const DENSE: usize = 10_000;
+
+    fn project_fixture(workspace: &mut Workspace) -> Result<()> {
+        let seed = &workspace.primary;
+        workspace.primary = Thread::from_document(
+            seed.workspace_id,
+            seed.current_version(),
+            None,
+            seed.doc.clone(),
+            Vec::new(),
+        );
+        workspace.evict_projections();
+        workspace.primary().cached_snapshot()?;
+        Ok(())
+    }
 
     // Batch directly into Loro. Rewriting a full SQLite checkpoint per record
     // would measure fixture ingestion instead of selection lookup.
@@ -703,10 +717,7 @@ mod benchmark {
                 .insert_utf8(0, &source)?;
         }
         workspace.primary.doc.commit();
-        workspace.primary.head =
-            workspace
-                .primary
-                .validate_project_at(&workspace.primary.doc, None, |_| true)?;
+        project_fixture(workspace)?;
         let call = SOURCE.rfind("retry").context("missing call")?;
         let mut records = Vec::with_capacity(threads);
         for number in 0..documents {
@@ -726,7 +737,7 @@ mod benchmark {
                     _ => SOURCE.len() + index % 180,
                 };
                 if let std::collections::btree_map::Entry::Vacant(slot) = ranges.entry(start) {
-                    slot.insert(workspace.primary.original_range(
+                    slot.insert(workspace.primary().original_range(
                         &workspace.primary.doc,
                         &id,
                         start..start + 5,
@@ -750,10 +761,7 @@ mod benchmark {
         }
         workspace.primary.doc.commit();
         let started = Instant::now();
-        workspace.primary.head =
-            workspace
-                .primary
-                .validate_project_at(&workspace.primary.doc, None, |_| true)?;
+        project_fixture(workspace)?;
         println!(
             "projection_ms={:.3}",
             started.elapsed().as_secs_f64() * 1000.
@@ -795,7 +803,9 @@ mod benchmark {
             let mut native = seed.clone();
             native["max_depth"] = 0.into();
             let cold = Instant::now();
-            let spans = workspace.primary.annotations_in(id, &version, start..end)?;
+            let spans = workspace
+                .primary()
+                .annotations_in(id, &version, start..end)?;
             println!(
                 "{id} cold_interval_ms={:.3} hits={}",
                 cold.elapsed().as_secs_f64() * 1000.,
@@ -803,16 +813,16 @@ mod benchmark {
             );
             assert_eq!(spans.len(), expected);
             measure(&format!("{id} interval"), samples, || {
-                workspace.primary.annotations_in(id, &version, start..end)
+                workspace.primary().annotations_in(id, &version, start..end)
             })?;
             let mut page = workspace
-                .primary
+                .primary()
                 .selection_context(native.clone(), &provider)?;
             assert_eq!(page["total"], expected);
             assert_eq!(page["next"].is_object(), expected > 64);
             measure(&format!("{id} native_page"), samples, || {
                 workspace
-                    .primary
+                    .primary()
                     .selection_context(native.clone(), &provider)
             })?;
             let mut seen = Vec::new();
@@ -843,7 +853,7 @@ mod benchmark {
             assert_eq!(detail["annotation_id"], last.to_string());
             let cold = Instant::now();
             let page = workspace
-                .primary
+                .primary()
                 .selection_context(seed.clone(), &provider)?;
             println!(
                 "{id} cold_syntax_ms={:.3} bytes={}",
@@ -856,12 +866,14 @@ mod benchmark {
                 usize::from(number == 1)
             );
             measure(&format!("{id} syntax_page"), samples, || {
-                workspace.primary.selection_context(seed.clone(), &provider)
+                workspace
+                    .primary()
+                    .selection_context(seed.clone(), &provider)
             })?;
             let target = page["semantic"]["regions"][1]["seed"].clone();
             measure(&format!("{id} cached_target"), samples, || {
                 workspace
-                    .primary
+                    .primary()
                     .selection_context(target.clone(), &provider)
             })?;
         }

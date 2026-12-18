@@ -39,7 +39,7 @@ advances the frontier and preserves the document ID. A metadata write may
 advance the Thread version while the latest content node stays fixed.
 
 `DocumentView::identifier()` captures a pin without retaining a buffer.
-`Thread::document_at(&pin)` reopens it after Thread ID and lineage checks.
+`ThreadView::document_at(&pin)` reopens it after Thread ID and lineage checks.
 The original document can be shared by several views.
 
 | Value | Meaning | Persisted representation |
@@ -75,7 +75,7 @@ therefore pin a single retained project frontier.
 ```rust
 struct DocumentView {
     document: Arc<Document>,
-    version: String,
+    version: Version,
 }
 ```
 
@@ -157,7 +157,7 @@ An annotation separates original evidence, live attachment, and discussion state
 struct OriginalRange {
     document_id: Uuid,
     path: PathBuf,
-    version: String,
+    version: Version,
     start: usize,
     end: usize,
     quote: String,

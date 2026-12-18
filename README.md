@@ -944,6 +944,12 @@ flowchart LR
     A <--> R[ACP agent]
 ```
 
+Each [Thread](crates/workspace/README.md#rebuilding-and-sharing-snapshots)
+uses its local Delta log to select a published version and its Loro history
+to reconstruct the files and annotation bindings. The workspace caches
+these snapshots and their annotation indexes. Eviction leaves history and
+existing readers intact.
+
 Each [Document](crates/workspace/src/document.rs) has a UUID and an immutable
 Zed buffer snapshot. Its Rope uses GPUI SumTree to index UTF-8 bytes, lines
 and UTF-16 positions. Optional Tree-sitter and LSP providers read the same
