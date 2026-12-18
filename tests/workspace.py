@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replicated documents, semantic comments and execution authority over real pipes.
+"""Replicated documents, semantic comments and execution authority over production pipes and sockets.
 
 All agent work uses a local ACP test process. Source files are never modified
 by these tests' sidecars; canonical state is read back from independent replicas.
@@ -7,13 +7,15 @@ by these tests' sidecars; canonical state is read back from independent replicas
 
 from pathlib import Path
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from protocol import fixture_uuid
 import uuid
 import sqlite3
 from protocol import Client
-from shared import BIN, LEGACY
+from shared import BIN, Automation, WorkspaceClient
 from parser_fixtures import RUST_QUERY, rust_language, write_config
 
 
@@ -88,18 +90,6 @@ class WorkspaceFixture(unittest.TestCase):
                 "intent": intent,
             },
         )
-
-    def assign(self, annotation, replacement, **extra):
-        self.a.plan.write_text(
-            json.dumps({"lines": replacement, "delay": extra.pop("delay", 0.05)})
-        )
-        request = dict(
-            op_id=str(uuid.uuid4()),
-            annotation_id=annotation["annotation_id"],
-            agent_id="teammates",
-            **extra,
-        )
-        return self.a.request("annotation.assign", request), request
 
 
 class WorkspaceTests(WorkspaceFixture):
@@ -429,255 +419,215 @@ class WorkspaceTests(WorkspaceFixture):
 
 
 class AssignmentTests(WorkspaceFixture):
-    binary = LEGACY
+    binary = BIN
+
+    def setUp(self):
+        super().setUp()
+        self.a.close()
+        self.database = self.root / "a.sqlite3"
+        self.plan = self.root / "fixture.json"
+        self.start()
+
+    def start(self):
+        root = self.root / "a"
+        socket = self.root / "owner"
+        self.owner = subprocess.Popen(
+            [
+                BIN,
+                "serve",
+                "--db",
+                self.database,
+                "--socket",
+                socket,
+                "--root",
+                root,
+                "--treesitter-config",
+                self.treesitter_config,
+            ]
+        )
+        self.addCleanup(self.owner.wait, 5)
+        self.addCleanup(self.owner.terminate)
+        self.a = WorkspaceClient(socket, "editor", server=self.owner)
+        self.addCleanup(self.a.close)
+        self.controller = Automation(
+            self,
+            root,
+            socket,
+            database=self.database,
+            env=dict(os.environ, TEAMMATES_FIXTURE_PLAN=str(self.plan)),
+        )
+        self.jobs = self.controller.connect(self.a, "editor")
+
+    def stop(self):
+        self.jobs.close()
+        self.controller.stop()
+        self.a.close()
+        self.owner.terminate()
+        self.owner.wait(5)
+
+    def assign(self, note, replacement):
+        self.plan.write_text(json.dumps({"lines": replacement}))
+        request = dict(
+            op_id=str(uuid.uuid4()),
+            annotation_id=note["annotation_id"],
+            agent_id="teammates",
+        )
+        task = self.jobs.call("annotation.assign", **request)
+        result = self.jobs.finish(task)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(task["mode"], "review")
+        self.assertEqual(self.jobs.call("annotation.assign", **request), task)
+        self.assertEqual(self.jobs.pinned(task)["annotation_id"], note["annotation_id"])
+        return task, result["draft"]
+
+    def verify(self, task, draft):
+        thread = self.a.hello["primary_thread_id"]
+        candidate = self.a.call(
+            "integration.prepare",
+            thread_id=thread,
+            file_id=task["file_id"],
+            source_thread_id=task["thread_id"],
+            proposal_id=draft["id"],
+        )
+        handle = dict(thread_id=thread, candidate_id=candidate["candidate_id"])
+        proof = self.a.call("integration.verify", **handle)
+        return dict(
+            **handle, op_id=str(uuid.uuid4()), verification_id=proof["verification_id"]
+        )
 
     def test_assign_two_agents_to_one_thread(self):
         doc = self.open("fn main() {}\n")
         note = self.annotate(doc, "main", body="Review this function.")
         target = {"annotation_id": note["annotation_id"]}
-        rejected = self.a.request_raw(
-            "annotation.assign",
-            dict(target, op_id=fixture_uuid("invalid"), command="./unregistered"),
-        )
-        self.assertEqual(rejected["error"]["code"], "agent_configuration")
-        self.assertEqual(self.a.request("task.list")["tasks"], [])
+        with self.assertRaisesRegex(ValueError, "agent_configuration"):
+            self.jobs.call(
+                "annotation.assign",
+                **target,
+                op_id=fixture_uuid("invalid"),
+                command="./unregistered",
+            )
+        self.assertEqual(self.jobs.call("task.list")["tasks"], [])
         tasks = [
-            self.mutate(self.a, "annotation.assign", dict(target, agent_id=agent))
-            for agent in ("review", "teammates")
+            self.jobs.call(
+                "annotation.assign", **target, agent_id=name, op_id=fixture_uuid(name)
+            )
+            for name in ("review", "teammates")
         ]
         self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
-        self.assertNotEqual(tasks[0]["assignee"]["id"], tasks[1]["assignee"]["id"])
-        self.assertEqual(tasks[0]["assignee"]["name"], "Code Reviewer")
-        for task, status in zip(tasks, ("completed", "awaiting_review")):
-            run = self.a.event("run.completed", task["run_id"])
-            self.assertEqual(run["agent_id"], task["agent_id"])
-            self.assertEqual(run["actor"], task["assignee"])
-            info = self.a.request("task.get", {"task_id": task["id"]})
-            self.assertEqual(info["status"], status)
+        self.assertNotEqual(tasks[0]["actor"]["id"], tasks[1]["actor"]["id"])
+        self.assertEqual(tasks[0]["actor"]["name"], "Code Reviewer")
+        for task in tasks:
+            result = self.jobs.finish(task)
+            self.assertEqual(result["status"], "completed", result)
+            self.assertEqual(bool(result.get("draft")), task["actor_id"] == "teammates")
+            info = self.jobs.call("task.get", task_id=task["id"])
+            self.assertEqual(info["actor"], task["actor"])
+            self.assertEqual(info["status"], "completed")
         self.assertEqual(self.read(doc)["text"], doc["text"])
 
     def test_plain_comments_do_not_dispatch_and_review_assignment_is_once(self):
-        text = "fn main() {}\n"
-        doc = self.open(text)
+        doc = self.open("fn main() {}\n")
         note = self.annotate(doc, "main", body="@teammates Add a comment.")
-        self.assertEqual(self.a.request("task.list")["tasks"], [])
-        task, request = self.assign(note, ["// reviewed", "fn main() {}", ""])
-        self.assertEqual(task["mode"], "review")
-        proposal = self.a.event("run.proposal", task["run_id"])
-        self.a.event("run.completed", task["run_id"])
-        self.assertEqual(self.read(doc)["text"], text)
-        repeat = self.a.request("annotation.assign", request)
-        self.assertEqual(repeat["id"], task["id"])
-        self.assertEqual(len(self.a.request("session.list")["sessions"]), 1)
-        self.assertEqual(proposal["document_id"], doc["document_id"])
-        commit = dict(
-            op_id=str(uuid.uuid4()),
-            proposal_id=proposal["id"],
-            document_id=doc["document_id"],
-            expected_version=proposal["base_version"],
-        )
-        result = self.a.request("proposal.commit", commit)
-        self.assertEqual(result["proposal"]["status"], "applied")
+        self.assertEqual(self.jobs.call("task.list")["tasks"], [])
+        task, draft = self.assign(note, ["// reviewed", "fn main() {}", ""])
+        self.assertEqual(len(self.jobs.call("task.list")["tasks"]), 1)
+        self.assertEqual(self.read(doc)["text"], doc["text"])
+        command = self.verify(task, draft)
+        receipt = self.a.request("integration.commit", command)
+        self.assertEqual(self.a.request("integration.commit", command), receipt)
         self.assertEqual(self.read(doc)["text"], "// reviewed\nfn main() {}\n")
-        self.assertEqual(result, self.a.request("proposal.commit", commit))
-        head = self.a.request("thread.read")
-        deltas = self.a.request("thread.history", head)["items"]
-        edits = [entry for entry in deltas if entry["method"] == "document.replace"]
+        history = self.a.request("thread.history", self.a.request("thread.read"))[
+            "items"
+        ]
+        edits = [delta for delta in history if delta.get("task_id") == task["id"]]
         self.assertEqual(len(edits), 1)
-        self.assertEqual(edits[0]["actor"]["kind"], "agent")
-        self.assertEqual(edits[0]["actor"], task["assignee"])
+        self.assertEqual(edits[0]["actor"], task["actor"])
         self.assertEqual(edits[0]["run_id"], task["run_id"])
-        self.assertEqual(edits[0]["base_version"], commit["expected_version"])
-        self.assertEqual(edits[0]["delta_id"], result["document"]["delta_id"])
-        by_id = {entry["delta_id"]: entry for entry in deltas}
-        human = by_id[doc["delta_id"]]["actor"]
-        self.assertEqual(human["kind"], "human")
-        self.assertEqual(by_id[note["delta_id"]]["actor"], human)
-        activity = [entry for entry in deltas if entry["task_id"] == task["id"]]
-        self.assertEqual(activity[0]["actor"], human)
-        self.assertEqual(activity[0]["discussion_id"], note["annotation_id"])
-        self.assertTrue(any(entry["run_id"] == task["run_id"] for entry in activity))
-        events = self.a.request(
-            "session.events", {"session_id": proposal["session_id"]}
-        )["events"]
-        context = [e for e in events if e["kind"] == "run.context_pinned"][0]["payload"]
-        self.assertTrue(context["available"])
-        self.assertEqual(
-            context["annotations"][0]["annotation_id"], note["annotation_id"]
-        )
-        b = self.client("b")
-        self.sync(self.a, b)
-        self.assertTrue(b.request("task.list")["replicated_assignments"])
-        self.assertEqual(b.request("task.list")["tasks"], [])
-        self.assertEqual(b.request("session.list")["sessions"], [])
+        self.assertEqual(edits[0]["delta_id"], receipt["delta_id"])
+        self.assertEqual(receipt["approver"]["kind"], "human")
+        self.stop()
+        self.a = self.client("a")
+        replica = self.client("b")
+        self.sync(self.a, replica)
+        self.assertEqual(self.read(doc, replica)["text"], self.read(doc)["text"])
+        self.assertIn("error", replica.request_raw("task.list"))
+        self.assertIn("error", replica.request_raw("session.list"))
 
-    def test_direct_grant_is_explicit_scoped_and_rechecked_at_application(self):
-        text = "fn main() {}\n"
-        doc = self.open(text)
-        note = self.annotate(doc, "main", body="@teammates Add a comment.")
-        missing = self.a.request_raw(
-            "annotation.assign",
-            {
-                "op_id": str(uuid.uuid4()),
-                "annotation_id": note["annotation_id"],
-                "mode": "direct",
-                "agent_id": "teammates",
-            },
-        )
-        self.assertEqual(missing["error"]["code"], "permission_denied")
-        grant = self.mutate(
-            self.a,
-            "permission.grant",
-            {"document_id": doc["document_id"], "agent_id": "teammates"},
-        )
-        task, _ = self.assign(
-            note, ["// direct", "fn main() {}", ""], mode="direct", grant_id=grant["id"]
-        )
-        proposal = self.a.event("run.proposal", task["run_id"])
-        self.a.event("run.completed", task["run_id"])
-        self.assertEqual(proposal["status"], "applied")
-        self.assertEqual(self.read(doc)["text"], "// direct\nfn main() {}\n")
-        task, _ = self.assign(
-            note,
-            ["// must review", "fn main() {}", ""],
-            mode="direct",
-            grant_id=grant["id"],
-            delay=0.25,
-        )
-        self.a.request("permission.revoke", {"grant_id": grant["id"]})
-        second = self.a.event("run.proposal", task["run_id"])
-        self.a.event("run.completed", task["run_id"])
-        self.assertEqual(second["status"], "proposed")
-        state = self.a.request("task.get", {"task_id": task["id"]})
-        self.assertEqual(state["status"], "awaiting_review")
-        self.assertIn("permission_denied", state["detail"])
-        self.assertEqual(self.read(doc)["text"], "// direct\nfn main() {}\n")
-
-    def test_stale_review_and_operation_reuse_cannot_overwrite_newer_text(self):
+    def test_direct_grants_cannot_bypass_review(self):
         doc = self.open("fn main() {}\n")
         note = self.annotate(doc, "main")
-        task, _ = self.assign(note, ["fn changed() {}", ""])
-        proposal = self.a.event("run.proposal", task["run_id"])
-        self.a.event("run.completed", task["run_id"])
-        live = self.read(doc)
-        edited = self.edit(live, [{"start": 0, "end": 0, "text": "// concurrent\n"}])
-        failure = self.a.request_raw(
-            "proposal.commit",
-            dict(
-                op_id=str(uuid.uuid4()),
-                proposal_id=proposal["id"],
-                document_id=doc["document_id"],
-                expected_version=proposal["base_version"],
-            ),
+        for option in (
+            dict(mode="direct"),
+            dict(mode="review", grant_id=str(uuid.uuid4())),
+        ):
+            with self.assertRaisesRegex(ValueError, "permission_denied"):
+                self.jobs.call(
+                    "annotation.assign",
+                    op_id=str(uuid.uuid4()),
+                    annotation_id=note["annotation_id"],
+                    agent_id="teammates",
+                    **option,
+                )
+        for method in ("permission.grant", "permission.revoke", "proposal.commit"):
+            for endpoint in (self.jobs, self.a):
+                with self.assertRaises(ValueError):
+                    endpoint.call(method)
+        self.assertFalse(self.jobs.call("task.list")["tasks"])
+        self.assertEqual(self.read(doc)["text"], doc["text"])
+
+    def test_stale_review_cannot_overwrite_newer_text(self):
+        doc = self.open("fn main() {}\n")
+        task, draft = self.assign(self.annotate(doc, "main"), ["fn changed() {}", ""])
+        command = self.verify(task, draft)
+        edited = self.edit(
+            self.read(doc), [dict(start=0, end=0, text="// concurrent\n")]
         )
-        self.assertEqual(failure["error"]["code"], "stale_version")
+        self.assertIn("error", self.a.request_raw("integration.commit", command))
         self.assertEqual(self.read(doc)["text"], edited["text"])
-        self.assertEqual(
-            self.a.request("proposal.get", {"proposal_id": proposal["id"]})["status"],
-            "proposed",
-        )
+        self.assertEqual(self.jobs.finish(task)["draft"]["status"], "proposed")
 
-    def test_canonical_broker_checks_the_materialized_final_newline(self):
-        for name, text, should_apply in [
-            ("without.rs", "old", False),
-            ("with.rs", "old\n", True),
-        ]:
-            doc = self.open(text, name)
-            session = self.a.request("session.open", {"title": "EOF regression"})
-            snapshot = self.a.request(
-                "buffer.capture",
-                {
-                    "session_id": session["id"],
-                    "path": name,
-                    "lines": ["old"],
-                    "endofline": True,
-                    "fileformat": "unix",
-                    "lease": {
-                        "editor_id": "test",
-                        "bufnr": 1,
-                        "generation": "1",
-                        "changedtick": "1",
-                    },
-                },
-            )
-            self.a.plan.write_text(json.dumps({"lines": ["new"]}))
-            run = self.a.request(
-                "run.start",
-                {
-                    "session_id": session["id"],
-                    "snapshot_id": snapshot["id"],
-                    "prompt": "Change old to new.",
-                    "agent_id": "teammates",
-                },
-            )
-            proposal = self.a.event("run.proposal", run["id"])
-            self.a.event("run.completed", run["id"])
-            response = self.a.request_raw(
-                "proposal.commit",
-                {
-                    "op_id": str(uuid.uuid4()),
-                    "proposal_id": proposal["id"],
-                    "document_id": doc["document_id"],
-                    "expected_version": doc["version"],
-                },
-            )
-            if should_apply:
-                self.assertEqual(response["result"]["document"]["text"], "new\n")
-            else:
-                self.assertEqual(response["error"]["code"], "stale_version")
-                self.assertEqual(self.read(doc)["text"], "old")
+    def test_drafts_preserve_the_materialized_final_newline(self):
+        for name, text in [("without.rs", "old"), ("with.rs", "old\n")]:
+            with self.subTest(path=name):
+                doc = self.open(text, name)
+                replacement = text.replace("old", "new")
+                task, draft = self.assign(
+                    self.annotate(doc, "old"), replacement.split("\n")
+                )
+                self.assertEqual("\n".join(draft["base"]["lines"]), text)
+                self.a.request("integration.commit", self.verify(task, draft))
+                self.assertEqual(self.read(doc)["text"], replacement)
 
-    def test_explicit_commit_retry_recovers_before_or_after_the_crdt_effect(self):
-        for phase in ["before_effect", "before_receipt"]:
+    def test_commit_retry_recovers_after_rollback_of_effect_or_receipt(self):
+        for phase, table in [("effect", "workspace_state"), ("receipt", "proposals")]:
             with self.subTest(phase=phase):
                 doc = self.open("fn main() {}\n", phase + ".rs")
-                note = self.annotate(doc, "main")
-                task, _ = self.assign(note, ["// once", "fn main() {}", ""])
-                proposal = self.a.event("run.proposal", task["run_id"])
-                self.a.event("run.completed", task["run_id"])
-                command = dict(
-                    op_id=str(uuid.uuid4()),
-                    proposal_id=proposal["id"],
-                    document_id=doc["document_id"],
-                    expected_version=proposal["base_version"],
+                task, draft = self.assign(
+                    self.annotate(doc, "main"), ["// once", "fn main() {}", ""]
                 )
-                # Fault injection at actual durable boundaries, not a timing
-                # assertion. The sidecar remains the only application writer.
-                with sqlite3.connect(self.root / "a.sqlite3") as db:
-                    if phase == "before_effect":
-                        db.execute(
-                            "CREATE TRIGGER injected_crash BEFORE UPDATE ON workspace_state BEGIN SELECT RAISE(ABORT,'injected effect failure'); END"
-                        )
-                    else:
-                        db.execute(
-                            "CREATE TRIGGER injected_crash BEFORE UPDATE ON proposals WHEN NEW.status='applied' BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END"
-                        )
-                response = self.a.request_raw("proposal.commit", command)
-                self.assertIn("error", response)
-                self.a.close(kill=True)
-                with sqlite3.connect(self.root / "a.sqlite3") as db:
-                    db.execute("DROP TRIGGER injected_crash")
-                self.a = self.client("a")
-                self.assertEqual(
-                    self.a.request("proposal.get", {"proposal_id": proposal["id"]})[
-                        "status"
+                command = self.verify(task, draft)
+                with sqlite3.connect(self.database) as db:
+                    db.execute(
+                        f"CREATE TRIGGER injected_crash BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT,'injected failure'); END"
+                    )
+                self.assertIn(
+                    "injected failure",
+                    self.a.request_raw("integration.commit", command)["error"][
+                        "message"
                     ],
-                    "unknown",
                 )
-                expected = (
-                    "fn main() {}\n"
-                    if phase == "before_effect"
-                    else "// once\nfn main() {}\n"
-                )
-                self.assertEqual(self.read(doc)["text"], expected)
-                recovered = self.a.request("proposal.commit", command)
-                self.assertEqual(recovered["proposal"]["status"], "applied")
-                self.assertEqual(self.read(doc)["text"], "// once\nfn main() {}\n")
+                self.stop()
+                with sqlite3.connect(self.database) as db:
+                    db.execute("DROP TRIGGER injected_crash")
+                self.start()
+                self.assertEqual(self.read(doc)["text"], doc["text"])
+                self.assertEqual(self.jobs.finish(task)["draft"]["status"], "proposed")
+                recovered = self.a.request("integration.commit", command)
                 self.assertEqual(
-                    self.a.request("task.get", {"task_id": task["id"]})["status"],
-                    "applied",
+                    self.a.request("integration.commit", command), recovered
                 )
-                self.assertEqual(recovered, self.a.request("proposal.commit", command))
+                self.assertEqual(self.read(doc)["text"], "// once\nfn main() {}\n")
+                self.assertEqual(self.jobs.finish(task)["draft"]["status"], "applied")
 
 
 if __name__ == "__main__":

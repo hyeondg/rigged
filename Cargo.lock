@@ -3566,32 +3566,6 @@ dependencies = [
  "sha2 0.10.9",
  "store",
  "teammates",
- "tokio",
- "tokio-util",
- "uuid",
- "workspace",
-]
-
-[[package]]
-name = "teammates-legacy"
-version = "0.1.0"
-dependencies = [
- "acp",
- "agent",
- "agent-client-protocol",
- "anyhow",
- "assignment",
- "clap",
- "coordinates",
- "futures-util",
- "protocol",
- "semantic",
- "serde",
- "serde_json",
- "service",
- "sha2 0.10.9",
- "store",
- "teammates",
  "tempfile",
  "tokio",
  "tokio-util",

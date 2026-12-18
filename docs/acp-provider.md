@@ -247,8 +247,8 @@ verification. [The original 92 wire names](../tests/v1-methods.txt) and
 [method inventory](design/acp-v2-methods.md) define the compatibility baseline.
 
 The [production CLI](../crates/teammates/README.md) excludes the
-compatibility runtime and Rig from its dependency graph. Build it alone
-with `cargo build --locked -p teammates`. Use `cargo build --workspace --locked`
-to include the historical test harness. [Automation](../crates/automation/README.md)
+automation runtime and Rig from its dependency graph. Build it alone
+with `cargo build --locked -p teammates`. Use `cargo build --locked` to
+build all three production executables for the process tests. [Automation](../crates/automation/README.md)
 owns job policy and opens an independent ACP v2 connection to each agent.
 No job control operation is exposed as a workspace extension.

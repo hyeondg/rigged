@@ -639,13 +639,16 @@ impl Connection {
             record(&tools.events, kind, params["payload"].clone()).await?;
             return Ok(Value::Null);
         }
+        let permission = callback_permission(method);
+        if let Some(permission) = permission {
+            tools.require(permission)?;
+        }
         if let Some(task) = &mut self.task {
             return task
                 .callback(&tools.events, &self.path, method, params)
                 .await;
         }
-        let permission = callback_permission(method).context("unsupported ACP request")?;
-        tools.require(permission)?;
+        let permission = permission.context("unsupported ACP request")?;
         match permission {
             Permission::ReadFile | Permission::ProposeEdit => {
                 ensure!(

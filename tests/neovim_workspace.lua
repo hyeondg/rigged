@@ -463,7 +463,7 @@ local function agent_review_choices()
 end
 
 local function service()
-  local binary = vim.env.TEAMMATES_LEGACY_BIN or (vim.env.TEAMMATES_BIN and vim.fn.fnamemodify(vim.env.TEAMMATES_BIN, ':h') .. '/teammates-legacy')
+  local binary = vim.env.TEAMMATES_BIN
   if not binary or binary == '' then
     return
   end
@@ -476,9 +476,6 @@ local function service()
   local buf = vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_lines(buf, 0, -1, true, { 'fn main() { println!("사람"); }' })
   local initial = text.from_buffer(buf)
-  local agent_lines = { '// agent revision', 'fn main() { println!("reviewed"); }', '' }
-  vim.env.TEAMMATES_FIXTURE_PLAN = root .. '/edit.json'
-  vim.fn.writefile({ vim.json.encode({ lines = agent_lines }) }, vim.env.TEAMMATES_FIXTURE_PLAN)
   teammates.setup({ root = project, db = database, binary = binary })
   for _, command in ipairs({
     'TeammatesAttach',
@@ -643,24 +640,6 @@ local function service()
     return not uv.kill(peer_pid, 0)
   end, 'the second replica shuts down cleanly')
   vim.api.nvim_set_current_buf(buf)
-  teammates.comment('@teammates Please revise this function.', { line1 = 3, line2 = 3 })
-  await(function()
-    local state = teammates.status()
-    return state.last_assignment
-      and state.latest_proposal
-      and state.proposals[state.latest_proposal]
-      and state.proposals[state.latest_proposal].document_id == document_id
-  end, 'an explicit mention dispatches a reviewed canonical-document task')
-  local proposal = teammates.status().latest_proposal
-  same(teammates.status().last_assignment.mode, 'review', 'annotation assignments default to reviewed proposals')
-  same(text.from_buffer(buf), edited, 'a completed assigned task does not apply before review approval')
-  teammates.apply(proposal)
-  local agent_text = table.concat(agent_lines, '\n')
-  await(function()
-    return teammates.status().proposals[proposal].status == 'applied' and text.from_buffer(buf) == agent_text
-  end, 'reviewed annotation proposal commits through the canonical CRDT endpoint')
-  edited = agent_text
-  vim.api.nvim_set_current_buf(buf)
   teammates.rebind(annotation, { line1 = 2, line2 = 2 })
   await(function()
     for _, thread in ipairs(teammates.status().workspace.documents[buf].annotations) do
@@ -670,19 +649,6 @@ local function service()
     end
     return false
   end, 'an explicit source selection creates a durable rebinding claim')
-  teammates.assign(annotation, { mode = 'direct' })
-  await(function()
-    local state = teammates.status()
-    return state.last_assignment
-      and state.last_assignment.mode == 'direct'
-      and type(state.last_grant) == 'string'
-      and state.latest_proposal ~= proposal
-      and state.proposals[state.latest_proposal].status == 'applied'
-  end, 'explicit direct assignment obtains a scoped grant and applies its canonical proposal')
-  teammates.revoke()
-  await(function()
-    return teammates.status().last_grant == nil
-  end, 'the most recent direct-edit permission can be revoked from Lua')
   same(vim.fn.readfile(path), { 'fn main() { println!("disk"); }' }, 'shared editing leaves disk materialization untouched')
   vim.api.nvim_set_current_buf(buf)
   local parent = rpc('thread.read', {})

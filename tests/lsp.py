@@ -11,7 +11,7 @@ import time
 import unittest
 from protocol import fixture_uuid
 
-from shared import BIN, LEGACY, Client
+from shared import BIN, Automation, Client
 
 
 def span(start, end):
@@ -371,7 +371,12 @@ class LanguageServerTests(LanguageServerFixture):
 
 
 class AssignmentTests(LanguageServerFixture):
-    binary = LEGACY
+    binary = BIN
+
+    def setUp(self):
+        super().setUp()
+        controller = Automation(self, self.root, self.root / "owner.sock")
+        self.jobs = controller.connect(self.a, "editor-one")
 
     def test_assignment_pins_cross_file_context_before_task_record(self):
         focal = self.a.call(
@@ -382,16 +387,16 @@ class AssignmentTests(LanguageServerFixture):
         )
         seed = dict(annotation_id=focal["annotation_id"], version=focal["version"])
         page = self.a.call("context.selection", **seed)
-        task = self.a.call(
+        task = self.jobs.call(
             "annotation.assign",
             annotation_id=focal["annotation_id"],
             op_id=fixture_uuid("assign"),
             agent_id="teammates",
         )
-        self.assertEqual(task["base_version"], focal["version"])
         (self.root / "crash").touch()
         before = (self.root / "methods").read_text()
-        pinned = self.b.call("run.context", run_id=task["run_id"])
+        pinned = self.jobs.pinned(task)
+        self.assertEqual(pinned["selection"]["version"], focal["version"])
         self.assertEqual(pinned["selection"], page)
         self.assertEqual(
             pinned["selection"]["lsp"]["regions"][0]["preview"]["threads"][0][
@@ -412,7 +417,7 @@ class AssignmentTests(LanguageServerFixture):
         delay.touch()
         with concurrent.futures.ThreadPoolExecutor() as pool:
             assignment = pool.submit(
-                self.a.call,
+                self.jobs.call,
                 "annotation.assign",
                 annotation_id=focal["annotation_id"],
                 op_id=fixture_uuid("assign"),
@@ -427,8 +432,8 @@ class AssignmentTests(LanguageServerFixture):
             delay.unlink()
             with self.assertRaisesRegex(ValueError, "unresolved_target"):
                 assignment.result(timeout=4)
-        self.assertEqual(self.b.call("task.list")["tasks"], [])
-        self.assertEqual(self.b.call("session.list")["sessions"], [])
+        self.assertEqual(self.jobs.call("task.list")["tasks"], [])
+        self.assertEqual(self.b.call("thread.children")["items"], [])
 
 
 if __name__ == "__main__":

@@ -166,7 +166,7 @@ Run from the repository root.
 
 ```sh
 cargo test --locked -p agent
-cargo test --locked -p teammates-legacy --test rig_acp
+cargo test --locked -p teammates-automation --test rig_acp
 cargo test --locked -p agent proposal_requires_a_read_and_cannot_replace_an_accepted_draft
 ```
 

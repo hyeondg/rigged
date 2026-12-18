@@ -21,8 +21,9 @@ Both editors enroll a separate [automation client](../../crates/automation/READM
 for assignment, selection, coordination and schedules. It consumes provider
 extensions for pinned context and Memory, holds an independent scheduler lock,
 and retains the colocated receipt and fork transaction. Human review uses
-the private owner's checked child integration path. Production builds exclude
-the [v1 regression harness](../../tests/compat/README.md). The following sections
+the private owner's checked child integration path. Regression tests use the
+[production ACP v2 endpoints](../../tests/acp.py) and the
+[automation client](../../tests/protocol.py). The following sections
 retain the original audit and acceptance criteria.
 
 ### Decisions at a glance
@@ -271,7 +272,7 @@ P0 blocks any production cutover. P1 blocks retirement of a feature's current pa
 | --- | --- | --- |
 | VS Code | [Selection prompt](../../extensions/vscode/src/extension.ts), [task review](../../extensions/vscode/src/review.ts), [journal](../../extensions/vscode/src/core.ts) | One ACP client for agent sessions. A separate provider connection restores the journal and exposes pinned selection, Memory, review and integration. Persist endpoint/account/session independently of workspace identity. |
 | Neovim | [Review](../../lua/teammates/review.lua), [shared owner](../../lua/teammates/shared.lua), [workspace](../../lua/teammates/workspace.lua) | Use the same tested ACP behavior. Preserve extmarks, buffer leases and pending offline chains. Separate comment synchronization from explicit assignment dispatch. |
-| Third-party ACP editors | Current `teammates-legacy acp` adapter | Configure the selected ACP endpoint directly. Connect a compatible provider client or a scoped callback bridge for workspace features. Supply a clear configuration migration. Never silently repurpose a configured chat endpoint as an extension-only responder. |
+| Third-party ACP editors | Retired chat adapter | Configure the selected ACP endpoint directly. Connect a compatible provider client or a scoped callback bridge for workspace features. Supply a clear configuration migration. Never silently repurpose a configured chat endpoint as an extension-only responder. |
 | CLI and context tooling | [CLI](../../crates/teammates/src/main.rs), [context helper](../../.agents/skills/teammates-context/scripts/context.py) | Use provider methods for selection, pages and evidence. Resolve historical `--run` through archive access. Retain private import, export and policy administration separately. |
 | Shared guest and headless operation | [WebSocket guest](../../crates/service/src/websocket.rs), [scheduled work](../../crates/automation/src/schedule.rs) | Preserve restricted guest projections and explicit account revocation. Run automation under a separate trusted client so an editor disconnect need not stop authorized background work. |
 
@@ -302,7 +303,7 @@ Run existing suites as regression evidence, then add the cases below to [CI](../
 | T2 | [Shared owner](../../tests/shared.py), [cross-editor integration](../../.github/workflows/ci.yml) | Disconnect after persistence but before acknowledgment, then retry over the other transport. Verify one receipt, one publication, correct issuer, identical contents and changed-input conflict. Exercise slow readers, cursor gaps and fresh stream recovery with offline edits still queued. |
 | T3 | [Workspace](../../tests/workspace.py), [Thread tests](../../crates/workspace/src/thread.rs), [Memory tests](../../crates/workspace/src/memory.rs) | Fork at a historical version, rename and retire a file, reuse its path, repeat an identical quote and edit then undo. Check child isolation, source identity, inherited bounds and pinned pages across restart. |
 | T4 | [Tree-sitter](../../tests/treesitter.py), [LSP](../../tests/lsp.py) | Query emoji, combining characters and CRLF inputs. Change the file while a lookup runs, kill the server, deny one target and change grammar fingerprints. Verify exact ranges, controlled partial coverage and no stale or unauthorized previews. |
-| T5 | [Command fixture](../../tests/acp_agent.py), [Rig integration](../../tests/compat/tests/rig_acp.rs), [adapter suite](../../tests/acp.py) | Run two prompts in one session and another concurrently. Reorder acknowledgment and idle, interleave IDs, replace chunks, replay empty and populated sessions, retry a key after restart and exercise denied permissions. Validate frames against an independent ACP implementation. |
+| T5 | [Command fixture](../../tests/acp_agent.py), [Rig integration](../../crates/automation/tests/rig_acp.rs), [ACP v2 suite](../../tests/acp.py) | Run two prompts in one session and another concurrently. Reorder acknowledgment and idle, interleave IDs, replace chunks, replay empty and populated sessions, retry a key after restart and exercise denied permissions. Validate frames against an independent ACP implementation. |
 | T6 | [Lifecycle tests](../../tests/acp.py), [protocol tests](../../tests/protocol.py) | Withdraw one held prompt, cancel during a tool, close during approval, race late model output and resume after disconnect. Observe one insertion or a pre-insertion error, correct idle state and no stale side effect. |
 | T7 | [Proposal and grant tests](../../tests/workspace.py), [shared review](../../tests/shared.py) | Revoke after approval, alter the text and restore its hash, swap a path, reuse a grant, cancel before commit and crash between each journal step. Recover at most one canonical effect and its original receipt. |
 | T8 | [Delegation and schedule tests](../../tests/protocol.py) | Deny same-batch reads for drafts, duplicate drafts, excess budget and peer escalation. Fail the dependency insert, interrupt a fork, race handoffs, cancel a parent, reject a verified child and restart a due occurrence. Check for unreachable children and duplicate dispatch. |

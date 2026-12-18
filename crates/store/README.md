@@ -10,7 +10,7 @@ crate owns local execution grants and the canonical commit journal.
 The [local CLI](../teammates/README.md#historical-sessions) opens a read
 transaction without running any migrations. The normal socket owner uses
 `Store::open_workspace` to retain access control without job recovery.
-Only the compatibility executable uses `Store::open` to reconcile jobs.
+The automation client acquires its own lock and calls `Store::open_automation` to reconcile jobs after verifying workspace identity.
 
 `Store::initialize_workspace` performs the schema and root checks without
 reconciling interrupted jobs. The workspace-only owner uses this migration

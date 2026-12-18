@@ -25,13 +25,7 @@ fn workspace_binary_has_no_execution_runtime() -> Result<()> {
         ensure!(
             !matches!(
                 line.split_whitespace().next(),
-                Some(
-                    "agent"
-                        | "assignment"
-                        | "teammates-legacy"
-                        | "teammates-automation"
-                        | "rig-core"
-                )
+                Some("agent" | "assignment" | "teammates-automation" | "rig-core")
             ),
             "unexpected owner dependency {line}"
         );

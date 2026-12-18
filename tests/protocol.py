@@ -2,12 +2,11 @@
 """Black-box tests for the real Teammates JSONL service; only loopback model fixtures are used.
 
 Build the sidecar first, then run ``python3 tests/protocol.py``. Set
-TEAMMATES_LEGACY_BIN to exercise another built executable. Each child uses an isolated agent configuration.
+TEAMMATES_BIN to exercise another built executable. Each child uses an isolated agent configuration.
 """
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
 import os
@@ -30,13 +29,12 @@ def fixture_uuid(label):
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 BINARY = Path(
-    os.environ.get("TEAMMATES_LEGACY_BIN", REPOSITORY / "target/debug/teammates-legacy")
+    os.environ.get("TEAMMATES_BIN", REPOSITORY / "target/debug/teammates")
+).resolve()
+AUTOMATION = Path(
+    os.environ.get("TEAMMATES_AUTOMATION_BIN", BINARY.with_name("teammates-automation"))
 ).resolve()
 TIMEOUT = 10.0
-
-
-def content_hash(lines: list[str]) -> str:
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 class Client:
@@ -51,6 +49,7 @@ class Client:
         legacy_config: Path | None = None,
         acp_config: Path | None = None,
         binary: Path = BINARY,
+        workspace_socket: Path | None = None,
     ) -> None:
         environment = os.environ.copy()
         environment["TEAMMATES_ACP_CONFIG"] = str(
@@ -65,8 +64,10 @@ class Client:
         self.plan = database.with_suffix(".fixture.json")
         environment["TEAMMATES_FIXTURE_PLAN"] = str(self.plan)
         command = [str(binary), "serve", "--db", str(database), "--root", str(root)]
-        if binary.name == "teammates-automation":
+        if binary == AUTOMATION:
             command.remove("serve")
+            if workspace_socket:
+                command.extend(["--workspace-socket", str(workspace_socket)])
         if treesitter_config is not None:
             command.extend(["--treesitter-config", str(treesitter_config)])
         self.process = subprocess.Popen(
@@ -185,26 +186,6 @@ class Client:
         )
         return message["data"]
 
-    def assert_no_run_result(self, run_id: str, duration: float) -> None:
-        def forbidden(message: dict) -> bool:
-            data = message.get("data", {})
-            return (
-                message.get("event") in {"run.proposal", "run.completed"}
-                and (data.get("run_id") or data.get("id")) == run_id
-            )
-
-        if any(forbidden(message) for message in self.pending):
-            raise AssertionError("a cancelled or interrupted run produced a result")
-        deadline = time.monotonic() + duration
-        while time.monotonic() < deadline:
-            try:
-                message = self._next(deadline - time.monotonic())
-            except TimeoutError:
-                return
-            if forbidden(message):
-                raise AssertionError(f"a fenced run produced a result: {message!r}")
-            self.pending.append(message)
-
     def close(self, *, kill: bool = False) -> None:
         if self.closed:
             return
@@ -231,7 +212,7 @@ class Client:
                     pass
 
 
-class AgentTaskTests(unittest.TestCase):
+class AgentFixture(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -273,7 +254,7 @@ class AgentTaskTests(unittest.TestCase):
             )
         )
         self.connect()
-        self.document = self.client.request(
+        self.document = self.workspace.request(
             "document.open",
             {"op_id": fixture_uuid("open"), "path": "demo.rs", "text": "pinned\n"},
         )
@@ -281,26 +262,13 @@ class AgentTaskTests(unittest.TestCase):
         self.start = dict(
             op_id=fixture_uuid("start"),
             actor_id="review",
-            thread_id=self.client.request("thread.read")["thread_id"],
+            thread_id=self.workspace.request("thread.read")["thread_id"],
             version=self.document["version"],
             file_id=self.file,
             prompt="Review the latest edit.",
         )
         self.read = self.call("r", "read_file", file_id=self.file)
         self.memory = self.call("m", "memory_for_file", file_id=self.file)
-
-    def connect(self, legacy=False):
-        config = (
-            {"legacy_config": self.config} if legacy else {"acp_config": self.config}
-        )
-        self.client = Client(self.root, self.root / "state", **config)
-        self.addCleanup(self.client.close)
-        self.assertIn("agent_tasks", self.client.request("hello")["capabilities"])
-        prefix = "native:" if legacy else ""
-        self.assertEqual(
-            self.client.request("agent.list")["agents"],
-            [prefix + name for name in ("reader", "review", "writer")],
-        )
 
     def call(self, identifier, tool, **arguments):
         return {
@@ -413,8 +381,83 @@ class AgentTaskTests(unittest.TestCase):
     def get_children(self):
         return self.client.request("agent.get", self.scope)["dependents"]
 
+    def schedule(self, **options):
+        self.parent = dict(thread_id=self.start["thread_id"])
+        params = dict(
+            self.parent,
+            op_id=fixture_uuid("schedule"),
+            actor_id="review",
+            file_id=self.file,
+            template_id="reliability",
+            trigger=dict(kind="interval", every_seconds=3600),
+            expected_revision=0,
+        )
+        params.update(options)
+        plan = self.client.request("responsibility.set", params)
+        self.assertFalse(plan["active"])
+        self.assertEqual(self.client.request("responsibility.set", params), plan)
+        self.identity = dict(self.parent, responsibility_id=plan["responsibility_id"])
+        return plan
+
+    def control(self, action, plan, **options):
+        params = dict(
+            self.identity,
+            op_id=fixture_uuid(action + str(plan["revision"])),
+            expected_revision=plan["revision"],
+        )
+        params.update(options)
+        return self.client.request("responsibility." + action, params)
+
+    def schedule_events(self, after=0):
+        return self.client.request(
+            "responsibility.events", dict(self.identity, after=after)
+        )["items"]
+
+
+class AgentTaskTests(AgentFixture):
+    def connect(self, legacy=False):
+        from shared import WorkspaceClient
+
+        path = self.root / "owner.sock"
+        database = self.root / "state"
+        self.owner = subprocess.Popen(
+            [BINARY, "serve", "--db", database, "--root", self.root, "--socket", path]
+        )
+        self.addCleanup(self.owner.wait, 5)
+        self.addCleanup(self.owner.terminate)
+        self.workspace = WorkspaceClient(path, "editor", server=self.owner)
+        self.addCleanup(self.workspace.close)
+        self.hello = self.workspace.hello
+        config = (
+            {"legacy_config": self.config} if legacy else {"acp_config": self.config}
+        )
+        self.client = Client(
+            self.root, database, binary=AUTOMATION, workspace_socket=path, **config
+        )
+        self.addCleanup(self.client.close)
+        self.automation = self.client.request(
+            "hello",
+            dict(
+                client_instance_id=fixture_uuid("editor"),
+                workspace_id=self.hello["workspace_id"],
+                stream_id=self.hello["stream_id"],
+            ),
+        )
+        self.assertIn("agent_tasks", self.automation["capabilities"])
+        prefix = "native:" if legacy else ""
+        self.assertEqual(
+            self.client.request("agent.list")["agents"],
+            [prefix + name for name in ("reader", "review", "writer")],
+        )
+
+    def disconnect(self, kill=False):
+        self.client.close(kill=kill)
+        self.workspace.close()
+        self.owner.terminate()
+        self.owner.wait(5)
+
     def test_actor_policy_confirm_is_one_shot_and_path_bound(self):
-        self.client.close()
+        self.disconnect()
         config = json.loads(self.config.read_text())
         config["agents"]["review"]["tool_permissions"] = {
             "default": "deny",
@@ -449,7 +492,7 @@ class AgentTaskTests(unittest.TestCase):
         self.finish()
 
     def test_cancel_fences_a_pending_permission(self):
-        self.client.close()
+        self.disconnect()
         config = json.loads(self.config.read_text())
         config["agents"]["review"]["tool_permissions"] = {}
         self.config.write_text(json.dumps(config))
@@ -469,7 +512,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertFalse(any(item["kind"] == "tool.result" for item in self.events()))
 
     def test_spawn_inherits_confirm_and_cannot_bypass_parent_deny(self):
-        self.client.close()
+        self.disconnect()
         config = json.loads(self.config.read_text())
         config["agents"]["review"]["tool_permissions"] = {
             "default": "allow",
@@ -509,7 +552,7 @@ class AgentTaskTests(unittest.TestCase):
         self.finish()
 
     def test_no_grants_denies_fabricated_calls(self):
-        self.client.close()
+        self.disconnect()
         config = json.loads(self.config.read_text())
         reader = config["agents"]["reader"]
         del reader["allow_read_file"], reader["allow_read_context"]
@@ -537,7 +580,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertNotIn("draft", self.finish())
 
     def test_spawn_cannot_expand_parent_reads(self):
-        self.client.close()
+        self.disconnect()
         config = json.loads(self.config.read_text())
         del config["agents"]["review"]["allow_read_context"]
         self.config.write_text(json.dumps(config))
@@ -561,9 +604,7 @@ class AgentTaskTests(unittest.TestCase):
     def test_parallel_peers_reply_out_of_order_replay_and_keep_scope(self):
         self.begin(limits={"max_delegations": 2})
         first = self.receive()
-        self.assertIn(
-            "agent_coordination", self.client.request("hello")["capabilities"]
-        )
+        self.assertIn("agent_coordination", self.automation["capabilities"])
         self.assertIn("message", [tool["function"]["name"] for tool in first["tools"]])
         self.respond(self.ask(), self.ask("two", "writer"))
         # Hold both HTTP responses until the owner has dispatched both workers.
@@ -587,7 +628,7 @@ class AgentTaskTests(unittest.TestCase):
                 for link in links
             )
         )
-        self.assertEqual(self.client.request("thread.children")["items"], [])
+        self.assertEqual(self.workspace.request("thread.children")["items"], [])
         self.stream = streams["Check two"]
         self.respond(self.draft("untrusted"), self.spawn())
         denied = self.results()
@@ -626,17 +667,17 @@ class AgentTaskTests(unittest.TestCase):
             ],
             ["two", "one", "third"],
         )
-        self.client.close()
+        self.disconnect()
         self.connect()
         self.assertEqual(self.client.request("agent.get", self.scope), view)
-        self.assertEqual(self.client.request("session.list")["sessions"], [])
+        self.assertIn("error", self.client.request_raw("session.list"))
 
     def test_subagent_has_isolated_version_and_reviewed_attribution(self):
         self.begin(limits={"max_delegations": 1}, delegate_drafts_only=True)
         self.assertNotIn(
             "propose_patch", [t["function"]["name"] for t in self.receive()["tools"]]
         )
-        self.client.request(
+        self.workspace.request(
             "document.rename",
             dict(
                 document_id=self.file,
@@ -665,17 +706,17 @@ class AgentTaskTests(unittest.TestCase):
         )
         self.assertTrue(child["actor"]["grants"]["allow_drafts"])
         self.assertEqual(
-            self.client.request("thread.children")["items"][0]["actor"],
+            self.workspace.request("thread.children")["items"][0]["actor"],
             self.handle["actor"],
         )
         self.assertNotEqual(child["thread_id"], self.scope["thread_id"])
-        recent = self.client.request("thread.list")["items"]
+        recent = self.workspace.request("thread.list")["items"]
         self.assertEqual(
             [entry["thread_id"] for entry in recent], [self.scope["thread_id"]]
         )
-        all_threads = self.client.request("thread.list", dict(include_subagents=True))[
-            "items"
-        ]
+        all_threads = self.workspace.request(
+            "thread.list", dict(include_subagents=True)
+        )["items"]
         delegated = next(
             entry for entry in all_threads if entry["thread_id"] == child["thread_id"]
         )
@@ -699,30 +740,34 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(result["run_id"], child["run_id"])
         self.assertEqual(result["actor"], child["actor"])
         target = dict(thread_id=self.scope["thread_id"], file_id=self.file)
-        self.assertEqual(self.client.request("integration.list", target)["items"], [])
+        self.assertEqual(
+            self.workspace.request("integration.list", target)["items"], []
+        )
         self.respond(self.spawn())
         self.assertEqual(self.results()["child"], result)
         self.respond()
         self.assertEqual(self.finish()["dependents"][0]["proposal_id"], proposal)
-        self.assertEqual(len(self.client.request("thread.children")["items"]), 1)
+        self.assertEqual(len(self.workspace.request("thread.children")["items"]), 1)
         self.assertEqual(
-            self.client.request("document.read", dict(document_id=self.file))["text"],
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
             "pinned\n",
         )
-        self.client.close()
+        self.disconnect()
         self.connect()
-        inbox = self.client.request("integration.list", target)["items"]
+        inbox = self.workspace.request("integration.list", target)["items"]
         self.assertEqual([item["proposal_id"] for item in inbox], [proposal])
         self.assertEqual(inbox[0]["actor"], child["actor"])
         source = dict(target, source_thread_id=child["thread_id"], proposal_id=proposal)
-        candidate = self.client.request("integration.prepare", source)
+        candidate = self.workspace.request("integration.prepare", source)
         self.assertEqual(
             (candidate["text"], candidate["path"]), ("fixed\n", "moved.rs")
         )
         self.assertEqual(candidate["draft"]["parent"]["run_id"], self.scope["run_id"])
-        self.client.request("integration.commit", self.verify(candidate))
-        history = self.client.request(
-            "thread.history", self.client.request("thread.read")
+        self.workspace.request("integration.commit", self.verify(candidate))
+        history = self.workspace.request(
+            "thread.history", self.workspace.request("thread.read")
         )["items"]
         self.assertEqual(history[-1]["task_id"], child["task_id"])
         self.assertEqual(history[-1]["actor"], child["actor"])
@@ -751,7 +796,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(self.finish()["dependents"][0]["status"], "cancelled")
         self.assertNotIn("draft", self.client.request("agent.get", cancel))
         self.assertEqual(
-            self.client.request(
+            self.workspace.request(
                 "integration.list",
                 dict(thread_id=self.scope["thread_id"], file_id=self.file),
             )["items"],
@@ -770,7 +815,7 @@ class AgentTaskTests(unittest.TestCase):
             [link["status"] for link in self.finish("cancelled")["dependents"]],
             ["cancelled", "cancelled"],
         )
-        self.client.close()
+        self.disconnect()
         self.connect()
         self.assertEqual(
             [link["generation"] for link in self.get_children()], ["1", "1"]
@@ -783,14 +828,14 @@ class AgentTaskTests(unittest.TestCase):
         self.receive()
         self.respond(self.spawn())
         self.receive()
-        self.client.close(kill=True)
+        self.disconnect(kill=True)
         self.connect()
         self.assertEqual(self.client.request("agent.start", request), self.handle)
         self.assertEqual(
             self.client.request("agent.get", self.scope)["status"], "interrupted"
         )
         self.assertEqual(self.get_children()[0]["status"], "interrupted")
-        self.assertEqual(len(self.client.request("thread.children")["items"]), 1)
+        self.assertEqual(len(self.workspace.request("thread.children")["items"]), 1)
         self.listener.settimeout(0.15)
         with self.assertRaises(TimeoutError):
             self.listener.accept()
@@ -804,7 +849,7 @@ class AgentTaskTests(unittest.TestCase):
             )
         self.respond(self.spawn())
         self.assertEqual(self.finish("failed")["dependents"], [])
-        self.assertEqual(self.client.request("thread.children")["items"], [])
+        self.assertEqual(self.workspace.request("thread.children")["items"], [])
         with sqlite3.connect(self.root / "state") as database:
             self.assertEqual(
                 database.execute("SELECT count(*) FROM runs").fetchone()[0], 1
@@ -863,7 +908,7 @@ class AgentTaskTests(unittest.TestCase):
         )
         self.respond()
         self.assertEqual(self.finish()["dependents"], [])
-        self.assertEqual(self.client.request("thread.children")["items"], [])
+        self.assertEqual(self.workspace.request("thread.children")["items"], [])
 
     def test_handoff_requires_latest_offer_and_fences_predecessor_and_children(self):
         self.begin(limits={"max_delegations": 1}, delegate_drafts_only=True)
@@ -944,7 +989,7 @@ class AgentTaskTests(unittest.TestCase):
         )
         self.respond()
         self.assertEqual(self.finish()["predecessor"]["offer_id"], offer["offer_id"])
-        self.client.close()
+        self.disconnect()
         self.connect()
         self.assertEqual(self.client.request("task.accept", accept), successor)
         self.assertEqual(
@@ -966,47 +1011,17 @@ class AgentTaskTests(unittest.TestCase):
         )
         self.finish("cancelled")
         target = dict(thread_id=self.scope["thread_id"], file_id=self.file)
-        self.assertEqual(self.client.request("integration.list", target)["items"], [])
+        self.assertEqual(
+            self.workspace.request("integration.list", target)["items"], []
+        )
         source = dict(target, source_thread_id=child["thread_id"], proposal_id=draft)
         self.assertEqual(
-            self.client.request_raw("integration.prepare", source)["error"]["code"],
+            self.workspace.request_raw("integration.prepare", source)["error"]["code"],
             "stale_approval",
         )
 
-    def schedule(self, **options):
-        self.parent = dict(thread_id=self.start["thread_id"])
-        params = dict(
-            self.parent,
-            op_id=fixture_uuid("schedule"),
-            actor_id="review",
-            file_id=self.file,
-            template_id="reliability",
-            trigger=dict(kind="interval", every_seconds=3600),
-            expected_revision=0,
-        )
-        params.update(options)
-        plan = self.client.request("responsibility.set", params)
-        self.assertFalse(plan["active"])
-        self.assertEqual(self.client.request("responsibility.set", params), plan)
-        self.identity = dict(self.parent, responsibility_id=plan["responsibility_id"])
-        return plan
-
-    def control(self, action, plan, **options):
-        params = dict(
-            self.identity,
-            op_id=fixture_uuid(action + str(plan["revision"])),
-            expected_revision=plan["revision"],
-        )
-        params.update(options)
-        return self.client.request("responsibility." + action, params)
-
-    def schedule_events(self, after=0):
-        return self.client.request(
-            "responsibility.events", dict(self.identity, after=after)
-        )["items"]
-
     def make_overdue(self):
-        self.client.close(kill=True)
+        self.disconnect(kill=True)
         at = int(time.time()) - 10
         with sqlite3.connect(self.root / "state") as database:
             database.execute(
@@ -1036,7 +1051,7 @@ class AgentTaskTests(unittest.TestCase):
             self.client.request("responsibility.get", self.identity)["next_at"],
             at + 3600,
         )
-        self.client.close(kill=True)
+        self.disconnect(kill=True)
         self.connect()
         (final,) = self.schedule_events(event["sequence"])
         self.assertEqual(
@@ -1063,7 +1078,7 @@ class AgentTaskTests(unittest.TestCase):
             (denial["status"], denial["denial"], denial["run_id"]),
             ("denied", "permission_denied", None),
         )
-        self.assertEqual(self.client.request("thread.children")["items"], [])
+        self.assertEqual(self.workspace.request("thread.children")["items"], [])
         self.config.write_text(original)
         self.make_overdue()
         correction = dict(
@@ -1107,17 +1122,17 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(
             result["responsibility"]["occurrence_id"], event["occurrence_id"]
         )
-        self.client.close()
+        self.disconnect()
         self.connect()
         self.assertEqual(
-            self.client.request("thread.read")["version"], self.start["version"]
+            self.workspace.request("thread.read")["version"], self.start["version"]
         )
         target = dict(self.parent, file_id=self.file)
-        (item,) = self.client.request("integration.list", target)["items"]
+        (item,) = self.workspace.request("integration.list", target)["items"]
         self.assertEqual(item["proposal_id"], result["draft"]["id"])
         self.assertEqual(item["actor"], result["actor"])
         self.assertEqual(result["actor"]["name"], "Code Reviewer")
-        candidate = self.client.request(
+        candidate = self.workspace.request(
             "integration.prepare",
             dict(
                 target,
@@ -1126,7 +1141,7 @@ class AgentTaskTests(unittest.TestCase):
             ),
         )
         self.assertEqual(candidate["text"], "fixed\n")
-        self.client.request("integration.commit", self.verify(candidate))
+        self.workspace.request("integration.commit", self.verify(candidate))
         self.assertEqual(
             [e["status"] for e in self.schedule_events()],
             ["denied", "running", "completed"],
@@ -1134,7 +1149,7 @@ class AgentTaskTests(unittest.TestCase):
 
     def test_schedule_file_monitor_follows_rename_and_coalesces_while_busy(self):
         plan = self.schedule(trigger=dict(kind="on_change", debounce_seconds=0))
-        renamed = self.client.request(
+        renamed = self.workspace.request(
             "document.rename",
             dict(
                 document_id=self.file,
@@ -1144,10 +1159,10 @@ class AgentTaskTests(unittest.TestCase):
             ),
         )
         self.control("activate", plan)
-        child = self.client.request(
+        child = self.workspace.request(
             "thread.fork", dict(op_id=fixture_uuid("fork"), version=renamed["version"])
         )
-        self.client.request(
+        self.workspace.request(
             "document.replace",
             dict(
                 thread_id=child["thread_id"],
@@ -1157,11 +1172,11 @@ class AgentTaskTests(unittest.TestCase):
                 text="private",
             ),
         )
-        other = self.client.request(
+        other = self.workspace.request(
             "document.open",
             dict(op_id=fixture_uuid("other"), path="other.rs", text="test"),
         )
-        changed = self.client.request(
+        changed = self.workspace.request(
             "document.replace",
             dict(
                 document_id=other["document_id"],
@@ -1176,8 +1191,8 @@ class AgentTaskTests(unittest.TestCase):
             op_id=fixture_uuid("rename"),
             path="after.rs",
         )
-        pinned = self.client.request("document.rename", rename)
-        self.assertEqual(self.client.request("document.rename", rename), pinned)
+        pinned = self.workspace.request("document.rename", rename)
+        self.assertEqual(self.workspace.request("document.rename", rename), pinned)
         self.receive()
         (event,) = self.schedule_events()
         self.assertEqual(
@@ -1186,7 +1201,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertTrue(event["delta_id"])
         self.scope = dict(self.parent, run_id=event["run_id"])
         for content in ["one", "two"]:
-            pinned = self.client.request(
+            pinned = self.workspace.request(
                 "document.replace",
                 dict(
                     document_id=self.file,
@@ -1218,13 +1233,16 @@ class AgentTaskTests(unittest.TestCase):
             "activate",
             self.schedule(trigger=dict(kind="on_change", debounce_seconds=0)),
         )
+        self.disconnect()
+        offline = Client(self.root, self.root / "state")
+        self.addCleanup(offline.close)
         replica = Client(self.root, self.root / "replica")
         self.addCleanup(replica.close)
         replica.request(
             "workspace.import",
             dict(
                 op_id=fixture_uuid("import"),
-                envelope=self.client.request("workspace.export"),
+                envelope=offline.request("workspace.export"),
             ),
         )
         replica.request(
@@ -1238,20 +1256,20 @@ class AgentTaskTests(unittest.TestCase):
         )
         packet = replica.request("workspace.export")
         for operation in ["incoming", "duplicate"]:
-            self.client.request(
+            offline.request(
                 "workspace.import", dict(op_id=fixture_uuid(operation), envelope=packet)
             )
-        self.client.close(kill=True)
+        offline.close()
         self.connect()
-        self.client.request(
+        self.workspace.request(
             "document.retire",
             dict(
                 op_id=fixture_uuid("retire"),
                 document_id=self.file,
-                base_version=self.client.request("thread.read")["version"],
+                base_version=self.workspace.request("thread.read")["version"],
             ),
         )
-        replacement = self.client.request(
+        replacement = self.workspace.request(
             "document.open",
             dict(op_id=fixture_uuid("replacement"), path="demo.rs", text="new"),
         )
@@ -1310,10 +1328,713 @@ class AgentTaskTests(unittest.TestCase):
         )
         self.client.request("responsibility.run", fifth)
         self.receive()
-        self.client.close(kill=True)
+        self.disconnect(kill=True)
         self.connect()
         self.assertEqual(
             len(self.client.request("responsibility.events", self.parent)["items"]), 10
+        )
+
+    def test_schedule_manual_atomicity_pause_and_policy(self):
+        self.assertIn("responsibilities", self.automation["capabilities"])
+        template = self.client.request("responsibility.templates")["items"][0]
+        for override in [
+            dict(actor_id="reader"),
+            dict(trigger=dict(kind="interval", every_seconds=0)),
+            dict(
+                trigger=dict(
+                    kind="weekly", timezone="bogus", weekday=1, hour=9, minute=0
+                )
+            ),
+            dict(prompt="ambiguous"),
+            dict(expected_revision=7),
+        ]:
+            params = dict(
+                self.start,
+                expected_revision=0,
+                template_id=template["template_id"],
+                trigger=dict(kind="manual"),
+            )
+            del params["version"], params["prompt"]
+            params.update(override)
+            self.assertIn(
+                "error", self.client.request_raw("responsibility.set", params)
+            )
+        plan = self.schedule(trigger=dict(kind="manual"), allow_drafts=True)
+        self.assertEqual(template["prompt"], plan["prompt"])
+        self.assertEqual(
+            self.client.request(
+                "responsibility.list", dict(self.parent, file_id=self.file)
+            )["items"],
+            [plan],
+        )
+        command = dict(self.identity, op_id=fixture_uuid("run1"), expected_revision=1)
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute(
+                "CREATE TRIGGER fail_occurrence BEFORE INSERT ON responsibility_occurrences BEGIN SELECT RAISE(ABORT,'rollback'); END"
+            )
+        self.assertIn("error", self.client.request_raw("responsibility.run", command))
+        self.assertEqual(self.workspace.request("thread.children")["items"], [])
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute("DROP TRIGGER fail_occurrence")
+            self.assertEqual(
+                database.execute("SELECT count(*) FROM runs").fetchone()[0], 0
+            )
+        event = self.control("run", plan)
+        self.assertEqual(event, self.control("run", plan))
+        self.receive()
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "responsibility.run", dict(command, op_id=fixture_uuid("overlap"))
+            ),
+        )
+        self.respond(self.read)
+        self.respond(self.draft(self.results()["r"]["receipt_id"]))
+        self.results()
+        paused = self.control("pause", plan)
+        self.assertIsNone(paused["running_run_id"])
+        self.assertEqual(paused["last"]["status"], "cancelled")
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "responsibility.run", dict(command, op_id=fixture_uuid("stale"))
+            ),
+        )
+        self.assertEqual(
+            self.workspace.request(
+                "integration.list", dict(self.parent, file_id=self.file)
+            )["items"],
+            [],
+        )
+        self.assertEqual(
+            [event["status"] for event in self.schedule_events()],
+            ["running", "cancelled"],
+        )
+
+    def test_version_four_upgrade_preserves_earlier_review_receipts(self):
+        self.disconnect()
+        profiles = json.loads(self.config.read_text())["agents"]
+        for profile in profiles.values():
+            for field in ("peers", "subagents", "accept_handoffs_from"):
+                if field in profile:
+                    profile[field] = ["native:" + target for target in profile[field]]
+        self.config.write_text(json.dumps({"profiles": profiles}))
+        self.start["actor_id"] = "native:review"
+        self.connect(legacy=True)
+        draft = self.prepare_draft()
+        self.disconnect()
+        with sqlite3.connect(self.root / "state") as database:
+            database.executescript("""
+                DROP TRIGGER notify_occurrence_result;
+                DROP TABLE responsibility_notifications;
+                DROP TABLE responsibility_occurrences;
+                DROP TABLE responsibilities;
+                DROP TABLE responsibility_revisions;
+                DROP VIEW reviewable_task_drafts;
+                DROP TABLE task_runs;
+                DROP TABLE task_links;
+                ALTER TABLE task_commands RENAME TO native_commands;
+                ALTER TABLE task_invocations RENAME TO native_invocations;
+                DROP INDEX native_event_lookup;
+                PRAGMA user_version = 4;
+                """)
+        for _ in range(2):
+            self.connect(legacy=True)
+            self.assertEqual(
+                self.client.request("agent.get", self.scope)["draft"], draft
+            )
+            self.assertEqual(
+                self.workspace.request("integration.list", self.target)["items"][0][
+                    "proposal_id"
+                ],
+                draft["id"],
+            )
+            self.disconnect()
+        with sqlite3.connect(self.root / "state") as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(
+                database.execute("PRAGMA foreign_key_check").fetchall(), []
+            )
+
+    def test_command_can_ask_rig_through_acp_task_batch(self):
+        self.disconnect()
+        config = json.loads(self.config.read_text())
+        config["agents"]["review"] = dict(
+            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
+            args=["coordinate"],
+            allow_read_file=True,
+            allow_read_context=True,
+            allow_drafts=True,
+            peers=["reader"],
+        )
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        self.begin(limits={"max_delegations": 1})
+        request = self.receive()
+        self.assertIn("Check this change.", request["messages"][-1]["content"])
+        self.assertNotIn(
+            "propose_patch", [tool["function"]["name"] for tool in request["tools"]]
+        )
+        self.respond(answer="Peer reply.")
+        self.assertEqual(self.finish()["answer"], "coordinate: Peer reply.")
+
+    def test_mixed_endpoints_share_registry_callbacks_and_task_isolation(self):
+        self.disconnect()
+        config = json.loads(self.config.read_text())
+        command = dict(
+            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
+            allow_read_file=True,
+            allow_read_context=True,
+        )
+        config["agents"]["reader"] = dict(command, args=["review"])
+        config["agents"]["writer"] = dict(command, args=["edit"], allow_drafts=True)
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        listing = self.client.request("agent.list")
+        actors = self.client.request("actor.list")["actors"]
+        self.assertEqual(listing["agents"], [profile["actor_id"] for profile in actors])
+        for profile in actors:
+            self.assertEqual(
+                listing["actors"][profile["actor_id"]]["id"], profile["id"]
+            )
+        self.begin(limits={"max_delegations": 1})
+        self.receive()
+        self.respond(self.ask())
+        self.assertIn("review: reviewed", self.results()["one"]["answer"])
+        self.respond()
+        self.finish()
+        self.begin(actor_id="writer", op_id=fixture_uuid("command-draft"))
+        view = self.finish()
+        self.assertEqual(view["answer"], "edit: Prepared a replacement for review.")
+        self.assertIn("draft", view)
+        events = [event["kind"] for event in self.events()]
+        self.assertIn("acp.request_prepared", events)
+        self.assertIn("acp.request_outcome", events)
+        self.assertIn("error", self.client.request_raw("session.list"))
+        self.assertEqual(
+            self.client.request_raw(
+                "proposal.prepare", {"proposal_id": view["draft"]["id"]}
+            )["error"]["code"],
+            "unknown_method",
+        )
+
+    def test_paired_reads_durable_draft_and_human_commit(self):
+        actors = self.client.request("actor.list")
+        self.assertNotIn("api_key", json.dumps(actors))
+        reviewer = next(
+            item for item in actors["actors"] if item["actor_id"] == "review"
+        )
+        self.assertEqual(reviewer["name"], "Code Reviewer")
+        self.assertTrue(uuid.UUID(reviewer["id"]).int)
+        parent = self.start["thread_id"]
+        child = self.workspace.request(
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+        )
+        self.start.update(thread_id=child["thread_id"], version=child["version"])
+        self.begin()
+        self.assertEqual(self.handle["actor"]["name"], reviewer["name"])
+        self.assertEqual(self.handle["actor"]["id"], reviewer["id"])
+        self.assertEqual(self.client.request("agent.start", self.start), self.handle)
+        self.assertEqual(
+            self.client.request_raw("agent.start", dict(self.start, prompt="changed"))[
+                "error"
+            ]["code"],
+            "idempotency_conflict",
+        )
+        first = self.receive()
+        self.assertEqual(
+            [tool["function"]["name"] for tool in first["tools"]],
+            ["read_file", "memory_for_file", "propose_patch"],
+        )
+        self.assertNotIn("pinned\\n", json.dumps(first))
+        self.respond(self.read, self.memory)
+        reads = self.results()
+        self.assertEqual(list(reads), ["r", "m"])
+        self.assertEqual(reads["r"]["text"], "pinned\n")
+        self.assertEqual(reads["m"]["evidence"][0]["file_id"], self.file)
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        results = self.results()
+        proposal = results["d"]["proposal_id"]
+        self.respond()
+        view = self.finish()
+        self.assertEqual(view["draft"]["id"], proposal)
+        self.assertEqual(view["draft"]["replacement_lines"], ["fixed", ""])
+        self.assertEqual(view["answer"], "Review complete.")
+        events = self.events()
+        self.assertEqual(
+            [
+                event["payload"]["result"]
+                for event in events
+                if event["kind"] == "tool.result"
+            ],
+            list(results.values()),
+        )
+        self.assertEqual(
+            [event["kind"] for event in events].count("model.requested"), 3
+        )
+        self.assertNotIn("private-fixture-key", json.dumps(events))
+        kinds = [event["kind"] for event in events]
+        self.assertLess(
+            kinds.index("acp.request_prepared"), kinds.index("model.requested")
+        )
+        self.assertLess(
+            kinds.index("model.responded"), kinds.index("acp.request_outcome")
+        )
+        self.assertEqual(
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
+            "pinned\n",
+        )
+        self.disconnect()
+        config = json.loads(self.config.read_text())
+        config["agents"]["review"]["name"] = "Renamed Reviewer"
+        self.config.write_text(json.dumps(config))
+        self.connect()
+        renamed = next(
+            item
+            for item in self.client.request("actor.list")["actors"]
+            if item["actor_id"] == "review"
+        )
+        self.assertEqual(renamed["id"], reviewer["id"])
+        self.assertEqual(renamed["name"], "Renamed Reviewer")
+        self.assertEqual(self.events(), events)
+        self.assertEqual(self.client.request("agent.start", self.start), self.handle)
+        self.assertEqual(
+            self.client.request_raw("proposal.prepare", dict(proposal_id=proposal))[
+                "error"
+            ]["code"],
+            "unknown_method",
+        )
+        candidate = self.workspace.request(
+            "integration.prepare",
+            dict(
+                thread_id=parent,
+                source_thread_id=child["thread_id"],
+                file_id=self.file,
+                proposal_id=proposal,
+            ),
+        )
+        self.start["thread_id"] = parent
+        args = self.verify(candidate)
+        committed = self.workspace.request("integration.commit", args)
+        self.assertEqual(
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
+            "fixed\n",
+        )
+        self.assertEqual(self.workspace.request("integration.commit", args), committed)
+        history = self.workspace.request(
+            "thread.history", self.workspace.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["actor"], self.handle["actor"])
+        self.assertEqual(history[0]["actor"]["name"], self.hello["username"])
+        self.assertNotEqual(history[0]["actor"]["id"], reviewer["id"])
+
+    def test_forged_receipt_and_repeated_call_id(self):
+        self.begin()
+        self.receive()
+        self.respond(self.draft("fabricated"))
+        denied = self.results()["d"]
+        self.assertEqual(denied["error"], "read_receipt_required")
+        self.respond(self.draft("fabricated"))
+        self.assertEqual(self.results()["d"], denied)
+        self.respond(self.draft("changed"))
+        self.assertNotIn("draft", self.finish("failed"))
+        self.assertEqual(
+            sum(event["kind"] == "tool.result" for event in self.events()), 1
+        )
+
+    def prepare_draft(self):
+        child = self.workspace.request(
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+        )
+        self.begin(thread_id=child["thread_id"], version=child["version"])
+        self.receive()
+        self.respond(self.read, self.memory)
+        reads = self.results()
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        self.results()
+        self.respond()
+        draft = self.finish()["draft"]
+        self.target = dict(thread_id=self.start["thread_id"], file_id=self.file)
+        pending = self.workspace.request("integration.list", self.target)
+        self.assertEqual(
+            [item["proposal_id"] for item in pending["items"]], [draft["id"]]
+        )
+        self.source = dict(
+            self.target, source_thread_id=child["thread_id"], proposal_id=draft["id"]
+        )
+        return draft
+
+    def verify(self, candidate):
+        handle = dict(
+            thread_id=self.start["thread_id"], candidate_id=candidate["candidate_id"]
+        )
+        verified = self.workspace.request("integration.verify", handle)
+        self.assertEqual(verified["evidence"]["content_hash"], candidate["result_hash"])
+        return dict(
+            handle,
+            verification_id=verified["verification_id"],
+            op_id=fixture_uuid("integrate"),
+        )
+
+    def test_task_review_survives_rename_restart_rollback_and_recall(self):
+        draft = self.prepare_draft()
+        self.workspace.request(
+            "document.rename",
+            dict(
+                op_id=fixture_uuid("rename"),
+                document_id=self.file,
+                observed_version=self.start["version"],
+                path="renamed.rs",
+            ),
+        )
+        candidate = self.workspace.request("integration.prepare", self.source)
+        self.assertEqual(candidate["status"], "clean")
+        self.assertEqual(candidate["path"], "renamed.rs")
+        self.assertEqual(candidate["text"], "fixed\n")
+        self.assertEqual(
+            self.workspace.request("integration.prepare", self.source), candidate
+        )
+        command = self.verify(candidate)
+        self.disconnect()
+        self.connect()
+        self.assertEqual(
+            self.workspace.request_raw(
+                "integration.commit",
+                dict(command, verification_id=fixture_uuid("fake")),
+            )["error"]["code"],
+            "verification_required",
+        )
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute(
+                "CREATE TRIGGER fail_integration BEFORE INSERT ON integrations BEGIN SELECT RAISE(ABORT,'rollback'); END"
+            )
+        self.assertIn(
+            "rollback",
+            self.workspace.request_raw("integration.commit", command)["error"][
+                "message"
+            ],
+        )
+        self.assertEqual(
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
+            "pinned\n",
+        )
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["draft"]["status"], "proposed"
+        )
+        with sqlite3.connect(self.root / "state") as database:
+            database.execute("DROP TRIGGER fail_integration")
+        receipt = self.workspace.request("integration.commit", command)
+        self.assertEqual(receipt["approver"]["kind"], "human")
+        self.assertEqual(
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
+            "fixed\n",
+        )
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["draft"]["status"], "applied"
+        )
+        self.assertEqual(
+            self.workspace.request("integration.list", self.target)["items"], []
+        )
+        self.assertEqual(
+            self.workspace.request(
+                "document.read",
+                dict(document_id=self.file, thread_id=draft["thread_id"]),
+            )["text"],
+            "pinned\n",
+        )
+        self.disconnect()
+        self.connect()
+        self.assertEqual(self.workspace.request("integration.commit", command), receipt)
+        self.assertEqual(
+            self.workspace.request_raw(
+                "integration.commit", dict(command, op_id=fixture_uuid("duplicate"))
+            )["error"]["code"],
+            "already_integrated",
+        )
+        evidence = self.workspace.request("memory.for_file", dict(path="renamed.rs"))[
+            "items"
+        ][0]["evidence"]
+        citation = next(
+            item for item in evidence if item["delta_id"] == receipt["delta_id"]
+        )
+        self.assertEqual(citation["candidate_id"], candidate["candidate_id"])
+        self.assertEqual(citation["actor"]["kind"], "agent")
+        self.assertEqual(citation["actor"], self.handle["actor"])
+        review = self.workspace.request(
+            "integration.get",
+            dict(
+                thread_id=self.start["thread_id"],
+                candidate_id=citation["candidate_id"],
+            ),
+        )
+        self.assertEqual(review["receipt"], receipt)
+        self.assertEqual(review["draft"]["run_id"], self.scope["run_id"])
+        history = self.workspace.request(
+            "thread.history", self.workspace.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["candidate_id"], candidate["candidate_id"])
+        self.assertEqual(history[-1]["delta_id"], receipt["delta_id"])
+        self.workspace.request(
+            "document.replace",
+            dict(
+                op_id=fixture_uuid("after"),
+                document_id=self.file,
+                base_version=receipt["version"],
+                text="follow-up\n",
+            ),
+        )
+        later = self.workspace.request("memory.for_file", dict(file_id=self.file))[
+            "items"
+        ][0]["evidence"]
+        self.assertTrue(any(item["delta_id"] == receipt["delta_id"] for item in later))
+
+    def test_competing_parent_edit_requires_resolution_and_new_verification(self):
+        self.prepare_draft()
+        first = self.workspace.request("integration.prepare", self.source)
+        approval = self.verify(first)
+        self.workspace.request(
+            "document.replace",
+            dict(
+                op_id=fixture_uuid("concurrent"),
+                document_id=self.file,
+                base_version=self.start["version"],
+                text="local\n",
+            ),
+        )
+        self.assertEqual(
+            self.workspace.request_raw("integration.commit", approval)["error"]["code"],
+            "stale_approval",
+        )
+        conflict = self.workspace.request("integration.prepare", self.source)
+        self.assertEqual(conflict["status"], "conflict")
+        self.assertEqual(conflict["conflicts"][0]["target"], "local\n")
+        self.assertEqual(conflict["conflicts"][0]["source"], "fixed\n")
+        handle = dict(
+            thread_id=self.start["thread_id"], candidate_id=conflict["candidate_id"]
+        )
+        self.assertEqual(
+            self.workspace.request_raw("integration.verify", handle)["error"]["code"],
+            "unresolved_conflict",
+        )
+        self.assertIn(
+            "error",
+            self.workspace.request_raw(
+                "integration.resolve", dict(handle, text=conflict["text"])
+            ),
+        )
+        resolved = self.workspace.request(
+            "integration.resolve", dict(handle, text="combined\n")
+        )
+        self.assertEqual(resolved["resolved_from"], conflict["candidate_id"])
+        command = self.verify(resolved)
+        self.assertEqual(
+            self.workspace.request_raw(
+                "integration.commit",
+                dict(command, verification_id=approval["verification_id"]),
+            )["error"]["code"],
+            "verification_required",
+        )
+        self.workspace.request("integration.commit", command)
+        self.assertEqual(
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
+            "combined\n",
+        )
+        history = self.workspace.request(
+            "thread.history", self.workspace.request("thread.read")
+        )["items"]
+        self.assertEqual(history[-1]["actor"]["kind"], "human")
+
+    def test_rejection_fences_a_verified_draft(self):
+        draft = self.prepare_draft()
+        command = self.verify(
+            self.workspace.request("integration.prepare", self.source)
+        )
+        declined = self.workspace.request(
+            "integration.reject",
+            dict(thread_id=command["thread_id"], candidate_id=command["candidate_id"]),
+        )
+        self.assertEqual(declined["proposal_id"], draft["id"])
+        self.assertEqual(declined["status"], "rejected")
+        self.assertEqual(
+            self.workspace.request_raw("integration.commit", command)["error"]["code"],
+            "stale_approval",
+        )
+        self.assertEqual(
+            self.workspace.request("document.read", dict(document_id=self.file))[
+                "text"
+            ],
+            "pinned\n",
+        )
+
+    def test_child_draft_cannot_enter_default_thread(self):
+        child = self.workspace.request(
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+        )
+        self.begin(thread_id=child["thread_id"], version=child["version"])
+        self.receive()
+        self.respond(self.read)
+        self.respond(self.draft(self.results()["r"]["receipt_id"]))
+        proposal = self.results()["d"]["proposal_id"]
+        self.respond()
+        self.assertEqual(self.finish()["draft"]["thread_id"], child["thread_id"])
+        args = dict(
+            op_id=fixture_uuid("wrong-target"),
+            proposal_id=proposal,
+            document_id=self.file,
+            expected_version=self.start["version"],
+        )
+        self.assertEqual(
+            self.client.request_raw("proposal.commit", args)["error"]["code"],
+            "unknown_method",
+        )
+        self.assertIn("error", self.client.request_raw("session.list"))
+        self.assertIn(
+            "error", self.client.request_raw("memory.search", dict(query="Clarify"))
+        )
+        archive = [BINARY, "archive", "--db", self.root / "state", "--root", self.root]
+        self.assertEqual(
+            json.loads(subprocess.check_output([*archive, "sessions"]))["sessions"], []
+        )
+        self.assertEqual(
+            json.loads(subprocess.check_output([*archive, "search", "Clarify"]))[
+                "events"
+            ],
+            [],
+        )
+
+    def test_provider_redirect_fails_without_forwarding_the_prompt(self):
+        self.begin()
+        self.receive()
+        redirect = f"http://127.0.0.1:{self.listener.getsockname()[1]}/another"
+        self.stream.sendall(
+            f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+        self.stream.close()
+        self.finish("failed")
+        self.assertEqual(
+            self.events()[-1]["payload"]["message"],
+            "ACP session/prompt failed: provider_error",
+        )
+
+    def test_cancel_with_outstanding_model_request(self):
+        self.begin()
+        self.receive()
+        self.respond(self.read)
+        reads = self.results()
+        cancel = dict(self.scope, generation="0", op_id=fixture_uuid("stop"))
+        self.assertEqual(
+            self.client.request_raw("agent.cancel", dict(cancel, generation="1"))[
+                "error"
+            ]["code"],
+            "stale_generation",
+        )
+        cancelled = self.client.request("agent.cancel", cancel)
+        self.assertEqual(cancelled["generation"], "1")
+        self.assertEqual(self.client.request("agent.cancel", cancel), cancelled)
+        try:
+            self.respond(self.draft(reads["r"]["receipt_id"]))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.assertNotIn("draft", self.finish("cancelled"))
+        self.assertEqual(self.events()[-1]["kind"], "run.cancelled")
+
+    def test_historical_reads_and_denied_writes(self):
+        self.workspace.request(
+            "document.replace",
+            dict(
+                op_id=fixture_uuid("edit"),
+                document_id=self.file,
+                base_version=self.start["version"],
+                text="newer",
+            ),
+        )
+        self.begin()
+        self.receive()
+        self.respond(
+            self.read,
+            self.call("other", "read_file", file_id="outside"),
+            self.call("bad", "read_file", file_id=self.file, path="extra"),
+        )
+        reads = self.results()
+        self.assertEqual(reads["r"]["text"], "pinned\n")
+        self.assertEqual(reads["other"]["error"], "permission_denied")
+        self.assertEqual(reads["bad"]["error"], "invalid_arguments")
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        self.assertEqual(self.results()["d"]["error"], "stale_version")
+        self.respond()
+        self.assertNotIn("draft", self.finish())
+
+    def test_child_scope_and_read_only_profile(self):
+        child = self.workspace.request(
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+        )
+        self.begin(
+            thread_id=child["thread_id"],
+            version=child["version"],
+            actor_id="reader",
+        )
+        self.assertNotIn("propose_patch", json.dumps(self.receive()["tools"]))
+        self.respond(self.read, self.memory)
+        reads = self.results()
+        self.assertEqual(reads["r"]["version"], child["version"])
+        self.assertEqual(reads["m"]["thread_id"], child["thread_id"])
+        self.respond(self.draft(reads["r"]["receipt_id"]))
+        self.assertEqual(self.results()["d"]["error"], "permission_denied")
+        self.respond()
+        self.assertNotIn("draft", self.finish())
+        self.assertEqual(
+            self.client.request_raw(
+                "agent.get", dict(self.scope, thread_id=self.start["thread_id"])
+            )["error"]["code"],
+            "thread_mismatch",
+        )
+
+    def test_budget_rejects_whole_batch_and_restart_fences_pending_attempt(self):
+        self.begin(limits={"max_tool_calls": 1})
+        self.receive()
+        self.respond(self.read, self.memory)
+        self.finish("failed")
+        self.assertFalse(any(event["kind"] == "tool.called" for event in self.events()))
+        self.begin(op_id=fixture_uuid("interrupt"))
+        self.receive()
+        self.disconnect(kill=True)
+        self.connect()
+        self.assertEqual(
+            self.client.request("agent.get", self.scope)["status"], "interrupted"
+        )
+        self.assertEqual(
+            self.client.request(
+                "agent.start", dict(self.start, op_id=fixture_uuid("interrupt"))
+            ),
+            self.handle,
+        )
+        self.assertEqual(self.events()[-1]["kind"], "run.interrupted")
+
+
+class AutomationTests(AgentFixture):
+    def connect(self):
+        self.database = self.root / "state"
+        self.workspace = self.client = Client(self.root, self.database)
+        self.addCleanup(self.client.close)
+        status = self.workspace.request("workspace.status")
+        self.enrollment = dict(
+            workspace_id=status["workspace_id"],
+            stream_id=status["replica_id"],
+            client_instance_id=fixture_uuid("editor"),
         )
 
     def automate(self):
@@ -1322,11 +2043,205 @@ class AgentTaskTests(unittest.TestCase):
             self.root,
             self.root / "state",
             acp_config=self.config,
-            binary=BINARY.with_name("teammates-automation"),
+            binary=AUTOMATION,
         )
         self.addCleanup(self.client.close)
         hello = self.client.request("hello", self.enrollment)
         self.assertIn("acp_automation", hello["capabilities"])
+
+    def test_workspace_cutover_preserves_pending_run_and_private_archive(self):
+        self.automate()
+        self.begin(prompt="copper")
+        self.receive()
+        run = self.handle["run_id"]
+        session = self.handle["session_id"]
+        pinned = next(
+            event["payload"]
+            for event in self.events()
+            if event["kind"] == "run.context_pinned"
+        )
+        self.client.close(kill=True)
+        archive = [BINARY, "archive", "--root", self.root, "--db", self.database]
+
+        def history(*args):
+            return json.loads(subprocess.check_output([*archive, *args], timeout=10))
+
+        before = history("events", session)
+        self.assertEqual(history("sessions")["sessions"], [])
+        self.assertEqual(history("context", run), pinned)
+        helper = REPOSITORY / ".agents/skills/teammates-context/scripts/context.py"
+        saved = subprocess.check_output(
+            [
+                sys.executable,
+                helper,
+                "--binary",
+                BINARY,
+                "--db",
+                self.database,
+                "--root",
+                self.root,
+                "--run",
+                run,
+            ],
+            timeout=10,
+        )
+        self.assertEqual(json.loads(saved)["run_context"], pinned)
+        self.assertFalse(history("search", "copper")["events"])
+        first = history("events", session, "--limit", "1")["events"][0]
+        self.assertEqual(
+            history("events", session, "--after", str(first["sequence"]))["events"],
+            before["events"][1:],
+        )
+        wrong_root = subprocess.run(
+            [
+                BINARY,
+                "archive",
+                "--db",
+                self.database,
+                "--root",
+                self.root.parent,
+                "sessions",
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotEqual(wrong_root.returncode, 0)
+        self.assertFalse(wrong_root.stdout)
+        with sqlite3.connect(self.database) as connection:
+            sequence = connection.execute(
+                "INSERT INTO publications(method,after_version,subject) SELECT 'task.created',version,? FROM workspace_state",
+                (run,),
+            ).lastrowid
+        client = Client(
+            self.root,
+            self.database,
+            binary=BINARY,
+            acp_config=self.root / "absent.json",
+        )
+        self.addCleanup(client.close)
+        self.assertNotIn("acp", client.request("hello"))
+        for method in (
+            "agent.list",
+            "annotation.assign",
+            "buffer.capture",
+            "session.open",
+            "session.events",
+            "run.context",
+            "run.start",
+            "run.cancel",
+            "permission.respond",
+            "task.list",
+            "responsibility.list",
+            "memory.search",
+            "proposal.commit",
+        ):
+            with self.subTest(method=method):
+                self.assertEqual(
+                    client.request_raw(method)["error"]["code"], "unknown_method"
+                )
+        head = client.request("workspace.subscribe")
+        page = client.request(
+            "workspace.changes", {"stream_id": head["stream_id"], "after": sequence - 1}
+        )
+        self.assertEqual(
+            page["events"],
+            [
+                {
+                    "method": "workspace.checkpoint",
+                    "sequence": sequence,
+                    "version": head["version"],
+                }
+            ],
+        )
+        client.close()
+        self.assertEqual(history("events", session), before)
+        self.assertEqual(history("context", run), pinned)
+        self.automate()
+        events = history("events", session)["events"]
+        self.assertEqual(events[-1]["kind"], "run.interrupted")
+        self.assertEqual(events[:-1], before["events"])
+
+    def test_duplicate_request_cannot_change_a_workspace_mutation(self):
+        params = dict(op_id=fixture_uuid("second"), path="second", text="one")
+        first = self.workspace.request_raw(
+            "document.open", params, request_id="same-id"
+        )
+        self.assertIn("result", first)
+        self.assertEqual(
+            self.workspace.request_raw("document.open", params, request_id="same-id"),
+            first,
+        )
+        conflict = self.workspace.request_raw(
+            "document.open", dict(params, text="two"), request_id="same-id"
+        )
+        self.assertEqual(conflict["error"]["code"], "request_id_reused")
+        view = self.workspace.request(
+            "document.read", dict(document_id=first["result"]["document_id"])
+        )
+        self.assertEqual(view["text"], "one")
+
+    def test_restricted_command_cannot_forge_grants_or_use_a_child_session(self):
+        command = str(Path(__file__).with_name("acp_agent.py").resolve())
+        self.config.write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "restricted": dict(command=command, args=["restricted"]),
+                        "review": dict(
+                            command=command,
+                            args=["review"],
+                            allow_read_file=True,
+                            allow_read_context=True,
+                        ),
+                    }
+                }
+            )
+        )
+        self.automate()
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "agent.start", dict(self.start, actor_id="missing")
+            ),
+        )
+        self.begin(actor_id="restricted", prompt="Just answer.")
+        result = self.finish()
+        self.assertEqual(result["answer"], "restricted: access denied")
+        self.assertNotIn("draft", result)
+        events = self.events()
+        child = next(
+            event["payload"]
+            for event in events
+            if event["kind"] == "acp.subagent_update"
+        )
+        self.assertEqual(child["actor"]["parent_id"], self.handle["actor"]["id"])
+        self.assertEqual(child["actor"]["name"], "Reviewer")
+        self.assertEqual(child["update"]["sessionId"], "child")
+        pinned = next(
+            event["payload"]
+            for event in events
+            if event["kind"] == "run.context_pinned"
+        )
+        self.assertNotIn("selection", pinned)
+        self.begin(op_id=fixture_uuid("switch"), actor_id="review")
+        self.assertIn("reviewed with 0 prior messages", self.finish()["answer"])
+
+    def test_oversize_capture_denied_before_dispatch_keeps_connection_live(self):
+        content = "\x01" * (256 * 1024 + 1)
+        oversized = self.workspace.request(
+            "document.open",
+            dict(op_id=fixture_uuid("large"), path="large", text=content),
+        )
+        self.automate()
+        command = dict(
+            self.start, file_id=oversized["document_id"], version=oversized["version"]
+        )
+        denied = self.client.request_raw("agent.start", command)
+        self.assertEqual(denied["error"]["code"], "budget_exceeded")
+        self.begin()
+        self.receive()
+        self.respond()
+        self.finish()
 
     def test_automation_cutover(self):
         annotation = self.client.request(
@@ -1339,12 +2254,6 @@ class AgentTaskTests(unittest.TestCase):
                 end=4,
                 body="Check this code",
             ),
-        )
-        status = self.client.request("workspace.status")
-        self.enrollment = dict(
-            workspace_id=status["workspace_id"],
-            stream_id=status["replica_id"],
-            client_instance_id=fixture_uuid("editor"),
         )
         self.automate()
         for method in [
@@ -1418,12 +2327,6 @@ class AgentTaskTests(unittest.TestCase):
         self.finish()
 
     def test_automation_command_cancel_and_draft(self):
-        status = self.client.request("workspace.status")
-        self.enrollment = dict(
-            workspace_id=status["workspace_id"],
-            stream_id=status["replica_id"],
-            client_instance_id=fixture_uuid("editor"),
-        )
         self.config = Path(__file__).with_name("agents.json").resolve()
         self.automate()
         self.client.plan.write_text(json.dumps({"observe_cancel": True}))
@@ -1475,13 +2378,8 @@ class AgentTaskTests(unittest.TestCase):
         self.assertNotEqual(result["thread_id"], self.start["thread_id"])
 
     def test_automation_plan_transfer_and_selection(self):
+        self.automate()
         plan = self.schedule(trigger=dict(kind="manual"), allow_drafts=True)
-        status = self.client.request("workspace.status")
-        self.enrollment = dict(
-            workspace_id=status["workspace_id"],
-            stream_id=status["replica_id"],
-            client_instance_id=fixture_uuid("editor"),
-        )
         self.automate()
         event = self.control("run", plan)
         self.assertEqual(event, self.control("run", plan))
@@ -1510,1134 +2408,6 @@ class AgentTaskTests(unittest.TestCase):
         self.assertIn("pin", json.dumps(self.receive()))
         self.respond()
         self.finish()
-
-    def test_schedule_manual_atomicity_pause_and_policy(self):
-        self.assertIn("responsibilities", self.client.request("hello")["capabilities"])
-        template = self.client.request("responsibility.templates")["items"][0]
-        for override in [
-            dict(actor_id="reader"),
-            dict(trigger=dict(kind="interval", every_seconds=0)),
-            dict(
-                trigger=dict(
-                    kind="weekly", timezone="bogus", weekday=1, hour=9, minute=0
-                )
-            ),
-            dict(prompt="ambiguous"),
-            dict(expected_revision=7),
-        ]:
-            params = dict(
-                self.start,
-                expected_revision=0,
-                template_id=template["template_id"],
-                trigger=dict(kind="manual"),
-            )
-            del params["version"], params["prompt"]
-            params.update(override)
-            self.assertIn(
-                "error", self.client.request_raw("responsibility.set", params)
-            )
-        plan = self.schedule(trigger=dict(kind="manual"), allow_drafts=True)
-        self.assertEqual(template["prompt"], plan["prompt"])
-        self.assertEqual(
-            self.client.request(
-                "responsibility.list", dict(self.parent, file_id=self.file)
-            )["items"],
-            [plan],
-        )
-        command = dict(self.identity, op_id=fixture_uuid("run1"), expected_revision=1)
-        with sqlite3.connect(self.root / "state") as database:
-            database.execute(
-                "CREATE TRIGGER fail_occurrence BEFORE INSERT ON responsibility_occurrences BEGIN SELECT RAISE(ABORT,'rollback'); END"
-            )
-        self.assertIn("error", self.client.request_raw("responsibility.run", command))
-        self.assertEqual(self.client.request("thread.children")["items"], [])
-        with sqlite3.connect(self.root / "state") as database:
-            database.execute("DROP TRIGGER fail_occurrence")
-            self.assertEqual(
-                database.execute("SELECT count(*) FROM runs").fetchone()[0], 0
-            )
-        event = self.control("run", plan)
-        self.assertEqual(event, self.control("run", plan))
-        self.receive()
-        self.assertIn(
-            "error",
-            self.client.request_raw(
-                "responsibility.run", dict(command, op_id=fixture_uuid("overlap"))
-            ),
-        )
-        self.respond(self.read)
-        self.respond(self.draft(self.results()["r"]["receipt_id"]))
-        self.results()
-        paused = self.control("pause", plan)
-        self.assertIsNone(paused["running_run_id"])
-        self.assertEqual(paused["last"]["status"], "cancelled")
-        self.assertIn(
-            "error",
-            self.client.request_raw(
-                "responsibility.run", dict(command, op_id=fixture_uuid("stale"))
-            ),
-        )
-        self.assertEqual(
-            self.client.request(
-                "integration.list", dict(self.parent, file_id=self.file)
-            )["items"],
-            [],
-        )
-        self.assertEqual(
-            [event["status"] for event in self.schedule_events()],
-            ["running", "cancelled"],
-        )
-
-    def test_version_four_upgrade_preserves_earlier_review_receipts(self):
-        self.client.close()
-        profiles = json.loads(self.config.read_text())["agents"]
-        for profile in profiles.values():
-            for field in ("peers", "subagents", "accept_handoffs_from"):
-                if field in profile:
-                    profile[field] = ["native:" + target for target in profile[field]]
-        self.config.write_text(json.dumps({"profiles": profiles}))
-        self.start["actor_id"] = "native:review"
-        self.connect(legacy=True)
-        draft = self.prepare_draft()
-        self.client.close()
-        with sqlite3.connect(self.root / "state") as database:
-            database.executescript("""
-                DROP TRIGGER notify_occurrence_result;
-                DROP TABLE responsibility_notifications;
-                DROP TABLE responsibility_occurrences;
-                DROP TABLE responsibilities;
-                DROP TABLE responsibility_revisions;
-                DROP VIEW reviewable_task_drafts;
-                DROP TABLE task_runs;
-                DROP TABLE task_links;
-                ALTER TABLE task_commands RENAME TO native_commands;
-                ALTER TABLE task_invocations RENAME TO native_invocations;
-                DROP INDEX native_event_lookup;
-                PRAGMA user_version = 4;
-                """)
-        for _ in range(2):
-            self.connect(legacy=True)
-            self.assertEqual(
-                self.client.request("agent.get", self.scope)["draft"], draft
-            )
-            self.assertEqual(
-                self.client.request("integration.list", self.target)["items"][0][
-                    "proposal_id"
-                ],
-                draft["id"],
-            )
-            self.client.close()
-        with sqlite3.connect(self.root / "state") as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone()[0], 7)
-            self.assertEqual(
-                database.execute("PRAGMA foreign_key_check").fetchall(), []
-            )
-
-    def test_command_can_ask_rig_through_acp_task_batch(self):
-        self.client.close()
-        config = json.loads(self.config.read_text())
-        config["agents"]["review"] = dict(
-            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
-            args=["coordinate"],
-            allow_read_file=True,
-            allow_read_context=True,
-            allow_drafts=True,
-            peers=["reader"],
-        )
-        self.config.write_text(json.dumps(config))
-        self.connect()
-        self.begin(limits={"max_delegations": 1})
-        request = self.receive()
-        self.assertIn("Check this change.", request["messages"][-1]["content"])
-        self.assertNotIn(
-            "propose_patch", [tool["function"]["name"] for tool in request["tools"]]
-        )
-        self.respond(answer="Peer reply.")
-        self.assertEqual(self.finish()["answer"], "coordinate: Peer reply.")
-
-    def test_mixed_endpoints_share_registry_callbacks_and_task_isolation(self):
-        self.client.close()
-        config = json.loads(self.config.read_text())
-        command = dict(
-            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
-            allow_read_file=True,
-            allow_read_context=True,
-        )
-        config["agents"]["reader"] = dict(command, args=["review"])
-        config["agents"]["writer"] = dict(command, args=["edit"], allow_drafts=True)
-        self.config.write_text(json.dumps(config))
-        self.connect()
-        listing = self.client.request("agent.list")
-        actors = self.client.request("actor.list")["actors"]
-        self.assertEqual(listing["agents"], [profile["actor_id"] for profile in actors])
-        for profile in actors:
-            self.assertEqual(
-                listing["actors"][profile["actor_id"]]["id"], profile["id"]
-            )
-        self.begin(limits={"max_delegations": 1})
-        self.receive()
-        self.respond(self.ask())
-        self.assertIn("review: reviewed", self.results()["one"]["answer"])
-        self.respond()
-        self.finish()
-        self.begin(actor_id="writer", op_id=fixture_uuid("command-draft"))
-        view = self.finish()
-        self.assertEqual(view["answer"], "edit: Prepared a replacement for review.")
-        self.assertIn("draft", view)
-        events = [event["kind"] for event in self.events()]
-        self.assertIn("acp.request_prepared", events)
-        self.assertIn("acp.request_outcome", events)
-        self.assertEqual(self.client.request("session.list")["sessions"], [])
-        self.assertEqual(
-            self.client.request_raw(
-                "proposal.prepare", {"proposal_id": view["draft"]["id"]}
-            )["error"]["code"],
-            "permission_denied",
-        )
-
-    def test_paired_reads_durable_draft_and_human_commit(self):
-        actors = self.client.request("actor.list")
-        self.assertNotIn("api_key", json.dumps(actors))
-        reviewer = next(
-            item for item in actors["actors"] if item["actor_id"] == "review"
-        )
-        self.assertEqual(reviewer["name"], "Code Reviewer")
-        self.assertTrue(uuid.UUID(reviewer["id"]).int)
-        self.begin()
-        self.assertEqual(self.handle["actor"]["name"], reviewer["name"])
-        self.assertEqual(self.handle["actor"]["id"], reviewer["id"])
-        self.assertEqual(self.client.request("agent.start", self.start), self.handle)
-        self.assertEqual(
-            self.client.request_raw("agent.start", dict(self.start, prompt="changed"))[
-                "error"
-            ]["code"],
-            "idempotency_conflict",
-        )
-        first = self.receive()
-        self.assertEqual(
-            [tool["function"]["name"] for tool in first["tools"]],
-            ["read_file", "memory_for_file", "propose_patch"],
-        )
-        self.assertNotIn("pinned\\n", json.dumps(first))
-        self.respond(self.read, self.memory)
-        reads = self.results()
-        self.assertEqual(list(reads), ["r", "m"])
-        self.assertEqual(reads["r"]["text"], "pinned\n")
-        self.assertEqual(reads["m"]["evidence"][0]["file_id"], self.file)
-        self.respond(self.draft(reads["r"]["receipt_id"]))
-        results = self.results()
-        proposal = results["d"]["proposal_id"]
-        self.respond()
-        view = self.finish()
-        self.assertEqual(view["draft"]["id"], proposal)
-        self.assertEqual(view["draft"]["replacement_lines"], ["fixed", ""])
-        self.assertEqual(view["answer"], "Review complete.")
-        events = self.events()
-        self.assertEqual(
-            [
-                event["payload"]["result"]
-                for event in events
-                if event["kind"] == "tool.result"
-            ],
-            list(results.values()),
-        )
-        self.assertEqual(
-            [event["kind"] for event in events].count("model.requested"), 3
-        )
-        self.assertNotIn("private-fixture-key", json.dumps(events))
-        kinds = [event["kind"] for event in events]
-        self.assertLess(
-            kinds.index("acp.request_prepared"), kinds.index("model.requested")
-        )
-        self.assertLess(
-            kinds.index("model.responded"), kinds.index("acp.request_outcome")
-        )
-        self.assertEqual(
-            self.client.request("document.read", dict(document_id=self.file))["text"],
-            "pinned\n",
-        )
-        self.client.close()
-        config = json.loads(self.config.read_text())
-        config["agents"]["review"]["name"] = "Renamed Reviewer"
-        self.config.write_text(json.dumps(config))
-        self.connect()
-        renamed = next(
-            item
-            for item in self.client.request("actor.list")["actors"]
-            if item["actor_id"] == "review"
-        )
-        self.assertEqual(renamed["id"], reviewer["id"])
-        self.assertEqual(renamed["name"], "Renamed Reviewer")
-        self.assertEqual(self.events(), events)
-        self.assertEqual(self.client.request("agent.start", self.start), self.handle)
-        self.assertEqual(
-            self.client.request_raw("proposal.prepare", dict(proposal_id=proposal))[
-                "error"
-            ]["code"],
-            "permission_denied",
-        )
-        args = dict(
-            op_id=fixture_uuid("approve"),
-            proposal_id=proposal,
-            document_id=self.file,
-            expected_version=self.start["version"],
-        )
-        committed = self.client.request("proposal.commit", args)
-        self.assertEqual(committed["document"]["text"], "fixed\n")
-        self.assertEqual(self.client.request("proposal.commit", args), committed)
-        history = self.client.request(
-            "thread.history", self.client.request("thread.read")
-        )["items"]
-        self.assertEqual(history[-1]["actor"], self.handle["actor"])
-        self.assertEqual(
-            history[0]["actor"]["name"], self.client.request("hello")["username"]
-        )
-        self.assertNotEqual(history[0]["actor"]["id"], reviewer["id"])
-
-    def test_forged_receipt_and_repeated_call_id(self):
-        self.begin()
-        self.receive()
-        self.respond(self.draft("fabricated"))
-        denied = self.results()["d"]
-        self.assertEqual(denied["error"], "read_receipt_required")
-        self.respond(self.draft("fabricated"))
-        self.assertEqual(self.results()["d"], denied)
-        self.respond(self.draft("changed"))
-        self.assertNotIn("draft", self.finish("failed"))
-        self.assertEqual(
-            sum(event["kind"] == "tool.result" for event in self.events()), 1
-        )
-
-    def prepare_draft(self):
-        child = self.client.request(
-            "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
-        )
-        self.begin(thread_id=child["thread_id"], version=child["version"])
-        self.receive()
-        self.respond(self.read, self.memory)
-        reads = self.results()
-        self.respond(self.draft(reads["r"]["receipt_id"]))
-        self.results()
-        self.respond()
-        draft = self.finish()["draft"]
-        self.target = dict(thread_id=self.start["thread_id"], file_id=self.file)
-        pending = self.client.request("integration.list", self.target)
-        self.assertEqual(
-            [item["proposal_id"] for item in pending["items"]], [draft["id"]]
-        )
-        self.source = dict(
-            self.target, source_thread_id=child["thread_id"], proposal_id=draft["id"]
-        )
-        return draft
-
-    def verify(self, candidate):
-        handle = dict(
-            thread_id=self.start["thread_id"], candidate_id=candidate["candidate_id"]
-        )
-        verified = self.client.request("integration.verify", handle)
-        self.assertEqual(verified["evidence"]["content_hash"], candidate["result_hash"])
-        return dict(
-            handle,
-            verification_id=verified["verification_id"],
-            op_id=fixture_uuid("integrate"),
-        )
-
-    def test_task_review_survives_rename_restart_rollback_and_recall(self):
-        draft = self.prepare_draft()
-        self.client.request(
-            "document.rename",
-            dict(
-                op_id=fixture_uuid("rename"),
-                document_id=self.file,
-                observed_version=self.start["version"],
-                path="renamed.rs",
-            ),
-        )
-        candidate = self.client.request("integration.prepare", self.source)
-        self.assertEqual(candidate["status"], "clean")
-        self.assertEqual(candidate["path"], "renamed.rs")
-        self.assertEqual(candidate["text"], "fixed\n")
-        self.assertEqual(
-            self.client.request("integration.prepare", self.source), candidate
-        )
-        command = self.verify(candidate)
-        self.client.close()
-        self.connect()
-        self.assertEqual(
-            self.client.request_raw(
-                "integration.commit",
-                dict(command, verification_id=fixture_uuid("fake")),
-            )["error"]["code"],
-            "verification_required",
-        )
-        with sqlite3.connect(self.root / "state") as database:
-            database.execute(
-                "CREATE TRIGGER fail_integration BEFORE INSERT ON integrations BEGIN SELECT RAISE(ABORT,'rollback'); END"
-            )
-        self.assertIn(
-            "rollback",
-            self.client.request_raw("integration.commit", command)["error"]["message"],
-        )
-        self.assertEqual(
-            self.client.request("document.read", dict(document_id=self.file))["text"],
-            "pinned\n",
-        )
-        self.assertEqual(
-            self.client.request("agent.get", self.scope)["draft"]["status"], "proposed"
-        )
-        with sqlite3.connect(self.root / "state") as database:
-            database.execute("DROP TRIGGER fail_integration")
-        receipt = self.client.request("integration.commit", command)
-        self.assertEqual(receipt["approver"]["kind"], "human")
-        self.assertEqual(
-            self.client.request("document.read", dict(document_id=self.file))["text"],
-            "fixed\n",
-        )
-        self.assertEqual(
-            self.client.request("agent.get", self.scope)["draft"]["status"], "applied"
-        )
-        self.assertEqual(
-            self.client.request("integration.list", self.target)["items"], []
-        )
-        self.assertEqual(
-            self.client.request(
-                "document.read",
-                dict(document_id=self.file, thread_id=draft["thread_id"]),
-            )["text"],
-            "pinned\n",
-        )
-        self.client.close()
-        self.connect()
-        self.assertEqual(self.client.request("integration.commit", command), receipt)
-        self.assertEqual(
-            self.client.request_raw(
-                "integration.commit", dict(command, op_id=fixture_uuid("duplicate"))
-            )["error"]["code"],
-            "already_integrated",
-        )
-        evidence = self.client.request("memory.for_file", dict(path="renamed.rs"))[
-            "items"
-        ][0]["evidence"]
-        citation = next(
-            item for item in evidence if item["delta_id"] == receipt["delta_id"]
-        )
-        self.assertEqual(citation["candidate_id"], candidate["candidate_id"])
-        self.assertEqual(citation["actor"]["kind"], "agent")
-        self.assertEqual(citation["actor"], self.handle["actor"])
-        review = self.client.request(
-            "integration.get",
-            dict(
-                thread_id=self.start["thread_id"],
-                candidate_id=citation["candidate_id"],
-            ),
-        )
-        self.assertEqual(review["receipt"], receipt)
-        self.assertEqual(review["draft"]["run_id"], self.scope["run_id"])
-        history = self.client.request(
-            "thread.history", self.client.request("thread.read")
-        )["items"]
-        self.assertEqual(history[-1]["candidate_id"], candidate["candidate_id"])
-        self.assertEqual(history[-1]["delta_id"], receipt["delta_id"])
-        self.client.request(
-            "document.replace",
-            dict(
-                op_id=fixture_uuid("after"),
-                document_id=self.file,
-                base_version=receipt["version"],
-                text="follow-up\n",
-            ),
-        )
-        later = self.client.request("memory.for_file", dict(file_id=self.file))[
-            "items"
-        ][0]["evidence"]
-        self.assertTrue(any(item["delta_id"] == receipt["delta_id"] for item in later))
-
-    def test_competing_parent_edit_requires_resolution_and_new_verification(self):
-        self.prepare_draft()
-        first = self.client.request("integration.prepare", self.source)
-        approval = self.verify(first)
-        self.client.request(
-            "document.replace",
-            dict(
-                op_id=fixture_uuid("concurrent"),
-                document_id=self.file,
-                base_version=self.start["version"],
-                text="local\n",
-            ),
-        )
-        self.assertEqual(
-            self.client.request_raw("integration.commit", approval)["error"]["code"],
-            "stale_approval",
-        )
-        conflict = self.client.request("integration.prepare", self.source)
-        self.assertEqual(conflict["status"], "conflict")
-        self.assertEqual(conflict["conflicts"][0]["target"], "local\n")
-        self.assertEqual(conflict["conflicts"][0]["source"], "fixed\n")
-        handle = dict(
-            thread_id=self.start["thread_id"], candidate_id=conflict["candidate_id"]
-        )
-        self.assertEqual(
-            self.client.request_raw("integration.verify", handle)["error"]["code"],
-            "unresolved_conflict",
-        )
-        self.assertIn(
-            "error",
-            self.client.request_raw(
-                "integration.resolve", dict(handle, text=conflict["text"])
-            ),
-        )
-        resolved = self.client.request(
-            "integration.resolve", dict(handle, text="combined\n")
-        )
-        self.assertEqual(resolved["resolved_from"], conflict["candidate_id"])
-        command = self.verify(resolved)
-        self.assertEqual(
-            self.client.request_raw(
-                "integration.commit",
-                dict(command, verification_id=approval["verification_id"]),
-            )["error"]["code"],
-            "verification_required",
-        )
-        self.client.request("integration.commit", command)
-        self.assertEqual(
-            self.client.request("document.read", dict(document_id=self.file))["text"],
-            "combined\n",
-        )
-        history = self.client.request(
-            "thread.history", self.client.request("thread.read")
-        )["items"]
-        self.assertEqual(history[-1]["actor"]["kind"], "human")
-
-    def test_rejection_fences_a_verified_draft(self):
-        draft = self.prepare_draft()
-        command = self.verify(self.client.request("integration.prepare", self.source))
-        declined = self.client.request(
-            "integration.reject",
-            dict(thread_id=command["thread_id"], candidate_id=command["candidate_id"]),
-        )
-        self.assertEqual(declined["proposal_id"], draft["id"])
-        self.assertEqual(declined["status"], "rejected")
-        self.assertEqual(
-            self.client.request_raw("integration.commit", command)["error"]["code"],
-            "stale_approval",
-        )
-        self.assertEqual(
-            self.client.request("document.read", dict(document_id=self.file))["text"],
-            "pinned\n",
-        )
-
-    def test_child_draft_cannot_enter_default_thread(self):
-        child = self.client.request(
-            "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
-        )
-        self.begin(thread_id=child["thread_id"], version=child["version"])
-        self.receive()
-        self.respond(self.read)
-        self.respond(self.draft(self.results()["r"]["receipt_id"]))
-        proposal = self.results()["d"]["proposal_id"]
-        self.respond()
-        self.assertEqual(self.finish()["draft"]["thread_id"], child["thread_id"])
-        args = dict(
-            op_id=fixture_uuid("wrong-target"),
-            proposal_id=proposal,
-            document_id=self.file,
-            expected_version=self.start["version"],
-        )
-        self.assertEqual(
-            self.client.request_raw("proposal.commit", args)["error"]["code"],
-            "permission_denied",
-        )
-        self.assertEqual(self.client.request("session.list")["sessions"], [])
-        self.assertEqual(
-            self.client.request("memory.search", dict(query="Clarify"))["events"], []
-        )
-
-    def test_provider_redirect_fails_without_forwarding_the_prompt(self):
-        self.begin()
-        self.receive()
-        redirect = f"http://127.0.0.1:{self.listener.getsockname()[1]}/another"
-        self.stream.sendall(
-            f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
-        )
-        self.stream.close()
-        self.finish("failed")
-        self.assertEqual(
-            self.events()[-1]["payload"]["message"],
-            "ACP session/prompt failed: provider_error",
-        )
-
-    def test_cancel_with_outstanding_model_request(self):
-        self.begin()
-        self.receive()
-        self.respond(self.read)
-        reads = self.results()
-        cancel = dict(self.scope, generation="0", op_id=fixture_uuid("stop"))
-        self.assertEqual(
-            self.client.request_raw("agent.cancel", dict(cancel, generation="1"))[
-                "error"
-            ]["code"],
-            "stale_generation",
-        )
-        cancelled = self.client.request("agent.cancel", cancel)
-        self.assertEqual(cancelled["generation"], "1")
-        self.assertEqual(self.client.request("agent.cancel", cancel), cancelled)
-        try:
-            self.respond(self.draft(reads["r"]["receipt_id"]))
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        self.assertNotIn("draft", self.finish("cancelled"))
-        self.assertEqual(self.events()[-1]["kind"], "run.cancelled")
-
-    def test_historical_reads_and_denied_writes(self):
-        self.client.request(
-            "document.replace",
-            dict(
-                op_id=fixture_uuid("edit"),
-                document_id=self.file,
-                base_version=self.start["version"],
-                text="newer",
-            ),
-        )
-        self.begin()
-        self.receive()
-        self.respond(
-            self.read,
-            self.call("other", "read_file", file_id="outside"),
-            self.call("bad", "read_file", file_id=self.file, path="extra"),
-        )
-        reads = self.results()
-        self.assertEqual(reads["r"]["text"], "pinned\n")
-        self.assertEqual(reads["other"]["error"], "permission_denied")
-        self.assertEqual(reads["bad"]["error"], "invalid_arguments")
-        self.respond(self.draft(reads["r"]["receipt_id"]))
-        self.assertEqual(self.results()["d"]["error"], "stale_version")
-        self.respond()
-        self.assertNotIn("draft", self.finish())
-
-    def test_child_scope_and_read_only_profile(self):
-        child = self.client.request(
-            "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
-        )
-        self.begin(
-            thread_id=child["thread_id"],
-            version=child["version"],
-            actor_id="reader",
-        )
-        self.assertNotIn("propose_patch", json.dumps(self.receive()["tools"]))
-        self.respond(self.read, self.memory)
-        reads = self.results()
-        self.assertEqual(reads["r"]["version"], child["version"])
-        self.assertEqual(reads["m"]["thread_id"], child["thread_id"])
-        self.respond(self.draft(reads["r"]["receipt_id"]))
-        self.assertEqual(self.results()["d"]["error"], "permission_denied")
-        self.respond()
-        self.assertNotIn("draft", self.finish())
-        self.assertEqual(
-            self.client.request_raw(
-                "agent.get", dict(self.scope, thread_id=self.start["thread_id"])
-            )["error"]["code"],
-            "thread_mismatch",
-        )
-
-    def test_budget_rejects_whole_batch_and_restart_fences_pending_attempt(self):
-        self.begin(limits={"max_tool_calls": 1})
-        self.receive()
-        self.respond(self.read, self.memory)
-        self.finish("failed")
-        self.assertFalse(any(event["kind"] == "tool.called" for event in self.events()))
-        self.begin(op_id=fixture_uuid("interrupt"))
-        self.receive()
-        self.client.close(kill=True)
-        self.connect()
-        self.assertEqual(
-            self.client.request("agent.get", self.scope)["status"], "interrupted"
-        )
-        self.assertEqual(
-            self.client.request(
-                "agent.start", dict(self.start, op_id=fixture_uuid("interrupt"))
-            ),
-            self.handle,
-        )
-        self.assertEqual(self.events()[-1]["kind"], "run.interrupted")
-
-
-class ProtocolTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        if not BINARY.is_file():
-            raise RuntimeError(
-                f"Teammates executable not found at {BINARY}; run cargo build -p teammates-legacy first or set TEAMMATES_LEGACY_BIN"
-            )
-
-    def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory(prefix="teammates-protocol-")
-        self.addCleanup(self.temporary.cleanup)
-        self.directory = Path(self.temporary.name)
-        self.root = self.directory / "project"
-        (self.root / "src").mkdir(parents=True)
-        self.file = self.root / "src/main.rs"
-        self.disk_text = "fn main() {}\n"
-        self.file.write_text(self.disk_text, encoding="utf-8")
-        self.database = self.directory / "state" / "teammates.sqlite3"
-        self.client = self.start_client()
-
-    def start_client(self) -> Client:
-        client = Client(self.root, self.database)
-        self.addCleanup(client.close)
-        hello = client.request("hello")
-        self.assertEqual(hello["name"], "teammates")
-        self.assertEqual(hello["protocol_version"], 1)
-        self.assertEqual(Path(hello["root"]), self.root)
-        return client
-
-    def capture(
-        self, *, lines: list[str] | None = None, title: str = "Protocol test"
-    ) -> tuple[dict, dict]:
-        session = self.client.request("session.open", {"title": title})
-        captured = lines if lines is not None else ["fn main() {}"]
-        snapshot = self.client.request(
-            "buffer.capture",
-            {
-                "session_id": session["id"],
-                "path": "src/main.rs",
-                "lines": captured,
-                "endofline": True,
-                "fileformat": "unix",
-                "lease": {
-                    "editor_id": "protocol-test-editor",
-                    "bufnr": 1,
-                    "generation": "1",
-                    "changedtick": "2",
-                },
-            },
-        )
-        self.assertEqual(snapshot["content_hash"], content_hash(captured))
-        return session, snapshot
-
-    def test_workspace_cutover_preserves_pending_run_and_private_archive(self):
-        session, snapshot = self.capture(title="Historical discussion")
-        run = self.start_agent(session, snapshot, delay_ms=10000)
-        pinned = self.client.request("run.context", {"run_id": run["id"]})
-        self.client.close(kill=True)
-        production = Path(
-            os.environ.get("TEAMMATES_BIN", BINARY.with_name("teammates"))
-        )
-        archive = [production, "archive", "--root", self.root, "--db", self.database]
-
-        def history(*args):
-            return json.loads(subprocess.check_output([*archive, *args], timeout=10))
-
-        before = history("events", session["id"])
-        self.assertEqual(history("sessions")["sessions"][0]["id"], session["id"])
-        self.assertEqual(history("context", run["id"]), pinned)
-        helper = REPOSITORY / ".agents/skills/teammates-context/scripts/context.py"
-        saved = subprocess.check_output(
-            [
-                sys.executable,
-                helper,
-                "--binary",
-                production,
-                "--db",
-                self.database,
-                "--root",
-                self.root,
-                "--run",
-                run["id"],
-            ],
-            timeout=10,
-        )
-        self.assertEqual(json.loads(saved)["run_context"], pinned)
-        self.assertTrue(history("search", "copper")["events"])
-        first = history("events", session["id"], "--limit", "1")["events"][0]
-        self.assertEqual(
-            history("events", session["id"], "--after", str(first["sequence"]))[
-                "events"
-            ],
-            before["events"][1:],
-        )
-        wrong_root = subprocess.run(
-            [
-                production,
-                "archive",
-                "--db",
-                self.database,
-                "--root",
-                self.directory,
-                "sessions",
-            ],
-            capture_output=True,
-            timeout=10,
-        )
-        self.assertNotEqual(wrong_root.returncode, 0)
-        self.assertFalse(wrong_root.stdout)
-        with sqlite3.connect(self.database) as connection:
-            sequence = connection.execute(
-                "INSERT INTO publications(method,after_version,subject) SELECT 'task.created',version,? FROM workspace_state",
-                (run["id"],),
-            ).lastrowid
-        client = Client(
-            self.root,
-            self.database,
-            binary=production,
-            acp_config=self.root / "absent.json",
-        )
-        self.addCleanup(client.close)
-        self.assertNotIn("acp", client.request("hello"))
-        for method in (
-            "agent.list",
-            "annotation.assign",
-            "buffer.capture",
-            "session.open",
-            "session.events",
-            "run.context",
-            "run.start",
-            "run.cancel",
-            "permission.respond",
-            "task.list",
-            "responsibility.list",
-            "memory.search",
-            "proposal.commit",
-        ):
-            with self.subTest(method=method):
-                self.assertEqual(
-                    client.request_raw(method)["error"]["code"], "unknown_method"
-                )
-        head = client.request("workspace.subscribe")
-        page = client.request(
-            "workspace.changes", {"stream_id": head["stream_id"], "after": sequence - 1}
-        )
-        self.assertEqual(
-            page["events"],
-            [
-                {
-                    "method": "workspace.checkpoint",
-                    "sequence": sequence,
-                    "version": head["version"],
-                }
-            ],
-        )
-        client.close()
-        self.assertEqual(history("events", session["id"]), before)
-        self.assertEqual(history("context", run["id"]), pinned)
-        self.client = self.start_client()
-        events = self.client.request("session.events", {"session_id": session["id"]})[
-            "events"
-        ]
-        self.assertEqual(events[-1]["kind"], "run.interrupted")
-        self.assertEqual(events[:-1], before["events"])
-
-    def start_agent(self, session: dict, snapshot: dict, *, delay_ms: int = 0) -> dict:
-        self.client.plan.write_text(
-            json.dumps({"lines": ["// copper entry point", "fn main() {}"]})
-        )
-        return self.client.request(
-            "run.start",
-            {
-                "session_id": session["id"],
-                "snapshot_id": snapshot["id"],
-                "prompt": "Add an explanatory copper comment.",
-                "agent_id": "slow" if delay_ms else "teammates",
-            },
-        )
-
-    def complete_agent(self, session: dict, snapshot: dict) -> tuple[dict, dict]:
-        run = self.start_agent(session, snapshot)
-        proposal = self.client.event("run.proposal", run["id"])
-        completed = self.client.event("run.completed", run["id"])
-        self.assertEqual(completed["status"], "completed")
-        self.assertEqual(proposal["base"]["id"], snapshot["id"])
-        return run, proposal
-
-    def test_capture_proposal_receipt_and_persisted_history(self) -> None:
-        unsaved = ["// unsaved editor text", "fn main() {}"]
-        session, snapshot = self.capture(lines=unsaved)
-        run, proposal = self.complete_agent(session, snapshot)
-        self.assertEqual(proposal["base"]["lines"], unsaved)
-        self.assertEqual(
-            proposal["replacement_lines"], ["// copper entry point", "fn main() {}"]
-        )
-        self.assertEqual(self.file.read_text(encoding="utf-8"), self.disk_text)
-
-        prepared = self.client.request(
-            "proposal.prepare", {"proposal_id": proposal["id"]}
-        )
-        self.assertEqual(prepared["status"], "applying")
-        self.assertTrue(prepared["apply_token"])
-        receipt = {
-            "proposal_id": proposal["id"],
-            "apply_token": prepared["apply_token"],
-            "status": "applied",
-            "observed_hash": content_hash(proposal["replacement_lines"]),
-        }
-        bad_receipt = dict(receipt, observed_hash="0" * 64)
-        rejected = self.client.request_raw("proposal.record", bad_receipt)
-        self.assertIn("error", rejected)
-        self.assertEqual(
-            self.client.request("proposal.get", {"proposal_id": proposal["id"]})[
-                "status"
-            ],
-            "applying",
-        )
-        applied = self.client.request("proposal.record", receipt)
-        self.assertEqual(applied["status"], "applied")
-        duplicate = self.client.request("proposal.record", receipt)
-        self.assertEqual(duplicate, applied)
-        # A receipt describes an editor action; the sidecar itself writes no file.
-        self.assertEqual(self.file.read_text(encoding="utf-8"), self.disk_text)
-
-        resumed = self.client.request("session.resume", {"session_id": session["id"]})
-        self.assertEqual(resumed["session"]["id"], session["id"])
-        self.assertTrue(
-            any(event["run_id"] == run["id"] for event in resumed["events"])
-        )
-        self.assertEqual(resumed["proposals"][0]["status"], "applied")
-        found = self.client.request("memory.search", {"query": "copper", "limit": 10})
-        self.assertTrue(
-            found["events"], "durable prompt/tool history should be searchable"
-        )
-        self.assertTrue(
-            all(event["session_id"] == session["id"] for event in found["events"])
-        )
-
-    def test_active_session_receives_acp_cancellation(self):
-        session, snapshot = self.capture()
-        self.client.plan.write_text(json.dumps({"observe_cancel": True}))
-        run = self.client.request(
-            "run.start",
-            {
-                "session_id": session["id"],
-                "snapshot_id": snapshot["id"],
-                "agent_id": "slow",
-                "prompt": "Wait.",
-            },
-        )
-        for signal in ["ready", "cancelled"]:
-            deadline = time.monotonic() + TIMEOUT
-            while not self.client.plan.with_suffix("." + signal).exists():
-                self.assertLess(time.monotonic(), deadline, signal)
-                time.sleep(0.01)
-            if signal == "ready":
-                self.client.request("run.cancel", {"run_id": run["id"]})
-
-    def test_cancelled_agent_never_produces_a_late_proposal(self) -> None:
-        session, snapshot = self.capture()
-        run = self.start_agent(session, snapshot, delay_ms=1200)
-        cancelled = self.client.request("run.cancel", {"run_id": run["id"]})
-        self.assertEqual(cancelled["status"], "cancelled")
-        self.assertGreater(int(cancelled["generation"]), int(run["generation"]))
-        self.client.assert_no_run_result(run["id"], duration=1.6)
-        resumed = self.client.request("session.resume", {"session_id": session["id"]})
-        self.assertFalse(resumed["proposals"])
-        self.assertTrue(
-            any(
-                event["kind"] == "run.cancelled" and event["run_id"] == run["id"]
-                for event in resumed["events"]
-            )
-        )
-
-    def test_crash_preserves_history_and_does_not_reexecute_ambiguous_work(
-        self,
-    ) -> None:
-        session, snapshot = self.capture()
-        _, proposal = self.complete_agent(session, snapshot)
-        prepared = self.client.request(
-            "proposal.prepare", {"proposal_id": proposal["id"]}
-        )
-        self.assertEqual(prepared["status"], "applying")
-        active = self.start_agent(session, snapshot, delay_ms=1200)
-
-        # SIGKILL bypasses graceful shutdown, exercising startup recovery.
-        self.client.close(kill=True)
-        self.client = self.start_client()
-        resumed = self.client.request("session.resume", {"session_id": session["id"]})
-        self.assertTrue(resumed["events"])
-        recovered = self.client.request("proposal.get", {"proposal_id": proposal["id"]})
-        self.assertEqual(recovered["status"], "unknown")
-        self.assertIn(
-            "error",
-            self.client.request_raw(
-                "proposal.prepare", {"proposal_id": proposal["id"]}
-            ),
-        )
-        self.assertTrue(
-            any(
-                event["kind"] == "run.interrupted" and event["run_id"] == active["id"]
-                for event in resumed["events"]
-            ),
-            "the interrupted agent run needs a durable recovery record",
-        )
-        self.client.assert_no_run_result(active["id"], duration=1.6)
-        after = self.client.request("session.resume", {"session_id": session["id"]})
-        self.assertEqual(len(after["proposals"]), 1)
-        self.assertEqual(self.file.read_text(encoding="utf-8"), self.disk_text)
-
-    def test_duplicate_request_id_cannot_repeat_or_change_a_mutation(self) -> None:
-        first = self.client.request_raw(
-            "session.open", {"title": "Once"}, request_id="same-id"
-        )
-        repeated = self.client.request_raw(
-            "session.open", {"title": "Once"}, request_id="same-id"
-        )
-        self.assertEqual(repeated, first)
-        changed = self.client.request_raw(
-            "session.open", {"title": "Twice"}, request_id="same-id"
-        )
-        self.assertEqual(changed["error"]["code"], "request_id_reused")
-        listed = self.client.request("session.list")
-        self.assertEqual(len(listed["sessions"]), 1)
-        self.assertEqual(listed["sessions"][0]["id"], first["result"]["id"])
-
-    def test_acp_without_grants_has_only_the_prompt(self):
-        session, snapshot = self.capture()
-        self.complete_agent(session, snapshot)
-        self.client.close()
-        config = self.directory / "restricted.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "agents": {
-                        "restricted": {
-                            "command": str(
-                                Path(__file__).with_name("acp_agent.py").resolve()
-                            ),
-                            "args": ["restricted"],
-                        }
-                    }
-                }
-            )
-        )
-        self.client = Client(self.root, self.database, acp_config=config)
-        self.addCleanup(self.client.close)
-        run = self.client.request(
-            "run.start",
-            dict(
-                session_id=session["id"],
-                snapshot_id=snapshot["id"],
-                agent_id="restricted",
-                prompt="Just answer.",
-            ),
-        )
-        self.assertEqual(run["actor"]["kind"], "agent")
-        self.assertEqual(
-            run["access"],
-            {
-                "role": "agent",
-                "grants": {
-                    "allow_read_file": False,
-                    "allow_read_context": False,
-                    "allow_drafts": False,
-                },
-            },
-        )
-        result = self.client.event("run.completed", run["id"])
-        self.assertEqual(result["answer"], "restricted: access denied")
-        child = self.client.event("acp.subagent_update", run["id"])
-        self.assertEqual(child["actor"]["parent_id"], run["actor"]["id"])
-        self.assertEqual(child["actor"]["name"], "Reviewer")
-        self.assertEqual(child["update"]["sessionId"], "child")
-        context = self.client.request("run.context", {"run_id": run["id"]})
-        self.assertFalse(context["available"])
-        self.assertNotIn("selection", context)
-
-    def test_switch_agents_within_session(self) -> None:
-        listing = self.client.request("agent.list")
-        self.assertEqual(listing["agents"], ["echo", "review", "slow", "teammates"])
-        self.assertEqual(listing["default"], "teammates")
-        reviewer = listing["actors"]["review"]
-        self.assertEqual(reviewer["name"], "Code Reviewer")
-        self.assertTrue(uuid.UUID(reviewer["id"]).int)
-        self.assertNotEqual(reviewer["id"], listing["actors"]["teammates"]["id"])
-        self.assertEqual(self.client.request("hello")["acp"], listing)
-        session, snapshot = self.capture()
-        first, _ = self.complete_agent(session, snapshot)
-        self.assertEqual(first["agent_id"], "teammates")
-        run = self.client.request(
-            "run.start",
-            dict(
-                session_id=session["id"],
-                snapshot_id=snapshot["id"],
-                agent_id="review",
-                prompt="Review this.",
-            ),
-        )
-        result = self.client.event("run.completed", run["id"])
-        self.assertEqual(result["agent_id"], "review")
-        self.assertEqual(run["access"], listing["access"]["review"])
-        self.assertEqual(
-            run["access"]["grants"],
-            {
-                "allow_read_file": True,
-                "allow_read_context": True,
-                "allow_drafts": False,
-            },
-        )
-        self.assertEqual(run["actor"]["grants"], run["access"]["grants"])
-        self.assertEqual(run["actor"], reviewer)
-        self.assertEqual(result["actor"], reviewer)
-        self.assertEqual(result["access"], run["access"])
-        context = self.client.request("run.context", {"run_id": run["id"]})
-        self.assertEqual(context["actor"], reviewer)
-        self.assertEqual(result["answer"], "review: reviewed with 2 prior messages")
-        self.assertEqual(self.file.read_text(), self.disk_text)
-
-    def test_unknown_agent_is_an_explicit_error(self) -> None:
-        session, snapshot = self.capture()
-        response = self.client.request_raw(
-            "run.start",
-            {
-                "session_id": session["id"],
-                "snapshot_id": snapshot["id"],
-                "prompt": "Explain this file.",
-                "agent_id": "unregistered",
-            },
-        )
-        self.assertEqual(response["error"]["code"], "unknown_agent")
-        self.assertIn("unregistered", response["error"]["message"])
-        resumed = self.client.request("session.resume", {"session_id": session["id"]})
-        self.assertFalse(resumed["proposals"])
-
-    def test_encoded_oversize_proposal_fails_without_losing_the_connection(
-        self,
-    ) -> None:
-        # U+0001 is valid UTF-8 without LF/NUL, but JSON represents each byte
-        # as six bytes. Each request/snapshot fits independently; a proposal
-        # containing both the base and replacement cannot fit one frame.
-        control_line = "\x01" * 800_000
-        self.assertLess(len(control_line.encode("utf-8")), 1024 * 1024)
-        encoded_lines = len(json.dumps({"lines": [control_line]}).encode("utf-8"))
-        self.assertLess(encoded_lines, 8 * 1024 * 1024 - 2048)
-        self.assertGreater(encoded_lines * 2, 8 * 1024 * 1024)
-        session, snapshot = self.capture(
-            lines=[control_line], title="JSON expansion regression"
-        )
-        run = self.client.request(
-            "run.start",
-            {
-                "session_id": session["id"],
-                "snapshot_id": snapshot["id"],
-                "prompt": "Exercise encoded proposal admission.",
-                "agent_id": "teammates",
-            },
-        )
-        failure = self.client.event("run.failed", run["id"], timeout=20.0)
-        self.assertIn("serialized proposal", failure["message"])
-        self.assertIn("frame limit", failure["message"])
-        self.assertEqual(self.client.request("hello")["name"], "teammates")
-        resumed = self.client.request("session.resume", {"session_id": session["id"]})
-        self.assertFalse(
-            resumed["proposals"], "an oversized proposal must not be persisted"
-        )
-        self.assertTrue(
-            any(
-                event["kind"] == "run.failed" and event["run_id"] == run["id"]
-                for event in resumed["events"]
-            )
-        )
-        self.client.assert_no_run_result(run["id"], duration=0.1)
-        self.assertEqual(self.file.read_text(encoding="utf-8"), self.disk_text)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,8 @@
+use protocol::Method;
 use std::time::Duration;
+use teammates::store::Store;
+use teammates::workspace::Workspace;
+use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -37,18 +41,18 @@ async fn model_reply(listener: &TcpListener, message: Value, stop: &str) -> Resu
     Ok(serde_json::from_slice(&body)?)
 }
 
-struct Owner {
+struct Controller {
     input: ChildStdin,
     output: tokio::io::Lines<BufReader<ChildStdout>>,
 }
 
-impl Owner {
+impl Controller {
     async fn next(&mut self) -> Result<Value> {
         let line = self
             .output
             .next_line()
             .await?
-            .context("owner disconnected")?;
+            .context("controller disconnected")?;
         Ok(serde_json::from_str(&line)?)
     }
 
@@ -83,11 +87,27 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         .to_string(),
     )?;
     std::fs::write(root.join("demo.rs"), "disk")?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_teammates-legacy"))
-        .args(["serve", "--root"])
+    let db = root.join("state");
+    Store::initialize_workspace(&db, root)?;
+    let (document, cursor, thread) = {
+        let mut workspace = Workspace::open(&db, root)?;
+        let document = workspace.request(
+            Method::DocumentOpen,
+            json!({
+                "op_id":Uuid::new_v4(), "path":"demo.rs", "text":"pinned\n"
+            }),
+        )?;
+        (
+            document,
+            workspace.primary().cursor()?,
+            workspace.primary().id().to_string(),
+        )
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teammates-automation"))
+        .arg("--root")
         .arg(root)
         .arg("--db")
-        .arg(root.join("state"))
+        .arg(db)
         .env("TEAMMATES_ACP_CONFIG", &config)
         .env_remove("TEAMMATES_NATIVE_CONFIG")
         .env("TEST_RIG_TOKEN", "fixture-token")
@@ -95,15 +115,15 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut owner = Owner {
-        input: child.stdin.take().context("owner stdin")?,
-        output: BufReader::new(child.stdout.take().context("owner stdout")?).lines(),
+    let mut controller = Controller {
+        input: child.stdin.take().context("controller stdin")?,
+        output: BufReader::new(child.stdout.take().context("controller stdout")?).lines(),
     };
     let provider = async {
         let first = model_reply(
             &listener,
             json!({"role":"assistant","content":null,"tool_calls":[
-                {"id":"read-1","type":"function","function":{"name":"read_file","arguments":"{}"}}
+                {"id":"read-1","type":"function","function":{"name":"read_file","arguments":json!({"file_id":document["document_id"]}).to_string()}}
             ]}),
             "tool_calls",
         )
@@ -123,37 +143,33 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         assert_eq!(result["tool_call_id"], "read-1");
         let content: Value =
             serde_json::from_str(result["content"].as_str().context("tool text")?)?;
-        assert_eq!(content, json!({"content":"pinned\n"}));
+        assert_eq!(content["text"], "pinned\n");
+        ensure!(content["receipt_id"].is_string());
         Ok::<_, anyhow::Error>(())
     };
     let editor = async {
-        let session = owner
-            .request("session.open", json!({"title":"Rig"}))
-            .await?;
-        let snapshot = owner
-            .request(
-                "buffer.capture",
-                json!({
-                    "session_id":session["id"],"path":"demo.rs","lines":["pinned"],
-                    "endofline":true,"fileformat":"unix",
-                    "lease":{"editor_id":"fixture","bufnr":1,"generation":"1","changedtick":"2"}
-                }),
-            )
-            .await?;
-        let run = owner.request("run.start",json!({
-            "session_id":session["id"],"snapshot_id":snapshot["id"],"prompt":"Read the file.","agent_id":"review"
+        controller.request("hello",json!({
+            "client_instance_id":Uuid::new_v4(),"workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"]
         })).await?;
+        let run = controller.request("agent.start",json!({
+            "op_id":Uuid::new_v4(),"actor_id":"review","thread_id":thread,"version":document["version"],
+            "file_id":document["document_id"],"prompt":"Read the file."
+        })).await?;
+        let scope = json!({"run_id":run["run_id"],"thread_id":thread});
         loop {
-            let event = owner.next().await?;
-            ensure!(event["event"] != "run.failed", "{event}");
-            if event["event"] == "run.completed" {
-                break;
+            let event = controller.next().await?;
+            if event["event"] == "agent.progress" && event["data"]["run_id"] == run["run_id"] {
+                let kind = &event["data"]["kind"];
+                ensure!(kind != "run.failed" && kind != "run.cancelled", "{event}");
+                if kind == "run.completed" {
+                    break;
+                }
             }
         }
-        let resumed = owner
-            .request("session.resume", json!({"session_id":session["id"]}))
-            .await?;
-        let events = resumed["events"].as_array().context("session events")?;
+        let task = controller.request("agent.get", scope.clone()).await?;
+        assert_eq!(task["answer"], "Read the assigned version.");
+        let resumed = controller.request("agent.events", scope).await?;
+        let events = resumed["events"].as_array().context("task events")?;
         for kind in [
             "acp.request_prepared",
             "model.requested",
@@ -161,9 +177,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
             "acp.request_outcome",
         ] {
             ensure!(
-                events
-                    .iter()
-                    .any(|event| event["run_id"] == run["id"] && event["kind"] == kind),
+                events.iter().any(|event| event["kind"] == kind),
                 "missing {kind}"
             );
         }
@@ -174,7 +188,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         tokio::try_join!(provider, editor)
     })
     .await??;
-    drop(owner);
+    drop(controller);
     ensure!(child.wait().await?.success());
     Ok(())
 }

@@ -113,8 +113,8 @@ cargo test --locked -p teammates --test dependencies
 cargo test --locked --workspace
 ```
 
-[rig_acp.rs](../../tests/compat/tests/rig_acp.rs) uses a loopback model fixture and
-the actual binary to verify that the ACP callback reads the editor snapshot
+[rig_acp.rs](../automation/tests/rig_acp.rs) uses a loopback model fixture and
+the automation client to verify that the ACP callback reads the editor snapshot
 even when the disk contains different text. The workspace flag includes sibling crates that a default
 Cargo invocation would omit. See the [justfile](../../justfile) for
 editor and process suites.

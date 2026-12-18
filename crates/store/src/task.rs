@@ -171,6 +171,16 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if input.context.get("annotation_id").is_some() {
+            // The workspace can advance while the provider resolves LSP evidence.
+            let head: String =
+                transaction
+                    .query_row("SELECT version FROM workspace_state", [], |row| row.get(0))?;
+            ensure!(
+                input.context["selection"]["version"] == head,
+                "unresolved_target: annotation changed during context lookup"
+            );
+        }
         if let Some(fork) = fork {
             fork.persist(
                 &transaction,

@@ -981,9 +981,9 @@ See [automation](crates/automation/README.md) for headless operation.
 
 The [Cargo workspace](Cargo.toml) builds `teammates`, `teammates-automation` and `teammates-rig` by
 default. Run `cargo run -p teammates --locked -- --help` for owner commands.
-Use `--workspace` to include the historical protocol fixture in checks and tests.
+Use `cargo test --workspace --locked` to exercise all crates. The process tests use the same executables as editors.
 For a focused test, run `cargo test --locked -p workspace` or
-`cargo test --locked -p teammates-legacy --test rig_acp`. See the
+`cargo test --locked -p teammates-automation --test rig_acp`. See the
 [crate guide](#repository-guide) for dependency boundaries.
 
 Run the following checks from the repository root with

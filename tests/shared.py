@@ -11,11 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
-from protocol import fixture_uuid
+from protocol import AUTOMATION, BINARY as BIN, fixture_uuid
 from pathlib import Path
-
-BIN = Path(__file__).resolve().parents[1] / "target/debug/teammates"
-LEGACY = Path(os.environ.get("TEAMMATES_LEGACY_BIN", BIN.with_name("teammates-legacy")))
 
 
 def sha(s):
@@ -58,6 +55,13 @@ class Client:
         )
 
     def call(self, method, **params):
+        response = self.request_raw(method, params)
+        if "error" in response:
+            raise ValueError(response["error"])
+        return response["result"]
+
+    def request_raw(self, method, params=None):
+        params = params or {}
         self.seq += 1
         rid = str(self.seq)
         self.io.write(
@@ -70,13 +74,83 @@ class Client:
                 raise EOFError(method)
             result = json.loads(line)
             if result.get("id") == rid:
-                if "error" in result:
-                    raise ValueError(result["error"])
-                return result["result"]
+                return result
 
     def close(self):
         self.io.close()
         self.sock.close()
+
+
+class WorkspaceClient(Client):
+    def request_raw(self, method, params=None):
+        if method.startswith("integration."):
+            params = dict(params or {}, review_drafts=True)
+        return super().request_raw(method, params)
+
+    def request(self, method, params=None):
+        return self.call(method, **(params or {}))
+
+
+class Jobs(Client):
+    def run_scope(self, task):
+        return dict(run_id=task["run_id"], thread_id=task["thread_id"])
+
+    def pinned(self, task):
+        events = self.call("agent.events", **self.run_scope(task))["events"]
+        return next(
+            event["payload"]
+            for event in events
+            if event["kind"] == "run.context_pinned"
+        )
+
+    def finish(self, task):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = self.call("agent.get", **self.run_scope(task))
+            if result["status"] != "running":
+                return result
+            time.sleep(0.02)
+        raise TimeoutError(task)
+
+
+class Automation:
+    def __init__(self, test, root, owner, *, config=None, env=None, database=None):
+        self.test = test
+        self.endpoint = root / "jobs"
+        self.args = [
+            AUTOMATION,
+            "--workspace-socket",
+            owner,
+            "--socket",
+            self.endpoint,
+            "--db",
+            database or root / "state.sqlite3",
+            "--root",
+            root,
+        ]
+        self.env = dict(
+            env or os.environ,
+            TEAMMATES_ACP_CONFIG=str(
+                config or Path(__file__).with_name("agents.json").resolve()
+            ),
+        )
+        self.process = subprocess.Popen(self.args, env=self.env)
+        test.addCleanup(self.stop)
+
+    def connect(self, workspace, name):
+        jobs = Jobs(
+            self.endpoint,
+            name,
+            server=self.process,
+            workspace_id=workspace.hello["workspace_id"],
+            stream_id=workspace.hello["stream_id"],
+        )
+        self.test.addCleanup(jobs.close)
+        return jobs
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait(5)
 
 
 class Remote(Client):
@@ -183,10 +257,10 @@ class Shared(unittest.TestCase):
         self.path = self.root / "socket"
         self.start()
 
-    def start(self, *extra, env=None, config=None, binary=BIN):
+    def start(self, *extra, env=None, config=None):
         self.server = subprocess.Popen(
             [
-                binary,
+                BIN,
                 "serve",
                 "--db",
                 self.root / "state.sqlite3",
@@ -224,36 +298,23 @@ class Shared(unittest.TestCase):
         self.assertEqual(view["text"], "abc\n")
         return view
 
+    def automate(self, **options):
+        self.automation = Automation(self, self.root, self.path, **options)
+        self.jobs = self.automation.connect(self.a, "a")
+        self.other_jobs = self.automation.connect(self.b, "b")
+
     def test_separate_automation_and_workspace_review(self):
         view = self.open()
-        endpoint = self.root / "jobs"
-        args = [
-            BIN.with_name("teammates-automation"),
-            "--workspace-socket",
-            self.path,
-            "--socket",
-            endpoint,
-            "--db",
-            self.root / "state.sqlite3",
-            "--root",
-            self.root,
-        ]
-        env = dict(
-            os.environ,
-            TEAMMATES_ACP_CONFIG=str(Path(__file__).with_name("agents.json").resolve()),
-        )
-        controller = subprocess.Popen(args, env=env)
-        self.addCleanup(controller.wait, 5)
-        self.addCleanup(controller.terminate)
-        identity = dict(
-            workspace_id=self.a.hello["workspace_id"],
-            stream_id=self.a.hello["stream_id"],
-        )
-        jobs = Client(endpoint, "a", server=controller, **identity)
-        self.addCleanup(jobs.close)
+        self.automate()
+        jobs = self.jobs
         self.assertIn("acp_automation", jobs.hello["capabilities"])
         self.assertNotIn("agent_tasks", self.a.hello["capabilities"])
-        duplicate = subprocess.run(args, env=env, capture_output=True, timeout=5)
+        duplicate = subprocess.run(
+            self.automation.args,
+            env=self.automation.env,
+            capture_output=True,
+            timeout=5,
+        )
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertIn(b"another ACP automation client", duplicate.stderr)
         for method in [
@@ -321,7 +382,6 @@ class Shared(unittest.TestCase):
         )
 
     def test_private_clients_share_responsibility_and_recover_denial(self):
-        self.stop()
         config = self.root / "agents.json"
         profile = dict(
             model="fixture",
@@ -333,11 +393,11 @@ class Shared(unittest.TestCase):
         config.write_text(json.dumps(dict(agents=dict(reviewer=profile))))
         env = os.environ.copy()
         env.pop("TEAMMATES_UNSET_CREDENTIAL", None)
-        self.start(binary=LEGACY, env=env, config=config)
-        self.assertIn("responsibilities", self.b.hello["capabilities"])
+        self.automate(env=env, config=config)
+        self.assertIn("responsibilities", self.other_jobs.hello["capabilities"])
         view = self.open()
         thread = self.a.call("thread.read")["thread_id"]
-        plan = self.a.call(
+        plan = self.jobs.call(
             "responsibility.set",
             op_id=fixture_uuid("set"),
             expected_revision=0,
@@ -348,8 +408,8 @@ class Shared(unittest.TestCase):
             trigger=dict(kind="on_change", debounce_seconds=0),
         )
         identity = dict(thread_id=thread, responsibility_id=plan["responsibility_id"])
-        self.assertEqual(self.b.call("responsibility.get", **identity), plan)
-        active = self.b.call(
+        self.assertEqual(self.other_jobs.call("responsibility.get", **identity), plan)
+        active = self.other_jobs.call(
             "responsibility.activate",
             **identity,
             op_id=fixture_uuid("activate"),
@@ -363,18 +423,19 @@ class Shared(unittest.TestCase):
             text="new",
         )
         while True:
-            message = json.loads(self.b.io.readline())
+            message = json.loads(self.other_jobs.io.readline())
             if message.get("event") == "responsibility.progress":
                 denial = message["data"]
                 break
         self.assertEqual(denial["denial"], "credential_unavailable")
         self.assertEqual(denial["revision"], active["revision"])
-        self.stop()
-        self.start(binary=LEGACY, env=env, config=config)
-        (item,) = self.a.call("responsibility.events", **identity)["items"]
+        self.automation.stop()
+        self.automate(env=env, config=config)
+        (item,) = self.jobs.call("responsibility.events", **identity)["items"]
         self.assertEqual(item["task_id"], denial["task_id"])
         self.assertEqual(
-            self.b.call("responsibility.get", **identity)["blocked"], denial["denial"]
+            self.other_jobs.call("responsibility.get", **identity)["blocked"],
+            denial["denial"],
         )
 
     def test_one_client_prepares_another_approves_with_one_publication(self):
@@ -604,8 +665,7 @@ echo octo-test
         self.open()
 
     def test_websocket_members(self):
-        self.stop()
-        self.start(binary=LEGACY)
+        self.automate()
         view = self.open()
 
         def thread(op):
@@ -620,28 +680,35 @@ echo octo-test
             )["annotation_id"]
 
         key, private = thread("public"), thread("private")
-        session = self.a.call("session.open", title="Design")["id"]
-        secret = self.a.call("session.open", title="Private")["id"]
         version = self.a.call("workspace.subscribe")["version"]
         seed = dict(document_id=self.doc, version=version, start=0, end=1)
-        snapshot = self.a.call(
-            "document.capture",
-            session_id=session,
-            document_id=self.doc,
-            version=version,
-        )
-        run = self.a.call(
-            "run.start",
-            session_id=session,
-            snapshot_id=snapshot["id"],
-            agent_id="teammates",
-            prompt="review prefix",
+        args = dict(
+            thread_id=self.a.hello["primary_thread_id"],
+            agent_id="review",
             selection=seed,
         )
-        evidence = self.a.call("run.context", run_id=run["id"])
+        run = self.jobs.call(
+            "agent.start",
+            op_id=fixture_uuid("public-job"),
+            prompt="review prefix",
+            **args,
+        )
+        session = run["session_id"]
+        other = self.jobs.call(
+            "agent.start",
+            op_id=fixture_uuid("private-job"),
+            prompt="hidden prompt",
+            **args,
+        )
+        secret = other["session_id"]
+        evidence = self.jobs.pinned(run)
+        self.assertEqual(self.jobs.finish(run)["status"], "completed")
+        self.assertEqual(self.jobs.finish(other)["status"], "completed")
+        self.automation.stop()
         handle = evidence["selection"]["context"]
         self.assertEqual(
-            {note["annotation_id"] for note in evidence["annotations"]}, {key, private}
+            {note["annotation_id"] for note in evidence["selection"]["threads"]},
+            {key, private},
         )
         self.stop()
         members = self.root / "members.json"
@@ -661,7 +728,7 @@ echo octo-test
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{listener.getsockname()[1]}"
-        self.start("--listen", address, "--members", members, binary=LEGACY)
+        self.start("--listen", address, "--members", members)
         server = "http://" + address
         for url, token in [(server, "x" * 64), ("http://example.org", "a" * 64)]:
             denied = subprocess.run(
@@ -712,7 +779,7 @@ echo octo-test
             ("context.selection", seed),
             ("context.page", dict(context=handle, offset=0)),
             ("context.read", dict(context=handle, annotation_id=key)),
-            ("run.context", dict(run_id=run["id"])),
+            ("run.context", dict(run_id=run["run_id"])),
             ("session.events", dict(session_id=session)),
         ]:
             with self.assertRaisesRegex(ValueError, "permission_denied"):
@@ -772,8 +839,7 @@ echo octo-test
         bob.call("shared.list")
 
     def test_selection_run_survives_restart_and_excludes_unrelated_discussions(self):
-        self.stop()
-        self.start(binary=LEGACY)
+        self.automate()
         view = self.open()
 
         def post(op, start, body):
@@ -793,28 +859,20 @@ echo octo-test
         version = outside["version"]
         seed = dict(version=version, document_id=self.doc, start=0, end=1)
         page = self.b.call("context.selection", **seed)
-        session = self.a.call("session.open", title="selection")["id"]
-        snapshot = self.a.call(
-            "document.capture",
-            session_id=session,
-            document_id=self.doc,
-            version=version,
-        )
         args = dict(
-            session_id=session,
-            snapshot_id=snapshot["id"],
+            thread_id=self.a.hello["primary_thread_id"],
             agent_id="slow",
             prompt="explain",
+            op_id=fixture_uuid("start"),
+            selection=seed,
         )
         with self.assertRaisesRegex(ValueError, "source_mismatch"):
-            self.a.call(
-                "run.start", **args, selection={**seed, "version": view["version"]}
-            )
-        run = self.a.call("run.start", **args, selection=seed)
-        pinned = self.a.call("run.context", run_id=run["id"])
+            self.jobs.call("agent.start", **args, source_hash="mismatch")
+        run = self.jobs.call("agent.start", **args)
+        pinned = self.jobs.pinned(run)
         self.assertEqual(pinned["selection"], page)
         self.assertEqual(
-            [item["annotation_id"] for item in pinned["annotations"]],
+            [item["annotation_id"] for item in pinned["selection"]["threads"]],
             [note["annotation_id"]],
         )
         self.assertLess(len(json.dumps(pinned)), 16384)
@@ -823,7 +881,7 @@ echo octo-test
                 "SELECT m.bytes,e.payload_hash,p.bytes FROM runs r "
                 "JOIN blobs m ON r.request_manifest_hash=m.hash JOIN events e ON e.run_id=r.id "
                 "JOIN blobs p ON e.payload_hash=p.hash WHERE r.id=? AND e.kind='run.context_pinned'",
-                (run["id"],),
+                (run["run_id"],),
             ).fetchone()
         self.assertEqual(json.loads(manifest)["context_hash"], payload_hash)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), payload_hash)
@@ -834,14 +892,13 @@ echo octo-test
             edits=[dict(start=0, end=1, text="X")],
             op_id=fixture_uuid("change"),
         )
-        self.server.kill()
-        self.server.wait(5)
-        self.path = self.root / "reopened.sock"
-        self.start(binary=LEGACY)
-        self.assertEqual(self.a.call("run.context", run_id=run["id"]), pinned)
-        events = self.a.call("session.events", session_id=session)["events"]
+        self.automation.process.kill()
+        self.automation.process.wait(5)
+        self.automate()
+        self.assertEqual(self.jobs.pinned(run), pinned)
+        events = self.jobs.call("agent.events", **self.jobs.run_scope(run))["events"]
         self.assertEqual(
-            [event["kind"] for event in events if event["run_id"] == run["id"]],
+            [event["kind"] for event in events if event["kind"].startswith("run.")],
             ["run.started", "run.context_pinned", "run.interrupted"],
         )
 
@@ -852,8 +909,6 @@ echo octo-test
         before = self.a.call("workspace.subscribe")
         created = self.a.call("document.open", **command)
         provider = AcpClient(
-            self.root,
-            self.root / "state.sqlite3",
             endpoint=["provider", "--socket", str(self.path)],
         )
         self.addCleanup(provider.close)
@@ -962,8 +1017,6 @@ echo octo-test
 
         def attach():
             client = AcpClient(
-                self.root,
-                self.root / "state.sqlite3",
                 endpoint=["provider", "--socket", str(self.path)],
             )
             self.addCleanup(client.close)
@@ -1022,8 +1075,7 @@ echo octo-test
         )
 
     def test_acp_and_owner_share_selection_and_replay(self):
-        self.stop()
-        self.start(binary=LEGACY)
+        self.automate()
         from acp import Client as AcpClient
 
         view = self.open()
@@ -1036,36 +1088,26 @@ echo octo-test
             edits=[dict(start=0, end=3, text="xyz")],
             op_id=fixture_uuid("changed"),
         )
-        acp = AcpClient(self.root, self.root / "state.sqlite3", socket_path=self.path)
+        acp = AcpClient(endpoint=["provider", "--socket", str(self.path)])
         self.addCleanup(acp.close)
-        self.assertTrue(
-            acp.initialize()["capabilities"]["_meta"]["teammates/selectionContext"]
+        self.assertIn("teammates/context", acp.initialize()["capabilities"]["_meta"])
+        acp.request(
+            "_teammates/workspace.attach",
+            dict(client_instance_id=fixture_uuid("acp-editor")),
         )
-        session = acp.new_session(self.root)
         self.assertEqual(acp.request("_teammates/context.selection", seed), page)
-        turn = acp.start(
-            "session/prompt",
-            {
-                "sessionId": session,
-                "prompt": [{"type": "text", "text": "Explain"}],
-                "_meta": {
-                    "teammates": {
-                        "document_id": self.doc,
-                        "selection": {"version": view["version"], "start": 1, "end": 3},
-                    }
-                },
-            },
+        args = dict(
+            thread_id=self.a.hello["primary_thread_id"],
+            agent_id="review",
+            prompt="Explain",
+            op_id=fixture_uuid("explain"),
+            selection=seed,
         )
-        permission = acp.permission()
-        acp.decide(permission, "reject-once")
-        self.assertEqual(acp.finish(session, turn)["stopReason"], "end_turn")
-        events = self.a.call("session.events", session_id=session)["events"]
-        event = next(event for event in events if event["kind"] == "run.context_pinned")
-        self.assertEqual(event["payload"]["selection"], page)
-        self.assertEqual(
-            acp.request("_teammates/run.context", {"run_id": event["run_id"]}),
-            event["payload"],
-        )
+        run = self.jobs.call("agent.start", **args)
+        self.assertEqual(self.jobs.finish(run)["status"], "completed")
+        self.assertEqual(self.jobs.pinned(run)["selection"], page)
+        self.assertEqual(self.jobs.call("agent.start", **args), run)
+        self.assertEqual(self.other_jobs.pinned(run), self.jobs.pinned(run))
 
     def test_context_skill(self):
         def context(*args):
@@ -1341,18 +1383,22 @@ echo octo-test
         )
 
     def test_agent_survives_disconnect(self):
-        self.stop()
-        self.start(binary=LEGACY)
+        self.automate()
         import acp
 
         v = self.open()
-        adapter = acp.Client(self.root, self.root / "unused", socket_path=self.path)
+        adapter = acp.Client(endpoint=["provider", "--socket", str(self.path)])
         self.addCleanup(adapter.close)
         adapter.initialize()
+        adapter.request(
+            "_teammates/workspace.attach",
+            dict(client_instance_id=fixture_uuid("provider")),
+        )
         self.assertEqual(
-            adapter.request("_teammates/document.read", {"document_id": self.doc})[
-                "text"
-            ],
+            adapter.request(
+                "_teammates/document.read",
+                {"document_id": self.doc, "version": v["version"]},
+            )["text"],
             v["text"],
         )
         anchor = self.a.call(
@@ -1369,22 +1415,20 @@ echo octo-test
             op_id=fixture_uuid("assign"),
             agent_id="teammates",
         )
-        task = self.a.call("annotation.assign", **params)
+        task = self.jobs.call("annotation.assign", **params)
+        self.jobs.close()
         self.a.close()
         adapter.close()
-        for _ in range(100):
-            result = self.b.call("task.get", task_id=task["id"])
-            if result["status"] not in ("starting", "running"):
-                break
-            time.sleep(0.05)
-        self.assertEqual(result["status"], "awaiting_review")
-        retry = self.connect("a").call("annotation.assign", **params)
-        self.assertEqual(retry["id"], task["id"])
-        self.assertEqual(len(self.b.call("task.list")["tasks"]), 1)
+        result = self.other_jobs.finish(task)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["draft"]["mode"], "review")
+        jobs = self.automation.connect(self.connect("a"), "a")
+        self.assertEqual(jobs.call("annotation.assign", **params), task)
+        self.assertEqual(len(self.other_jobs.call("task.list")["tasks"]), 1)
         changes = self.b.call(
             "workspace.changes", stream_id=self.b.hello["stream_id"], after=0
         )
-        self.assertIn("task.created", [e["method"] for e in changes["events"]])
+        self.assertNotIn("task.created", [e["method"] for e in changes["events"]])
 
     def test_publication_rollback(self):
         import sqlite3

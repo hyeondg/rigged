@@ -30,8 +30,9 @@ Every actual agent connection, prompt, update, cancellation and close uses
 ACP v2. No profile or provider command can be supplied by a job request.
 
 The original `session.*`, `run.*`, `buffer.*`, `proposal.*`, `document.capture`,
-`memory.search` and direct-edit commands below are historical contracts for
-[regression tests](../tests/compat/README.md). Start conversations on the chosen
+`memory.search` and direct-edit commands below are historical contracts.
+The [negative surface tests](../tests/acp.py) check that the provider rejects
+private editor commands. Start conversations on the chosen
 ACP agent. The provider's `_teammates/document.capture` issues a scoped source
 grant. Use the [local archive](../crates/teammates/README.md#historical-sessions)
 to read old transcripts.
@@ -841,8 +842,8 @@ The standalone server applies the same local username when a request omits
 
 The sidecar command is `teammates serve --db <absolute SQLite file> --root <project root>`.
 Pass `--treesitter-config <local manifest>` to load native Tree-sitter grammars
-and declaration queries. This option is also accepted by `teammates-legacy acp`; the ACP
-adapter forwards it to the database-owning service. With no manifest, semantic
+and declaration queries. For an ACP provider attached via socket, configure
+the owner that loads the grammars. With no manifest, semantic
 indexing is unconfigured and positional annotation operations remain available.
 stdin/stdout are UTF-8 JSON lines; stderr is diagnostics. Each frame is limited to
 8 MiB. Client requests have `{"v":1,"id":"request-id","method":"...","params":{}}`.
@@ -1245,69 +1246,30 @@ answer for later requests in the same session.
 
 ## ACP transport
 
-Select an upstream agent with `--agent-id` or override it per prompt with
-`_meta.teammates.agent_id`. Without either, the owner resolves its default.
-The edit permission tool call and terminal idle update include the selected
-actor under `_meta.teammates.actor` and its effective permissions under
-`_meta.teammates.access` when the owner supplies them. The private adapter
-reports the human editor's access separately in
-`capabilities._meta["teammates/editorAccess"]`. The owner resolves the
-selected agent from its registry on every turn. Client capabilities, supplied
-roles, grants and display names cannot change that decision. Each approval
-applies only to the specific tool call or proposal under review.
+Use a configured ACP v2 agent directly for chat. For Rig, run
+`teammates rig --agent-id <id> --state <private-session-db>` with a separate
+session database. Use `teammates provider --socket <workspace-socket>` for
+[workspace extensions](acp-provider.md). Both speak newline-delimited
+JSON-RPC 2.0 and negotiate ACP v2. The endpoints have separate capabilities.
 
-`teammates-legacy acp --db <file> --root <root> [--agent-id <id>]`
-speaks [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) using
-newline-delimited JSON-RPC 2.0. Both peers supply `info` and `capabilities`
-at initialization. A v1-only peer cannot establish an agent session. The
-[adapter guide](../crates/acp/README.md) includes example frames.
-
-| Method | Behavior |
+| Agent method | Rig behavior |
 | --- | --- |
-| `session/new` | Require the project `cwd` and reject nonempty `mcpServers`. |
-| `session/list` | List editor sessions in most recent activity order, optionally filtering by `cwd`. |
-| `session/resume` | Synchronize session information and state. With `replayFrom: {"type":"start"}`, first replay stored events and send `replay_complete`. |
-| `session/prompt` | Return `messageId` after insertion. A matching `idempotencyKey` in that session recovers the original ID, including across restarts. |
-| `session/update` | Identify messages and tool calls by ID. Report `running`, `requires_action` and `idle` through `state_update`. An error after insertion appears on the terminal idle update. |
-| `session/request_permission` | Supply a title, options and a `subject` of type `tool_call`. Only selection of the offered `allow-once` option authorizes the operation. |
-| `$/cancel_request` | Withdraw a pending request by `requestId`. A prompt cancelled before insertion receives `-32800`. |
+| `session/new` | Require an absolute working directory and reject additional directories, MCP servers and system prompt overrides. |
+| `session/list` | Page through the selected profile's sessions, optionally filtered by working directory. |
+| `session/resume` | Check the profile and directory. Replay from the start ends with `replay_complete` and current state. |
+| `session/prompt` | Acknowledge a message with `messageId`. The same `idempotencyKey` and input recover the original receipt after restart. |
+| `session/update` | Identify messages and tools by ID. A terminal idle update completes a turn. |
+| `session/request_permission` | Ask about a specific operation. A tool decision cannot approve integration into the parent Thread. |
 | `session/cancel` | Cancel foreground work and pending prompts in the session. |
-| `session/close` | Cancel outstanding work, release the session and retain durable history. |
+| `session/close` | Release the session and retain its history. |
 
-For a linked file the editor must advertise `"teammates/read_text_file":true`
-in `capabilities._meta`. The adapter sends `_teammates/read_text_file` with
-`sessionId` and the absolute `path`. The editor returns `{"content":"..."}`.
-Embedded resources and registered documents need no file callback.
+Workspace access requires an explicit provider attachment. A scoped client
+forwards only the negotiated callbacks. Read receipts bind a proposed
+change to its captured source. The editor verifies and commits a candidate
+through its own attachment. For automation, `agent.events` returns the
+pinned selection in `run.context_pinned`. Durable job events remain local
+to the automation client.
 
-The compatibility adapter accepts only `_teammates/document.open`,
-`_teammates/document.edit`, `_teammates/document.read`, `_teammates/semantic.symbols`,
-`_teammates/context.selection`, `_teammates/run.context` and `_teammates/session.list`.
-It discards unrelated owner events. Use the dedicated provider for synchronization.
-`session/prompt` accepts `_meta.teammates.document_id` as a registered-document
-target. For a versioned range, set `_meta.teammates.selection` alongside it.
-
-```json
-{
-  "_meta": {
-    "teammates": {
-      "document_id": "dbb8c2f9-468a-5aef-b4db-30e30fb0bb1d",
-      "selection": { "version": "<workspace-version>", "start": 12, "end": 24 }
-    }
-  }
-}
-```
-
-The adapter advertises `teammates/selectionContext` and reads that document at
-the requested version before capture. Use `_teammates/context.selection` and `_teammates/run.context` with
-their owner API parameters. Allowing a document-bound edit invokes the canonical broker. An attachment
-without a document binding yields a retained reviewed proposal for explicit
-application. Replay never requests permission or applies edits.
-
-The [Rust SDK](https://crates.io/crates/agent-client-protocol) handles ACP v2
-dispatch, request IDs for client calls, responses and notifications. Teammates
-uses the SDK's line transport with an 8 MiB limit. Teammates retains its own
-owner protocol, request deduplication and review policy. For the outbound
-agent connection, see the [ACP client](../crates/agent/README.md).
-
-This adapter does not implement MCP servers, terminals or every optional
-ACP method. Replication remains a Teammates extension.
+The [endpoint tests](../tests/acp.py) cover negotiation, scope, session
+replay, cancellation and verified review. The [command fixture](../tests/acp_agent.py)
+checks outbound ACP v2 frames independently.

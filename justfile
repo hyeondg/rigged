@@ -60,10 +60,7 @@ schema-check:
 
 check: fmt-check clippy schema-check
 
-legacy:
-    cargo build --locked -p teammates-legacy
-
-test: build legacy
+test: build
     cargo test --workspace --locked
     python3 tests/protocol.py
     python3 tests/workspace.py
@@ -77,8 +74,9 @@ test: build legacy
 extension:
     cd extensions/vscode && npm ci && npm run typecheck && npm test && npm run package
 
-shared: build legacy
+shared: build
     python3 tests/shared.py
+    python3 tests/lsp.py
     TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_offline.lua
 
 host: build extension

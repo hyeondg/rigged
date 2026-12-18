@@ -135,9 +135,10 @@ restart while the undo stacks are session-local.
 Use `thread.fork` for an independent branch. `stage_fork` lets the store
 include a fork in a larger transaction. The owner calls
 `Workspace::integrate_threads`. Its `integration.list` query discovers
-unintegrated children by file Delta without reading task tables. Only the
-compatibility executable calls `Workspace::integration` with a job store
-to include eligible task drafts.
+unintegrated children by file Delta without reading task tables. On a private owner
+socket, `review_drafts: true` selects `Workspace::integration` with a job
+store to include eligible task drafts. Human approval still requires a
+verified candidate for the current parent.
 
 1. `integration.prepare` compares the fork base, current parent and direct
    child, optionally using a completed task run's pending draft.
