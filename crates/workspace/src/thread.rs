@@ -587,6 +587,8 @@ impl Thread {
                 || matches!(
                     method,
                     Method::WorktreeList
+                        | Method::ContextPage
+                        | Method::ContextRead
                         | Method::WorkspaceStatus
                         | Method::WorkspaceSubscribe
                         | Method::WorkspaceChanges

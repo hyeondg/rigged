@@ -286,6 +286,11 @@ impl Workspace {
         })
     }
 
+    /// Canonical project directory for local language server mirrors.
+    pub fn root(&self) -> &Path {
+        &self.primary.context.root
+    }
+
     /// Borrows the default thread for reads at its head or a retained version.
     pub fn primary(&self) -> &Thread {
         &self.primary

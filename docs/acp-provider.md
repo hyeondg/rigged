@@ -75,6 +75,10 @@ envelope as a command.
 | `workspace` | `document.capture`, `source.revoke` |
 | `thread` | `thread.read`, `thread.list`, `thread.history`, `thread.ancestry`, `thread.children`, `thread.fork`, `worktree.list` |
 | `thread` | `integration.prepare`, `integration.get`, `integration.resolve`, `integration.verify`, `integration.commit`, `integration.reject` |
+| `memory` | `memory.for_file`, `memory.for_thread`, `memory.related` |
+| `context` | `context.selection`, `context.page`, `context.read` |
+| `treesitter` | `treesitter.status`, `treesitter.symbols`, `treesitter.references`, `treesitter.enclosing` |
+| `lsp` | `lsp.status`, `lsp.definition`, `lsp.declaration`, `lsp.type_definition`, `lsp.implementation`, `lsp.references`, `lsp.hover`, `lsp.symbols`, `lsp.code_lenses` |
 | `candidate` | `candidate.read`, `candidate.seal`, `candidate.commit`, `candidate.reject` |
 
 `document.read` requires `document_id` and `version`. `document.list` accepts a
@@ -89,6 +93,93 @@ parameters return `-32602`. Workspace errors include `error.data.code`,
 for example `thread_mismatch`, `permission_denied`, `stale_version`,
 `idempotency_conflict` or `resnapshot`. A denied operation must never be
 retried through a connection with greater authority.
+
+## Pinned evidence
+
+These read-only methods are available to a trusted editor after attachment.
+The single-source delegated grant does not authorize wider evidence queries.
+No request takes an agent ID, session ID, language-server command, raw LSP
+method or parser query. The advertised methods describe the interface.
+Inspect coverage to learn which providers can serve a particular document.
+
+Supply the optional [Tree-sitter manifest](../crates/semantic/README.md)
+and [language-server manifest](../README.md#cross-file-selection-context) to the process
+owning the database. For example, a standalone client can launch the following
+command and communicate over stdio.
+
+```sh
+teammates provider --root "$PWD" --db "$state/workspace.db" \
+  --treesitter-config "$state/grammars.json" --lsp-config "$state/lsp.json"
+```
+
+With `provider --socket`, pass these options to `serve --workspace-only`
+or the compatibility owner instead. Native grammars run in the owner process.
+A trusted server may receive other eligible files of the same language in
+the primary checkout. Omit either manifest to disable that source.
+
+### Selecting and paging evidence
+
+Call `workspace.subscribe` for a version, then `document.list` at that
+version to obtain document UUIDs. Use the same opaque version in each
+initial request. Offsets are zero-based UTF-8 bytes, and `end` is exclusive.
+A single `position` is a caret. Send the following frames separately after
+replacing the example ID and version with values from the attached Thread.
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"_teammates/memory.for_file","params":{"version":"<version>","file_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33"}}
+{"jsonrpc":"2.0","id":11,"method":"_teammates/treesitter.enclosing","params":{"version":"<version>","document_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33","position":5}}
+{"jsonrpc":"2.0","id":12,"method":"_teammates/lsp.definition","params":{"version":"<version>","document_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33","position":5}}
+```
+
+| Operation | Input alongside `version` | Result and continuation |
+| --- | --- | --- |
+| `memory.for_file` | Exactly one of `file_id` or `path` | File bindings, rename and retirement evidence, citations and ambiguity. |
+| `memory.for_thread` | No selector | Files at the attached checkout, including inherited and retired files. |
+| `memory.related` | Nonempty `query` | Ranked results from the pinned file and discussion corpus. Conversation search is excluded. |
+| `context.selection` | `document_id`, `start` and `end`, or `annotation_id` | Direct discussions and optional syntax and LSP expansions. Use `max_depth: 0` for direct evidence alone. |
+| `treesitter.status` | `document_id` | Language, content hash, parser fingerprint, index status, extraction mode and coverage. |
+| `treesitter.symbols`, `treesitter.references` | `document_id` and optional `start` and `end` | Declarations or reference captures intersecting the range. Same-file candidates are syntactic inferences. |
+| `treesitter.enclosing` | `document_id` and a position or range | Smallest enclosing declaration, or `null`. |
+
+Memory accepts only `scope: "active"`. Reattach to select another Thread.
+For [Memory](protocol.md#thread-memory) pages, keep the query and `limit`
+(default 10, maximum 30) unchanged. While `done` is false, send `next` as
+`offset` with `index_revision`. For syntax pages use `limit` from 1 to 48
+(default 24), then send `next_offset` as `offset` with `parser_fingerprint`
+until `next_offset` is null. Syntax pages have a 128 KiB item budget.
+
+For `context.page` send the returned `next` object containing `context` and
+`offset`. For `context.read` send `context` and a member `annotation_id`.
+The context handle includes its own version. Region previews also issue
+handles. Continue on the same connection. On reconnect or cursor eviction,
+repeat the original pinned query. A changed parser revision requires a
+fresh first page. The provider keeps up to 4,096 cursor digests.
+
+### Language servers
+
+Each request requires `version` and `document_id`. `lsp.status` inspects
+the configured provider without starting a process. `configured` indicates
+a cold server. A running server reports its generation, encoding, optional
+server version and supported methods.
+
+`lsp.definition`, `lsp.declaration`, `lsp.type_definition`, `lsp.implementation`,
+`lsp.references` and `lsp.hover` take `position` or use the first byte of a
+`start` and `end` range. References require `references: true` in the manifest.
+`lsp.symbols` and `lsp.code_lenses` default to the full document and accept a
+range. Lenses expose titles and ranges only.
+
+Inspect `coverage.lsp` before using `lsp`. A child returns `child_thread`.
+A past primary version with a configured server returns `historical`.
+An unsupported lookup returns `unsupported`. The [coverage reference](protocol.md#selection-context)
+describes `busy`, `stale`, `partial`, `timeout` and other outcomes. The owner
+drops stale locations. Follow `lsp.links[].target` into `lsp.regions` and use
+a region's `seed` with `context.selection` for direct evidence.
+
+On one connection, expansions of the same document, version and byte range
+share a delivery budget of 24 LSP positions, 96 links, eight target files,
+48 regions and 128 KiB of previews. An expansion exceeding the remaining
+budget returns `budget_exhausted` for that source and preserves direct
+discussions. Open a new connection after 4,096 distinct expanded selections.
 
 ## One review
 
@@ -147,7 +238,6 @@ verification. [The original 92 wire names](../tests/v1-methods.txt) and
 [method inventory](design/acp-v2-methods.md) define the compatibility baseline.
 
 The [delivery plan](design/acp-v2-provider.md#delivery-order) keeps v1 editor
-workflows available during migration. Dedicated Memory, Tree-sitter and LSP
-requests, guest access, scheduling migration and removal of the chat bridge
-remain outside this provider release. The binary still links the compatibility
+workflows available during migration. Guest access, scheduling migration
+and removal of the chat bridge remain outside this provider release. The binary still links the compatibility
 runtime. The provider does not start it.

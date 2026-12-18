@@ -72,6 +72,7 @@ pub(super) struct Server {
     pub capabilities: Value,
     pub encoding: Encoding,
     pub generation: String,
+    pub server_version: Option<String>,
     pub mirrors: BTreeMap<String, Mirror>,
 }
 
@@ -114,6 +115,7 @@ impl Server {
             sequence: 0,
             capabilities: Value::Null,
             encoding: Encoding::Utf16,
+            server_version: None,
             generation: uuid::Uuid::new_v4().to_string(),
             mirrors: BTreeMap::new(),
         };
@@ -138,6 +140,9 @@ impl Server {
             )
             .await?
             .context("server rejected initialization")?;
+        server.server_version = init["serverInfo"]["version"]
+            .as_str()
+            .map(|value| value.chars().take(128).collect());
         server.capabilities = init["capabilities"].clone();
         server.encoding = Encoding::parse(&server.capabilities["positionEncoding"])?;
         server.notify("initialized", json!({})).await?;

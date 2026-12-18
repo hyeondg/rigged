@@ -1,4 +1,5 @@
 //! ACP v2 workspace extensions over an authenticated private owner connection.
+mod evidence;
 use super::*;
 use tokio::io::AsyncRead;
 
@@ -81,6 +82,37 @@ const EDITOR: &[Extension] = &[
     Extension::new("thread", "integration.verify", Method::IntegrationVerify),
     Extension::new("thread", "integration.commit", Method::IntegrationCommit),
     Extension::new("thread", "integration.reject", Method::IntegrationReject),
+    Extension::new("memory", "memory.for_file", Method::MemoryForFile),
+    Extension::new("memory", "memory.for_thread", Method::MemoryForThread),
+    Extension::new("memory", "memory.related", Method::MemoryRelated),
+    Extension::new("context", "context.selection", Method::ContextSelection),
+    Extension::new("context", "context.page", Method::ContextPage),
+    Extension::new("context", "context.read", Method::ContextRead),
+    Extension::new("treesitter", "treesitter.status", Method::TreesitterStatus),
+    Extension::new(
+        "treesitter",
+        "treesitter.symbols",
+        Method::TreesitterSymbols,
+    ),
+    Extension::new(
+        "treesitter",
+        "treesitter.references",
+        Method::TreesitterReferences,
+    ),
+    Extension::new(
+        "treesitter",
+        "treesitter.enclosing",
+        Method::TreesitterEnclosing,
+    ),
+    Extension::new("lsp", "lsp.status", Method::LspStatus),
+    Extension::new("lsp", "lsp.definition", Method::LspDefinition),
+    Extension::new("lsp", "lsp.declaration", Method::LspDeclaration),
+    Extension::new("lsp", "lsp.type_definition", Method::LspTypeDefinition),
+    Extension::new("lsp", "lsp.implementation", Method::LspImplementation),
+    Extension::new("lsp", "lsp.references", Method::LspReferences),
+    Extension::new("lsp", "lsp.hover", Method::LspHover),
+    Extension::new("lsp", "lsp.symbols", Method::LspSymbols),
+    Extension::new("lsp", "lsp.code_lenses", Method::LspCodeLenses),
     Extension::new("candidate", "candidate.read", Method::CandidateRead),
     Extension::new("candidate", "candidate.seal", Method::CandidateSeal),
     Extension::new("candidate", "candidate.commit", Method::CandidateCommit),
@@ -97,7 +129,15 @@ impl Access {
 
     fn initialize(self) -> schema::InitializeResponse {
         let mut meta = schema::Meta::new();
-        for group in ["workspace", "thread", "candidate"] {
+        for group in [
+            "workspace",
+            "thread",
+            "candidate",
+            "memory",
+            "context",
+            "treesitter",
+            "lsp",
+        ] {
             let methods: Vec<_> = self
                 .methods()
                 .iter()
@@ -121,6 +161,7 @@ impl Access {
 
 #[derive(Default)]
 struct Enrollment {
+    evidence: evidence::Evidence,
     initialized: bool,
     notifications: HashSet<String>,
     thread: Option<String>,
@@ -246,6 +287,9 @@ impl Enrollment {
         {
             return Err(failure("thread_mismatch", "Reconnect to change checkout"));
         }
+        if method.is_evidence() {
+            self.evidence.authorize(method, params)?;
+        }
         if method.is_integration() {
             if params.get("proposal_id").is_some() {
                 return Err(failure(
@@ -295,7 +339,12 @@ impl Enrollment {
         Ok(method)
     }
 
-    fn complete(&mut self, method: Method, mut answer: Value) -> sdk::Result<Value> {
+    fn complete(
+        &mut self,
+        method: Method,
+        params: &Value,
+        mut answer: Value,
+    ) -> sdk::Result<Value> {
         if let Some(error) = answer.get("error") {
             let code = error["code"].as_str().unwrap_or("internal_error");
             let message = match code {
@@ -333,6 +382,9 @@ impl Enrollment {
         }
         if method == Method::WorkspaceSubscribe {
             self.subscribed = true;
+        }
+        if method.is_evidence() {
+            self.evidence.record(method, params, &mut result);
         }
         Ok(result)
     }
@@ -390,6 +442,13 @@ pub async fn serve(
     }
 }
 
+struct Pending {
+    id: String,
+    method: Method,
+    params: Value,
+    responder: Responder,
+}
+
 async fn forward(
     client: ConnectionTo<Client>,
     owner: impl AsyncRead + AsyncWrite + Unpin,
@@ -399,7 +458,7 @@ async fn forward(
     let (reader, mut writer) = tokio::io::split(owner);
     let mut frames = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
     let mut enrollment = Enrollment::default();
-    let mut pending: Option<(String, Method, Responder)> = None;
+    let mut pending: Option<Pending> = None;
     let mut next = 0u64;
     loop {
         tokio::select! {
@@ -420,7 +479,8 @@ async fn forward(
                 let id = format!("provider-{next}");
                 let frame = json!({"v":1, "method":method, "params":request.params, "id":id});
                 write_frame(&mut writer, &frame).await?;
-                pending = Some((id, method, responder));
+                let params = if method.is_evidence() { request.params } else { Value::Null };
+                pending = Some(Pending { id, method, params, responder });
             }
             line = frames.next() => {
                 let line = line.context("Workspace owner disconnected")??;
@@ -429,9 +489,9 @@ async fn forward(
                     enrollment.notify(&client, &frame)?;
                     continue;
                 }
-                let (id, method, responder) = pending.take().context("Unsolicited owner response")?;
+                let Pending { id, method, params, responder } = pending.take().context("Unsolicited owner response")?;
                 ensure!(frame["id"] == id, "Mismatched owner response");
-                responder.respond_with_result(enrollment.complete(method, frame))?;
+                responder.respond_with_result(enrollment.complete(method, &params, frame))?;
             }
         }
     }

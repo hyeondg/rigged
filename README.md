@@ -596,8 +596,13 @@ The provider can also own a database exclusively with `provider --root "$PWD" --
 It requires no agent profile. Keep the agent session database separate. The
 [extension reference](docs/acp-provider.md) describes grants, cancellation,
 source receipts and review. Existing clients that launch agents through v1
-still require the compatibility owner. Memory, LSP and Tree-sitter extension
-queries are scheduled for the next migration phase.
+still require the compatibility owner.
+
+The trusted provider exposes [Memory, selection context, Tree-sitter and
+LSP](docs/acp-provider.md#pinned-evidence) without opening an agent session.
+Use the version returned by `workspace.subscribe` to read a consistent
+checkout. Pass `--treesitter-config FILE` and `--lsp-config FILE` at owner
+startup to enable language analysis. Both are optional.
 
 ### ACP sessions through the compatibility adapter
 
@@ -922,13 +927,13 @@ the example command with the absolute path to your language server.
 ```
 
 Add `--lsp-config "$TEAMMATES_STATE/lsp.json"` to the owner's `teammates serve`
-command and restart it. An ACP adapter that starts its own owner with
-`acp --db` also accepts this flag. Use a trusted executable and project.
+command and restart it. Both `provider --db` and `acp --db` accept this
+flag when they start their own owner. Use a trusted executable and project.
 The server runs with the owner's permissions in the project directory,
 receives matching registered source buffers and may load project code.
 RPC clients cannot supply commands.
 
-The first depth-one lookup starts the server. Each extension belongs to
+The first depth-one selection or enabled LSP lookup starts the server. Each extension belongs to
 one server. Arguments default to an empty list, the timeout defaults to
 1,500 ms and references are off by default. Tree-sitter captures can supply
 multiple lookup positions. Without captures, Teammates uses the selection start.

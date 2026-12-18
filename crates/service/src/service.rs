@@ -1,6 +1,7 @@
 mod confirmation;
 mod coordinator;
 mod domain;
+mod evidence;
 mod identity;
 use domain::{Domain, Projection};
 mod lsp;
@@ -243,13 +244,8 @@ impl Service {
         ) {
             return self.task_request(request).await;
         }
-        if matches!(
-            request.method,
-            Method::MemoryForFile | Method::MemoryForThread | Method::MemoryRelated
-        ) {
-            return self
-                .workspace
-                .memory(request.method, &request.params, &self.semantics);
+        if request.method.is_evidence() {
+            return page.context("missing prepared evidence");
         }
         if request.method.is_workspace_request() {
             let result = Domain {
@@ -412,10 +408,6 @@ impl Service {
             Method::TaskList => Ok(
                 json!({"tasks":self.assignments.list()?,"replicated_assignments":self.workspace.primary().records("assignments")?}),
             ),
-            Method::ContextSelection => page.context("missing prepared selection"),
-            Method::ContextPage | Method::ContextRead => self
-                .workspace
-                .request(request.method, request.params.clone()),
             Method::SemanticStatus => Ok(self.semantics.status()),
             Method::SemanticBind => {
                 let document_id = string(&request.params, "document_id")?;
@@ -1340,7 +1332,7 @@ pub async fn serve(
                     (request.id, answer, request.method == Method::RunStart, 1)
                 }
                 Some((request, done)) = pending.next(), if !pending.is_empty() => {
-                    let page = done.finish(&mut service);
+                    let page = done.finish(&mut service.workspace, &service.semantics);
                     let result = service.request(&request, Some(page)).await;
                     let answer = response(&request, result, &languages);
                     let repeats = waiting.remove(&request.id).context("missing context request")?;

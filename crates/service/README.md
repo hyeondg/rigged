@@ -11,7 +11,7 @@ the public methods.
 
 | Entry point | Caller | Scope |
 | --- | --- | --- |
-| `shared::workspace_owner` | A local provider or private socket clients | Workspace synchronization and checked review only. Does not construct `Service`. |
+| `shared::workspace_owner` | A local provider or private socket clients | Workspace synchronization, pinned evidence and checked review. Does not construct `Service`. |
 | `serve` | One stdio JSONL client | Standalone compatibility mode. |
 | `shared::listen` | Local editors and ACP adapters | Private Unix socket with an optional loopback WebSocket endpoint. |
 | `shared::debug_server` | Development host | Temporary owner that reports a socket and exits on stdin closure. |
@@ -70,6 +70,13 @@ fresh pinned view. A successful mutation receipt acknowledges only that
 operation.
 
 ## Selection context
+
+Both owners use [evidence.rs](src/evidence.rs) for the [ACP v2 evidence
+methods](../../docs/acp-provider.md#pinned-evidence). The owner resolves
+the Thread before a lookup. A pending language request retains immutable
+documents and exclusive access to one server mirror while other clients
+continue editing. Completion rechecks the connection, version, paths,
+process generation and mirror revisions before projecting a result.
 
 `LanguageServices::new` pairs the [semantic index](../semantic/README.md)
 with optional trusted language-server commands. A selection for `run.start`

@@ -14,13 +14,14 @@ from pathlib import Path
 import queue
 import subprocess
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import uuid
 
-from parser_fixtures import rust_language, write_config
+from parser_fixtures import RUST_QUERY, rust_language, write_config
 
 
 BINARY = Path(
@@ -279,8 +280,8 @@ class ProviderTests(unittest.TestCase):
         self.client = self.connect()
         self.attached = self.attach()
 
-    def connect(self, delegated=False):
-        command = ["provider", "--db", str(self.db), "--root", str(self.root)]
+    def connect(self, delegated=False, *, options=()):
+        command = ["provider", "--db", str(self.db), "--root", str(self.root), *options]
         if delegated:
             command.append("--delegated")
         client = Client(
@@ -339,7 +340,15 @@ class ProviderTests(unittest.TestCase):
     def test_private_methods_cannot_be_forwarded(self):
         self.assertEqual(
             set(self.meta),
-            {"teammates/workspace", "teammates/thread", "teammates/candidate"},
+            {
+                "teammates/workspace",
+                "teammates/thread",
+                "teammates/candidate",
+                "teammates/memory",
+                "teammates/context",
+                "teammates/treesitter",
+                "teammates/lsp",
+            },
         )
         supported = {name for group in self.meta.values() for name in group["methods"]}
         self.assertEqual(
@@ -354,6 +363,11 @@ class ProviderTests(unittest.TestCase):
             thread.read thread.list thread.history thread.ancestry thread.children thread.fork worktree.list
             integration.prepare integration.get integration.resolve integration.verify integration.commit integration.reject
             candidate.read candidate.seal candidate.commit candidate.reject
+            memory.for_file memory.for_thread memory.related
+            context.selection context.page context.read
+            treesitter.status treesitter.symbols treesitter.references treesitter.enclosing
+            lsp.status lsp.definition lsp.declaration lsp.type_definition lsp.implementation
+            lsp.references lsp.hover lsp.symbols lsp.code_lenses
         """.split()
             ),
         )
@@ -365,6 +379,9 @@ class ProviderTests(unittest.TestCase):
             "workspace.available",
             "thread.available",
             "candidate.stage",
+            "lsp.request",
+            "lsp.execute_command",
+            "treesitter.query",
             "source.read",
             "bad",
         ]:
@@ -383,6 +400,295 @@ class ProviderTests(unittest.TestCase):
         self.denied("workspace.status", role="human")
         self.denied("workspace.status", thread_id=str(uuid.uuid4()))
         self.denied("workspace.attach", client_instance_id=self.journal)
+
+    def test_evidence_is_pinned_to_the_attached_thread(self):
+        first = self.call(
+            "document.open",
+            path="first.rs",
+            text="fn one() {}",
+            op_id=str(uuid.uuid4()),
+        )
+        second = self.call(
+            "document.open",
+            path="second.rs",
+            text="fn two() {}",
+            op_id=str(uuid.uuid4()),
+        )
+        file = first["document_id"]
+        note = self.call(
+            "annotation.create",
+            document_id=file,
+            version=second["version"],
+            start=3,
+            end=6,
+            body="uniquequartz",
+            op_id=str(uuid.uuid4()),
+        )
+        version = note["version"]
+        seed = dict(document_id=file, version=version, start=3, end=6)
+        context = self.call("context.selection", **seed)
+        self.assertEqual(context["root"]["text"], "one")
+        self.assertEqual(context["coverage"]["lsp"], "unconfigured")
+        self.assertEqual(
+            self.call("treesitter.status", document_id=file, version=version)[
+                "index_status"
+            ],
+            "unconfigured",
+        )
+        self.assertEqual(
+            self.call("lsp.hover", **seed)["coverage"]["lsp"], "unconfigured"
+        )
+        self.assertEqual(
+            self.call("context.page", context=context["context"], offset=0)["total"], 1
+        )
+        self.assertEqual(
+            self.call(
+                "context.read",
+                context=context["context"],
+                annotation_id=note["annotation_id"],
+            )["body"],
+            "uniquequartz",
+        )
+        self.assertEqual(
+            self.call(
+                "context.selection",
+                annotation_id=note["annotation_id"],
+                version=version,
+            )["root"]["text"],
+            "one",
+        )
+        self.denied(
+            "context.page",
+            context=context["context"],
+            version=first["version"],
+            offset=0,
+        )
+        self.denied("memory.for_file", file_id=file)
+        self.denied("memory.for_thread", version=version, threads=[], scope="selected")
+        page = self.call("memory.for_thread", version=version, limit=1)
+        self.assertFalse(page["done"])
+        self.denied("memory.for_thread", version=version, offset=page["next"])
+        continuation = dict(
+            version=version,
+            limit=1,
+            offset=page["next"],
+            index_revision=page["index_revision"],
+        )
+        self.denied("memory.for_thread", **{**continuation, "limit": 2})
+        self.assertTrue(self.call("memory.for_thread", **continuation)["done"])
+        self.denied("memory.for_thread", **{**continuation, "index_revision": "forged"})
+        self.assertEqual(
+            self.call("memory.for_file", version=version, path="first.rs")["items"][0][
+                "file_id"
+            ],
+            file,
+        )
+        self.assertEqual(
+            self.call("memory.related", version=version, query="uniquequartz")["items"][
+                0
+            ]["file_id"],
+            file,
+        )
+        self.assertEqual(
+            self.call(
+                "memory.related", version=second["version"], query="uniquequartz"
+            )["items"],
+            [],
+        )
+        child = self.call("thread.fork", op_id=str(uuid.uuid4()), version=version)
+        self.client.close()
+        self.client = self.connect()
+        self.attach(thread_id=child["thread_id"])
+        self.denied("context.page", context=context["context"], offset=0)
+        self.denied("memory.for_thread", version=version)
+        self.denied("treesitter.status", document_id=file, version=version)
+        child_seed = dict(seed, version=self.call("workspace.subscribe")["version"])
+        self.assertEqual(
+            self.call("memory.for_file", version=child_seed["version"], file_id=file)[
+                "thread_id"
+            ],
+            child["thread_id"],
+        )
+        self.assertEqual(
+            self.call("lsp.hover", **child_seed)["coverage"]["lsp"], "child_thread"
+        )
+        page = self.call("context.selection", **child_seed)
+        self.assertEqual(page["coverage"]["lsp"], "child_thread")
+        self.assertEqual(
+            self.call("context.page", context=page["context"], offset=0)["total"], 1
+        )
+        self.assertEqual(
+            self.call(
+                "context.read",
+                context=page["context"],
+                annotation_id=note["annotation_id"],
+            )["body"],
+            "uniquequartz",
+        )
+
+    def test_syntax_pages_and_historical_coordinates(self):
+        self.client.close()
+        query = (
+            RUST_QUERY + "\n(call_expression function: (identifier) @reference.call)"
+        )
+        config = write_config(self.root / "syntax.json", [rust_language(query=query)])
+        self.client = self.connect(options=["--treesitter-config", str(config)])
+        self.attach()
+        text = "// 🙂 e\u0301\nfn first() { second(); }\nfn second() {}\n"
+        document = self.call(
+            "document.open", path="lib.rs", text=text, op_id=str(uuid.uuid4())
+        )
+        pin = dict(document_id=document["document_id"], version=document["version"])
+        status = self.call("treesitter.status", **pin)
+        self.assertEqual(status["index_status"], "ready")
+        self.assertNotIn(str(self.root), json.dumps(status))
+        self.denied("treesitter.symbols", **pin, query="(identifier)")
+        self.denied("treesitter.symbols", **pin, limit=49)
+        self.denied("treesitter.symbols", **pin, position=4)
+        self.denied("treesitter.references", **pin, start=7, end=3)
+        page = self.call("treesitter.symbols", **pin, limit=1)
+        self.assertEqual(page["symbols"][0]["name"], "first")
+        self.assertEqual(page["next_offset"], 1)
+        self.call(
+            "document.replace",
+            document_id=pin["document_id"],
+            base_version=pin["version"],
+            text="",
+            op_id=str(uuid.uuid4()),
+        )
+        self.denied("treesitter.symbols", **pin, offset=1, parser_fingerprint="forged")
+        last = self.call(
+            "treesitter.symbols",
+            **pin,
+            limit=1,
+            offset=1,
+            parser_fingerprint=page["parser_fingerprint"],
+        )
+        self.assertEqual(last["symbols"][0]["name"], "second")
+        self.assertIsNone(last["next_offset"])
+        refs = self.call("treesitter.references", **pin)
+        position = text.encode().index(b"second")
+        reference = refs["references"][0]
+        self.assertEqual(reference["confidence"], "inferred")
+        self.assertEqual(
+            reference["candidates"][0]["occurrence_id"],
+            last["symbols"][0]["occurrence_id"],
+        )
+        self.assertEqual(
+            refs["references"][0]["range"], {"start": position, "end": position + 6}
+        )
+        self.assertEqual(
+            self.call("treesitter.enclosing", **pin, position=position)["enclosing"][
+                "name"
+            ],
+            "first",
+        )
+
+    def test_typed_lsp_methods(self):
+        self.client.close()
+        config = self.root / "lsp.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "servers": [
+                        {
+                            "language_id": "fixture",
+                            "extensions": ["fx"],
+                            "command": sys.executable,
+                            "args": [
+                                str(Path(__file__).with_name("lsp.py").resolve()),
+                                "--fixture",
+                            ],
+                            "references": True,
+                        }
+                    ],
+                }
+            )
+        )
+        self.client = self.connect(options=["--lsp-config", str(config)])
+        self.attach()
+        source = self.call(
+            "document.open", path="main.fx", text="🙂 run()", op_id=str(uuid.uuid4())
+        )
+        target = self.call(
+            "document.open",
+            path="lib file.fx",
+            text="fn run(){ work() }",
+            op_id=str(uuid.uuid4()),
+        )
+        pin = dict(document_id=source["document_id"], version=target["version"])
+        self.assertEqual(
+            self.call("lsp.status", **pin)["coverage"]["lsp"], "configured"
+        )
+        self.assertEqual(
+            self.call(
+                "lsp.definition",
+                document_id=source["document_id"],
+                version=source["version"],
+                position=5,
+            )["coverage"]["lsp"],
+            "historical",
+        )
+        self.denied("lsp.definition", **pin, position=1)
+        self.denied("lsp.definition", **pin, position=5, method="workspace/applyEdit")
+        self.denied("lsp.definition", **pin, position=5, command="arbitrary")
+        self.assertFalse((self.root / "methods").exists())
+        report = self.call("lsp.definition", **pin, position=5)["lsp"]
+        self.assertEqual(report["provider"]["encoding"], "utf-16")
+        self.assertEqual(report["regions"][0]["document_id"], target["document_id"])
+        self.assertEqual(report["links"][0]["origin"], {"start": 5, "end": 8})
+        self.assertEqual(
+            (self.root / "methods").read_text().splitlines(),
+            [
+                "initialize",
+                "initialized",
+                "textDocument/didOpen",
+                "textDocument/didOpen",
+                "textDocument/definition",
+            ],
+        )
+        self.assertEqual(
+            self.call("lsp.status", **pin)["lsp"]["provider"]["generation"],
+            report["provider"]["generation"],
+        )
+        for operation, method in [
+            ("declaration", "declaration"),
+            ("type_definition", "typeDefinition"),
+            ("implementation", "implementation"),
+            ("references", "references"),
+        ]:
+            result = self.call("lsp." + operation, **pin, position=5)
+            self.assertEqual(
+                [link["method"] for link in result["lsp"]["links"]],
+                ["textDocument/" + method],
+            )
+        hover = self.call("lsp.hover", **pin, position=5)["lsp"]["hover"]
+        self.assertEqual(hover, [{"position": 5, "contents": ["fn run()"]}])
+        symbols = self.call(
+            "lsp.symbols", document_id=target["document_id"], version=pin["version"]
+        )["lsp"]["symbols"]
+        self.assertEqual(symbols[0]["name"], "run")
+        lenses = self.call("lsp.code_lenses", **pin, start=5, end=8)["lsp"][
+            "code_lenses"
+        ]
+        self.assertEqual(
+            lenses, [{"range": {"start": 5, "end": 5}, "title": "2 references"}]
+        )
+        (self.root / "invalid").touch()
+        partial = self.call("lsp.definition", **pin, position=5)
+        self.assertEqual(partial["coverage"]["lsp"], "partial")
+        self.assertNotIn("outside", json.dumps(partial))
+        (self.root / "crash").touch()
+        self.assertEqual(
+            self.call("lsp.definition", **pin, position=5)["coverage"]["lsp"],
+            "unavailable",
+        )
+        (self.root / "crash").unlink()
+        self.assertNotEqual(
+            self.call("lsp.hover", **pin, position=5)["lsp"]["provider"]["generation"],
+            report["provider"]["generation"],
+        )
 
     def test_enrollment_and_journal(self):
         self.client.close()
@@ -481,6 +787,13 @@ class ProviderTests(unittest.TestCase):
         self.denied("workspace.attach", grant=str(uuid.uuid4()))
         self.call("workspace.attach", grant=evidence["grant"])
         self.denied("document.replace")
+        for method in [
+            "memory.for_thread",
+            "context.selection",
+            "treesitter.status",
+            "lsp.hover",
+        ]:
+            self.assertEqual(self.denied(method, **source)["code"], -32601)
         self.denied("candidate.seal")
         self.denied("candidate.stage", text="after", read_receipt=str(uuid.uuid4()))
         self.denied("document.read", **{**source, "document_id": str(uuid.uuid4())})

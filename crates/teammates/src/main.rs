@@ -57,6 +57,11 @@ enum Command {
         root: Option<PathBuf>,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Local startup configuration. Socket clients use the owner's language services.
+        #[arg(long, requires = "db")]
+        treesitter_config: Option<PathBuf>,
+        #[arg(long, requires = "db")]
+        lsp_config: Option<PathBuf>,
         /// Require a single-use source grant and expose only read and stage.
         #[arg(long)]
         delegated: bool,
@@ -81,7 +86,7 @@ enum Command {
     /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
     Serve {
         /// Run the private editor owner without agent processes, registry or scheduling.
-        #[arg(long, requires="socket",conflicts_with_all=["listen","lsp_config"])]
+        #[arg(long, requires = "socket", conflicts_with = "listen")]
         workspace_only: bool,
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
         #[arg(long, requires = "socket")]
@@ -119,6 +124,8 @@ async fn main() -> Result<()> {
             db,
             root,
             delegated,
+            treesitter_config,
+            lsp_config,
         } => {
             let access = if delegated {
                 acp::provider::Access::Delegated
@@ -135,9 +142,13 @@ async fn main() -> Result<()> {
                 )?;
                 Store::initialize_workspace(&db, &root)?;
                 let workspace = Workspace::open(&db, &root)?;
+                let services = service::LanguageServices::new(
+                    SemanticIndex::from_config(treesitter_config.as_deref())?,
+                    lsp_config.as_deref(),
+                )?;
                 let (client, owner) = tokio::io::duplex(64 * 1024);
                 tokio::select! {
-                    result=service::shared::workspace_owner(workspace,SemanticIndex::from_config(None)?,service::shared::WorkspaceTransport::Local(owner))=>result?,
+                    result=service::shared::workspace_owner(workspace,services,service::shared::WorkspaceTransport::Local(owner))=>result?,
                     result=acp::provider::serve(client,access)=>result?,
                 }
             }
@@ -161,19 +172,19 @@ async fn main() -> Result<()> {
             lsp_config,
         } => {
             let (root, db, owner_lock) = lock_workspace(root, db)?;
-            if workspace_only {
-                Store::initialize_workspace(&db, &root)?;
-                return service::shared::workspace_owner(
-                    Workspace::open(&db, &root)?,
-                    SemanticIndex::from_config(treesitter_config.as_deref())?,
-                    service::shared::WorkspaceTransport::Socket(socket.context("missing socket")?),
-                )
-                .await;
-            }
             let language_services = service::LanguageServices::new(
                 SemanticIndex::from_config(treesitter_config.as_deref())?,
                 lsp_config.as_deref(),
             )?;
+            if workspace_only {
+                Store::initialize_workspace(&db, &root)?;
+                return service::shared::workspace_owner(
+                    Workspace::open(&db, &root)?,
+                    language_services,
+                    service::shared::WorkspaceTransport::Socket(socket.context("missing socket")?),
+                )
+                .await;
+            }
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;

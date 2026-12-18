@@ -193,9 +193,11 @@ async fn accept_connections(
 
 // No transport reads or writes run on the owner. A replacement hello is
 // ordered with every mutation, including any still queued by the old socket.
+type Pending = FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>;
+
 struct Owner {
     languages: lsp::Manager,
-    pending: FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>,
+    pending: Pending,
     service: Service,
     uid: u32,
     connections: HashMap<String, std::sync::Weak<String>>,
@@ -217,7 +219,7 @@ impl Owner {
                 Some((call, done)) = self.pending.next(), if !self.pending.is_empty() => {
                     let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
                     let result = if active.as_deref() == Some(&call.connection) {
-                        let page = done.finish(&mut self.service);
+                        let page = done.finish(&mut self.service.workspace, &self.service.semantics);
                         self.service.request(&call.request,Some(page)).await
                     } else {
                         Err(anyhow::anyhow!("fenced: reconnect with hello"))
@@ -737,9 +739,13 @@ pub enum WorkspaceTransport {
 
 pub async fn workspace_owner(
     mut workspace: Workspace,
-    semantics: SemanticIndex,
+    services: LanguageServices,
     transport: WorkspaceTransport,
 ) -> Result<()> {
+    let LanguageServices {
+        semantics,
+        languages,
+    } = services;
     let uid = rustix::process::geteuid().as_raw();
     let (events, _) = broadcast::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
@@ -747,9 +753,17 @@ pub async fn workspace_owner(
     let mut connections = HashMap::<String, std::sync::Weak<String>>::new();
     let mut head = workspace.primary().cursor()?;
     let owner = async {
-        while let Some(mut call) = calls.recv().await {
+        let mut pending = Pending::new();
+        loop {
+            let (mut call, completion) = tokio::select! {
+                Some((call, done)) = pending.next(), if !pending.is_empty() => (call, Some(done)),
+                call = calls.recv() => match call {
+                    Some(call) => (call,None),
+                    None => break,
+                }
+            };
             let req = &mut call.request;
-            let result = (|| -> Result<Value> {
+            let prepared = (|| -> Result<Preparation> {
                 ensure!(
                     req.v == PROTOCOL_VERSION,
                     "unsupported_protocol: expected version 1"
@@ -769,7 +783,7 @@ pub async fn workspace_owner(
                         call.client.clone(),
                         std::sync::Arc::downgrade(&call.connection),
                     );
-                    return Ok(result);
+                    return Ok(Preparation::Ready(Some(result)));
                 }
                 let active = connections
                     .get(&call.client)
@@ -778,6 +792,15 @@ pub async fn workspace_owner(
                     active.as_deref() == Some(&call.connection),
                     "fenced: reconnect with hello"
                 );
+                if let Some(done) = completion {
+                    return Ok(Preparation::Ready(Some(
+                        done.finish(&mut workspace, &semantics),
+                    )));
+                }
+                if req.method.is_evidence() {
+                    normalize(&workspace, &call.client, uid, &principal, req)?;
+                    return evidence::prepare(&mut workspace, &semantics, &languages, req);
+                }
                 let outcome = if req.method.is_review() || req.method.is_integration() {
                     review(
                         &mut workspace,
@@ -808,13 +831,17 @@ pub async fn workspace_owner(
                     result["sync"] = "automatic".into();
                     result["undo_scope"] = "client-document-current-service-session".into();
                 }
-                Ok(result)
+                Ok(Preparation::Ready(Some(result)))
             })();
-            if call
-                .reply
-                .send(response(req, result, &lsp::Manager::default()))
-                .is_err()
-            {
+            let result = match prepared {
+                Ok(Preparation::Waiting(job, page)) => {
+                    pending.push(Box::pin(async move { (call, job.run(page).await) }));
+                    continue;
+                }
+                Ok(Preparation::Ready(value)) => value.context("missing workspace response"),
+                Err(error) => Err(error),
+            };
+            if call.reply.send(response(req, result, &languages)).is_err() {
                 // A lost acknowledgement must not suppress a durable publication.
                 eprintln!("workspace client disconnected before acknowledgment");
             }

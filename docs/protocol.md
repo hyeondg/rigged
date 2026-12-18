@@ -5,6 +5,12 @@ For the separate workspace and agent connections see the [ACP v2 provider refere
 The [migration plan](design/acp-v2-provider.md) and [method inventory](design/acp-v2-methods.md)
 record the cutover criteria for existing clients.
 
+For ACP reads of Thread Memory, context and language information, use the
+[versioned extension methods](acp-provider.md#pinned-evidence). The provider
+uses the same owner projections and restricts queries to the attached Thread.
+The private `memory.search` method searches conversation history and has no
+workspace extension.
+
 ## Workspace identifiers
 
 Use canonical lowercase, hyphenated, non-nil UUIDs for routing, storage

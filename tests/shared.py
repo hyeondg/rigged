@@ -793,6 +793,110 @@ echo octo-test
             self.b.call("document.read", document_id=self.doc)["text"], "abc\n"
         )
 
+    def test_workspace_provider_fences_pending_language_results(self):
+        from acp import Client as AcpClient
+
+        self.stop()
+        manifest = self.root / "lsp.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "servers": [
+                        {
+                            "language_id": "fixture",
+                            "extensions": ["fx"],
+                            "command": sys.executable,
+                            "args": [
+                                str(Path(__file__).with_name("lsp.py").resolve()),
+                                "--fixture",
+                            ],
+                            "timeout_ms": 5000,
+                        }
+                    ],
+                }
+            )
+        )
+        self.start(
+            "--workspace-only",
+            "--lsp-config",
+            manifest,
+            config=self.root / "absent.json",
+        )
+        source = self.a.call(
+            "document.open",
+            op_id=fixture_uuid("source"),
+            path="main.fx",
+            text="🙂 run()",
+        )
+        target = self.b.call(
+            "document.open",
+            op_id=fixture_uuid("target"),
+            path="lib file.fx",
+            text="fn run(){ work() }",
+        )
+
+        def attach():
+            client = AcpClient(
+                self.root,
+                self.root / "state.sqlite3",
+                endpoint=["provider", "--socket", str(self.path)],
+            )
+            self.addCleanup(client.close)
+            client.initialize()
+            client.request(
+                "_teammates/workspace.attach",
+                {"client_instance_id": fixture_uuid("language-editor")},
+            )
+            return client
+
+        client = attach()
+        query = dict(
+            document_id=source["document_id"], version=target["version"], position=5
+        )
+        delay = self.root / "delay"
+        waiting = self.root / "waiting"
+
+        def pause_lookup():
+            waiting.unlink(missing_ok=True)
+            delay.touch()
+            request = client.start("_teammates/lsp.definition", query)
+            for _ in range(400):
+                if waiting.exists():
+                    break
+                time.sleep(0.005)
+            self.assertTrue(waiting.exists())
+            return request
+
+        request = pause_lookup()
+        self.assertEqual(self.b.call("lsp.hover", **query)["coverage"]["lsp"], "busy")
+        edit = self.b.call(
+            "document.replace",
+            op_id=fixture_uuid("update"),
+            document_id=target["document_id"],
+            base_version=query["version"],
+            text="fn run() {}",
+        )
+        delay.unlink()
+        result = client.response(request)["result"]
+        self.assertEqual(result["coverage"]["lsp"], "stale")
+        self.assertNotIn("lsp", result)
+        self.assertEqual(
+            client.request("_teammates/lsp.definition", query)["coverage"]["lsp"],
+            "historical",
+        )
+        query["version"] = edit["version"]
+        request = pause_lookup()
+        replacement = attach()
+        delay.unlink()
+        self.assertEqual(client.response(request)["error"]["data"]["code"], "fenced")
+        self.assertEqual(
+            replacement.request("_teammates/lsp.definition", query)["lsp"]["regions"][
+                0
+            ]["preview"]["text"],
+            "fn run() {}",
+        )
+
     def test_acp_and_owner_share_selection_and_replay(self):
         from acp import Client as AcpClient
 

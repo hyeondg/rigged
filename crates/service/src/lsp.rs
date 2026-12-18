@@ -13,16 +13,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use coordinates::ByteRange;
-use protocol::MAX_FRAME_BYTES;
+use protocol::{MAX_FRAME_BYTES, Method};
 use query::Report;
+use semantic::SemanticIndex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use transport::Server;
 use url::Url;
-use workspace::Document;
+use workspace::{Document, Workspace};
 
-use super::{Service, validate_source_path};
+use super::validate_source_path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +56,7 @@ pub struct Manager {
 }
 
 struct Snapshot {
+    operation: Method,
     root: PathBuf,
     version: String,
     documents: BTreeMap<String, Arc<Document>>,
@@ -70,6 +72,8 @@ pub(super) struct Job {
 }
 
 pub(super) struct Completion {
+    // Keep exclusive access until the owner validates this exact mirror.
+    session: OwnedMutexGuard<Option<Server>>,
     answer: Value,
     snapshot: Snapshot,
     report: Result<Report>,
@@ -135,8 +139,13 @@ impl Manager {
         }
     }
 
-    pub(super) fn prepare(&self, service: &Service, page: &mut Value) -> Option<Job> {
-        if self.by_extension.is_empty() || !page["root"].is_object() {
+    pub(super) fn prepare(
+        &self,
+        workspace: &Workspace,
+        operation: Method,
+        page: &mut Value,
+    ) -> Option<Job> {
+        if !page["root"].is_object() {
             return None;
         }
         let source = &page["root"];
@@ -145,23 +154,46 @@ impl Manager {
             return None;
         };
         let version = page["version"].as_str()?;
-        if version != service.workspace.primary().current_version().to_string() {
+        if version != workspace.primary().current_version().to_string() {
             page["coverage"]["lsp"] = "historical".into();
             return None;
         }
-        let Ok(session) = provider.session.clone().try_lock_owned() else {
+        if operation == Method::LspReferences && !provider.config.references {
+            page["coverage"]["lsp"] = "unsupported".into();
+            return None;
+        }
+        let Ok(mut session) = provider.session.clone().try_lock_owned() else {
             page["coverage"]["lsp"] = "busy".into();
             return None;
         };
+        if operation == Method::LspStatus {
+            let mut status = json!({"language_id":provider.config.language_id, "references_enabled":provider.config.references});
+            if session.as_mut().is_some_and(Server::exited) {
+                *session = None;
+            }
+            let coverage = match session.as_mut() {
+                Some(server) => {
+                    status["generation"] = json!(server.generation);
+                    status["encoding"] = json!(server.encoding.name());
+                    status["server_version"] = json!(server.server_version);
+                    status["methods"] = json!(server.methods(&provider.config));
+                    "ready"
+                }
+                _ => "configured",
+            };
+            page["lsp"] = json!({"provider":status});
+            page["coverage"]["lsp"] = json!(coverage);
+            return None;
+        }
         let mut documents = BTreeMap::new();
         let mut source_uri = None;
         let mut bytes = 0;
-        for document in service.workspace.primary().head().unambiguous_documents() {
+        for document in workspace.primary().head().unambiguous_documents() {
             let path = document.path.to_str()?;
             if !self
                 .provider(path)
                 .is_some_and(|other| Arc::ptr_eq(other, provider))
-                || validate_source_path(&service.root, path).is_err()
+                || validate_source_path(workspace.root(), path).is_err()
             {
                 continue;
             }
@@ -170,7 +202,7 @@ impl Manager {
                 page["coverage"]["lsp"] = "mirror_limit".into();
                 return None;
             }
-            let uri = Url::from_file_path(service.root.join(path))
+            let uri = Url::from_file_path(workspace.root().join(path))
                 .ok()?
                 .to_string();
             if source["document_id"] == document.id.to_string() {
@@ -208,7 +240,8 @@ impl Manager {
             positions.insert(selection.start);
         }
         let snapshot = Snapshot {
-            root: service.root.clone(),
+            operation,
+            root: workspace.root().to_path_buf(),
             version: version.into(),
             documents,
             uri,
@@ -244,6 +277,7 @@ impl Job {
             *self.session = None;
         }
         Completion {
+            session: self.session,
             answer,
             snapshot: self.snapshot,
             report,
@@ -252,13 +286,12 @@ impl Job {
 }
 
 impl Completion {
-    pub(super) fn finish(mut self, service: &mut Service) -> Value {
+    pub(super) fn finish(mut self, workspace: &mut Workspace, semantics: &SemanticIndex) -> Value {
         let snapshot = &self.snapshot;
-        let status = if snapshot.version
-            != service.workspace.primary().current_version().to_string()
+        let status = if snapshot.version != workspace.primary().current_version().to_string()
             || snapshot.documents.values().any(|doc| {
                 doc.path_str()
-                    .and_then(|path| validate_source_path(&service.root, path))
+                    .and_then(|path| validate_source_path(workspace.root(), path))
                     .is_err()
             }) {
             "stale"
@@ -267,7 +300,15 @@ impl Completion {
                 Err(error) if error.is::<transport::ContentModified>() => "stale",
                 Err(error) if error.is::<tokio::time::error::Elapsed>() => "timeout",
                 Err(_) => "unavailable",
-                Ok(report) => match report.expand(service, snapshot) {
+                Ok(report)
+                    if self.session.as_mut().is_none_or(|server| {
+                        server.exited() || !report.current(server, snapshot)
+                    }) =>
+                {
+                    "stale"
+                }
+                Ok(report) if report.unsupported => "unsupported",
+                Ok(report) => match report.expand(workspace, semantics, snapshot) {
                     Ok(value) => {
                         let status = if value["partial"] == true {
                             "partial"

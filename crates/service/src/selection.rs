@@ -17,15 +17,14 @@ impl Service {
             request.v == PROTOCOL_VERSION,
             "unsupported_protocol: expected protocol version 1"
         );
+        if request.method.is_evidence() {
+            return evidence::prepare(&mut self.workspace, &self.semantics, languages, request);
+        }
         if self.workspace.is_child_request(&request.params)? {
             // The default LSP process and execution grants belong to the user's checkout.
             return Ok(Preparation::Ready(None));
         }
         let mut page = match request.method {
-            Method::ContextSelection => self
-                .workspace
-                .primary_mut()
-                .selection_context(request.params.clone(), &self.semantics)?,
             Method::RunStart => {
                 let input: StartParams = params(&request.params)?;
                 let (_, profile) = self.agents.resolve(&input.agent_id)?;
@@ -48,9 +47,7 @@ impl Service {
             }
             _ => return Ok(Preparation::Ready(None)),
         };
-        if !(request.method == Method::ContextSelection && request.params["max_depth"] == 0)
-            && let Some(job) = languages.prepare(self, &mut page)
-        {
+        if let Some(job) = languages.prepare(&self.workspace, Method::ContextSelection, &mut page) {
             return Ok(Preparation::Waiting(Box::new(job), page));
         }
         Ok(Preparation::Ready(Some(page)))

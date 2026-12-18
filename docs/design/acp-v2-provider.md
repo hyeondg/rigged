@@ -10,7 +10,10 @@ The current implementation already speaks ACP v2 to command and Rig agents. The 
 
 ### Implementation status
 
-The [separate endpoints](../acp-provider.md) implement the initial P0 path.
+The [separate endpoints](../acp-provider.md) implement the initial P0 path
+and [P1 evidence methods](../acp-provider.md#pinned-evidence). Memory and
+syntax follow the attached Thread. Live LSP mirrors cover the primary Thread.
+Guest access, coordination, scheduling and editor migration are still pending.
 The design below records the pre-migration baseline. The new owner shares the
 database schema while bypassing execution recovery, scheduling and registry loading.
 The compatibility bridge and legacy editor routes remain available. Direct

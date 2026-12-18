@@ -3,10 +3,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use coordinates::{ByteRange, encloses as contains, overlaps};
+use protocol::Method;
+use semantic::SemanticIndex;
 use serde_json::{Value, json};
+use workspace::Workspace;
 
 use super::transport::Server;
-use super::{Config, Service, Snapshot};
+use super::{Config, Snapshot};
 
 const MAX_LINKS: usize = 96;
 const MAX_REGIONS: usize = 48;
@@ -32,6 +35,7 @@ struct Symbol {
 }
 
 pub(super) struct Report {
+    pub(super) unsupported: bool,
     provider: Value,
     links: Vec<Link>,
     symbols: BTreeMap<String, Vec<Symbol>>,
@@ -46,6 +50,35 @@ fn text(value: &Value) -> Option<String> {
 }
 
 impl Server {
+    pub(super) fn methods(&self, config: &Config) -> Vec<Method> {
+        let mut methods = Vec::new();
+        if self.supports("definitionProvider") {
+            methods.push(Method::LspDefinition);
+        }
+        if self.supports("declarationProvider") {
+            methods.push(Method::LspDeclaration);
+        }
+        if self.supports("typeDefinitionProvider") {
+            methods.push(Method::LspTypeDefinition);
+        }
+        if self.supports("implementationProvider") {
+            methods.push(Method::LspImplementation);
+        }
+        if config.references && self.supports("referencesProvider") {
+            methods.push(Method::LspReferences);
+        }
+        if self.supports("hoverProvider") {
+            methods.push(Method::LspHover);
+        }
+        if self.supports("documentSymbolProvider") {
+            methods.push(Method::LspSymbols);
+        }
+        if self.supports("codeLensProvider") {
+            methods.push(Method::LspCodeLenses);
+        }
+        methods
+    }
+
     fn link(
         &self,
         source: &str,
@@ -126,6 +159,7 @@ impl Server {
             }
             let range = if let Some(location) = item.get("location") {
                 if location["uri"] != uri {
+                    report.partial = true;
                     continue;
                 }
                 &location["range"]
@@ -136,12 +170,21 @@ impl Server {
                 .encoding
                 .range_from_lsp(mirror.document.snapshot(), range)
             else {
+                report.partial = true;
                 continue;
             };
-            let selection = self
-                .encoding
-                .range_from_lsp(mirror.document.snapshot(), &item["selectionRange"])
-                .unwrap_or_else(|| range.clone());
+            let selection = if let Some(value) = item.get("selectionRange") {
+                let Some(selection) = self
+                    .encoding
+                    .range_from_lsp(mirror.document.snapshot(), value)
+                else {
+                    report.partial = true;
+                    continue;
+                };
+                selection
+            } else {
+                range.clone()
+            };
             if contains(&range, &selection)
                 && let Some(name) = text(&item["name"])
             {
@@ -150,6 +193,8 @@ impl Server {
                     range,
                     selection,
                 });
+            } else {
+                report.partial = true;
             }
         }
         report.symbols.insert(uri.into(), symbols);
@@ -210,35 +255,42 @@ impl Server {
     pub async fn query(&mut self, snapshot: &Snapshot, config: &Config) -> Result<Report> {
         let uri = &snapshot.uri;
         let source = self.mirrors.get(uri).context("source not mirrored")?;
+        let operation = snapshot.operation;
+        let combined = operation == Method::ContextSelection;
+        let supported = self.methods(config);
         let mut report = Report {
+            unsupported: !combined && !supported.contains(&operation),
             provider: json!({"language_id":config.language_id,"generation":self.generation,"encoding":self.encoding.name(),
-                "source_document_id":source.document.id,"source_hash":source.document.content_hash,"source_version":source.version}),
+                "server_version":self.server_version, "source_document_id":source.document.id,"source_hash":source.document.content_hash,"source_version":source.version}),
             links: Vec::new(),
             symbols: BTreeMap::new(),
             hover: Vec::new(),
             lenses: Vec::new(),
             partial: snapshot.positions.len() > MAX_POSITIONS,
         };
+        if report.unsupported {
+            return Ok(report);
+        }
         let source = Arc::clone(&source.document);
         for &position in snapshot.positions.iter().take(MAX_POSITIONS) {
             let point = self.encoding.point_to_lsp(source.snapshot(), position)?;
             let params = json!({"textDocument":{"uri":uri},"position":point});
-            for (capability, method) in [
-                ("definitionProvider", "textDocument/definition"),
-                ("declarationProvider", "textDocument/declaration"),
-                ("typeDefinitionProvider", "textDocument/typeDefinition"),
-                ("implementationProvider", "textDocument/implementation"),
-                ("referencesProvider", "textDocument/references"),
-            ] {
-                if !self.supports(capability)
-                    || (method == "textDocument/references" && !config.references)
-                {
+            for &lookup in &supported {
+                if !combined && operation != lookup {
                     continue;
                 }
                 let mut request = params.clone();
-                if method == "textDocument/references" {
-                    request["context"] = json!({"includeDeclaration":false});
-                }
+                let method = match lookup {
+                    Method::LspDefinition => "textDocument/definition",
+                    Method::LspDeclaration => "textDocument/declaration",
+                    Method::LspTypeDefinition => "textDocument/typeDefinition",
+                    Method::LspImplementation => "textDocument/implementation",
+                    Method::LspReferences => {
+                        request["context"] = json!({"includeDeclaration":false});
+                        "textDocument/references"
+                    }
+                    _ => continue,
+                };
                 let Some(value) = self.request(method, request).await? else {
                     report.partial = true;
                     continue;
@@ -262,7 +314,8 @@ impl Server {
                     }
                 }
             }
-            if self.supports("hoverProvider") {
+            if (combined || operation == Method::LspHover) && supported.contains(&Method::LspHover)
+            {
                 let Some(value) = self.request("textDocument/hover", params).await? else {
                     report.partial = true;
                     continue;
@@ -280,7 +333,8 @@ impl Server {
                 }
             }
         }
-        if self.supports("documentSymbolProvider") {
+        if (combined || operation == Method::LspSymbols) && supported.contains(&Method::LspSymbols)
+        {
             self.symbols(uri, &mut report).await?;
             let targets = report
                 .links
@@ -299,7 +353,9 @@ impl Server {
                 self.symbols(&target, &mut report).await?;
             }
         }
-        if self.supports("codeLensProvider") {
+        if (combined || operation == Method::LspCodeLenses)
+            && supported.contains(&Method::LspCodeLenses)
+        {
             self.lenses(snapshot, &mut report).await?;
         }
         Ok(report)
@@ -307,7 +363,26 @@ impl Server {
 }
 
 impl Report {
-    pub(super) fn expand(mut self, service: &mut Service, snapshot: &Snapshot) -> Result<Value> {
+    pub(super) fn current(&self, server: &Server, snapshot: &Snapshot) -> bool {
+        self.provider["generation"] == server.generation
+            && server
+                .mirrors
+                .get(&snapshot.uri)
+                .is_some_and(|source| self.provider["source_version"] == source.version)
+            && self.links.iter().all(|link| {
+                server
+                    .mirrors
+                    .get(&link.uri)
+                    .is_some_and(|target| target.version == link.version)
+            })
+    }
+
+    pub(super) fn expand(
+        mut self,
+        workspace: &mut Workspace,
+        semantics: &SemanticIndex,
+        snapshot: &Snapshot,
+    ) -> Result<Value> {
         let mut regions = Vec::new();
         let mut links = Vec::new();
         let mut indexed = BTreeMap::new();
@@ -333,7 +408,7 @@ impl Report {
                 }) {
                     range = symbol.range.clone();
                 } else if let Some(declaration) = document
-                    .language_snapshot(&service.semantics, &snapshot.version)?
+                    .language_snapshot(semantics, &snapshot.version)?
                     .declaration_at(&link.selection)
                 {
                     range = declaration;
@@ -351,10 +426,7 @@ impl Report {
                 let mut region = json!({"document_id":document.id,"path":document.path,"document_hash":document.content_hash,
                     "document_version":link.version,"range":range,"seed":seed});
                 if range.end - range.start <= remaining {
-                    let mut preview = service
-                        .workspace
-                        .primary_mut()
-                        .selection_context(seed, &service.semantics)?;
+                    let mut preview = workspace.primary_mut().selection_context(seed, semantics)?;
                     preview["text"] = preview["root"]["text"].take();
                     preview
                         .as_object_mut()
@@ -377,17 +449,26 @@ impl Report {
             links.push(json!({"method":link.method,"position":link.position,"origin":link.origin,
                 "target":position,"target_range":link.range,"target_selection_range":link.selection}));
         }
-        let symbols = self
+        let mut symbols = self
             .symbols
             .get(&snapshot.uri)
             .into_iter()
             .flatten()
             .filter(|symbol| overlaps(&symbol.range, &snapshot.selection))
-            .take(MAX_REGIONS)
+            .take(MAX_REGIONS + 1)
             .map(|symbol| json!({"name":symbol.name,"range":symbol.range,"selection":symbol.selection}))
             .collect::<Vec<_>>();
+        if symbols.len() > MAX_REGIONS {
+            self.partial = true;
+            symbols.truncate(MAX_REGIONS);
+        }
+        let positions = snapshot
+            .positions
+            .iter()
+            .take(MAX_POSITIONS)
+            .collect::<Vec<_>>();
         Ok(
-            json!({"provider":self.provider,"version":snapshot.version,"partial":self.partial,"links":links,
+            json!({"positions":positions,"provider":self.provider,"version":snapshot.version,"partial":self.partial,"links":links,
             "regions":regions,"symbols":symbols,"hover":self.hover,"code_lenses":self.lenses}),
         )
     }

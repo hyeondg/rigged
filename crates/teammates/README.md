@@ -72,8 +72,9 @@ private socket grants owner access. Keep it separate from guest access.
 ## Optional configuration
 
 - Pass `--treesitter-config` for [grammar manifests](../semantic/README.md)
-  and `--lsp-config` for trusted language servers. With `acp --socket`
-  configure these on the existing owner.
+  and `--lsp-config` for trusted language servers. Both `serve --workspace-only`
+  and `provider --db` accept these options. For `provider --socket` or
+  `acp --socket` configure them on the existing owner.
 - `TEAMMATES_ACP_CONFIG` selects the [agent registry](../agent/README.md).
   Configure commands and Rig endpoints together under `agents`. Editing and
   commenting work without any registered agents.

@@ -107,6 +107,23 @@ methods! {
         IntegrationResolve => "integration.resolve",
         IntegrationVerify => "integration.verify",
     }
+    is_lsp {
+        LspStatus => "lsp.status",
+        LspDefinition => "lsp.definition",
+        LspDeclaration => "lsp.declaration",
+        LspTypeDefinition => "lsp.type_definition",
+        LspImplementation => "lsp.implementation",
+        LspReferences => "lsp.references",
+        LspHover => "lsp.hover",
+        LspSymbols => "lsp.symbols",
+        LspCodeLenses => "lsp.code_lenses",
+    }
+    is_treesitter {
+        TreesitterStatus => "treesitter.status",
+        TreesitterSymbols => "treesitter.symbols",
+        TreesitterReferences => "treesitter.references",
+        TreesitterEnclosing => "treesitter.enclosing",
+    }
     is_memory {
         MemoryForFile => "memory.for_file",
         MemoryForThread => "memory.for_thread",
@@ -202,6 +219,16 @@ impl Method {
             || (self.is_annotation() && !matches!(self, Self::AnnotationAssign))
     }
 
+    pub const fn is_evidence(self) -> bool {
+        self.is_context()
+            || self.is_lsp()
+            || self.is_treesitter()
+            || matches!(
+                self,
+                Self::MemoryForFile | Self::MemoryForThread | Self::MemoryRelated
+            )
+    }
+
     pub const fn is_thread_query(self) -> bool {
         matches!(
             self,
@@ -248,7 +275,9 @@ mod tests {
     fn legacy_wire_names_are_stable() {
         let names = METHODS
             .iter()
-            .filter(|(method, _)| !method.is_review())
+            .filter(|(method, _)| {
+                !method.is_review() && !method.is_lsp() && !method.is_treesitter()
+            })
             .map(|(_, name)| *name)
             .collect::<Vec<_>>();
         assert_eq!(

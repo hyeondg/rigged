@@ -9,7 +9,7 @@ requests each connection may execute.
 [lifecycle.rs](src/lifecycle.rs) isolates the v1 conversation and job records.
 Their public Rust re-exports and serialized fields remain stable. The
 [baseline](../../tests/v1-methods.txt) freezes the original 92 wire names.
-The additional private review messages are routed through a separate
+The additional review and language messages are routed through a separate
 [ACP extension registry](../acp/src/provider.rs). Adding a private method
 never publishes it over ACP.
 

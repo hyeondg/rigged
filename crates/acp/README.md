@@ -13,6 +13,12 @@ The editor attaches with its stable journal UUID. A delegated connection
 requires `--delegated` and an expiring single-use grant. It can only read the
 pinned file and stage one draft after attachment.
 
+Editors can query [pinned evidence](../../docs/acp-provider.md#pinned-evidence)
+using `teammates/memory`, `teammates/context`, `teammates/treesitter` and
+`teammates/lsp`. [evidence.rs](src/provider/evidence.rs) checks issued
+continuations and cumulative expansion limits per connection. Session
+history, arbitrary parser queries and LSP commands remain private.
+
 The [extension reference](../../docs/acp-provider.md) lists requests,
 notifications, approval rules and a complete review sequence. The owner
 serializes the writes. An interrupted client retries with the same operation

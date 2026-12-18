@@ -43,6 +43,12 @@ Invalid manifest structure fails startup. A missing grammar can leave
 one language unavailable. Inspect `SemanticIndex::status` or `semantic.status` before
 debugging an empty result.
 
+The [ACP v2 syntax methods](../../docs/acp-provider.md#pinned-evidence)
+use the same snapshot cache. Start with `treesitter.status` for a pinned
+document. Compare the parser fingerprint on every subsequent page.
+`treesitter.references` requires `@reference.*` captures. An inferred target
+identifies a same-file declaration with a matching name.
+
 ## Choosing a result type
 
 | API | Result | Typical use |
