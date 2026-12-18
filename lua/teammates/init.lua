@@ -129,6 +129,23 @@ local function notification(event, data)
     ui.message('Tool result · ' .. data.name, ok and result or '')
   elseif event == 'task.updated' then
     state.tasks[data.id] = data
+    if state.client and state.client.automation and data.run_id then
+      local client = state.client
+      client:request('agent.get', { thread_id = data.thread_id, run_id = data.run_id }, function(err, task)
+        if client ~= state.client then
+          return
+        end
+        if err then
+          ui.error(error_text(err))
+          return
+        end
+        ui.message('Assignment · ' .. data.agent_id .. ' · ' .. task.status, type(task.answer) == 'string' and task.answer or data.id)
+        if data.has_draft then
+          ui.message('Draft available', 'Use :TeammatesReviewIntegration in the parent file.')
+        end
+      end)
+      return
+    end
     ui.message('Task ' .. data.status, data.id .. (type(data.detail) == 'string' and ('\n' .. data.detail) or ''))
   end
 end

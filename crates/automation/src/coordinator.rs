@@ -233,6 +233,7 @@ impl Service {
                 self.forget_confirmations(id);
                 self.tasks.remove(id);
                 self.finish_coordination(id).await?;
+                self.assignment_result(id, &context).await?;
                 self.progress(id, thread, "run.cancelled").await?;
                 Ok(receipt)
             }
@@ -593,8 +594,35 @@ impl Service {
             }
         };
         self.finish_coordination(id).await?;
+        self.assignment_result(id, &context).await?;
         self.progress(id, string(&context, "thread_id")?, kind)
             .await
+    }
+
+    async fn assignment_result(&self, id: &str, context: &Value) -> Result<()> {
+        let Some(annotation) = context.get("annotation_id") else {
+            return Ok(());
+        };
+        let run = self.store.get_run(id)?;
+        let draft = run.status == "completed"
+            && self
+                .store
+                .proposals(&run.session_id)?
+                .iter()
+                .any(|proposal| proposal.run_id == id && proposal.status == "proposed");
+        self.emit(
+            "task.updated",
+            json!({
+                "id":context["task_id"],
+                "annotation_id": annotation,
+                "agent_id":run.agent_id,
+                "run_id":id,
+                "thread_id":context["thread_id"],
+                "status":run.status,
+                "has_draft":draft
+            }),
+        )
+        .await
     }
 
     async fn task_tool(&mut self, run: &Run, context: &Value, input: Input) -> Result<Outcome> {

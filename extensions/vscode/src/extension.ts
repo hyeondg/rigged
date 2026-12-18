@@ -330,6 +330,30 @@ class Root {
             );
           return;
         }
+        if (name === "task.updated" && w.automationThread) {
+          const label = data.has_draft ? "draft ready for review" : data.status;
+          void v.window
+            .showInformationMessage(
+              "Teammates · " + data.agent_id + " · " + label,
+              "Show assignment",
+            )
+            .then(async (choice) => {
+              if (!choice || this.stopped || this.fenced || w !== this.wire)
+                return;
+              const task = await w.request("agent.get", {
+                thread_id: data.thread_id,
+                run_id: data.run_id,
+              });
+              const document = await v.workspace.openTextDocument({
+                language: "plaintext",
+                content: task.answer || "Assignment " + task.status,
+              });
+              if (!this.stopped && !this.fenced && w === this.wire)
+                await v.window.showTextDocument(document, v.ViewColumn.Beside);
+            })
+            .then(undefined, message);
+          return;
+        }
         if (name === "responsibility.progress") {
           if (data.status !== "running") {
             const path = Object.keys(this.j.state.docs).find(

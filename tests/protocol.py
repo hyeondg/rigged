@@ -1373,6 +1373,10 @@ class AgentTaskTests(unittest.TestCase):
         self.respond()
         self.assertEqual(self.finish()["status"], "completed")
         self.assertNotEqual(receipt["thread_id"], self.start["thread_id"])
+        update = self.client.event("task.updated", receipt["run_id"])
+        self.assertEqual(update["id"], receipt["task_id"])
+        self.assertEqual(update["status"], "completed")
+        self.assertFalse(update["has_draft"])
         events = self.events()
         self.assertEqual(
             sum(item["kind"] == "acp.request_prepared" for item in events), 1
@@ -1429,6 +1433,14 @@ class AgentTaskTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertTrue(self.client.plan.with_suffix(".ready").exists())
+        for _ in range(100):
+            if any(event["kind"] == "acp.prompt_accepted" for event in self.events()):
+                break
+            time.sleep(0.02)
+        else:
+            self.fail(
+                "The accepted prompt was not recorded while the agent was still running"
+            )
         self.client.request(
             "agent.cancel",
             dict(

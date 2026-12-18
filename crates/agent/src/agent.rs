@@ -569,7 +569,18 @@ impl Connection {
                         error["message"].as_str().unwrap_or("agent error")
                     )
                 }
-                response = Some(serde_json::from_value(frame["result"].take())?);
+                let result = frame["result"].take();
+                if method == "session/prompt" {
+                    // A disconnect after acceptance may leave no idle notification.
+                    let accepted: PromptResponse = serde_json::from_value(result.clone())?;
+                    record(
+                        &self.tools.events,
+                        "acp.prompt_accepted",
+                        json!({"session_id":self.session, "message_id":accepted.message_id}),
+                    )
+                    .await?;
+                }
+                response = Some(serde_json::from_value(result)?);
             }
             // Acceptance and completion may arrive in either order. Ignore the initial ready state.
             if (method != "session/prompt" || self.output.idle.is_some())
@@ -582,13 +593,7 @@ impl Connection {
     }
 
     async fn prompt(&mut self, prompt: PromptRequest) -> Result<()> {
-        let accepted: PromptResponse = self.request(3, "session/prompt", prompt).await?;
-        record(
-            &self.tools.events,
-            "acp.prompt_accepted",
-            json!({"session_id":self.session, "message_id":accepted.message_id}),
-        )
-        .await?;
+        let _: PromptResponse = self.request(3, "session/prompt", prompt).await?;
         let idle = self.output.idle.take().context("missing ACP completion")?;
         let session = self.session.take().context("missing session")?;
         let close = self.request::<schema::CloseSessionResponse>(

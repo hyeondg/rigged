@@ -68,6 +68,10 @@ and arbitrary provider forwarding.
 | `task.handoff`, `task.accept` | Offer and atomically transfer work to an allowed successor. |
 | `responsibility.*` | Manage and inspect plans, occurrences and feedback. |
 
+Editors receive `task.updated` after assignment completion, failure or
+cancellation. Use its `run_id` and `thread_id` with `agent.get` to read the
+answer. The notification itself contains no prompt or response text.
+
 The [coordinator](src/coordinator.rs) derives the allowed path and recipients
 from the selected profile. An assignment or selection that permits drafting
 creates a child at the pinned version. The [store](../store/src/task.rs)
