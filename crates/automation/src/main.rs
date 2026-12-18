@@ -414,7 +414,7 @@ impl Service {
             JobMethod::Submit if request.params.get("selection").is_some() => {
                 self.selection(request).await
             }
-            JobMethod::Agents => Ok(self.agents.info_for(&self.workspace.primary().replica_id())),
+            JobMethod::Agents => Ok(self.agents.info_for(&self.workspace.store().replica_id())),
             JobMethod::Submit
             | JobMethod::Get
             | JobMethod::Cancel
@@ -443,7 +443,7 @@ impl Service {
             "stream_id":identity["stream_id"],
             "primary_thread_id":identity["thread_id"],
             "capabilities":["acp_automation","agent_tasks","run_selection_context","responsibilities","agent_coordination"],
-            "acp":self.agents.info_for(&self.workspace.primary().replica_id())
+            "acp":self.agents.info_for(&self.workspace.store().replica_id())
         }))
     }
 

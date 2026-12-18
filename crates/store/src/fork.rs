@@ -31,9 +31,11 @@ impl StagedFork {
         let parent = self.receipt["parent"]["thread_id"]
             .as_str()
             .context("missing parent thread_id")?;
-        let base = self.receipt["parent"]["version"]
-            .as_str()
-            .context("missing parent version")?;
+        let parent_delta = match self.receipt["parent"].get("delta_id") {
+            Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id),
+            _ => anyhow::bail!("missing parent Delta"),
+        };
         let initial = self.receipt["version"]
             .as_str()
             .context("missing fork version")?;
@@ -41,9 +43,9 @@ impl StagedFork {
             .as_str()
             .context("missing fork workspace_id")?;
         tx.execute(
-            "INSERT INTO thread_forks(thread_id,workspace_id,parent_id,parent_version,initial_version,op_id,fingerprint,receipt)
+            "INSERT INTO thread_forks(thread_id,workspace_id,parent_id,parent_delta_id,initial_version,op_id,fingerprint,receipt)
              VALUES(?,?,?,?,?,?,?,?)",
-            params![id,workspace,parent,base,initial,operation,fingerprint,serde_json::to_string(&self.receipt)?])?;
+            params![id,workspace,parent,parent_delta,initial,operation,fingerprint,serde_json::to_string(&self.receipt)?])?;
         tx.execute(
             "INSERT INTO thread_heads VALUES(?,?,?)",
             params![id, initial, self.snapshot],

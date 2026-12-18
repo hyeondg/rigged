@@ -18,8 +18,7 @@ Clients retain editor views, cached source snapshots, and durable offline journa
 VS Code and Neovim are equal clients of one server-owned Teammates workspace. The
 first VS Code release must include automatic synchronization of text, document
 identity, annotations, replies, rebinding decisions, and discussion status.
-Manual packet exchange is useful for diagnostics and fixtures, but does not
-meet the release requirement.
+
 
 The primary interaction is:
 
@@ -98,9 +97,7 @@ flowchart TD
 
 The frontend captures editor observations, journals uncommitted work, and presents
 server projections. The Rust server owns canonical state and all native CRDT
-operations. Clients do not run independent Rust replicas or exchange native
-replication packets with one another. The existing SQLite ownership lock remains
-at the server. Cached text and local journals are recovery data, not another
+operations. The server holds the SQLite ownership lock. Cached text and local journals are recovery data, not another
 canonical database.
 
 Evolve the existing request envelope into a transport-independent API. Support a
@@ -774,8 +771,7 @@ Server configuration controls native grammar loading and agent execution.
 
 Share versioned JSON schemas or generated wire types between Rust and TypeScript.
 Capability negotiation must identify automatic sync and collaborative admission;
-an older binary should produce a clear compatibility diagnostic. Do not silently
-downgrade the release experience to manual packets.
+an older binary should produce a clear compatibility diagnostic.
 
 ### Milestone A: expose the central server to multiple clients
 

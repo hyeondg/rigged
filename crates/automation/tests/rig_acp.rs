@@ -100,7 +100,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         )?;
         (
             document,
-            workspace.primary().cursor()?,
+            workspace.cursor()?,
             workspace.primary().id().to_string(),
         )
     };

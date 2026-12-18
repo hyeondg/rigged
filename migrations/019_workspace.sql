@@ -6,6 +6,7 @@ CREATE TABLE workspace_meta (
 CREATE TABLE workspace_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     workspace_id TEXT NOT NULL,
+    initial_version TEXT NOT NULL,
     snapshot BLOB NOT NULL,
     version TEXT NOT NULL
 );
@@ -27,7 +28,7 @@ CREATE TABLE workspace_changes (
     op_id TEXT NOT NULL UNIQUE,
     method TEXT NOT NULL,
     before_version TEXT NOT NULL,
-    after_version TEXT NOT NULL,
+    after_version TEXT NOT NULL UNIQUE,
     update_bytes BLOB NOT NULL,
     created_at TEXT NOT NULL
 , branch_id TEXT REFERENCES thread_forks(thread_id));
@@ -78,9 +79,10 @@ CREATE TABLE thread_deltas (
     thread_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
     delta_id TEXT NOT NULL UNIQUE,
-    change_sequence INTEGER NOT NULL REFERENCES workspace_changes(sequence),
-    source TEXT NOT NULL CHECK (source IN ('local', 'imported')),
-    metadata TEXT NOT NULL CHECK (json_valid(metadata))
+    change_sequence INTEGER NOT NULL UNIQUE REFERENCES workspace_changes(sequence),
+    content_changed INTEGER NOT NULL CHECK (content_changed IN (0,1)),
+    metadata TEXT NOT NULL CHECK (json_valid(metadata)),
+    UNIQUE(thread_id, delta_id)
 );
 
 CREATE TABLE thread_forks (
@@ -88,11 +90,12 @@ CREATE TABLE thread_forks (
     thread_id TEXT NOT NULL UNIQUE,
     workspace_id TEXT NOT NULL,
     parent_id TEXT NOT NULL,
-    parent_version TEXT NOT NULL,
+    parent_delta_id TEXT,
     initial_version TEXT NOT NULL UNIQUE,
     op_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     receipt TEXT NOT NULL CHECK (json_valid(receipt)),
+    FOREIGN KEY(parent_id, parent_delta_id) REFERENCES thread_deltas(thread_id, delta_id),
     UNIQUE(parent_id, op_id)
 );
 
@@ -122,8 +125,6 @@ CREATE INDEX shared_document_chain ON shared_operations(thread_id,client,documen
 
 CREATE UNIQUE INDEX thread_history ON thread_deltas(thread_id, position);
 
-CREATE INDEX thread_delta_publications ON thread_deltas(thread_id, change_sequence, position);
-
 CREATE INDEX thread_children ON thread_forks(parent_id, ordinal);
 
 CREATE INDEX thread_change_versions ON workspace_changes(branch_id, after_version);
@@ -135,7 +136,7 @@ CREATE INDEX threads_list_metadata ON thread_metadata(
 );
 
 CREATE INDEX monitored_file_deltas
-             ON thread_deltas(thread_id, json_extract(metadata,'$.file_id'), sequence) WHERE source='local';
+             ON thread_deltas(thread_id, json_extract(metadata,'$.file_id'), sequence);
 
 CREATE TRIGGER workspace_changes_no_update
 BEFORE UPDATE ON workspace_changes BEGIN
@@ -200,4 +201,4 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
 
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','8');
+INSERT INTO workspace_meta(key,value) VALUES ('schema_version','9');

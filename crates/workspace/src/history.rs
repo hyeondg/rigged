@@ -1,145 +1,168 @@
 use anyhow::{Context, Result, ensure};
-use protocol::{DeltaId, DocumentId, ThreadId, Version};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use protocol::{DeltaId, ThreadId, Version};
+use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 
-use super::thread::{Delta, ForkPoint};
+use super::{
+    WorkspaceStore,
+    thread::{Delta, DeltaMetadata, delta_id},
+};
 
-/// A Thread owns a single append-only sequence. SQLite assigns a separate
-/// workspace-wide sequence for consumers such as the responsibility scheduler.
-#[derive(Clone, Copy)]
-pub(super) struct DeltaLog {
-    pub thread_id: ThreadId,
+pub(super) fn append_delta(
+    transaction: &Transaction<'_>,
+    thread_id: ThreadId,
+    position: usize,
+    change: i64,
+    delta: &Delta,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO thread_deltas(thread_id,position,delta_id,change_sequence,content_changed,metadata)
+         VALUES (?,?,?,?,?,?)",
+        params![thread_id.to_string(), i64::try_from(position)?, delta.id().to_string(), change,
+            delta.content_changed, serde_json::to_string(&delta.metadata)?],
+    )?;
+    Ok(())
 }
 
-impl DeltaLog {
-    pub fn new(thread_id: ThreadId) -> Self {
-        Self { thread_id }
-    }
-
-    pub fn append(
-        self,
-        transaction: &Transaction<'_>,
-        change: i64,
-        source: &str,
-        deltas: &[Delta],
-    ) -> Result<()> {
-        if deltas.is_empty() {
-            return Ok(());
-        }
-        let id = self.thread_id.to_string();
-        let mut position: i64 = transaction.query_row(
-            "SELECT coalesce(max(position),0) FROM thread_deltas WHERE thread_id=?",
-            [&id],
-            |row| row.get(0),
+impl WorkspaceStore {
+    pub(super) fn load_deltas(&self, initial: &Version, head: &Version) -> Result<Vec<Delta>> {
+        let id = initial.thread_id();
+        let mut query = self.connection.prepare_cached(
+            "SELECT d.position,d.delta_id,d.metadata,d.content_changed,
+                    c.op_id,c.method,c.before_version,c.after_version
+             FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
+             WHERE d.thread_id=? ORDER BY d.position",
         )?;
-        let mut insert = transaction.prepare_cached(
-            "INSERT INTO thread_deltas(thread_id,position,delta_id,change_sequence,source,metadata)
-             VALUES (?,?,?,?,?,?)",
-        )?;
-        for delta in deltas {
-            position = position
-                .checked_add(1)
-                .context("storage: Delta log overflow")?;
-            insert.execute(params![
-                id,
-                position,
-                delta.delta_id.to_string(),
-                change,
-                source,
-                serde_json::to_string(delta)?
-            ])?;
-        }
-        Ok(())
-    }
-
-    /// Integration includes only edits admitted on the source Thread.
-    pub fn document_edits(
-        self,
-        connection: &Connection,
-        file: DocumentId,
-        limit: i64,
-    ) -> Result<Vec<DeltaId>> {
-        let mut query = connection.prepare_cached(
-            "SELECT delta_id FROM thread_deltas
-             WHERE thread_id=? AND json_extract(metadata,'$.file_id')=?
-               AND json_extract(metadata,'$.method') GLOB 'document.*'
-             ORDER BY position LIMIT ?",
-        )?;
-        let mut rows = query.query(params![self.thread_id.to_string(), file.to_string(), limit])?;
-        let mut edits = Vec::new();
+        let mut rows = query.query([id.to_string()])?;
+        let mut deltas: Vec<Delta> = Vec::new();
         while let Some(row) = rows.next()? {
-            edits.push(DeltaId::parse(row.get_ref(0)?.as_str()?, "delta_id")?);
+            let metadata: DeltaMetadata = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+            let before = deltas.last().map_or(initial, Delta::version);
+            let version = Version::parse_for_thread(row.get_ref(7)?.as_str()?, id)?;
+            ensure!(
+                row.get::<_, i64>(0)? == i64::try_from(deltas.len())? + 1
+                    && row.get_ref(1)?.as_str()? == metadata.delta_id.to_string()
+                    && delta_id(id, row.get_ref(4)?.as_str()?) == metadata.delta_id
+                    && row.get_ref(5)?.as_str()? == metadata.method.as_str()
+                    && row.get_ref(6)?.as_str()? == before.to_string()
+                    && metadata
+                        .base_version
+                        .as_ref()
+                        .is_some_and(|base| base.thread_id() == id)
+                    && metadata
+                        .authored_version
+                        .as_ref()
+                        .is_some_and(|authored| authored.thread_id() == id),
+                "storage: inconsistent Delta history"
+            );
+            deltas.push(Delta {
+                metadata,
+                version,
+                content_changed: row.get(3)?,
+            });
         }
-        Ok(edits)
+        ensure!(
+            deltas.last().map_or(initial, Delta::version) == head,
+            "storage: Delta history differs from Thread head"
+        );
+        Ok(deltas)
     }
 
-    /// One import can admit multiple Deltas. Replaying it can admit none.
-    pub fn through(
-        self,
-        connection: &Connection,
-        version: &Version,
-        initial: Option<&Version>,
-    ) -> Result<i64> {
-        version.checked_frontiers(self.thread_id)?;
-        if initial == Some(version) {
-            return Ok(0);
-        }
-        let id = self.thread_id.to_string();
-        let branch = initial.map(|_| &id);
-        let token = version.to_string();
-        let change: Option<i64> = connection.query_row(
-            "SELECT max(sequence) FROM workspace_changes WHERE branch_id IS ? AND after_version=?",
-            params![branch, token],
-            |row| row.get(0),
-        )?;
-        let Some(change) = change else {
-            // The primary has no fork marker. Its first before_version
-            // remains addressable after the first write.
-            ensure!(initial.is_none(), "storage: unknown child checkpoint");
-            let origin: bool = connection.query_row(
-                "SELECT coalesce(
-                    (SELECT before_version FROM workspace_changes WHERE branch_id IS NULL
-                     ORDER BY sequence LIMIT 1),
-                    (SELECT version FROM workspace_state WHERE singleton=1)
-                 ) IS ?",
-                [token],
+    pub(super) fn initial_version(&self, id: ThreadId) -> Result<Version> {
+        let token: String = if id == self.workspace_id.primary_thread_id() {
+            self.connection.query_row(
+                "SELECT initial_version FROM workspace_state WHERE singleton=1",
+                [],
                 |row| row.get(0),
-            )?;
-            ensure!(origin, "storage: unknown Thread checkpoint");
-            return Ok(0);
+            )?
+        } else {
+            self.connection.query_row(
+                "SELECT initial_version FROM thread_forks WHERE thread_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )?
         };
-        Ok(connection
-            .query_row(
-                "SELECT position FROM thread_deltas WHERE thread_id=? AND change_sequence<=?
-             ORDER BY change_sequence DESC,position DESC LIMIT 1",
-                params![id, change],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
+        Version::parse_for_thread(&token, id)
+    }
+
+    pub(super) fn parent_checkout(&self, id: ThreadId, delta: Option<DeltaId>) -> Result<Version> {
+        let Some(delta) = delta else {
+            return self.initial_version(id);
+        };
+        let token: String = self.connection.query_row(
+            "SELECT c.after_version FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
+             WHERE d.thread_id=? AND d.delta_id=?",
+            params![id.to_string(),delta.to_string()],|row| row.get(0),
+        ).context("storage: unknown parent Delta")?;
+        Version::parse_for_thread(&token, id)
+    }
+
+    pub(super) fn history_at(&self, version: &Version) -> Result<History> {
+        let mut id = version.thread_id();
+        let mut length = if *version == self.initial_version(id)? {
+            0
+        } else {
+            self.connection.query_row(
+                "SELECT d.position FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
+                 WHERE d.thread_id=? AND c.after_version=?",
+                params![id.to_string(),version.to_string()], |row|row.get(0),
+            ).context("storage: unknown Thread checkpoint")?
+        };
+        let mut segments = Vec::new();
+        loop {
+            let parent = self.parent_of(id)?;
+            segments.push(Segment {
+                thread_id: id,
+                parent,
+                length,
+                offset: 0,
+            });
+            let Some((parent_id, delta)) = parent else {
+                break;
+            };
+            id = parent_id;
+            length = match delta {
+                Some(delta) => self
+                    .connection
+                    .query_row(
+                        "SELECT position FROM thread_deltas WHERE thread_id=? AND delta_id=?",
+                        params![id.to_string(), delta.to_string()],
+                        |row| row.get(0),
+                    )
+                    .context("storage: unknown parent Delta")?,
+                None => 0,
+            };
+        }
+        segments.reverse();
+        let mut through = 0_i64;
+        for segment in &mut segments {
+            segment.offset = through;
+            through = through
+                .checked_add(segment.length)
+                .context("storage: history overflow")?;
+        }
+        Ok(History { segments, through })
     }
 }
 
-/// A transient view of local logs, oldest ancestor first. Each segment ends
-/// at the exact checkout selected by the next fork, or at the requested tip.
+/// Transient ranges over pinned ancestor logs, oldest first.
 pub(super) struct History {
     pub segments: Vec<Segment>,
     pub through: i64,
 }
 
 pub(super) struct Segment {
-    pub log: DeltaLog,
-    pub fork: Option<ForkPoint>,
+    pub thread_id: ThreadId,
+    pub parent: Option<(ThreadId, Option<DeltaId>)>,
     pub length: i64,
     pub offset: i64,
 }
 
 impl History {
     pub fn contains(&self, origin: ThreadId, position: i64) -> bool {
-        self.segments.iter().any(|segment| {
-            segment.log.thread_id == origin && (1..=segment.length).contains(&position)
-        })
+        self.segments
+            .iter()
+            .any(|segment| segment.thread_id == origin && (1..=segment.length).contains(&position))
     }
 
     pub fn page(
@@ -154,10 +177,9 @@ impl History {
             .segments
             .last()
             .context("storage: missing Thread")?
-            .log
             .thread_id;
         let mut query = connection.prepare_cached(
-            "SELECT d.position,d.source,d.metadata,c.before_version,c.after_version,i.candidate_id
+            "SELECT d.position,d.metadata,c.before_version,c.after_version,i.candidate_id
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              LEFT JOIN integrations i USING(delta_id)
              WHERE d.thread_id=? AND d.position>? AND d.position<=? ORDER BY d.position",
@@ -173,22 +195,21 @@ impl History {
             if lower >= upper {
                 continue;
             }
-            let origin = segment.log.thread_id;
+            let origin = segment.thread_id;
             let mut rows = query.query(params![origin.to_string(), lower, upper])?;
             while let Some(row) = rows.next()? {
-                let mut item: Value = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+                let mut item: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
                 next += 1;
                 ensure!(
                     row.get::<_, i64>(0)? == next - segment.offset,
                     "storage: noncontiguous Delta log"
                 );
-                if let Some(candidate) = row.get_ref(5)?.as_str_or_null()? {
+                if let Some(candidate) = row.get_ref(4)?.as_str_or_null()? {
                     item["candidate_id"] = candidate.into();
                 }
                 item["sequence"] = next.into();
-                item["source"] = row.get::<_, String>(1)?.into();
-                item["before_version"] = row.get::<_, String>(3)?.into();
-                item["after_version"] = row.get::<_, String>(4)?.into();
+                item["before_version"] = row.get::<_, String>(2)?.into();
+                item["after_version"] = row.get::<_, String>(3)?.into();
                 item["inherited"] = (origin != selected).into();
                 item["origin_thread_id"] = origin.to_string().into();
                 items.push(item);

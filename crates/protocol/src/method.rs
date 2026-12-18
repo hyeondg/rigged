@@ -3,7 +3,7 @@ use std::fmt;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-// These names are also part of stored request fingerprints and replicated history.
+// These names are also part of stored request fingerprints and Thread history.
 macro_rules! methods {
     ($($group:ident { $($variant:ident => $wire:literal,)+ })+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -134,8 +134,6 @@ methods! {
     }
     is_workspace {
         WorkspaceChanges => "workspace.changes",
-        WorkspaceExport => "workspace.export",
-        WorkspaceImport => "workspace.import",
         WorkspacePage => "workspace.page",
         WorkspaceRecord => "workspace.record",
         WorkspaceStatus => "workspace.status",
@@ -189,7 +187,6 @@ impl Method {
                 | Self::DocumentRename
                 | Self::DocumentUndo
                 | Self::DocumentRedo
-                | Self::WorkspaceImport
                 | Self::AnnotationCreate
                 | Self::AnnotationReply
                 | Self::AnnotationRebind

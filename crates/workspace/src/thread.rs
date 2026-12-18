@@ -1,79 +1,78 @@
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
-use protocol::{
-    DocumentId, Identifier, Method, OperationId, RootId, ThreadId, Version, WorkspaceId,
-};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use protocol::{DocumentId, Method, OperationId, RootId, ThreadId, Version, WorkspaceId};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use store::StagedFork;
 use uuid::Uuid;
 
-use super::history::{DeltaLog, History, Segment};
+use super::history::History;
 use super::{
     Actor, AnnotationId, DeltaId, MutationOrigin, RunId, TaskId, ThreadSnapshot, Workspace,
-    checked, crdt, hash, insert_record, optional_string, read_map, require_record, stable_uuid,
-    string,
+    checked, crdt, hash, insert_record, optional_string, read_map, stable_uuid, string,
 };
+use super::{WorkspaceSession, WorkspaceStore};
 
-/// Owns a linear log of Deltas admitted on this Thread. One publication
-/// can admit several Deltas. At the origin, [`Self::parent`] identifies the
-/// immutable checkout from which the child was created.
+/// One branch of the workspace. Only mutations on this branch enter its log.
 pub struct Thread {
-    fork: Option<ForkPoint>,
-    pub(super) deltas: DeltaLog,
-    pub(super) connection: Connection,
-    pub(super) context: Arc<super::WorkspaceContext>,
+    id: ThreadId,
+    pub(super) workspace_id: WorkspaceId,
+    parent: Option<(ThreadId, Option<DeltaId>)>,
+    initial_version: Version,
+    pub(super) deltas: Vec<Delta>,
     pub(super) doc: LoroDoc,
     pub(super) head: ThreadSnapshot,
     pub(super) undo: crdt::UndoState,
 }
 
-pub(super) struct ForkPoint {
-    parent: Identifier<ThreadId>,
-    /// The first child checkout, immediately after committing the fork marker.
-    child: Identifier<ThreadId>,
+/// A committed mutation at the resulting Loro checkout.
+#[derive(Debug)]
+pub struct Delta {
+    pub(super) metadata: DeltaMetadata,
+    pub(super) version: Version,
+    pub(super) content_changed: bool,
 }
 
-impl ForkPoint {
-    fn parent_json(&self) -> Value {
-        json!({"thread_id": self.parent.uuid, "version": self.parent.version})
+impl Delta {
+    pub fn id(&self) -> DeltaId {
+        self.metadata.delta_id
     }
-
-    fn check_initial(&self, doc: &LoroDoc, through: &loro::Frontiers) -> Result<()> {
-        ensure!(
-            matches!(
-                doc.cmp_frontiers(self.child.version.frontiers(), through),
-                Ok(Some(Ordering::Equal | Ordering::Less))
-            ),
-            "thread_mismatch: missing child checkpoint"
-        );
-        Ok(())
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
+    pub fn method(&self) -> Method {
+        self.metadata.method
+    }
+    pub fn actor(&self) -> Option<&Actor> {
+        self.metadata.actor.as_ref()
+    }
+    pub fn file_id(&self) -> Option<DocumentId> {
+        self.metadata.file_id
     }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Delta {
+pub(super) struct DeltaMetadata {
     pub(super) delta_id: DeltaId,
-    method: Method,
+    pub(super) method: Method,
     actor: Option<Actor>,
     run_id: Option<RunId>,
     pub(super) task_id: Option<TaskId>,
     file_id: Option<DocumentId>,
     discussion_id: Option<AnnotationId>,
-    base_version: Option<Version>,
-    authored_version: Option<Version>,
+    pub(super) base_version: Option<Version>,
+    pub(super) authored_version: Option<Version>,
 }
 
-fn delta_id(thread_id: ThreadId, operation: &str) -> DeltaId {
+pub(super) fn delta_id(thread_id: ThreadId, operation: &str) -> DeltaId {
     stable_uuid("delta", format!("{thread_id}/{operation}")).into()
 }
 
-impl Delta {
+impl DeltaMetadata {
     pub(super) fn local(
         thread_id: ThreadId,
         operation: &str,
@@ -154,81 +153,28 @@ impl Delta {
             .transpose()?;
         Ok(())
     }
-
-    pub(super) fn from_record(
-        remote: &LoroDoc,
-        thread_id: ThreadId,
-        operation: &str,
-        record: &Value,
-    ) -> Result<Self> {
-        OperationId::parse(operation, "op_id")?;
-        ensure!(
-            record["thread_id"] == thread_id.to_string(),
-            "thread_mismatch: operation outside the selected Thread"
-        );
-        let id = delta_id(thread_id, operation);
-        let method = Method::from_wire(string(record, "method")?);
-        ensure!(
-            method.is_workspace_mutation() && method != Method::WorkspaceImport,
-            "invalid_params: invalid Delta method"
-        );
-        let metadata = record
-            .get("delta")
-            .context("invalid_params: missing Delta")?;
-        let delta: Self =
-            serde_json::from_value(metadata.clone()).context("invalid_params: invalid Delta")?;
-        ensure!(
-            delta.delta_id == id && delta.method == method,
-            "invalid_params: inconsistent Delta identity"
-        );
-        if let Some(file) = &delta.file_id {
-            require_record(remote, "documents", &file.to_string())?;
-        }
-        if let Some(discussion) = &delta.discussion_id {
-            require_record(remote, "annotations", &discussion.to_string())?;
-        }
-        let base = delta
-            .base_version
-            .as_ref()
-            .context("invalid_params: missing Delta base")?
-            .checked_frontiers(thread_id)?;
-        let authored = delta
-            .authored_version
-            .as_ref()
-            .context("invalid_params: missing authored version")?
-            .checked_frontiers(thread_id)?;
-        ensure!(
-            matches!(
-                remote.cmp_frontiers(base, authored),
-                Ok(Some(Ordering::Equal | Ordering::Less))
-            ),
-            "invalid_params: invalid Delta ancestry"
-        );
-        ensure!(
-            matches!(
-                remote.cmp_frontiers(authored, &remote.state_frontiers()),
-                Ok(Some(Ordering::Equal | Ordering::Less))
-            ),
-            "invalid_params: authored version outside the imported history"
-        );
-        Ok(delta)
-    }
 }
 
 impl Thread {
-    /// Identifies this edge. Use `workspace.primary().id()` for the root.
     pub fn id(&self) -> ThreadId {
-        self.deltas.thread_id
+        self.id
     }
 
-    /// The immutable direct parent and its checkout at fork time. The primary
-    /// thread has no parent. This operation never opens the parent.
-    pub fn parent(&self) -> Option<&Identifier<ThreadId>> {
-        self.fork.as_ref().map(|fork| &fork.parent)
+    /// None identifies the primary. A missing parent Delta pins the parent origin.
+    pub fn parent(&self) -> Option<(ThreadId, Option<DeltaId>)> {
+        self.parent
+    }
+
+    pub fn deltas(&self) -> &[Delta] {
+        &self.deltas
+    }
+
+    pub fn initial_version(&self) -> &Version {
+        &self.initial_version
     }
 
     pub(super) fn primary_thread_id(&self) -> ThreadId {
-        self.context.workspace_id.primary_thread_id()
+        self.workspace_id.primary_thread_id()
     }
 
     /// Accepts a missing `thread_id` or one matching this thread.
@@ -247,17 +193,19 @@ impl Thread {
     }
 
     pub(super) fn child_id(&self) -> Option<ThreadId> {
-        self.fork.as_ref().map(|fork| fork.child.uuid)
+        self.parent.map(|_| self.id)
     }
 
     pub(super) fn root_id(&self) -> RootId {
-        stable_uuid("root", self.context.workspace_id.uuid()).into()
+        stable_uuid("root", self.workspace_id.uuid()).into()
     }
+}
 
+impl WorkspaceStore {
     pub(super) fn stream_for(&self, branch: Option<ThreadId>) -> String {
         branch.map_or_else(
             || self.replica_id(),
-            |id| stable_uuid("stream", format!("{}/{id}", self.context.replica_id)).to_string(),
+            |id| stable_uuid("stream", format!("{}/{id}", self.replica_id)).to_string(),
         )
     }
 }
@@ -315,134 +263,98 @@ impl Workspace {
         Ok(match self.branches.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(self.primary.load_branch(key)?)
+                entry.insert(self.store.load_branch(key)?)
             }
         })
     }
 }
 
-impl Thread {
-    fn fork_point(&self, thread_id: ThreadId) -> Result<ForkPoint> {
-        // Strictly decreasing ordinals prevent cycles without loading ancestor documents.
+impl WorkspaceStore {
+    pub(super) fn parent_of(&self, id: ThreadId) -> Result<Option<(ThreadId, Option<DeltaId>)>> {
+        let primary = self.workspace_id.primary_thread_id();
+        if id == primary {
+            return Ok(None);
+        }
         let mut statement = self.connection.prepare_cached(
-            "SELECT f.parent_id,f.parent_version,f.initial_version,
-                    f.ordinal,p.ordinal AS parent_ordinal
-             FROM thread_forks f JOIN thread_metadata m ON m.branch_id=f.thread_id
-             LEFT JOIN thread_forks p ON p.thread_id=f.parent_id AND p.workspace_id=f.workspace_id
+            "SELECT f.parent_id,f.parent_delta_id,f.ordinal,p.ordinal
+             FROM thread_forks f LEFT JOIN thread_forks p
+               ON p.thread_id=f.parent_id AND p.workspace_id=f.workspace_id
              WHERE f.thread_id=? AND f.workspace_id=?",
         )?;
-        let mut rows = statement.query(params![
-            thread_id.to_string(),
-            self.context.workspace_id.to_string()
-        ])?;
+        let mut rows = statement.query(params![id.to_string(), self.workspace_id.to_string()])?;
         let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
-        let parent_id = ThreadId::parse(row.get_ref("parent_id")?.as_str()?, "parent_id")?;
-        let ordinal: i64 = row.get("ordinal")?;
-        let parent_ordinal: Option<i64> = row.get("parent_ordinal")?;
+        let parent = ThreadId::parse(row.get_ref(0)?.as_str()?, "parent_id")?;
+        let delta = row
+            .get_ref(1)?
+            .as_str_or_null()?
+            .map(|id| DeltaId::parse(id, "parent_delta_id"))
+            .transpose()?;
+        let ordinal: i64 = row.get(2)?;
+        let ancestor: Option<i64> = row.get(3)?;
         ensure!(
-            parent_id == self.primary_thread_id()
-                || parent_ordinal.is_some_and(|ancestor| ancestor < ordinal),
+            parent == primary || ancestor.is_some_and(|n| n < ordinal),
             "storage: invalid fork ancestry"
         );
-        Ok(ForkPoint {
-            parent: Identifier {
-                uuid: parent_id,
-                version: Version::parse_for_thread(
-                    row.get_ref("parent_version")?.as_str()?,
-                    parent_id,
-                )?,
-            },
-            child: Identifier {
-                uuid: thread_id,
-                version: Version::parse_for_thread(
-                    row.get_ref("initial_version")?.as_str()?,
-                    thread_id,
-                )?,
-            },
-        })
+        Ok(Some((parent, delta)))
     }
 
-    fn load_branch(&self, key: ThreadId) -> Result<Self> {
-        let fork = self.fork_point(key)?;
+    fn parent_json(&self, (id, delta): (ThreadId, Option<DeltaId>)) -> Result<Value> {
+        Ok(json!({"thread_id":id, "delta_id":delta, "version":self.parent_checkout(id,delta)?}))
+    }
+
+    pub(super) fn load_branch(&self, id: ThreadId) -> Result<Thread> {
+        let parent = self
+            .parent_of(id)?
+            .context("thread_mismatch: explicit child required")?;
         let (head, snapshot): (String, Vec<u8>) = self.connection.query_row(
             "SELECT version,snapshot FROM thread_heads WHERE thread_id=?",
-            [key.to_string()],
+            [id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let doc = super::load_checkpoint(key, &snapshot, &head)?;
-        let db = std::path::Path::new(
-            self.connection
-                .path()
-                .context("storage: missing database path")?,
-        );
-        let connection = if self.connection.is_readonly("main")? {
-            super::observer_connection(db)?
-        } else {
-            super::open_connection(db)?
-        };
-        Self::restore(connection, Arc::clone(&self.context), doc, Some(fork))
+        let doc = super::load_checkpoint(id, &snapshot, &head)?;
+        self.restore(id, doc, Some(parent))
     }
 
     pub(super) fn restore(
-        connection: Connection,
-        context: Arc<super::WorkspaceContext>,
+        &self,
+        id: ThreadId,
         doc: LoroDoc,
-        fork: Option<ForkPoint>,
-    ) -> Result<Self> {
-        let child_id = fork.as_ref().map(|point| point.child.uuid);
-        let thread_id = child_id.unwrap_or_else(|| context.workspace_id.primary_thread_id());
-        let head =
-            ThreadSnapshot::project(&doc, context.workspace_id, thread_id, None, None, |_| true)?;
-        let mut thread = Self {
-            fork,
-            deltas: DeltaLog::new(thread_id),
-            connection,
-            context,
-            head,
-            doc,
-            undo: Default::default(),
-        };
-        if let Some(fork) = &thread.fork {
-            thread.validate_fork_path(&thread.doc, fork)?;
-        } else {
-            thread.check_lineage(&thread.doc)?;
-        }
-        thread.restore_head_version()?;
-        super::validate_stored_ids(&thread.doc)?;
-        Ok(thread)
+        parent: Option<(ThreadId, Option<DeltaId>)>,
+    ) -> Result<Thread> {
+        let initial = self.initial_version(id)?;
+        self.validate_lineage(id, &doc)?;
+        let deltas = self.load_deltas(&initial, &Version::current(id, &doc))?;
+        super::validate_stored_ids(&doc)?;
+        Thread::from_document(self.workspace_id, initial, parent, doc, deltas)
     }
 
-    fn validate_fork_path(&self, doc: &LoroDoc, fork: &ForkPoint) -> Result<()> {
-        // A restored document has no trusted in-memory peer to compare against.
-        // Match every native marker to its immutable SQLite edge instead.
+    fn validate_lineage(&self, mut id: ThreadId, doc: &LoroDoc) -> Result<()> {
         let mut markers = super::read_raw_map(doc, "identity")?;
         let mut through = doc.state_frontiers();
-        let mut point = fork;
-        let mut ancestor;
-        loop {
-            let key = point.child.uuid.to_string();
+        while let Some((parent, delta)) = self.parent_of(id)? {
+            let key = id.to_string();
             let marker = markers
                 .remove(&key)
                 .context("storage: missing fork marker")?;
+            let initial = self.initial_version(id)?;
+            let base = self.parent_checkout(parent, delta)?;
             ensure!(
-                marker["thread_id"] == key && marker["parent"] == point.parent_json(),
+                marker["thread_id"] == key
+                    && marker["parent"] == json!({"thread_id":parent,"delta_id":delta}),
                 "storage: inconsistent fork marker"
             );
-            point.check_initial(doc, &through)?;
-            let initial = point.child.version.frontiers();
             ensure!(
                 matches!(
-                    doc.cmp_frontiers(point.parent.version.frontiers(), initial),
+                    doc.cmp_frontiers(initial.frontiers(), &through),
+                    Ok(Some(Ordering::Equal | Ordering::Less))
+                ) && matches!(
+                    doc.cmp_frontiers(base.frontiers(), initial.frontiers()),
                     Ok(Some(Ordering::Less))
                 ),
                 "storage: invalid fork checkpoint"
             );
-            if point.parent.uuid == self.primary_thread_id() {
-                break;
-            }
-            through = point.parent.version.frontiers().clone();
-            ancestor = self.fork_point(point.parent.uuid)?;
-            point = &ancestor;
+            through = base.frontiers().clone();
+            id = parent;
         }
         ensure!(
             markers.len() == 1 && markers.contains_key("workspace"),
@@ -450,7 +362,34 @@ impl Thread {
         );
         Ok(())
     }
+}
 
+impl Thread {
+    fn from_document(
+        workspace_id: WorkspaceId,
+        initial_version: Version,
+        parent: Option<(ThreadId, Option<DeltaId>)>,
+        doc: LoroDoc,
+        deltas: Vec<Delta>,
+    ) -> Result<Self> {
+        let id = initial_version.thread_id();
+        let head = ThreadSnapshot::project(&doc, workspace_id, id, None, None, |_| true)?;
+        let mut thread = Self {
+            id,
+            workspace_id,
+            parent,
+            initial_version,
+            deltas,
+            doc,
+            head,
+            undo: Default::default(),
+        };
+        thread.restore_head_version()?;
+        Ok(thread)
+    }
+}
+
+impl WorkspaceSession<'_> {
     /// Dispatches a supported request on an already selected child thread.
     /// An explicit `thread_id` must match this child. Required method parameters
     /// still apply. The service supplies the display author. Prefer
@@ -467,7 +406,7 @@ impl Thread {
         author: Option<&str>,
     ) -> Result<Value> {
         ensure!(
-            self.fork.is_some(),
+            self.parent().is_some(),
             "thread_mismatch: explicit child required"
         );
         ensure!(
@@ -482,8 +421,6 @@ impl Thread {
                         | Method::WorkspaceSubscribe
                         | Method::WorkspaceChanges
                         | Method::WorkspacePage
-                        | Method::WorkspaceExport
-                        | Method::WorkspaceImport
                         | Method::AnnotationCreate
                         | Method::AnnotationList
                         | Method::AnnotationRead
@@ -503,9 +440,10 @@ impl Thread {
                 .context("invalid_params: object required")?
                 .remove("semantic");
         }
-        self.request_with_receipt(method, input, author, self.local_actor(), |_| Ok(()))
+        self.request_with_receipt(method, input, author, self.store.local_actor(), |_| Ok(()))
     }
-
+}
+impl Thread {
     pub(super) fn qualified_operation_id(&self, input: &Value) -> Result<OperationId> {
         let operation = OperationId::parse(string(input, "op_id")?, "op_id")?;
         Ok(match self.child_id() {
@@ -514,106 +452,48 @@ impl Thread {
         })
     }
 
-    pub(super) fn check_packet_scope(&self, packet: &Value, workspace: WorkspaceId) -> Result<()> {
-        if let Some(fork) = &self.fork {
+    pub(super) fn check_lineage(&self, document: &LoroDoc) -> Result<()> {
+        if self.parent.is_some() {
             ensure!(
-                workspace == self.context.workspace_id
-                    && packet["thread_id"] == fork.child.uuid.to_string(),
-                "thread_mismatch: foreign branch packet"
+                super::read_raw_map(document, "identity")?
+                    == super::read_raw_map(&self.doc, "identity")?,
+                "thread_mismatch: different fork ancestry"
             );
-        } else {
             ensure!(
-                packet.get("thread_id").is_none(),
-                "thread_mismatch: child packet on default Thread"
+                matches!(
+                    document.cmp_frontiers(
+                        self.initial_version.frontiers(),
+                        &document.state_frontiers()
+                    ),
+                    Ok(Some(Ordering::Equal | Ordering::Less))
+                ),
+                "thread_mismatch: missing child checkpoint"
             );
         }
         Ok(())
     }
 
-    pub(super) fn check_lineage(&self, document: &LoroDoc) -> Result<()> {
-        // Check the native markers as well as the envelope. Relabelling a sibling
-        // packet must never make its unrestricted text eligible for import.
-        let identities = super::read_raw_map(document, "identity")?;
-        if let Some(fork) = &self.fork {
-            ensure!(
-                identities == super::read_raw_map(&self.doc, "identity")?,
-                "thread_mismatch: different fork ancestry"
-            );
-            fork.check_initial(document, &document.state_frontiers())?;
-        } else {
-            ensure!(
-                identities.len() == 1 && identities.contains_key("workspace"),
-                "thread_mismatch: unexpected branch ancestry"
-            );
+    pub(super) fn published_len(&self, version: &Version) -> Result<usize> {
+        version.checked_frontiers(self.id)?;
+        if version == &self.initial_version {
+            return Ok(0);
         }
-        Ok(())
+        self.deltas
+            .iter()
+            .rposition(|delta| delta.version() == version)
+            .map(|index| index + 1)
+            .context("unavailable_history: expected an admitted Thread version")
     }
 
     pub(super) fn require_published(&self, version: &Version) -> Result<()> {
-        version.checked_frontiers(self.id())?;
-        if self
-            .fork
-            .as_ref()
-            .is_some_and(|fork| version == &fork.child.version)
-            || version == &self.current_version()
-        {
-            return Ok(());
-        }
-        // A detached edit can lack its operation metadata. Use only published
-        // checkpoints so the inherited prefix always includes its provenance.
-        let retained: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE branch_id IS ?1 AND (after_version=?2 OR before_version=?2))",
-            params![self.child_id().map(|id| id.to_string()), version.to_string()],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            retained,
-            "unavailable_history: expected an admitted Thread version"
-        );
-        Ok(())
+        self.published_len(version).map(|_| ())
     }
+}
 
-    pub(super) fn history_at(&self, version: &Version) -> Result<History> {
-        let primary = self.primary_thread_id();
-        let mut cursor = version.clone();
-        let mut segments = Vec::new();
-        loop {
-            let id = cursor.thread_id();
-            let log = if id == self.id() {
-                self.deltas
-            } else {
-                DeltaLog::new(id)
-            };
-            let fork = (id != primary).then(|| self.fork_point(id)).transpose()?;
-            let initial = fork.as_ref().map(|point| &point.child.version);
-            let length = log.through(&self.connection, &cursor, initial)?;
-            if let Some(point) = &fork {
-                cursor = point.parent.version.clone();
-            }
-            segments.push(Segment {
-                log,
-                fork,
-                length,
-                offset: 0,
-            });
-            if id == primary {
-                break;
-            }
-        }
-        segments.reverse();
-        let mut through = 0_i64;
-        for segment in &mut segments {
-            segment.offset = through;
-            through = through
-                .checked_add(segment.length)
-                .context("storage: history overflow")?;
-        }
-        Ok(History { segments, through })
-    }
-
+impl WorkspaceSession<'_> {
     pub(super) fn fork_thread(&mut self, input: &Value) -> Result<Value> {
         let operation = self.qualified_operation_id(input)?.to_string();
-        let used: bool = self.connection.query_row(
+        let used: bool = self.store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_receipts WHERE op_id=?)",
             [&operation],
             |row| row.get(0),
@@ -625,6 +505,7 @@ impl Thread {
         let parent = self.id().to_string();
         let fingerprint = hash(&serde_json::to_vec(input)?);
         if let Some((previous, receipt)) = self
+            .store
             .connection
             .query_row(
                 "SELECT fingerprint,receipt FROM thread_forks WHERE parent_id=? AND op_id=?",
@@ -644,15 +525,17 @@ impl Thread {
             None => self.current_version(),
             Some(_) => Version::parse(string(input, "version")?)?,
         };
-        let fork = self.stage_fork(&base, self.local_actor())?;
+        let fork = self.stage_fork(&base, self.store.local_actor())?;
         let tx = self
+            .store
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         fork.persist(&tx, &operation, &fingerprint)?;
         tx.commit()?;
         Ok(fork.into_receipt())
     }
-
+}
+impl Thread {
     /// Prepares a child at a published checkpoint in this thread. For an ordinary
     /// fork, use [`Workspace::request`] with [`Method::ThreadFork`] and a stable
     /// operation ID. Staging alone provides neither persistence nor retry handling.
@@ -663,21 +546,23 @@ impl Thread {
     /// Fails if the base cannot be reconstructed in this lineage or the child
     /// snapshot or receipt cannot be produced.
     pub fn stage_fork(&self, base: &Version, actor: Actor) -> Result<StagedFork> {
-        self.require_published(base)?;
+        let count = self.published_len(base)?;
+        let parent_delta = self.deltas[..count].last().map(Delta::id);
         let child = self
             .doc
             .fork_at(base.frontiers())
             .context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
         let id = ThreadId::from(Uuid::new_v4());
-        let link = json!({"thread_id": self.id(), "version": base});
+        let mut link = json!({"thread_id": self.id(), "delta_id":parent_delta});
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
         let initial = Version::current(id, &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
+        link["version"] = json!(base);
         let receipt = checked(
-            json!({"thread_id":id,"parent":link,"workspace_id":self.context.workspace_id,
+            json!({"thread_id":id,"parent":link,"workspace_id":self.workspace_id,
             "root_id":self.root_id(),"version":initial,"actor":marker["actor"]}),
         )?;
         Ok(StagedFork::new(receipt, snapshot))
@@ -711,19 +596,20 @@ impl Thread {
         }
         let next = offset + files.len();
         checked(
-            json!({"workspace_id":self.context.workspace_id,"root_id":root,"thread_id":self.id(),
+            json!({"workspace_id":self.workspace_id,"root_id":root,"thread_id":self.id(),
             "version":Version::current(self.id(),&doc),"files":files,"next":next,"done":next==ids.len()}),
         )
     }
-
+}
+impl WorkspaceSession<'_> {
     pub(super) fn branch_cursor(&self, child: ThreadId) -> Result<Value> {
-        let sequence: i64 = self.connection.query_row(
+        let sequence: i64 = self.store.connection.query_row(
             "SELECT coalesce(max(sequence),0) FROM thread_updates WHERE thread_id=?",
             [child.to_string()],
             |row| row.get(0),
         )?;
         Ok(
-            json!({"thread_id":child,"workspace_id":self.context.workspace_id,"stream_id":self.stream_for(Some(child)),
+            json!({"thread_id":child,"workspace_id":self.workspace_id,"stream_id":self.store.stream_for(Some(child)),
             "sequence":sequence,"version":self.current_version()}),
         )
     }
@@ -734,7 +620,7 @@ impl Thread {
         after: i64,
         mut head: Value,
     ) -> Result<Value> {
-        let mut sql=self.connection.prepare(
+        let mut sql=self.store.connection.prepare(
             "SELECT u.sequence,c.method,c.after_version,s.client,coalesce(s.external_id,c.op_id),s.document_id,s.annotation_id
              FROM thread_updates u JOIN workspace_changes c USING(op_id) LEFT JOIN shared_operations s USING(op_id)
              WHERE u.thread_id=? AND u.sequence>? ORDER BY u.sequence LIMIT 64")?;
@@ -754,7 +640,7 @@ impl Thread {
     }
 }
 
-impl Thread {
+impl WorkspaceSession<'_> {
     /// The caller verifies the execution generation before providing provenance.
     pub fn apply_agent_edit(&mut self, edit: Value, actor: Actor, run_id: RunId) -> Result<Value> {
         ensure!(
@@ -807,7 +693,7 @@ fn page_bounds(input: &Value, head: i64, kind: &str) -> Result<(i64, i64)> {
     Ok((after, through))
 }
 
-impl Thread {
+impl WorkspaceSession<'_> {
     pub(super) fn thread_query(&self, method: Method, input: &Value) -> Result<Value> {
         if method == Method::ThreadList {
             return self.list_threads(input);
@@ -819,11 +705,12 @@ impl Thread {
         let branch = (selected != self.primary_thread_id()).then_some(selected);
         if method == Method::ThreadChildren {
             if let Some(id) = branch {
-                self.fork_point(id)?;
+                self.store.parent_of(id)?;
             }
             return self.thread_children(selected, input);
         }
         let token: String = self
+            .store
             .connection
             .query_row(
                 "SELECT version FROM thread_metadata WHERE branch_id IS ?",
@@ -833,15 +720,18 @@ impl Thread {
             .optional()?
             .context("thread_mismatch: unknown Thread")?;
         let version = Version::parse_for_thread(&token, selected)?;
-        let history = self.history_at(&version)?;
+        let history = self.store.history_at(&version)?;
         if method == Method::ThreadAncestry {
             return self.thread_ancestry(selected, input, &history);
         }
         let tip = history.segments.last().context("storage: missing Thread")?;
-        let parent = tip.fork.as_ref().map(ForkPoint::parent_json);
+        let parent = tip
+            .parent
+            .map(|parent| self.store.parent_json(parent))
+            .transpose()?;
         let inherited_through = tip.offset;
         let through = history.through;
-        let stream = self.stream_for(branch);
+        let stream = self.store.stream_for(branch);
         let mut response = json!({
             "thread_id": selected, "stream_id": stream, "parent": parent,
             "inherited_through": inherited_through, "through": through,
@@ -853,13 +743,13 @@ impl Thread {
             );
             let (after, through) = page_bounds(input, through, "history")?;
             let (next, items) =
-                history.page(&self.connection, after, through, page_size(input)?)?;
+                history.page(&self.store.connection, after, through, page_size(input)?)?;
             response["through"] = through.into();
             response["next"] = next.into();
             response["done"] = (next >= through).into();
             response["items"] = items.into();
         } else {
-            response["workspace_id"] = json!(self.context.workspace_id);
+            response["workspace_id"] = json!(self.workspace_id);
             response["root_id"] = json!(self.root_id());
             response["version"] = json!(version);
         }
@@ -868,13 +758,13 @@ impl Thread {
 
     fn thread_children(&self, parent: ThreadId, input: &Value) -> Result<Value> {
         let parent = parent.to_string();
-        let head: i64 = self.connection.query_row(
+        let head: i64 = self.store.connection.query_row(
             "SELECT coalesce(max(ordinal),0) FROM thread_forks WHERE parent_id=?",
             [&parent],
             |row| row.get(0),
         )?;
         let (after, through) = page_bounds(input, head, "children")?;
-        let mut statement = self.connection.prepare(
+        let mut statement = self.store.connection.prepare(
             "SELECT ordinal,receipt FROM thread_forks WHERE parent_id=? AND ordinal>? AND ordinal<=? ORDER BY ordinal LIMIT ?")?;
         let mut rows = statement.query(params![parent, after, through, page_size(input)?])?;
         let mut children = Vec::new();
@@ -902,7 +792,7 @@ impl Thread {
         };
         let offset = page_index(input, "offset")?;
         let limit = page_size(input)?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = self.store.connection.unchecked_transaction()?;
         let revision: i64 =
             transaction.query_row("SELECT max(revision) FROM thread_metadata", [], |row| {
                 row.get(0)
@@ -939,10 +829,8 @@ impl Thread {
         let done = items.len() <= limit as usize;
         items.truncate(limit as usize);
         let next = offset + i64::try_from(items.len())?;
-        checked(
-            json!({"workspace_id":self.context.workspace_id,"revision":revision,
-            "items":items,"next":next,"done":done}),
-        )
+        checked(json!({"workspace_id":self.workspace_id,"revision":revision,
+            "items":items,"next":next,"done":done}))
     }
 
     fn thread_ancestry(
@@ -956,18 +844,18 @@ impl Thread {
         let mut items = Vec::new();
         let mut current = selected;
         for segment in history.segments.iter().rev().take(limit) {
-            let Some(point) = &segment.fork else { break };
+            let Some(parent) = segment.parent else { break };
             items.push(json!({
-                "thread_id": point.child.uuid,
-                "parent": point.parent_json(),
-                "initial_version": point.child.version,
+                "thread_id": segment.thread_id,
+                "parent": self.store.parent_json(parent)?,
+                "initial_version": self.store.initial_version(segment.thread_id)?,
                 "inherited_through": segment.offset,
             }));
-            current = point.parent.uuid;
+            current = parent.0;
         }
         let next = (current != root).then_some(current);
         checked(
-            json!({"workspace_id":self.context.workspace_id,"thread_id":selected,
+            json!({"workspace_id":self.workspace_id,"thread_id":selected,
             "primary_thread_id":root,"items":items,"next":next,"done":next.is_none()}),
         )
     }
@@ -977,6 +865,26 @@ impl Thread {
 mod tests {
     use crate::test_support::TestWorkspace;
     use crate::*;
+
+    #[test]
+    fn empty_thread_can_be_read_without_a_store() -> Result<()> {
+        let workspace = WorkspaceId::from(Uuid::new_v4());
+        let doc = LoroDoc::new();
+        insert_record(
+            &doc,
+            "identity",
+            "workspace",
+            &json!({"workspace_id":workspace,"format":FORMAT}),
+        )?;
+        doc.commit();
+        let initial = Version::current(workspace.primary_thread_id(), &doc);
+        let thread = Thread::from_document(workspace, initial.clone(), None, doc, Vec::new())?;
+        assert_eq!(thread.current_version(), initial);
+        assert!(thread.parent().is_none());
+        assert!(thread.deltas().is_empty());
+        assert!(thread.previous_version(&initial)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn delta_ids_use_the_routing_thread_id() -> Result<()> {
@@ -1081,73 +989,29 @@ mod tests {
     }
 
     #[test]
-    fn thread_origins_replicate_once_without_conferring_local_authority() -> Result<()> {
-        let mut first = TestWorkspace::new();
-        let mut second = TestWorkspace::new();
-        let file = first.create("demo.rs", "original");
-        let doc = string(&file, "document_id")?;
-        let note = first.request(
+    fn local_log_has_one_delta_per_operation_even_after_restart() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let input = json!({"op_id":uuid(), "path":"one","text":"a"});
+        let file = instance.request(Method::DocumentOpen, input.clone());
+        let second = instance.request(
             Method::AnnotationCreate,
-            json!({"version":file["version"],"document_id":doc,
-            "start":0,"end":1,"body":"question","actor":{"kind":"ai_agent","id":"forged"},"author":"agent"}),
+            json!({
+                "document_id":file["document_id"],"version":file["version"],
+                "start":0,"end":1,"body":"question"
+            }),
         );
-        let root = first.workspace.request(Method::ThreadRead, json!({}))?;
-        let history = first
-            .workspace
-            .request(Method::ThreadHistory, root.clone())?;
-        let envelope = first.export();
-        second.import(envelope.clone());
-        second.import(envelope);
-        let mirror = second.workspace.request(Method::ThreadRead, json!({}))?;
-        assert_eq!(root["thread_id"], mirror["thread_id"]);
-        assert_ne!(root["stream_id"], mirror["stream_id"]);
-        second.restart();
-        let remote = second.workspace.request(Method::ThreadHistory, mirror)?;
-        let items = remote["items"].as_array().context("missing items")?;
-        assert_eq!(items.len(), 2);
-        for item in items {
-            assert_eq!(item["source"], "imported");
-            assert_eq!(item["actor"]["kind"], "human");
-            assert_eq!(item["file_id"], doc);
-            assert_eq!(item["actor"], history["items"][0]["actor"]);
+        for _ in 0..2 {
+            assert_eq!(instance.request(Method::DocumentOpen, input.clone()), file);
+            let log = instance.workspace.primary().deltas();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0].id().to_string(), file["delta_id"]);
+            assert_eq!(log[0].version().to_string(), file["version"]);
+            assert_eq!(log[1].id().to_string(), second["delta_id"]);
+            assert_eq!(log[1].version().to_string(), second["version"]);
+            assert_eq!(log[1].method(), Method::AnnotationCreate);
+            assert_eq!(log[0].actor().map(|a| a.id), log[1].actor().map(|a| a.id));
+            instance.restart();
         }
-        assert!(
-            items.iter().any(|v| v["delta_id"] == note["delta_id"]
-                && v["discussion_id"] == note["annotation_id"])
-        );
-        assert!(items.iter().any(|v| v["delta_id"] == file["delta_id"]));
-        assert!(
-            second
-                .workspace
-                .request(Method::ThreadHistory, root)
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn fork_after_batch_import_inherits_all_and_only_the_admitted_batch() -> Result<()> {
-        let mut source = TestWorkspace::new();
-        source.create("one", "a");
-        source.create("two", "b");
-        let mut replica = TestWorkspace::new();
-        let packet = source.export();
-        let batch = replica.import(packet.clone());
-        replica.import(packet);
-        source.create("three", "c");
-        replica.import(source.export());
-
-        let child = replica.request(Method::ThreadFork, json!({"version":batch["version"]}));
-        replica.restart();
-        let head = replica.request(Method::ThreadRead, json!({"thread_id":child["thread_id"]}));
-        assert_eq!(head["inherited_through"], 2);
-        assert_eq!(head["through"], 2);
-        let history = replica.request(Method::ThreadHistory, head);
-        let items = history["items"].as_array().context("history")?;
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| item["inherited"] == true
-            && item["source"] == "imported"
-            && item["after_version"] == batch["version"]));
         Ok(())
     }
 
@@ -1166,7 +1030,7 @@ mod tests {
                 .request(Method::DocumentOpen, wrong)
                 .is_err()
         );
-        instance.workspace.primary.connection.execute_batch(
+        instance.workspace.store.connection.execute_batch(
             "CREATE TEMP TRIGGER reject_delta BEFORE INSERT ON thread_deltas
             BEGIN SELECT RAISE(ABORT,'injected delta failure'); END;",
         )?;
@@ -1179,6 +1043,7 @@ mod tests {
                 .contains("injected delta failure")
         );
         assert!(instance.workspace.primary.documents(None)?.is_empty());
+        assert!(instance.workspace.primary().deltas().is_empty());
         instance.restart();
         assert_eq!(
             before,
@@ -1188,14 +1053,14 @@ mod tests {
             instance.workspace.request(Method::ThreadList, json!({}))?,
             recent
         );
-        assert_eq!(instance.workspace.primary.cursor()?["sequence"], 0);
+        assert_eq!(instance.workspace.cursor()?["sequence"], 0);
         let created = instance.workspace.request(Method::DocumentOpen, input)?;
         assert!(created["delta_id"].is_string());
-        assert_eq!(instance.workspace.primary.cursor()?["sequence"], 1);
+        assert_eq!(instance.workspace.cursor()?["sequence"], 1);
         assert!(
             instance
                 .workspace
-                .primary
+                .store
                 .connection
                 .execute("DELETE FROM thread_deltas", [])
                 .is_err()
@@ -1203,9 +1068,9 @@ mod tests {
         assert!(
             instance
                 .workspace
-                .primary
+                .store
                 .connection
-                .execute("UPDATE thread_deltas SET source='imported'", [])
+                .execute("UPDATE thread_deltas SET position=2", [])
                 .is_err()
         );
         Ok(())
@@ -1272,65 +1137,16 @@ mod tests {
     }
 
     #[test]
-    fn thread_rejects_inconsistent_delta_metadata_before_adopting_a_replica() -> Result<()> {
-        let mut first = TestWorkspace::new();
-        let mut second = TestWorkspace::new();
-        let original = second.workspace.request(Method::ThreadRead, json!({}))?;
-        let operation = "815b6a67-9450-55f4-b152-99850cdf8f00";
-        let workspace_id = first.workspace.primary.context.workspace_id;
-        first.request(
-            Method::DocumentOpen,
-            json!({"op_id":operation,"path":"demo.rs","text":"a"}),
-        );
-        let record = require_record(&first.workspace.primary.doc, "operations", operation)?;
-        for key in [
-            "thread_id",
-            "delta_id",
-            "base_version",
-            "authored_version",
-            "method",
-        ] {
-            let mut altered = record.clone();
-            if key == "thread_id" {
-                // Keep the Delta and both tokens valid. Only its enclosing Thread ID differs.
-                altered["thread_id"] = original["thread_id"].clone();
-            } else if key == "delta_id" {
-                altered["delta"][key] =
-                    json!(stable_uuid("delta", format!("{workspace_id}/{operation}")));
-            } else if key == "method" {
-                altered["method"] = json!("wrong");
-                altered["delta"]["method"] = json!("wrong");
-            } else {
-                let (_, frontiers) = string(&record["delta"], key)?
-                    .split_once(':')
-                    .context("missing Thread ID")?;
-                altered["delta"][key] = json!(format!("{workspace_id}:{frontiers}"));
-            }
-            first
-                .workspace
-                .primary
-                .doc
-                .get_map(map_root("operations"))
-                .insert(operation, serde_json::to_string(&altered)?)?;
-            first.workspace.primary.doc.commit();
-            let packet = first.export();
-            let result = second.workspace.request(
-                Method::WorkspaceImport,
-                json!({"op_id":protocol::stable_uuid("test","attempt"),"envelope":packet}),
-            );
-            let error = result.expect_err("invalid Delta must fail");
-            let prefix = if key == "thread_id" {
-                "thread_mismatch:"
-            } else {
-                "invalid_params:"
-            };
-            assert!(error.to_string().starts_with(prefix), "{key}: {error}");
-            assert_eq!(
-                original,
-                second.workspace.request(Method::ThreadRead, json!({}))?
-            );
-            assert!(second.workspace.primary.documents(None)?.is_empty());
-        }
+    fn restore_rejects_inconsistent_delta_metadata() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        instance.create("demo", "first");
+        instance.workspace.store.connection.execute_batch(
+            "DROP TRIGGER thread_deltas_no_update;
+             UPDATE thread_deltas SET metadata=json_set(metadata,'$.delta_id','815b6a67-9450-55f4-b152-99850cdf8f00');")?;
+        let error = Workspace::open(&instance.db, &instance.root)
+            .err()
+            .context("accepted an invalid Delta")?;
+        assert!(error.to_string().contains("inconsistent Delta history"));
         Ok(())
     }
 
@@ -1355,15 +1171,17 @@ mod tests {
         assert_eq!(selected.id().to_string(), child_id);
         assert_ne!(selected.id().to_string(), primary_id);
         let parent = selected.parent().context("missing parent")?;
-        assert_eq!(parent.uuid.to_string(), primary_id);
-        assert_eq!(parent.version.to_string(), string(&root, "version")?);
+        assert_eq!(parent.0.to_string(), primary_id);
+        assert_eq!(parent.1, None);
+        assert!(selected.deltas().is_empty());
         assert_eq!(
             child["parent"],
-            json!({"thread_id": parent.uuid, "version": parent.version})
+            json!({"thread_id":parent.0, "delta_id":null,"version":root["version"]})
         );
         assert!(selected.check_thread_scope(&root).is_err());
         assert!(
-            selected
+            owner
+                .select(child_id)?
                 .request_child(Method::ThreadList, json!({}), None)
                 .is_err()
         );
@@ -1385,7 +1203,7 @@ mod tests {
             .delete(string(&child, "thread_id")?)?;
         damaged.commit();
         let version = Version::current(selected.id(), &damaged);
-        selected.connection.execute(
+        owner.store.connection.execute(
             "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=?",
             params![
                 damaged.export(ExportMode::Snapshot)?,
@@ -1406,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_and_new_branches_share_updated_workspace_context() -> Result<()> {
+    fn loaded_and_new_branches_use_the_workspace_actor() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let workspace = &mut owner.workspace;
         let head = workspace.request(Method::ThreadRead, json!({}))?;
@@ -1416,11 +1234,10 @@ mod tests {
         owner.workspace = owner.workspace.with_local_name("Reviewer".into())?;
         let workspace = &mut owner.workspace;
         let second = fork(workspace, &head, "second")?;
-        let context = workspace.primary().context.clone();
         for id in [first_id, string(&second, "thread_id")?] {
-            let child = workspace.child(id)?;
-            assert!(Arc::ptr_eq(&context, &child.context));
-            assert_eq!(child.local_name(), "Reviewer");
+            let receipt =
+                workspace.request(Method::ThreadFork, json!({"op_id":uuid(),"thread_id":id}))?;
+            assert_eq!(receipt["actor"]["name"], "Reviewer");
         }
         Ok(())
     }
@@ -1529,7 +1346,7 @@ mod tests {
         let owner = &mut instance.workspace;
         let pinned = owner.request(Method::ThreadRead, json!({}))?;
         replace(owner, &pinned, &file, "parent")?;
-        let root_cursor = owner.primary.cursor()?;
+        let root_cursor = owner.cursor()?;
         let left = fork(owner, &pinned, "left")?;
         let right = fork(owner, &pinned, "right")?;
         assert_ne!(left["version"], right["version"]);
@@ -1553,10 +1370,10 @@ mod tests {
             "observed_version":reply["version"],"op_id":protocol::stable_uuid("test","rename"),"path":"b.rs"}),
         )?;
         assert_eq!(left_renamed["path"], "b.rs");
-        assert_eq!(owner.primary.cursor()?, root_cursor);
+        assert_eq!(owner.cursor()?, root_cursor);
         instance.restart();
         let owner = &mut instance.workspace;
-        assert_eq!(root_cursor, owner.primary.cursor()?);
+        assert_eq!(root_cursor, owner.cursor()?);
         assert_eq!(fork(owner, &pinned, "left")?, left);
         let latest = owner.request(Method::ThreadRead, json!({}))?;
         assert!(fork(owner, &latest, "left").is_err());
@@ -1696,76 +1513,8 @@ mod tests {
         let owner = &mut instance.workspace;
         assert_eq!(owner.request(Method::DocumentEditLocal, next)?, second);
         assert_eq!(read(owner, &base, &file)?["text"], "ab");
-        assert_eq!(owner.primary.cursor()?["sequence"], 1);
+        assert_eq!(owner.cursor()?["sequence"], 1);
         assert_eq!(owner.request(Method::WorkspaceSubscribe, a)?["sequence"], 3);
-        Ok(())
-    }
-
-    #[test]
-    fn identical_native_operations_converge_in_opposite_orders_only_on_their_own_thread()
-    -> Result<()> {
-        let mut instance = TestWorkspace::new();
-        let file = instance.create("doc", "abc");
-        let owner = &mut instance.workspace;
-        let root = owner.request(Method::ThreadRead, json!({}))?;
-        let child = fork(owner, &root, "child")?;
-        let sibling = fork(owner, &root, "sibling")?;
-        let copy = |label: &str| -> Result<Workspace> {
-            let path = instance.directory.path().join(label);
-            owner
-                .primary
-                .connection
-                .execute("VACUUM INTO ?", [path.to_string_lossy()])?;
-            Workspace::open(&path, &instance.root)
-        };
-        let mut first = copy("one")?;
-        let mut second = copy("two")?;
-        let mut reversed = copy("reversed")?;
-        let writer = |replica: &mut Workspace, operation: &str, position: usize| -> Result<Value> {
-            replica.request(
-                Method::DocumentEdit,
-                json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":child["thread_id"],"base_version":child["version"],
-                "document_id":file["document_id"],"edits":[{"start":position,"end":position,"text":operation}]}),
-            )?;
-            replica.request(
-                Method::WorkspaceExport,
-                json!({"thread_id":child["thread_id"]}),
-            )
-        };
-        let a = writer(&mut first, "A", 1)?;
-        let b = writer(&mut second, "B", 2)?;
-        for (target, packets) in [(owner, [&a, &b, &a]), (&mut reversed, [&b, &a, &b])] {
-            for (index, packet) in packets.into_iter().enumerate() {
-                target.request(
-                    Method::WorkspaceImport,
-                    json!({"thread_id":child["thread_id"],"op_id":protocol::stable_uuid("import",index.to_string()),"envelope":packet}),
-                )?;
-            }
-            let head = target.request(Method::ThreadRead, child.clone())?;
-            assert_eq!(head["through"], 3);
-            assert_eq!(read(target, &child, &file)?["text"], "aAbBc");
-            for wrong in [&root, &sibling] {
-                let mut packet = a.clone();
-                if wrong == &root {
-                    packet
-                        .as_object_mut()
-                        .context("envelope")?
-                        .remove("thread_id");
-                } else {
-                    packet["thread_id"] = wrong["thread_id"].clone();
-                }
-                assert!(
-                    target
-                        .request(
-                            Method::WorkspaceImport,
-                            json!({"thread_id":wrong["thread_id"],"op_id":protocol::stable_uuid("test","forged"),"envelope":packet})
-                        )
-                        .is_err()
-                );
-                assert!(target.request(Method::DocumentRead,json!({"thread_id":wrong["thread_id"],"document_id":file["document_id"],"version":child["version"]})).is_err());
-                assert_eq!(read(target, wrong, &file)?["text"], "abc");
-            }
-        }
         Ok(())
     }
 
@@ -1775,7 +1524,7 @@ mod tests {
         instance.create("a", "abc");
         let owner = &mut instance.workspace;
         let root = owner.request(Method::ThreadRead, json!({}))?;
-        owner.primary.connection.execute_batch(
+        owner.store.connection.execute_batch(
             "CREATE TEMP TRIGGER abort_fork BEFORE INSERT ON thread_heads
             BEGIN SELECT RAISE(ABORT,'failed fork'); END;",
         )?;
@@ -1790,7 +1539,7 @@ mod tests {
             json!([])
         );
         owner
-            .primary
+            .store
             .connection
             .execute_batch("DROP TRIGGER abort_fork")?;
         let child = fork(owner, &root, "fork")?;
@@ -1871,11 +1620,11 @@ mod metadata_tests {
         assert_eq!(head["through"], 2);
         let workspace = &mut instance.workspace;
         workspace
-            .primary
+            .store
             .connection
             .execute_batch("DROP TRIGGER thread_forks_no_update")?;
-        workspace.primary.connection.execute(
-            "UPDATE thread_forks SET parent_id=thread_id WHERE thread_id=?",
+        workspace.store.connection.execute(
+            "UPDATE thread_forks SET parent_id=thread_id, parent_delta_id=NULL WHERE thread_id=?",
             [id],
         )?;
         for method in [
@@ -1935,7 +1684,7 @@ mod metadata_tests {
     #[test]
     fn recent_threads_use_the_covering_index_and_an_indexed_parent_lookup() -> Result<()> {
         let instance = TestWorkspace::new();
-        let connection = &instance.workspace.primary.connection;
+        let connection = &instance.workspace.store.connection;
         let mut statement =
             connection.prepare(&format!("EXPLAIN QUERY PLAN {LIST_THREADS_QUERY}"))?;
         let plan = statement
@@ -1997,6 +1746,9 @@ mod metadata_tests {
         );
         let empty = instance.request(Method::ThreadFork, json!({"thread_id":parent["thread_id"]}));
         let leaf = instance.request(Method::ThreadFork, json!({"thread_id":empty["thread_id"]}));
+        assert_eq!(parent["parent"]["delta_id"], second["delta_id"]);
+        assert_eq!(empty["parent"]["delta_id"], third["delta_id"]);
+        assert_eq!(leaf["parent"]["delta_id"], Value::Null);
         let selected = json!({"thread_id":leaf["thread_id"]});
         let fourth = instance.request(
             Method::DocumentOpen,
@@ -2007,7 +1759,7 @@ mod metadata_tests {
         let mut page = instance.request(Method::ThreadRead, selected.clone());
         assert_eq!(page["inherited_through"], 3);
         assert_eq!(page["through"], 4);
-        let connection = &instance.workspace.primary.connection;
+        let connection = &instance.workspace.store.connection;
         for (thread, expected) in [(&root, 2), (&parent, 1), (&empty, 0), (&leaf, 1)] {
             let bounds: (i64, i64) = connection.query_row(
                 "SELECT count(*),coalesce(max(position),0) FROM thread_deltas WHERE thread_id=?",
@@ -2032,6 +1784,16 @@ mod metadata_tests {
         assert_eq!(start["next"], 3);
         assert_eq!(start["done"], false);
         assert!(instance.workspace.branches.is_empty());
+        let restored = instance.workspace.child(string(&leaf, "thread_id")?)?;
+        assert_eq!(
+            restored.parent(),
+            Some((
+                ThreadId::parse(string(&empty, "thread_id")?, "thread_id")?,
+                None
+            ))
+        );
+        assert_eq!(restored.deltas().len(), 1);
+        assert_eq!(restored.deltas()[0].id().to_string(), fourth["delta_id"]);
         instance.request(
             Method::DocumentOpen,
             json!({
@@ -2084,9 +1846,9 @@ mod metadata_tests {
             ancestry["items"],
             json!([
                 {"thread_id":child["thread_id"],"initial_version":child["version"],
-                 "parent":{"thread_id":parent["thread_id"],"version":edit["version"]},"inherited_through":2},
+                 "parent":{"thread_id":parent["thread_id"],"delta_id":edit["delta_id"],"version":edit["version"]},"inherited_through":2},
                 {"thread_id":parent["thread_id"],"initial_version":parent["version"],
-                 "parent":{"thread_id":root["thread_id"],"version":root["version"]},"inherited_through":1}
+                 "parent":{"thread_id":root["thread_id"],"delta_id":file["delta_id"],"version":root["version"]},"inherited_through":1}
             ])
         );
         for _ in 0..2 {
@@ -2459,92 +2221,6 @@ mod history_tests {
             instance.restart();
             for (id, version, ranges) in retained {
                 check(&mut instance.workspace, &version, id, &ranges)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn concurrent_selection_histories_converge_after_duplicate_import_and_restart() -> Result<()> {
-        let mut history = History(0x77a1_90ed);
-        let mut first = TestWorkspace::new();
-        let mut second = TestWorkspace::new();
-        let left = first.create("left.rs", "fn one() { 한(); }\n");
-        let right = first.create("right.rs", "fn two() { one(); }\n");
-        let ids = [
-            string(&left, "document_id")?,
-            string(&right, "document_id")?,
-        ];
-        let focal = annotate(&mut first, ids[0], 3..6)?;
-        second.import(first.export());
-        for round in 0..5 {
-            let base = first.workspace.primary.annotation(&focal, None)?;
-            for (side, instance) in [&mut first, &mut second].into_iter().enumerate() {
-                let id = ids[side];
-                let length = instance.read(id).byte_length();
-                check(
-                    &mut instance.workspace,
-                    &Version::parse(string(&base, "version")?)?,
-                    id,
-                    std::slice::from_ref(&(0..length)),
-                )?;
-                for step in 0..3 {
-                    history.edit(instance, id, step + round);
-                }
-                instance.edit(ids[0], 0..0, if side == 0 { "α" } else { "β" });
-                let length = instance.read(id).byte_length();
-                instance.request(Method::AnnotationRebind,json!({"document_id":id,"annotation_id":focal,
-                    "version":instance.workspace.primary.current_version(),"start":0,"end":length,"supersedes":base["resolution"]["claim_ids"]}));
-                instance.request(
-                    Method::AnnotationReply,
-                    json!({"annotation_id":focal,"body":format!("{side}-{round}")}),
-                );
-            }
-            let pending = second.workspace.primary.current_version();
-            assert!(
-                first
-                    .workspace
-                    .primary
-                    .annotations_in(ids[0], &pending, 0..0)
-                    .is_err()
-            );
-            let from_first = first.export();
-            let from_second = second.export();
-            first.import(from_second.clone());
-            second.import(from_first.clone());
-            first.import(from_second);
-            second.import(from_first);
-            first.restart();
-            let version = first.workspace.primary.current_version();
-            assert_eq!(version, second.workspace.primary.current_version());
-            assert_eq!(
-                first.workspace.primary.annotation(&focal, None)?,
-                second.workspace.primary.annotation(&focal, None)?
-            );
-            assert_eq!(
-                first.workspace.primary.annotation(&focal, None)?["resolution"]["status"],
-                "ambiguous"
-            );
-            for id in ids {
-                let text = first.read(id).text();
-                assert_eq!(text, second.read(id).text());
-                let ranges = [0..text.len(), 0..0, history.range(&text)];
-                for instance in [&mut first, &mut second] {
-                    check(&mut instance.workspace, &version, id, &ranges)?;
-                    check(
-                        &mut instance.workspace,
-                        &pending,
-                        id,
-                        std::slice::from_ref(&(0..0)),
-                    )?;
-                }
-                let seed = json!({"version":version,"document_id":id,"start":0,"end":text.len()});
-                assert_eq!(
-                    first
-                        .workspace
-                        .request(Method::ContextSelection, seed.clone())?,
-                    second.workspace.request(Method::ContextSelection, seed)?
-                );
             }
         }
         Ok(())

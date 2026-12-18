@@ -7,7 +7,7 @@ Both editors, ACP, the context skill and agent runs use the selection API.
 See [hardening and measurements](#hardening-and-measurements) for the test
 workload and results.
 
-A Teammates thread pairs a discussion with code in a replicated workspace. When
+A Teammates thread pairs a discussion with code in a shared workspace. When
 someone selects `retry(|| client.fetch(request))`, show the discussions on
 that expression, what the symbols mean, and the decisions attached to their
 definitions. VS Code, Neovim, agents using ACP, and the context skill should
@@ -23,7 +23,7 @@ and collects every occurrence before applying a 2 MiB limit. The skill pages
 through IDs and issues individual reads. A small selection can therefore cost
 as much as the entire workspace.
 
-See [replicated workspace](replicated-workspace.md) for existing invariants
+See [shared workspace](replicated-workspace.md) for existing invariants
 and [architecture](architecture.md) for the agent evidence model.
 
 ## Storage and identity
@@ -68,7 +68,7 @@ text with different origin IDs.
 | Reply or status | Refresh discussion data, retain positional roots |
 | Create or rebind | Refresh binding spans in both old and new documents |
 | Rename or retire | Update path claims, availability, language and dependents |
-| Import | Validate actual merged state, reconcile changed documents and bindings |
+| Offline edit | Reconcile the merged text after returning to the latest frontier |
 | Restart or historical read | Reconstruct from the requested checkpoint or fork |
 
 Start with conservative rebuilds of potentially affected indexes. Optimize
@@ -270,7 +270,7 @@ IDs by document. Determine ambiguity across all documents before grouping.
 Publish this directory with the snapshot after SQLite commits. A first
 lookup reads the selected document's records from Loro, resolves their
 native origins and builds its interval SumTree. Replies and status updates
-keep cached spans. Imports and rebindings invalidate all positional indexes
+keep cached spans. Rebindings invalidate all positional indexes
 conservatively. Historical reads rebuild the directory from the requested
 frontier. Explicit `annotation.list` requests retain their previous behavior.
 
@@ -304,7 +304,7 @@ threads, counts, private paths or related source.
 1. **Versioned Rope projections.** Share unchanged Ropes across commits,
    preserve pinned reads and verify rollback and restart behavior.
 2. **Thread SumTree.** Compare native interval results against exhaustive
-   resolution through edits, rebinds, undo, imports and historical reads.
+   resolution through edits, rebinds, undo, offline edits and historical reads.
 3. **Selection context.** Add pinned, paginated local retrieval for both seed
    kinds. Prove that a large unrelated discussion cannot exhaust a small query.
 4. **Semantic index.** Incrementally index occurrences and support local
@@ -313,7 +313,7 @@ threads, counts, private paths or related source.
    generations and prove that missing or stale providers degrade safely.
 6. **Consumers.** Connect assignments, agent tools, skills, ACP and both
    editors. Verify equal results for equal selections and immutable run replay.
-7. **Hardening.** Exercise randomized edit histories, replication convergence,
+7. **Hardening.** Exercise randomized edit histories, offline recovery,
    permission boundaries and recovery. Measure cold builds and warm reads.
 
 Test Unicode, combining characters, CRLF normalization, trailing newlines,
@@ -325,10 +325,9 @@ unavailable history, stale responses and large paginated results.
 
 The [history tests](../../crates/workspace/src/thread.rs) compare interval
 results and complete context pages with exhaustive discussion reads after
-each step of two seeded edit histories. Two replicas also exchange concurrent
-changes over five rounds, including duplicate deliveries, rebindings to
-different documents and a restart. Tests compare retained versions as well
-as the merged head.
+each step of two seeded edit histories. The [workspace tests](../../tests/workspace.py)
+exercise a disconnected edit, an intervening write and a retry after restart.
+They check the merged bytes and retained annotation evidence.
 
 The [shared server tests](../../tests/shared.py) exercise a failed publication,
 a forced stop during a selected run and a WebSocket member with a real owner

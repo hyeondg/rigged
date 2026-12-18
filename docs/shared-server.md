@@ -32,7 +32,7 @@ that workspace, including source grants, access control and review.
 The server checks the kernel peer credential. Treat the endpoint like access
 to that account. For separate trust domains use different accounts and
 databases. The editor client ID only selects the retry and undo scope.
-The socket API denies native packet import/export and service record writes.
+The socket API denies service record writes.
 Only an operator on the host can select parser libraries and queries at startup.
 Use `--treesitter-config /absolute/server/manifest.json` on **serve**. See
 [the manifest examples](../README.md#tree-sitter-semantic-indexing).

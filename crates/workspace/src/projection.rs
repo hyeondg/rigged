@@ -28,7 +28,7 @@ impl ThreadSnapshot {
         if identity["workspace_id"] != workspace_id.to_string()
             || identity["format"].as_str() != Some(FORMAT)
         {
-            bail!("workspace_mismatch: envelope identity does not match the replicated workspace");
+            bail!("workspace_mismatch: checkpoint identity does not match the workspace");
         }
         let mut documents = BTreeMap::new();
         let staged_id = staged.map(|candidate| candidate.id);
@@ -48,14 +48,14 @@ impl ThreadSnapshot {
         let mut attachments = annotation::AnnotationDirectory::default();
         for (id, record) in read_map::<AnnotationId>(doc, "annotations")? {
             let annotation: AnnotationRecord = serde_json::from_value(record)
-                .context("invalid_params: invalid replicated annotation")?;
+                .context("invalid_params: invalid stored annotation")?;
             if annotation.annotation_id != id {
                 bail!("invalid_params: annotation identity mismatch");
             }
             let document = documents
                 .get(&annotation.original.document_id)
                 .context("invalid_params: annotation references a missing document")?;
-            validate_text(&annotation.body, MAX_BODY, "replicated annotation body")?;
+            validate_text(&annotation.body, MAX_BODY, "stored annotation body")?;
             validate_anchored_range(doc, workspace_id, &annotation.original)?;
             attachments.original(document.id, annotation.annotation_id);
         }
@@ -64,7 +64,7 @@ impl ThreadSnapshot {
                 bail!("invalid_params: mismatched reply_id");
             }
             require_record(doc, "annotations", string(&reply, "annotation_id")?)?;
-            validate_text(string(&reply, "body")?, MAX_BODY, "replicated reply")?;
+            validate_text(string(&reply, "body")?, MAX_BODY, "stored reply")?;
         }
         for namespace in ["bindings", "statuses"] {
             let records = read_map::<ClaimId>(doc, namespace)?;
@@ -79,7 +79,7 @@ impl ThreadSnapshot {
                     let target: AnchoredRange = serde_json::from_value(record["target"].clone())?;
                     validate_anchored_range(doc, workspace_id, &target)?;
                 } else if !matches!(record["status"].as_str(), Some("open" | "resolved")) {
-                    bail!("invalid_params: invalid replicated annotation status");
+                    bail!("invalid_params: invalid stored annotation status");
                 }
             }
             validate_claim_dag(&records, namespace)?;
@@ -131,7 +131,7 @@ impl ThreadSnapshot {
         match method {
             Method::AnnotationReply | Method::AnnotationSetStatus | Method::DocumentRename => {}
             // A rebind can supersede any number of claims in different documents.
-            Method::WorkspaceImport | Method::AnnotationRebind => next.annotation_indexes.clear(),
+            Method::AnnotationRebind => next.annotation_indexes.clear(),
             _ => {
                 if let Some(id) =
                     document_id.and_then(|id| DocumentId::parse(id, "document_id").ok())
@@ -146,14 +146,8 @@ impl ThreadSnapshot {
     }
 }
 
-// An import can contain several authors' edits, only task records, or no
-// new operations. Native containers also distinguish replacing text with
-// identical bytes from a retry that leaves insertion identities untouched.
 pub(super) fn advances(doc: &LoroDoc, before: &Version, after: &Version) -> Result<bool> {
-    if before.thread_id() != after.thread_id() {
-        // An empty replica can adopt a different workspace's root.
-        return Ok(true);
-    }
+    after.checked_frontiers(before.thread_id())?;
     let changes = doc.try_find_id_spans_between(before.frontiers(), after.frontiers())?;
     ensure!(
         changes.retreat.is_empty(),
@@ -203,7 +197,7 @@ impl Thread {
         if &revision == self.head.version() || revision == self.current_version() {
             return Ok(Cow::Borrowed(self.head()));
         }
-        let mut node = self.validate_project_at(doc, self.context.workspace_id, None, |_| true)?;
+        let mut node = self.validate_project_at(doc, self.workspace_id, None, |_| true)?;
         node.version = self.content_version(&revision)?;
         Ok(Cow::Owned(node))
     }
@@ -220,40 +214,30 @@ impl Thread {
     ///
     /// Rejects a foreign or unpublished revision or inconsistent stored history.
     pub fn previous_version(&self, revision: &Version) -> Result<Option<Version>> {
-        self.require_published(revision)?;
-        let content = self.content_version(revision)?;
-        self.prior_publication(&content)?
-            .map(|prior| self.content_version(&prior))
-            .transpose()
+        let count = self.published_len(revision)?;
+        let mut content = self.deltas()[..count]
+            .iter()
+            .rev()
+            .filter(|delta| delta.content_changed);
+        if content.next().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            content
+                .next()
+                .map_or(self.initial_version(), Delta::version)
+                .clone(),
+        ))
     }
 
     fn content_version(&self, revision: &Version) -> Result<Version> {
-        let mut cursor = revision.clone();
-        while let Some(prior) = self.prior_publication(&cursor)? {
-            if advances(&self.doc, &prior, &cursor)? {
-                break;
-            }
-            cursor = prior;
-        }
-        Ok(cursor)
-    }
-
-    // A merge may carry several Deltas and a repeated import may carry
-    // none. Only the publication record identifies the preceding checkout.
-    fn prior_publication(&self, revision: &Version) -> Result<Option<Version>> {
-        let mut query = self.connection.prepare_cached(
-            "SELECT before_version FROM workspace_changes
-             WHERE branch_id IS ?1 AND after_version=?2 AND before_version<>after_version
-             ORDER BY sequence DESC LIMIT 1",
-        )?;
-        let branch = self.child_id().map(|id| id.to_string());
-        let prior: Option<String> = query
-            .query_row(params![branch, revision.to_string()], |row| row.get(0))
-            .optional()?;
-        let Some(prior) = prior else { return Ok(None) };
-        let prior = Version::parse(&prior)?;
-        // Bootstrap may replace an empty primary with another workspace.
-        Ok((prior.thread_id() == self.id()).then_some(prior))
+        let count = self.published_len(revision)?;
+        Ok(self.deltas()[..count]
+            .iter()
+            .rev()
+            .find(|delta| delta.content_changed)
+            .map_or(self.initial_version(), Delta::version)
+            .clone())
     }
 }
 
@@ -291,7 +275,7 @@ impl Document {
             .clone();
         let retired = read_record(doc, "retired", id)?.is_some();
         let text = doc.get_text(text_root(id)).to_string();
-        validate_text(&text, MAX_BUFFER_BYTES, "replicated document")?;
+        validate_text(&text, MAX_BUFFER_BYTES, "stored document")?;
 
         // Sharing text is safe across identical replacements. Attachment survival
         // must still be checked against the origin IDs at the requested frontier.
@@ -338,7 +322,7 @@ mod tests {
         );
         owner.create("file.rs", "abc");
         let record = uuid();
-        owner.workspace.primary_mut().put_record(
+        owner.workspace.edit_primary().put_record(
             "assignments",
             &record,
             json!({"assignment_id":record}),
@@ -355,8 +339,8 @@ mod tests {
             }),
         );
         let annotated = owner.workspace.primary().head().version().clone();
-        let agent = owner.workspace.primary().agent_actor("reviewer", None);
-        let reply = owner.workspace.primary_mut().request_with_receipt(
+        let agent = owner.workspace.store().agent_actor("reviewer", None);
+        let reply = owner.workspace.edit_primary().request_with_receipt(
             Method::AnnotationReply,
             json!({"op_id":uuid(), "annotation_id":note["annotation_id"], "body":"answer"}),
             Some("reviewer"),
@@ -406,8 +390,8 @@ mod tests {
         let parent = owner.workspace.primary().id();
         let thread = owner.workspace.thread(child_id)?;
         let pin = thread.parent().context("missing parent")?;
-        assert_eq!(pin.uuid, parent);
-        assert_eq!(pin.version, base);
+        assert_eq!(pin.0, parent);
+        assert_eq!(pin.1.context("parent Delta")?.to_string(), file["delta_id"]);
         assert_eq!(
             thread.previous_version(thread.head().version())?,
             Some(initial.clone())
@@ -416,44 +400,6 @@ mod tests {
         assert!(thread.previous_version(first.version())?.is_none());
         assert_eq!(first.documents().next().context("file")?.text(), "abc");
         assert!(thread.snapshot_at(&base).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn merged_operations_publish_once_and_replay_is_inert() -> Result<()> {
-        let mut source = TestWorkspace::new();
-        let file = source.create("file.rs", "abc");
-        let id = string(&file, "document_id")?;
-        let mut peer = TestWorkspace::new();
-        peer.import(source.export());
-        let thread = peer.workspace.primary();
-        assert!(thread.previous_version(thread.head().version())?.is_none());
-        peer.edit(id, 3..3, "!");
-        let local = peer.workspace.primary().head().version().clone();
-        source.edit(id, 0..0, "1");
-        source.edit(id, 0..0, "2");
-        let packet = source.export();
-        peer.import(packet.clone());
-        let merged = peer.workspace.primary().head().version().clone();
-        peer.import(packet);
-        let task = uuid();
-        source.workspace.primary_mut().put_record(
-            "assignments",
-            &task,
-            json!({"assignment_id":task}),
-        )?;
-        peer.import(source.export());
-        peer.restart();
-        let head = peer.workspace.primary().head();
-        assert_eq!(head.version(), &merged);
-        assert_eq!(
-            peer.workspace.primary().previous_version(head.version())?,
-            Some(local)
-        );
-        assert_eq!(
-            head.documents().next().context("merged file")?.text(),
-            "21abc!"
-        );
         Ok(())
     }
 
@@ -557,7 +503,7 @@ mod tests {
             .workspace
             .primary
             .projected(&instance.workspace.primary.doc, id)?;
-        instance.workspace.primary.connection.execute_batch(
+        instance.workspace.store.connection.execute_batch(
             "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON workspace_receipts
              BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
         )?;

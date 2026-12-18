@@ -45,11 +45,11 @@ impl Domain<'_> {
                 remote_actor.is_none(),
                 "permission_denied: child access requires the owner"
             );
-            let child = self
+            let name = self.workspace.store().local_name().to_owned();
+            let mut child = self
                 .workspace
-                .child(string(&request.params, "thread_id")?)?;
+                .select_child(string(&request.params, "thread_id")?)?;
             let before = child.cursor()?;
-            let name = child.local_name().to_owned();
             let result = child.request_child(method, request.params.clone(), Some(&name))?;
             let after = child.cursor()?;
             if before != after {
@@ -65,11 +65,11 @@ impl Domain<'_> {
             } else {
                 let before = method
                     .is_workspace_mutation()
-                    .then(|| self.workspace.primary().cursor())
+                    .then(|| self.workspace.cursor())
                     .transpose()?;
                 let value = self.document_request(request, remote_actor, remote_author)?;
                 if let Some(cursor) = before {
-                    primary_change = cursor != self.workspace.primary().cursor()?;
+                    primary_change = cursor != self.workspace.cursor()?;
                 }
                 value
             }
@@ -103,7 +103,7 @@ impl Domain<'_> {
                 .as_object_mut()
                 .context("invalid_params: object expected")?
                 .remove("semantic");
-            if let Some(saved) = self.workspace.primary().retry_annotation(&input)? {
+            if let Some(saved) = self.workspace.edit_primary().retry_annotation(&input)? {
                 return Ok(saved);
             }
             self.projection().attach_semantic_selector(&mut input)?;
@@ -125,7 +125,7 @@ impl Domain<'_> {
                 .as_str()
                 .is_some_and(|author| author.starts_with("uid:")),
         };
-        let actor = remote_actor.unwrap_or_else(|| self.workspace.primary().local_actor());
+        let actor = remote_actor.unwrap_or_else(|| self.workspace.store().local_actor());
         let local_name = local.then(|| actor.name.clone());
         let author = remote_author.or(local_name.as_deref());
         let mut result = if method == Method::AnnotationCreate {
@@ -134,7 +134,7 @@ impl Domain<'_> {
             } else {
                 self.projection().parsed_documents(None)?
             };
-            self.workspace.primary_mut().request_with_receipt(
+            self.workspace.edit_primary().request_with_receipt(
                 method,
                 input,
                 author,
@@ -147,7 +147,7 @@ impl Domain<'_> {
                 },
             )?
         } else {
-            self.workspace.primary_mut().request_with_receipt(
+            self.workspace.edit_primary().request_with_receipt(
                 method,
                 input,
                 author,

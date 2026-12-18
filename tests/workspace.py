@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Replicated documents, semantic comments and execution authority over production pipes and sockets.
+"""Shared documents, semantic comments and execution authority over production pipes and sockets.
 
 All agent work uses a local ACP test process. Source files are never modified
-by these tests' sidecars; canonical state is read back from independent replicas.
+by these tests' sidecars; canonical state is read back from the workspace owner.
 """
 
 from pathlib import Path
@@ -15,7 +15,7 @@ from protocol import fixture_uuid
 import uuid
 import sqlite3
 from protocol import Client
-from shared import BIN, Automation, WorkspaceClient
+from shared import BIN, Automation, WorkspaceClient, sha
 from parser_fixtures import RUST_QUERY, rust_language, write_config
 
 
@@ -66,13 +66,6 @@ class WorkspaceFixture(unittest.TestCase):
             },
         )
 
-    def sync(self, sender, recipient):
-        return self.mutate(
-            recipient,
-            "workspace.import",
-            {"envelope": sender.request("workspace.export")},
-        )
-
     def annotate(
         self, document, quote, body="Explain this expression.", intent="fragment"
     ):
@@ -95,16 +88,13 @@ class WorkspaceFixture(unittest.TestCase):
 class WorkspaceTests(WorkspaceFixture):
     binary = BIN
 
-    def test_thread_versions_across_replication_and_restart(self):
+    def test_thread_versions_and_delta_survive_restart(self):
         root = self.a.request("thread.read")
         thread_id = root["thread_id"]
         self.assertNotEqual(thread_id, root["workspace_id"])
         self.assertEqual(root["version"].split(":")[0], thread_id)
         document = self.open("primary")
-        packet = self.a.request("workspace.export")
-        self.assertEqual(packet["format"], "teammates-workspace-v3")
-        self.assertEqual(packet["version"], document["version"])
-        prefix, frontier = packet["version"].split(":")
+        prefix, frontier = document["version"].split(":")
         self.assertEqual(prefix, thread_id)
         workspace_version = root["workspace_id"] + ":" + frontier
         invalid_read = self.a.request_raw(
@@ -113,26 +103,12 @@ class WorkspaceTests(WorkspaceFixture):
         )
         self.assertEqual(invalid_read["error"]["code"], "invalid_params")
 
-        replica = self.client("replica")
-        original = replica.request("thread.read")
-        for invalid in (
-            dict(packet, format="teammates-workspace-v2"),
-            dict(packet, version=workspace_version),
-            dict(packet, version=root["version"]),
-        ):
-            result = replica.request_raw(
-                "workspace.import", dict(op_id=str(uuid.uuid4()), envelope=invalid)
-            )
-            self.assertEqual(result["error"]["code"], "invalid_params")
-            self.assertEqual(replica.request("thread.read"), original)
-
-        self.mutate(replica, "workspace.import", {"envelope": packet})
-        replica.close()
-        replica = self.client("replica")
-        restored = replica.request("thread.read")
+        self.a.close()
+        self.a = self.client("a")
+        restored = self.a.request("thread.read")
         self.assertEqual(restored["thread_id"], thread_id)
         self.assertEqual(restored["version"], document["version"])
-        delta = replica.request("thread.history", restored)["items"][0]
+        delta = self.a.request("thread.history", restored)["items"][0]
         self.assertEqual(delta["delta_id"], document["delta_id"])
         self.assertEqual(delta["origin_thread_id"], thread_id)
         for field in ("base_version", "authored_version", "after_version"):
@@ -197,11 +173,11 @@ class WorkspaceTests(WorkspaceFixture):
             "child only",
         )
         self.assertFalse((self.root / "a" / "moved.rs").exists())
-        replica = self.client("integration-replica")
-        self.sync(self.a, replica)
-        self.assertEqual(self.read(document, replica)["text"], preview["text"])
-        self.assertEqual(self.read(document, replica)["path"], "moved.rs")
-        self.assertEqual(replica.request("annotation.list")["annotations"], [])
+        self.a.close()
+        self.a = self.client("a")
+        self.assertEqual(self.read(document)["text"], preview["text"])
+        self.assertEqual(self.read(document)["path"], "moved.rs")
+        self.assertEqual(self.a.request("annotation.list")["annotations"], [])
 
     def test_fork_ancestry_pages_use_immutable_checkpoints(self):
         capabilities = self.a.request("hello")["capabilities"]
@@ -405,22 +381,33 @@ class WorkspaceTests(WorkspaceFixture):
         )
         self.assertEqual(self.a.request("memory.for_thread")["next"], 2)
 
-    def test_two_process_offline_edits_and_annotations_converge_after_restart(self):
+    def test_offline_edit_merges_and_retries_once_across_restart(self):
         doc = self.open("fn café() { value(); }\n")
         note = self.annotate(doc, "value()")
-        b = self.client("b")
-        self.sync(self.a, b)
-        left = self.read(doc)
-        right = self.read(doc, b)
-        self.edit(left, [{"start": 0, "end": 0, "text": "// human\n"}])
-        end = len(right["text"].encode())
-        self.edit(right, [{"start": end, "end": end, "text": "// agent\n"}], b)
-        self.sync(self.a, b)
-        self.sync(b, self.a)
-        expected = "// human\nfn café() { value(); }\n// agent\n"
-        self.assertEqual(self.read(doc)["text"], expected)
-        self.assertEqual(self.read(doc, b)["text"], expected)
-        self.sync(b, self.a)
+        base = self.read(doc)
+        end = len(base["text"].encode())
+        pending = dict(
+            op_id=str(uuid.uuid4()),
+            _client=str(uuid.uuid4()),
+            _external=str(uuid.uuid4()),
+            document_id=doc["document_id"],
+            base_version=base["version"],
+            sequence=1,
+            before_hash=sha(base["text"]),
+            after_hash=sha(base["text"] + "// offline\n"),
+            edits=[dict(start=end, end=end, text="// offline\n")],
+        )
+        self.edit(base, [dict(start=0, end=0, text="// online\n")])
+        self.a.close()
+        self.a = self.client("a")
+        result = self.a.request("document.edit_local", pending)
+        expected = "// online\nfn café() { value(); }\n// offline\n"
+        self.assertEqual(result["text"], expected)
+        head = self.a.request("thread.read")
+        self.a.close()
+        self.a = self.client("a")
+        self.assertEqual(self.a.request("document.edit_local", pending), result)
+        self.assertEqual(self.a.request("thread.read"), head)
         self.assertEqual(self.read(doc)["text"], expected)
         before = self.a.request(
             "annotation.read", {"annotation_id": note["annotation_id"]}
@@ -604,11 +591,8 @@ class AssignmentTests(WorkspaceFixture):
         self.assertEqual(receipt["approver"]["kind"], "human")
         self.stop()
         self.a = self.client("a")
-        replica = self.client("b")
-        self.sync(self.a, replica)
-        self.assertEqual(self.read(doc, replica)["text"], self.read(doc)["text"])
-        self.assertIn("error", replica.request_raw("task.list"))
-        self.assertIn("error", replica.request_raw("session.list"))
+        self.assertIn("error", self.a.request_raw("task.list"))
+        self.assertIn("error", self.a.request_raw("session.list"))
 
     def test_direct_grants_cannot_bypass_review(self):
         doc = self.open("fn main() {}\n")

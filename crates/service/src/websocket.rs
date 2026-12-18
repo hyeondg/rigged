@@ -143,7 +143,7 @@ impl Member {
                 let principal = self.principal();
                 super::normalize(workspace, client, uid, &principal, &mut reply)?;
                 let author = Some(format!("github:{}", self.name));
-                let actor = workspace.primary().human_actor(&principal, &self.name);
+                let actor = workspace.store().human_actor(&principal, &self.name);
                 super::Domain {
                     workspace,
                     semantics,

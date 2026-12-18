@@ -56,12 +56,4 @@ impl TestWorkspace {
             "edits":[{"start":range.start,"end":range.end,"text":text}]}),
         )
     }
-
-    pub(super) fn export(&mut self) -> Value {
-        self.request(Method::WorkspaceExport, json!({}))
-    }
-
-    pub(super) fn import(&mut self, envelope: Value) -> Value {
-        self.request(Method::WorkspaceImport, json!({"envelope":envelope}))
-    }
 }

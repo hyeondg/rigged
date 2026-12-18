@@ -58,7 +58,7 @@ COMMANDS                                                    *teammates-commands*
 
 SHARED DOCUMENTS                                            *teammates-workspace*
 
-:TeammatesAttach               Attach the current source buffer to replicated text.
+:TeammatesAttach               Attach the current source buffer to shared text.
 :[range]TeammatesComment [text] Add a positional comment; @id assigns work.
 :TeammatesCommentSelection     Comment on a characterwise visual selection.
 :TeammatesThreadHistory        Browse recent Threads, fork points and changes.
@@ -88,15 +88,13 @@ SHARED DOCUMENTS                                            *teammates-workspace
 :[range]TeammatesRebind [id]    Confirm a source target and supersede seen claims.
 :TeammatesAssign [id]          Explicitly assign a reviewed task.
 :TeammatesUndo / :TeammatesRedo   Selective local shared-text undo and redo.
-:TeammatesSyncExport [file]    Write a full-history replication packet.
-:TeammatesSyncImport [file]    Merge a packet without executing imported tasks.
 :TeammatesRecover             Review preserved local and shared text.
 :TeammatesReconcile           Submit the explicitly reconciled source buffer.
 
-In standalone mode each replica requires a distinct db path. Bootstrap another replica by importing
-a packet before attaching its buffers. Packet exchange is explicit; there is no
-automatic network relay. Accepted text edits persist in the local sidecar while
-disconnected. Pending editor operations are retained under <db>.pending.
+Neovim retains pending editor operations under <db>.pending in standalone
+mode. Use :TeammatesRecover to inspect preserved text before reconciling.
+In shared mode, reconnect to the same owner and Thread with the same outbox.
+The client resubmits queued edits with their original operation IDs.
 
 Neovim extmarks display current attachment. Durable comments retain their
 original quotation, causal version, and CRDT insertion identities. Tree-sitter
@@ -104,7 +102,7 @@ uses installed parsers and configurable declaration queries. Inferred moves are
 labelled; ambiguous, pending, and deleted targets do not render as precise marks.
 Use TeammatesRebind to confirm a candidate before assigning a review.
 
-Use TeammatesUndo for shared text: it excludes imported and canonical agent edits.
+Use TeammatesUndo for shared text: it excludes canonical agent edits.
 Its stack lasts for the current sidecar session; resulting operations persist.
 Native undo remains an ordinary new edit and is not collaborative selective undo.
 :TeammatesAsk submits the selected synchronized text to the ACP jobs endpoint.

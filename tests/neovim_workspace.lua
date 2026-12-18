@@ -4,7 +4,6 @@ vim.env.TEAMMATES_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
 vim.cmd('runtime plugin/teammates.lua')
 local Workspace = require('teammates.workspace')
-local Transport = require('teammates.transport')
 local text = require('teammates.text')
 local uv = vim.uv or vim.loop
 local fixture = vim.fn.tempname()
@@ -12,7 +11,6 @@ vim.fn.mkdir(fixture, 'p')
 local root = uv.fs_realpath(fixture)
 local checks, files = 0, 0
 local workspaces = {}
-local peers = {}
 
 local function check(value, message)
   assert(value, message)
@@ -493,8 +491,6 @@ local function service()
     'TeammatesResolve',
     'TeammatesUndo',
     'TeammatesRedo',
-    'TeammatesSyncExport',
-    'TeammatesSyncImport',
     'TeammatesRecover',
     'TeammatesReconcile',
   }) do
@@ -566,39 +562,6 @@ local function service()
   same(selection.root.text, vim.api.nvim_buf_get_lines(buf, 1, 2, true)[1], 'context contains only the selected line')
   same(selection.threads[1].annotation_id, annotation, 'selection finds paired discussion')
   same(selection, rpc('context.selection', selection.context.seed), 'editor and native API use the same selection')
-  local packet = root .. '/replica-packet.json'
-  teammates.sync_export(packet)
-  await(function()
-    return uv.fs_stat(packet) ~= nil
-  end, 'offline workspace packet is exported')
-  teammates.sync_import(packet)
-  await(function()
-    return teammates.status().workspace.last_import ~= nil
-  end, 'packet can be imported idempotently')
-  same(text.from_buffer(buf), edited, 'self-import never duplicates local edits')
-  local peer_root = root .. '/peer-project'
-  vim.fn.mkdir(peer_root, 'p')
-  vim.fn.writefile({ 'fn main() { println!("disk"); }' }, peer_root .. '/main.rs')
-  local peer = Transport.new({ cmd = { binary, 'serve', '--root', peer_root, '--db', root .. '/peer.sqlite3' } })
-  peers[#peers + 1] = peer
-  assert(peer:start())
-  local function peer_rpc(method, params)
-    local done, failure, value
-    peer:request(method, params, function(err, result)
-      failure, value, done = err, result, true
-    end)
-    await(function()
-      return done
-    end, 'peer ' .. method .. ' receives a response')
-    assert(not failure, method .. ': ' .. vim.inspect(failure))
-    return value
-  end
-  peer_rpc('hello', {})
-  local envelope = vim.json.decode(table.concat(vim.fn.readfile(packet, 'b'), '\n'))
-  peer_rpc('workspace.import', { op_id = Workspace.operation_id(), envelope = envelope })
-  local peer_base = peer_rpc('document.read', { document_id = document_id })
-  same(peer_base.text, edited, 'a fresh offline replica adopts the exported shared document')
-  same(peer_rpc('annotation.read', { annotation_id = annotation }).body, 'A persistent comment', 'annotations travel with explicit replica packets')
   vim.api.nvim_set_current_buf(buf)
   vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { '// local', '' })
   flushed = false
@@ -608,37 +571,18 @@ local function service()
   end, buf)
   await(function()
     return flushed
-  end, 'first replica records its disconnected local edit')
-  peer_rpc('document.edit', {
-    op_id = Workspace.operation_id(),
-    document_id = document_id,
-    base_version = peer_base.version,
-    edits = { { start = #peer_base.text, ['end'] = #peer_base.text, text = '// remote\n' } },
-    origin = 'editor:peer',
-  })
-  local remote_packet = root .. '/remote-packet.json'
-  vim.fn.writefile({ vim.json.encode(peer_rpc('workspace.export', {})) }, remote_packet)
-  teammates.sync_import(remote_packet)
-  local merged = '// local\n' .. edited .. '// remote\n'
-  await(function()
-    return text.from_buffer(buf) == merged
-  end, 'offline concurrent edits converge through explicit import')
+  end, 'owner acknowledges journal edit')
+  local changed = '// local\n' .. edited
+  same(rpc('document.read', { document_id = document_id }).text, changed, 'journal edit reaches the owner')
   teammates.undo()
   await(function()
-    return text.from_buffer(buf) == edited .. '// remote\n'
-  end, 'selective undo preserves the imported remote edit')
+    return text.from_buffer(buf) == edited
+  end, 'undo removes the journal edit')
   teammates.redo()
   await(function()
-    return text.from_buffer(buf) == merged
-  end, 'redo preserves the concurrent remote edit')
-  peer_rpc('workspace.import', { op_id = Workspace.operation_id(), envelope = rpc('workspace.export', {}) })
-  same(peer_rpc('document.read', { document_id = document_id }).text, merged, 'both replicas converge after bidirectional packet exchange')
-  edited = merged
-  local peer_pid = peer.process.pid
-  peer:stop()
-  await(function()
-    return not uv.kill(peer_pid, 0)
-  end, 'the second replica shuts down cleanly')
+    return text.from_buffer(buf) == changed
+  end, 'redo restores the journal edit')
+  edited = changed
   vim.api.nvim_set_current_buf(buf)
   teammates.rebind(annotation, { line1 = 2, line2 = 2 })
   await(function()
@@ -747,9 +691,6 @@ local ok, failure = xpcall(function()
 end, debug.traceback)
 for _, ws in ipairs(workspaces) do
   ws:close()
-end
-for _, peer in ipairs(peers) do
-  peer:stop()
 end
 if package.loaded.teammates then
   require('teammates').stop()

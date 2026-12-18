@@ -807,89 +807,6 @@ function Workspace:undo(buf, redo)
   end)
 end
 
-function Workspace:_flush_all(callback)
-  local entries = {}
-  for _, entry in pairs(self.entries) do
-    if active(self, entry) then
-      entries[#entries + 1] = entry
-    end
-  end
-  local index = 0
-  local function next_entry(err)
-    if err then
-      callback(err)
-      return
-    end
-    index = index + 1
-    if entries[index] then
-      self:flush(entries[index].buf, next_entry)
-    else
-      callback()
-    end
-  end
-  next_entry()
-end
-
-function Workspace:export(path)
-  self:_flush_all(function(err)
-    if err then
-      self:_error(error_text(err))
-      return
-    end
-    self.opts.request('workspace.export', {}, function(export_error, envelope)
-      if export_error then
-        self:_error(error_text(export_error))
-        return
-      end
-      local fd, failure = uv.fs_open(path, 'wx', 384)
-      if not fd then
-        self:_error('Cannot create export file: ' .. tostring(failure) .. '. Choose a new filename.')
-        return
-      end
-      local encoded = vim.json.encode(envelope) .. '\n'
-      local wrote, write_error = uv.fs_write(fd, encoded, 0)
-      uv.fs_fsync(fd)
-      uv.fs_close(fd)
-      if not wrote or wrote ~= #encoded then
-        self:_error('Export file write failed: ' .. tostring(write_error))
-        return
-      end
-      self.last_export = path
-      self:_message('Workspace packet exported', path .. '\nExchange this file explicitly with another replica.')
-    end)
-  end)
-end
-
-function Workspace:import(path)
-  local stat = uv.fs_stat(path)
-  if not stat or stat.type ~= 'file' or stat.size > 16 * 1024 * 1024 then
-    self:_error('Select a workspace packet file smaller than 16 MiB')
-    return
-  end
-  local ok, envelope = pcall(function()
-    return vim.json.decode(table.concat(vim.fn.readfile(path, 'b'), '\n'))
-  end)
-  if not ok then
-    self:_error('Invalid workspace packet JSON')
-    return
-  end
-  self:_flush_all(function(err)
-    if err then
-      self:_error(error_text(err))
-      return
-    end
-    self.opts.request('workspace.import', { op_id = operation_id(), envelope = envelope }, function(import_error, result)
-      if import_error then
-        self:_error(error_text(import_error))
-        return
-      end
-      self.last_import = { path = path, version = result.version }
-      self:_message('Workspace packet imported', path .. '\nComments and document changes were merged. Imported assignments do not start agents.')
-      self:on_event('workspace.changed')
-    end)
-  end)
-end
-
 function Workspace:reconcile(buf)
   local entry = self.entries[buf]
   if not entry or not active(self, entry) or not entry.blocked then
@@ -981,8 +898,6 @@ function Workspace:status()
   local result = {
     documents = {},
     last_annotation = self.last_annotation,
-    last_export = self.last_export,
-    last_import = self.last_import,
     threads = vim.deepcopy(self.last_threads),
     namespace = self.namespace,
   }

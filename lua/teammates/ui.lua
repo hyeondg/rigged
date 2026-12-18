@@ -22,7 +22,6 @@ local function ensure()
       'Use :TeammatesAsk <prompt> from a source buffer.',
       'Inspect drafts with :TeammatesReviewIntegration before approving or rejecting changes.',
       'Use :TeammatesAttach to join shared editing; :TeammatesComment and :TeammatesThreads manage annotations.',
-      'Exchange replica packets with :TeammatesSyncExport / :TeammatesSyncImport.',
       '',
     })
   end

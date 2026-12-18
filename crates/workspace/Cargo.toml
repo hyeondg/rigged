@@ -12,7 +12,6 @@ path = "src/workspace.rs"
 [dependencies]
 anyhow.workspace = true
 coordinates.workspace = true
-base64.workspace = true
 diff.workspace = true
 loro.workspace = true
 protocol.workspace = true

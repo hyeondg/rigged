@@ -657,7 +657,8 @@ pages through the complete history and can include delegated subagents.
 A Thread contains the Workspace's registered files and discussions. Each
 editor comment thread remains a discussion with its original ID and source
 anchors. Each Thread stores only its own Deltas. A child starts with an
-empty log and a fixed link to its parent checkout. History pages show
+empty log. Its parent link pins a Thread ID and the last included local
+Delta ID. A null Delta pins the parent’s initial checkout. History pages show
 the parent's changes through that checkout followed by the child's own
 changes. Later parent edits stay outside the child's history.
 Every [version token](docs/protocol.md#thread-trees-and-worktrees)
@@ -736,11 +737,11 @@ check in the Rust test suite.
   `shared-v2.journal` for the default Thread and adds a separate file per
   child. Finish queued work before updating the editors and owner together.
 - Stop the owner and back up the database, WAL files and journals together.
-  **Workspace schema 8 requires a fresh database and editor journals.**
+  **Workspace schema 9 requires a fresh database and editor journals.**
   There is no upgrade from earlier workspace schemas. Keep the original
-  installation with its data to access earlier history. Sync packets use
-  `teammates-workspace-v3`. A packet contains one Loro snapshot and cannot
-  restore the local Thread tree or its publication order.
+  installation with its data to access earlier history. Editors reconnect to
+  the same owner and submit queued edits from their journals. Native checkpoints
+  stay inside the owner.
 - ACP jobs use their negotiated method names in receipt fingerprints.
   Replaying an operation issued under a different name returns a conflict.
   Check the existing outcome before submitting another job.
@@ -946,7 +947,7 @@ snapshot. Editing works without either provider.
 
 The [CRDT layer](crates/workspace/src/crdt.rs) applies validated edits to
 one text container per document in the project’s [LoroDoc](https://loro.dev/).
-Loro owns replication, selective undo and persistent annotation anchors.
+Loro merges concurrent edits and tracks selective undo and persistent annotation anchors.
 The owner checks that Zed and Loro produce identical text before publishing
 a change. Clients keep editor mirrors and submit edits against retained versions.
 
@@ -1088,7 +1089,7 @@ dependencies among members of the root workspace.
 | --- | --- | --- |
 | [`teammates`](crates/teammates/README.md) | CLI, access commands and public Rust API | `acp`, `protocol`, `semantic`, `service`, `store`, `workspace` |
 | [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and versioned evidence | `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
-| [`workspace`](crates/workspace/README.md) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees](crates/workspace/src/thread.rs), [Delta logs](crates/workspace/src/history.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `coordinates`, `protocol`, `semantic`, `store` |
+| [`workspace`](crates/workspace/README.md) | [Documents](crates/workspace/src/document.rs), [editing](crates/workspace/src/crdt.rs), [Thread trees](crates/workspace/src/thread.rs), [Delta logs](crates/workspace/src/history.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `coordinates`, `protocol`, `semantic`, `store` |
 | [`store`](crates/store/README.md) | SQLite sessions, [task receipts](crates/store/src/task.rs), schedules and atomic fork persistence | `protocol` |
 | [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `acp`, `protocol` |
 | [`acp`](crates/acp/README.md) | ACP v2 workspace extension endpoint | `protocol` |

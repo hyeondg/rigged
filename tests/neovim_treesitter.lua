@@ -235,7 +235,7 @@ local function integration()
   await(function()
     local binding = teammates.status().treesitter.bindings[lua.document_id]
     return binding and binding.index_status == 'ready'
-  end, 'unopened imported-style document is bound through filetype detection')
+  end, 'document registered outside the editor is bound through filetype detection')
   same(symbols(lua.document_id).language, 'lua', 'an unopened Lua document receives its available native parser')
   local routed = rpc('document.open', { op_id = Workspace.operation_id(), path = 'helper.customext', text = 'function custom_name() return 1 end\n' })
   await(function()

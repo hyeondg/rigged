@@ -56,8 +56,7 @@ without extending the corresponding text slice.
    and groups contiguous counters by peer. The wire fields remain
    `start`, `end`, `start_cursor`, `end_cursor`, `range_policy` and
    `origins`. Both cursor fields must encode the same fallback. Peer IDs remain
-   decimal strings. Import checks new targets against their authored checkout
-   when available, including the original quote and ordered insertion IDs.
+   decimal strings. Capture preserves the original quote and ordered insertion IDs.
 2. On read, surviving original IDs bound a nonempty selection. Insertions
    inside it are included, outer insertions are excluded. Total deletion
    collapses the span to the fallback. A caret uses the same fallback.
@@ -71,7 +70,7 @@ without extending the corresponding text slice.
    Transactions, undo policy and authorization remain with the owner.
 4. [Syntax cache](../../crates/semantic/src/cache.rs) edits a copy of the
    old tree using the common UTF-8 prefix and suffix of the two snapshots.
-   This covers disjoint edits, imports and backward history reads. Grammar
+   This covers disjoint edits, offline merges and backward history reads. Grammar
    selection, query execution and symbol classification stay in semantic.
 5. [LSP transport](../../crates/service/src/lsp_transport.rs) retains the
    shared immutable document and server version for each URI. Incremental
@@ -109,7 +108,7 @@ are private. Their public types and functions are re-exported at the root.
 | Decode and read | `ByteRange`, `selection`, `validate`, `text_in`, `slice` | Supply the snapshot named by the request. Check raw ranges before indexing. |
 | Compare intervals | `encloses`, `overlaps`, `search_end` | Use ordered ranges in the same snapshot. Never slice at an artificial search end. |
 | Inspect a rope | `line_count`, `matches_text` | Compare text separately from document identity and history. |
-| Track a selection | `Anchors::{capture, validate, verify_at_origin, resolve}`, `Resolution`, `Projection::{is_deleted, is_partially_deleted}` | Supply the correct Loro root and checkout. Validate imported records before resolution. |
+| Track a selection | `Anchors::{capture, validate, verify_at_origin, resolve}`, `Resolution`, `Projection::{is_deleted, is_partially_deleted}` | Supply the correct Loro root and checkout. Validate stored records before resolution. |
 | Change text | `Edit`, `EditBatch::{new, snapshot, apply}`, `initialize`, `replace` | Pin the preimage, enforce permissions and commit or roll back the transaction. |
 | Exchange LSP positions | `lsp::Encoding::{parse, name, point_to_lsp, full_range, range_from_lsp}` | Use the encoding negotiated by this server and the mirror for the relevant URI and version. |
 | Parse source | `syntax::{input, range, edited}` | Pair the old tree with its source. Reparse after editing the copy. |
@@ -150,8 +149,7 @@ Trace [mutation input](../../crates/workspace/src/mutation.rs) through
 
 [Workspace capture and resolution](../../crates/workspace/src/anchor.rs)
 own the document ID, path, version, original byte range and quote. The
-[import loop](../../crates/workspace/src/workspace.rs) checks newly seen
-annotations and bindings on a separate historical checkout.
+owner resolves each annotation and binding in the selected checkout.
 
 | Priority | Entity and change | Invariant and risk |
 |---|---|---|

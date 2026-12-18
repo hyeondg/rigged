@@ -2,7 +2,7 @@
 
 **Proposed · [Migration plan](acp-v2-provider.md) · [Current wire contract](../protocol.md)**
 
-This inventory covers all 92 named methods in [Method at 0ab4bbd](https://github.com/hyeondg/teammates/blob/0ab4bbd8fbdd194fc6c9520c3d5699512a078f97/crates/protocol/src/method.rs). The fallback `Unknown` is not a method. Only the first column lists existing v1 methods. Rows describe final ownership. Priority marks when to resolve the dependency, not permission to remove a live path immediately.
+This inventory covers the 90 names in the [v1 regression manifest](../../tests/v1-methods.txt). The fallback `Unknown` is not a method. Only the first column lists existing v1 methods. Rows describe final ownership. Priority marks when to resolve the dependency, not permission to remove a live path immediately.
 
 - **Keep** exposes the v1 operation as a typed ACP request, for example `document.read` becomes `_teammates/document.read`. Existing request fields and canonical receipt names survive.
 - **Simplify** extracts a narrower provider operation or moves a responsibility to a standard ACP method. Implement its replacement before retiring old callers.
@@ -17,7 +17,6 @@ Every retained method still requires explicit capability negotiation, subject au
 | --- | --- | --- | --- |
 | `hello` | P0 | **Simplify** into standard ACP `initialize` and an authenticated `workspace.attach` extension. Preserve the private enrollment handler until old journals migrate. | Critical. Negotiation cannot establish identity. Bind UID or verified member, client instance, root, workspace and optional child. |
 | `workspace.status`, `workspace.subscribe`, `workspace.page`, `workspace.changes` | P0 | **Keep** the existing pinned snapshot and contiguous change protocol. Provide negotiated invalidation notifications. | High. Subscribe before reading pages. Preserve snapshot tokens and reconnect on a gap. |
-| `workspace.export`, `workspace.import` | P0 | **Move** to trusted offline administration only. Preserve local import validation and convergence tests. | Critical. Unrestricted export discloses complete history and import changes provenance. |
 | `workspace.record` | P0 | **Internal** historical claims and service records only. | Critical. A caller must never fabricate an assignment, publication or approval. |
 | `document.list`, `document.read` | P0 | **Keep** scoped reads at a published version. Resolve stable identity before returning content. | High. Avoid leaking hidden paths through lists and counts. |
 | `document.open`, `document.rename`, `document.retire` | P0 | **Keep** editor-only lifecycle of shared files, including explicit seed text for new shared paths and observed claims. | High. Opening an existing document cannot overwrite it. A rename cannot change its logical ID. |
@@ -25,7 +24,7 @@ Every retained method still requires explicit capability negotiation, subject au
 | `document.undo`, `document.redo` | P1 | **Keep** editor-local selective undo. Return the existing scope in provider status. | High. Reconnect and agent edits must not extend another actor's undo history. |
 | `document.capture` | P0 | **Simplify** into an immutable checkout and source receipt independent of a chat session. Ordinary reads need no capture record. | Critical. Preserve document, content, path, Thread and version binding without a session foreign key. |
 | `buffer.capture` | P1 | **Move** unregistered attachments and editor leases to the ACP client. Rebind through a checked workspace operation before canonical application. | High. Preserve end-of-line and encoding semantics. Never substitute disk content for an unsaved buffer. |
-| `annotation.create`, `annotation.reply`, `annotation.rebind`, `annotation.set_status` | P0 | **Keep** explicit discussion mutations, immutable authorship and observed rebindings. | High. Imported or replayed mentions cannot launch work. |
+| `annotation.create`, `annotation.reply`, `annotation.rebind`, `annotation.set_status` | P0 | **Keep** explicit discussion mutations, immutable authorship and observed rebindings. | High. Replayed mentions cannot launch work. |
 | `annotation.list`, `annotation.read`, `annotation.resolve` | P1 | **Keep** versioned discussion reads and anchor resolution. | High. Ambiguous or deleted ranges must remain visible as such. |
 | `thread.list`, `thread.read`, `thread.history`, `thread.children`, `thread.ancestry`, `worktree.list` | P0 | **Keep** scoped topology, paged Deltas and Worktree mapping. | High. Verify the selected Thread, inherited bound, access and continuation identity. |
 | `thread.fork` | P0 | **Keep** explicit, idempotent forks at a verified parent checkout. | Critical. A subagent announcement cannot authorize a fork. Reconcile retries with the original operation. |
@@ -62,7 +61,7 @@ Every retained method still requires explicit capability negotiation, subject au
 
 ## Existing ACP callbacks and new operations
 
-These are outside the 92-method v1 inventory. Their current implementations are in [the client](../../crates/agent/src/agent.rs), [task broker](../../crates/agent/src/task.rs), [Rig endpoint](../../crates/agent/src/rig_agent.rs) and [editor adapter](../../crates/acp/src/acp.rs).
+These are outside the 90-method v1 inventory. Their current implementations are in [the client](../../crates/agent/src/agent.rs), [task broker](../../crates/agent/src/task.rs), [Rig endpoint](../../crates/agent/src/rig_agent.rs) and [editor adapter](../../crates/acp/src/acp.rs).
 
 | Existing callback or gap | Priority | Change | Risk and required guard |
 | --- | --- | --- | --- |

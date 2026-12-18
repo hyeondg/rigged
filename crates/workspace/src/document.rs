@@ -291,10 +291,8 @@ mod tests {
         assert_eq!(head.content_hash, hash(expected.as_bytes()));
         assert_eq!(head.id, initial.id);
         assert_eq!(initial.snapshot().text(), input);
-        let mut peer = TestWorkspace::new();
-        peer.import(replica.export());
-        peer.restart();
-        let restored = peer.workspace.primary.document(id, None)?.document;
+        replica.restart();
+        let restored = replica.workspace.primary.document(id, None)?.document;
         assert_eq!(restored.id, head.id);
         assert_eq!(restored.snapshot().text(), expected);
         assert_eq!(restored.rope().max_point(), head.rope().max_point());

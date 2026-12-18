@@ -1,47 +1,44 @@
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
-use super::{Actor, Thread, Workspace};
+use super::{Actor, Workspace, WorkspaceStore};
 
 impl Workspace {
     /// Sets the local display name for the primary thread and loaded branches.
-    /// The principal used by [`Thread::local_actor`] remains unchanged.
+    /// The principal used by [`WorkspaceStore::local_actor`] remains unchanged.
     ///
     /// # Errors
     ///
     /// Fails if the name violates [`Actor::valid_name`].
     pub fn with_local_name(mut self, name: String) -> Result<Self> {
         ensure!(Actor::valid_name(&name), "invalid local Actor name");
-        std::sync::Arc::make_mut(&mut self.primary.context).local_name = name;
-        for thread in self.branches.values_mut() {
-            thread.context = self.primary.context.clone();
-        }
+        self.store.local_name = name;
         Ok(self)
     }
 }
 
-impl Thread {
+impl WorkspaceStore {
     /// Borrows the display name used for local human actions.
     pub fn local_name(&self) -> &str {
-        &self.context.local_name
+        &self.local_name
     }
 
     /// Derives a human identity from the replica and principal with the supplied display name.
     pub fn human_actor(&self, principal: &str, name: &str) -> Actor {
-        Actor::human(&self.context.replica_id.to_string(), principal, name)
+        Actor::human(&self.replica_id.to_string(), principal, name)
     }
 
     /// Identifies the local human by the process's effective user ID and replica.
     pub fn local_actor(&self) -> Actor {
         self.human_actor(
             &format!("uid:{}", rustix::process::geteuid().as_raw()),
-            &self.context.local_name,
+            &self.local_name,
         )
     }
 
     /// Derives an agent identity on this replica from the agent key and optional display name.
     pub fn agent_actor(&self, agent: &str, name: Option<&str>) -> Actor {
-        Actor::agent(&self.context.replica_id.to_string(), agent, name)
+        Actor::agent(&self.replica_id.to_string(), agent, name)
     }
 
     pub(super) fn draft_actor(&self, draft: &Value) -> Result<Actor> {
@@ -64,12 +61,12 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let reviewer = instance
             .workspace
-            .primary
+            .store
             .agent_actor("review", Some("First name"));
         instance.restart();
         let renamed = instance
             .workspace
-            .primary
+            .store
             .agent_actor("review", Some("Second name"));
         assert_eq!(reviewer.id, renamed.id);
         assert_ne!(reviewer.name, renamed.name);

@@ -11,7 +11,7 @@ the public methods.
 | Entry point | Caller | Scope |
 | --- | --- | --- |
 | `shared::workspace_owner` | A local provider or private socket clients | Workspace synchronization, pinned evidence and checked review. No administrative API. |
-| `serve` | One stdio JSONL client | Local [stdio](src/standalone.rs) with import, export and parser binding. |
+| `serve` | One stdio JSONL client | Local [stdio](src/standalone.rs) with editor journals and parser binding. |
 | `shared::listen` | Local editors and ACP adapters | Private Unix socket with an optional loopback WebSocket endpoint. |
 | `shared::debug_server` | Development host | Temporary owner that reports a socket and exits on stdin closure. |
 | `shared::websocket::connect` | Remote editor bridge | Connects to a configured origin and relays JSONL to the WebSocket. |

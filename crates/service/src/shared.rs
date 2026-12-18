@@ -190,7 +190,7 @@ pub fn enroll(
 ) -> Result<Value> {
     let mut result = if request.params.get("thread_id").is_some() {
         let cursor = workspace
-            .child(string(&request.params, "thread_id")?)?
+            .select_child(string(&request.params, "thread_id")?)?
             .cursor()?;
         json!({"workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],"thread_id":cursor["thread_id"],
           "capabilities":["thread_integration","thread_tree","thread_history","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]})
@@ -207,17 +207,20 @@ pub fn enroll(
         result["capabilities"] = json!([]);
     } else {
         result["principal_id"] = json!(principal);
-        result["username"] = json!(workspace.primary().local_name());
+        result["username"] = json!(workspace.store().local_name());
         result["undo"] = json!("session_only");
     }
     Ok(result)
 }
 
-fn selected<'a>(workspace: &'a mut Workspace, params: &Value) -> Result<&'a mut workspace::Thread> {
+fn selected<'a>(
+    workspace: &'a mut Workspace,
+    params: &Value,
+) -> Result<workspace::WorkspaceSession<'a>> {
     if params.get("thread_id").is_some() {
-        workspace.thread(string(params, "thread_id")?)
+        workspace.select(string(params, "thread_id")?)
     } else {
-        Ok(workspace.primary_mut())
+        Ok(workspace.edit_primary())
     }
 }
 
@@ -234,7 +237,7 @@ pub fn review(
         "unsupported_protocol: expected version 1"
     );
     normalize(workspace, client, uid, principal, request)?;
-    let thread = selected(workspace, &request.params)?;
+    let mut thread = selected(workspace, &request.params)?;
     let before = thread.cursor()?;
     let child = thread.parent().is_some();
     let value = if request.method.is_integration() {
@@ -264,11 +267,8 @@ fn normalize(
     ensure!(p.is_object(), "invalid_params: expected object");
     let method = req.method;
     ensure!(
-        !matches!(
-            method,
-            Method::WorkspaceImport | Method::WorkspaceExport | Method::WorkspaceRecord
-        ),
-        "permission_denied: use offline administration"
+        !matches!(method, Method::WorkspaceRecord),
+        "permission_denied: service records are private"
     );
     if method == Method::DocumentOpen {
         ensure!(
@@ -319,7 +319,7 @@ pub fn scope_operation(
     }
     if let Some(expected) = p.get("workspace_id") {
         ensure!(
-            *expected == workspace.primary().cursor()?["workspace_id"],
+            *expected == workspace.cursor()?["workspace_id"],
             "workspace_mismatch: wrong workspace"
         )
     }
@@ -560,7 +560,7 @@ async fn run_owner(
     let (tx, mut calls) = mpsc::channel::<Call>(64);
     let principal = format!("uid:{uid}");
     let mut connections = HashMap::<String, std::sync::Weak<String>>::new();
-    let mut head = workspace.primary().cursor()?;
+    let mut head = workspace.cursor()?;
     let owner = async {
         let mut pending = Pending::new();
         loop {
@@ -714,7 +714,7 @@ async fn run_owner(
                 // A lost acknowledgement must not suppress a durable publication.
                 eprintln!("workspace client disconnected before acknowledgment");
             }
-            let next = workspace.primary().cursor()?;
+            let next = workspace.cursor()?;
             if head != next {
                 head = next;
                 invalidate(&events, "workspace.available", &head);

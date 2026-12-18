@@ -1018,31 +1018,6 @@ function M.redo()
   end
 end
 
-local function packet_file(path, export)
-  ensure_setup()
-  if not path or path == '' then
-    vim.ui.input({ prompt = export and 'New export file: ' or 'Workspace packet to import: ', completion = 'file' }, function(value)
-      if value and value ~= '' then
-        packet_file(value, export)
-      end
-    end)
-    return
-  end
-  path = vim.fn.fnamemodify(path, ':p')
-  if export then
-    state.workspace:export(path)
-  else
-    state.workspace:import(path)
-  end
-end
-
-function M.sync_export(path)
-  packet_file(path, true)
-end
-function M.sync_import(path)
-  packet_file(path, false)
-end
-
 function M.recover()
   ensure_setup()
   state.workspace:recover(source_buffer())

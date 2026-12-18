@@ -1286,39 +1286,28 @@ class AgentTaskTests(AgentFixture):
             [e["status"] for e in self.schedule_events()], ["running", "completed"] * 2
         )
 
-    def test_schedule_ignores_imports_and_stops_at_file_retirement(self):
+    def test_schedule_ignores_child_edits_and_stops_at_file_retirement(self):
         self.control(
             "activate",
             self.schedule(trigger=dict(kind="on_change", debounce_seconds=0)),
         )
-        self.disconnect()
-        offline = Client(self.root, self.root / "state")
-        self.addCleanup(offline.close)
-        replica = Client(self.root, self.root / "replica")
-        self.addCleanup(replica.close)
-        replica.request(
-            "workspace.import",
+        child = self.workspace.request(
+            "thread.fork",
             dict(
-                op_id=fixture_uuid("import"),
-                envelope=offline.request("workspace.export"),
+                op_id=fixture_uuid("child"),
+                version=self.workspace.request("thread.read")["version"],
             ),
         )
-        replica.request(
+        self.workspace.request(
             "document.replace",
             dict(
-                op_id=fixture_uuid("external"),
+                op_id=fixture_uuid("child-edit"),
+                thread_id=child["thread_id"],
                 document_id=self.file,
-                base_version=replica.request("thread.read")["version"],
-                text="imported",
+                base_version=child["version"],
+                text="child only",
             ),
         )
-        packet = replica.request("workspace.export")
-        for operation in ["incoming", "duplicate"]:
-            offline.request(
-                "workspace.import", dict(op_id=fixture_uuid(operation), envelope=packet)
-            )
-        offline.close()
-        self.connect()
         self.workspace.request(
             "document.retire",
             dict(

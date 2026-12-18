@@ -1,6 +1,6 @@
 # workspace
 
-A `Workspace` owns the replicated project state. It opens a primary
+A `Workspace` owns the shared project state. It opens a primary
 `Thread` and loads child Threads on demand. Each Thread has a Loro
 document, an immutable projection of its files and annotations, and a
 local undo history. Editing the workspace leaves project files and editor
@@ -65,24 +65,31 @@ renamed, disputed or reused after retirement.
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
 
 [WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
-same primary Thread UUID on every replica. [Thread::id](src/thread.rs)
-supplies the routing key, version prefix and input for deterministic Delta
-IDs on every Thread. During bootstrap the receiver derives the primary
-Thread ID from the incoming workspace identity before adopting it.
+primary Thread UUID. [Thread::id](src/thread.rs) supplies the routing key,
+version prefix and input for deterministic Delta IDs on every Thread.
 
-[ForkPoint](src/thread.rs) pins two checkouts as `Identifier<ThreadId>`.
-`parent` selects the source checkout. `child` selects the first checkout
-after the child commits its fork marker. Both pins stay fixed as either
-Thread advances. Checkout checks the Thread ID and the causal fork boundary
-independently.
+A Thread owns a `Vec<Delta>` in admission order. `Thread::deltas()` borrows
+this local sequence. A new Thread starts empty, even when its initial
+snapshot includes the parent's files and discussions. The initial checkout
+has no Delta. `Thread::parent()` encodes the entire edge.
 
-Each Thread owns one append-only [DeltaLog](src/history.rs) in SQLite.
-The log starts empty. A mutation or import appends the Deltas admitted on
-this Thread in the same transaction as the publication. Each Delta has one
-origin and one local position. A fork stores no inherited Delta rows.
+| Parent link | Meaning |
+| --- | --- |
+| `None` | Primary Thread |
+| `Some((parent, None))` | Child at its parent's initial checkout |
+| `Some((parent, Some(delta)))` | Child immediately after that local parent Delta |
 
-For a history query, `Thread::history_at` follows the parent pins and finds
-the last local position visible at each checkout. It places these ranges
+The middle case also covers a parent with inherited history and no local
+writes. The parent may advance later without changing any child's prefix.
+
+[WorkspaceStore](src/workspace.rs) owns the SQLite connection. For writes,
+`Workspace::edit_primary()` or `Workspace::select(id)` borrows the store and
+one Thread in a `WorkspaceSession`. On load, the store reconstructs the
+local sequence and checks its positions, identities and version chain
+against the checkpoint. No database handle is stored in a Thread.
+
+For a history query, [WorkspaceStore::history_at](src/history.rs) follows
+the parent links and finds the length of each included local prefix. It places these ranges
 in root-to-child order. Memory replays the same ranges and checks every
 citation against them. This walk reads fork metadata without opening the
 ancestors' Loro documents. The child's Loro snapshot still retains causal
@@ -95,31 +102,28 @@ at sequences 4 and 5 in `thread.history`. `thread.read` reports
 the two child Deltas. Each item retains its original ID and version tokens.
 
 [projection.rs](src/projection.rs) orders local content publications on
-one branch. A single import can merge concurrent operations into one
-publication. Use Delta metadata to inspect the actor, method, authored base
-and affected entities. A local publication sequence alone cannot recover
-the causal structure of concurrent edits.
+one branch. The content head can remain fixed across a service record.
+An offline edit can have an older authored base than the owner's previous
+head. Consult the Delta's base and authored versions for that distinction.
 
 ## How a mutation becomes visible
 
-Follow `Workspace::request` and `Thread::admit` in
+Follow `Workspace::request` and `WorkspaceSession::admit` in
 [workspace.rs](src/workspace.rs) for a document or annotation write.
 
 1. Route by `thread_id` and validate identifiers. Look up the operation
    fingerprint before mutating. A matching local receipt returns the saved
-   response. An operation known only through replication can return
-   `already_applied`. Different input with the same key fails with
+   response without appending a Delta. Different input with the same key fails with
    `idempotency_conflict`. Receipt keys must be canonical UUIDs.
 2. Save a rollback checkpoint. [mutation.rs](src/mutation.rs) parses typed
-   commands and [crdt.rs](src/crdt.rs) applies text changes. Local writes
-   create a Delta. Imports retain the original Deltas so repeated sync
-   does not manufacture more replicated work.
+   commands and [crdt.rs](src/crdt.rs) applies text changes. Each new mutation
+   creates one Delta.
 3. Commit operation metadata to Loro, validate the proposed projection
    and bound the response size. Export the checkpoint and incremental update.
 4. In an immediate SQLite transaction, update the head only if the previous
    version still matches. Persist the receipt, retained views, change record,
-   Deltas and any client chain or approval records.
-5. Publish the new in-memory projection after SQLite commits. On failure,
+   Delta and any client chain or approval records.
+5. Append the Delta and publish the projection after SQLite commits. On failure,
    restore changed Loro state from the checkpoint. Restoration can reset
    ephemeral undo stacks.
 
@@ -181,7 +185,7 @@ verified candidate for the current parent.
 ## Verification
 
 Run from the repository root. The process suite uses local grammar sources
-and independent replicas.
+and restarts the owner with a pending editor journal entry.
 
 ```sh
 cargo test --locked -p workspace

@@ -14,25 +14,6 @@ pub(super) struct AnchoredRange {
     anchors: Anchors,
 }
 
-impl AnchoredRange {
-    pub(super) fn verify_import(&self, history: &LoroDoc) -> Result<()> {
-        let frontier = self.version.frontiers();
-        // A replica may lack the authored checkout. Structural validation
-        // still applies, and resolution can report unavailable history.
-        if history.try_frontiers_to_vv(frontier)?.is_none() {
-            return Ok(());
-        }
-        match history.checkout(frontier) {
-            Ok(()) => {}
-            Err(loro::LoroError::SwitchToVersionBeforeShallowRoot) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-        let text = history.get_text(text_root(&self.document_id.to_string()));
-        self.anchors
-            .verify_at_origin(&text, self.bytes.clone(), &self.quote)
-    }
-}
-
 impl Thread {
     pub(super) fn original_range(
         &self,
@@ -124,43 +105,6 @@ impl Thread {
 mod tests {
     use super::*;
     use crate::test_support::TestWorkspace;
-
-    #[test]
-    fn import_rejects_a_different_occurrence_of_the_same_quote() -> Result<()> {
-        let mut source = TestWorkspace::new();
-        let file = source.create("notes.txt", "abcabc");
-        let document = string(&file, "document_id")?;
-        let annotation = source.request(Method::AnnotationCreate, json!({
-            "document_id":document, "version":file["version"], "start":0, "end":3, "body":"First"
-        }));
-        let id = string(&annotation, "annotation_id")?;
-        let thread = source.workspace.primary();
-        let second = serde_json::to_value(thread.original_range(&thread.doc, document, 3..6)?)?;
-        let forged = thread.doc.fork();
-        let mut record = require_record(&forged, "annotations", id)?;
-        record["original"]["origins"] = second["origins"].clone();
-        forged
-            .get_map(map_root("annotations"))
-            .insert(id, serde_json::to_string(&record)?)?;
-        forged.commit();
-        let version = Version::current(thread.id(), &forged);
-        let mut envelope = source.export();
-        envelope["version"] = json!(version);
-        envelope["data"] = BASE64.encode(forged.export(ExportMode::Snapshot)?).into();
-
-        let mut receiver = TestWorkspace::new();
-        let before = receiver.workspace.primary.current_version();
-        let error = receiver
-            .workspace
-            .request(
-                Method::WorkspaceImport,
-                json!({"op_id":uuid(), "envelope":envelope}),
-            )
-            .expect_err("forged origins");
-        assert!(error.to_string().contains("anchor differs"), "{error:#}");
-        assert_eq!(receiver.workspace.primary.current_version(), before);
-        Ok(())
-    }
 
     #[test]
     fn historical_anchor_preserves_wire_shape_and_validates_native_ids() -> Result<()> {

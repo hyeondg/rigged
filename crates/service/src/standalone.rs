@@ -25,7 +25,7 @@ pub fn semantic_request(
                 semantics.bind_document(document_id, language)?;
             }
             // A local parser selection changes an index projection only. It
-            // neither rewrites replicated text nor loads executable code.
+            // neither rewrites shared text nor loads executable code.
             let mut profile = serde_json::to_value(
                 Projection {
                     workspace,
@@ -81,9 +81,9 @@ async fn prepare(
     let mut primary_change = false;
     let mut child_change = None;
     let mut result = if method == Method::Hello {
-        json!({"name":"teammates","protocol_version":PROTOCOL_VERSION,"username":workspace.primary().local_name(),"root":workspace.root(),
+        json!({"name":"teammates","protocol_version":PROTOCOL_VERSION,"username":workspace.store().local_name(),"root":workspace.root(),
             "version":env!("CARGO_PKG_VERSION"),
-            "capabilities":["thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","replicated_documents","positional_annotations","native_selection_context","local_symbol_context","semantic_resolution","runtime_tree_sitter"]})
+            "capabilities":["thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","edit_local","positional_annotations","native_selection_context","local_symbol_context","semantic_resolution","runtime_tree_sitter"]})
     } else if method.is_semantic() {
         semantic_request(workspace, &mut services.semantics, request, true)?
     } else if method.is_integration() {
@@ -93,7 +93,7 @@ async fn prepare(
             if thread == workspace.primary().id().to_string() {
                 primary_change = true;
             } else {
-                child_change = Some(workspace.child(thread)?.cursor()?);
+                child_change = Some(workspace.select(thread)?.cursor()?);
             }
         }
         result
@@ -118,7 +118,7 @@ async fn prepare(
             .send(protocol::notification("thread.available", cursor))
             .await?;
     } else if primary_change {
-        let head = workspace.primary().cursor()?;
+        let head = workspace.cursor()?;
         output
             .send(protocol::notification(
                 "workspace.changed",

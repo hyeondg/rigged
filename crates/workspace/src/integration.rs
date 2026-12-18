@@ -53,7 +53,7 @@ impl Approval<'_> {
     }
 }
 
-impl Thread {
+impl WorkspaceStore {
     pub(super) fn integration_id(&self, delta: &str) -> Result<Option<String>> {
         Ok(self
             .connection
@@ -102,7 +102,7 @@ impl Workspace {
         if method == Method::IntegrationPrepare {
             return self.prepare_integration(input, store.as_deref());
         }
-        let parent = self.thread(target)?;
+        let mut parent = self.select(target)?;
         if method == Method::IntegrationList {
             let file = string(input, "file_id")?;
             let after = input
@@ -137,7 +137,7 @@ impl Workspace {
                         parent.receipt(id)?.is_none(),
                         "invalid_state: comparison already committed"
                     );
-                    parent.connection.execute(
+                    parent.store.connection.execute(
                         "INSERT OR IGNORE INTO rejected_integrations(candidate_id) VALUES (?)",
                         [id],
                     )?;
@@ -168,7 +168,7 @@ impl Workspace {
                     "invalid_params: use LF text and remove conflict markers"
                 );
                 candidate["resolved_from"] = id.into();
-                candidate["resolver"] = json!(parent.local_actor());
+                candidate["resolver"] = json!(parent.store.local_actor());
                 candidate["text"] = text.into();
                 candidate["status"] = "resolved".into();
                 candidate["conflicts"] = json!([]);
@@ -189,10 +189,9 @@ impl Workspace {
         let child = self.child(source)?;
         let origin = child.parent().context("missing child")?;
         ensure!(
-            origin.uuid.to_string() == target,
+            origin.0.to_string() == target,
             "thread_mismatch: select a direct child of this target"
         );
-        let fork = origin.version.clone();
         let incoming = child.live_file(file)?;
         let mut draft = Value::Null;
         let incoming_text = if let Some(id) = optional_string(input, "proposal_id")? {
@@ -211,14 +210,19 @@ impl Workspace {
         } else {
             incoming.text()
         };
-        let source_deltas = child
-            .deltas
-            .document_edits(&child.connection, incoming.id, 1025)?;
+        let source_deltas: Vec<_> = child
+            .deltas()
+            .iter()
+            .filter(|delta| delta.file_id() == Some(incoming.id) && delta.method().is_document())
+            .take(1025)
+            .map(Delta::id)
+            .collect();
+        let fork = self.store.parent_checkout(origin.0, origin.1)?;
         ensure!(
             source_deltas.len() <= 1024,
             "budget_exceeded: too many source edits"
         );
-        let parent = self.thread(target)?;
+        let parent = self.select(target)?;
         let base = parent.document_at(&Identifier {
             uuid: incoming.id,
             version: fork,
@@ -252,9 +256,9 @@ impl Workspace {
     }
 }
 
-impl Thread {
+impl WorkspaceSession<'_> {
     fn changed_children(&self, target: &str, file: &str, after: usize) -> Result<Value> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.store.connection.prepare(
             "SELECT f.thread_id FROM thread_forks f
              WHERE f.parent_id=?1
                AND NOT EXISTS (SELECT 1 FROM integrations WHERE source=f.thread_id)
@@ -274,7 +278,8 @@ impl Thread {
         items.truncate(50);
         Ok(json!({"items":items,"done":done,"next":after+items.len()}))
     }
-
+}
+impl Thread {
     fn live_file(&self, file: &str) -> Result<DocumentView> {
         let document = self.document(file, None)?;
         ensure!(
@@ -303,7 +308,8 @@ impl Thread {
         );
         Ok(())
     }
-
+}
+impl WorkspaceSession<'_> {
     fn save_candidate(&self, mut body: Value) -> Result<Value> {
         let text = string(&body, "text")?;
         if body["status"] != "conflict" {
@@ -321,7 +327,7 @@ impl Thread {
         let id = stable_uuid("candidate", &encoded).to_string();
         body["candidate_id"] = id.clone().into();
         let candidate = checked(body)?;
-        self.connection.execute(
+        self.store.connection.execute(
             "INSERT INTO integration_candidates(id,target,source,file_id,body) VALUES (?,?,?,?,?)
             ON CONFLICT(id) DO NOTHING",
             params![
@@ -337,6 +343,7 @@ impl Thread {
 
     fn load_candidate(&self, id: &str) -> Result<Value> {
         let bytes: String = self
+            .store
             .connection
             .query_row(
                 "SELECT body FROM integration_candidates WHERE id=? AND target=?",
@@ -359,7 +366,7 @@ impl Thread {
     }
 
     fn rejected(&self, candidate: &Value) -> Result<bool> {
-        Ok(self.connection.query_row(
+        Ok(self.store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM rejected_integrations WHERE candidate_id IN (?,?))",
             params![
                 candidate["candidate_id"].as_str(),
@@ -375,7 +382,7 @@ impl Thread {
             "stale_approval: comparison rejected"
         );
         let source = string(candidate, "source_thread_id")?;
-        let (head, closed): (String, bool) = self.connection.query_row(
+        let (head, closed): (String, bool) = self.store.connection.query_row(
             "SELECT h.version,EXISTS(SELECT 1 FROM integrations WHERE source=h.thread_id)
             FROM thread_heads h JOIN thread_forks f USING(thread_id) WHERE h.thread_id=? AND f.parent_id=?",
             params![source, self.id().to_string()],
@@ -391,7 +398,7 @@ impl Thread {
             "stale_approval: Thread advanced, prepare another comparison"
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
-            let pending = task::draft_is_reviewable(&self.connection, proposal)?;
+            let pending = task::draft_is_reviewable(&self.store.connection, proposal)?;
             ensure!(pending, "stale_approval: draft no longer available");
         }
         Ok(())
@@ -399,6 +406,7 @@ impl Thread {
 
     fn verification(&self, id: &str) -> Result<Option<(String, Value)>> {
         let saved: Option<(String, String)> = self
+            .store
             .connection
             .query_row(
                 "SELECT id,evidence FROM integration_checks WHERE candidate_id=?",
@@ -463,7 +471,7 @@ impl Thread {
             "content_hash":result.content_hash,"byte_length":result.rope().len()});
         let encoded = serde_json::to_string(&evidence)?;
         let verification = stable_uuid("verification", &encoded).to_string();
-        self.connection.execute(
+        self.store.connection.execute(
             "INSERT INTO integration_checks(id,candidate_id,evidence) VALUES(?,?,?)
             ON CONFLICT(id) DO NOTHING",
             params![verification, id, encoded],
@@ -473,6 +481,7 @@ impl Thread {
 
     fn receipt(&self, id: &str) -> Result<Option<Value>> {
         let saved: Option<String> = self
+            .store
             .connection
             .query_row(
                 "SELECT receipt FROM integrations WHERE candidate_id=?",
@@ -499,6 +508,7 @@ impl Thread {
         let verification = string(input, "verification_id")?;
         let operation = self.qualified_operation_id(input)?.to_string();
         if let Some(saved) = self
+            .store
             .connection
             .query_row(
                 "SELECT receipt FROM integrations WHERE op_id=?",
@@ -525,14 +535,14 @@ impl Thread {
         let approval = Approval {
             candidate,
             verification,
-            approver: self.local_actor(),
+            approver: self.store.local_actor(),
         };
         let run = candidate["draft"]["run_id"].as_str();
         let actor = if candidate["status"] == "clean" && candidate["draft"]["actor_id"].is_string()
         {
-            self.draft_actor(&candidate["draft"])?
+            self.store.draft_actor(&candidate["draft"])?
         } else {
-            self.local_actor()
+            self.store.local_actor()
         };
         let edit = json!({"thread_id":self.id(),"op_id":input["op_id"],"document_id":candidate["file_id"],
             "base_version":candidate["target_version"],"text":candidate["text"],"origin":"agent/integration",

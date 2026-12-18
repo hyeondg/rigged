@@ -1,4 +1,4 @@
-# Implemented replicated workspace
+# Workspace ownership and editor synchronization
 
 This document describes the code in this repository. The earlier architecture
 and reference SQL files describe broader research directions; they are not the
@@ -12,8 +12,6 @@ flowchart TD
     N[Neovim client] --> O[Workspace owner]
     A[ACP client] --> B[ACP adapter]
     B --> O
-    P[Peer replica] --> I[Validated packet import]
-    I --> O
     O --> W[Loro project state]
     O --> R[ACP agent process]
     R --> T[Tools and durable receipts]
@@ -26,17 +24,11 @@ flowchart TD
     X --> N
 ```
 
-The JSONL service is the single owner of local workspace and run state. It holds
-an external database ownership lock, services requests serially, and executes
-model futures in supervised tasks. Model tasks communicate through channels;
-they do not borrow SQLite connections or mutate text directly. A durable tool
-result or prepared model request includes a one-shot acknowledgement. The
-producer waits until the owner has committed its event.
-
-The ACP adapter owns a separate JSON-RPC stdio connection. With `--socket`
-it connects to the persistent owner. The standalone `--db` option retains
-the child transport for compatibility. ACP is the editor/agent session boundary.
-Replicated text and annotations remain Teammates extension operations.
+A single owner serializes workspace writes under an exclusive database
+ownership lock. Neovim and VS Code keep their own edit journals. Shared
+clients obtain a pinned snapshot and consume the change stream. Agent
+sessions use ACP v2. [The provider](../acp-provider.md) exposes scoped
+workspace operations to authorized callers.
 
 ## Identities and versions
 
@@ -44,7 +36,7 @@ Replicated text and annotations remain Teammates extension operations.
 typed `Identifier` couples one entity with its observed checkout. The
 `Version` carries the owning Thread ID and Loro state frontiers. A file edit
 advances the frontier and preserves the document ID. A metadata write may
-advance the replication version while the latest content node stays fixed.
+advance the Thread version while the latest content node stays fixed.
 
 `DocumentView::identifier()` captures a pin without retaining a buffer.
 `Thread::document_at(&pin)` reopens it after Thread ID and lineage checks.
@@ -52,7 +44,7 @@ The original document can be shared by several views.
 
 | Value | Meaning | Persisted representation |
 | --- | --- | --- |
-| Workspace ID | Identity shared by a replication group | Workspace ID in the envelope and an immutable Loro identity record |
+| Workspace ID | One project and its Thread tree | Workspace state and an immutable Loro identity record |
 | Document ID | Logical file identity, independent of path | Document ID in the document catalog |
 | Replica ID | Durable identity of one local executor/database | Replica ID in `workspace_meta` |
 | Loro peer ID | Native operation-producing identity | Fresh native peer on startup and on canonical agent forks |
@@ -62,7 +54,7 @@ The original document can be shared by several views.
 | Operation ID | Idempotency identity for one mutation | Operation ID bound to the request fingerprint and result receipt |
 | Occurrence ID | A declaration in one parse and view | Digest of document, version, syntax kind, and byte range |
 | Tracked symbol ID | Identity introduced for an annotation's tracked owner | Introduction-operation identity, independent of name/path/body hashes |
-| Assignment ID | Explicit execution request with one executor | UUID and immutable replicated assignment record |
+| Assignment ID | Explicit execution request with one executor | UUID and immutable assignment record |
 
 The tracked symbol ID currently belongs to an annotation's tracking record.
 The implementation does not yet maintain a project-wide canonical registry
@@ -70,15 +62,13 @@ that unifies independently introduced symbol identities.
 
 Replica IDs, authors, native peer IDs, and run IDs have different roles. An
 `author` string is provenance data, not a credential or a direct-edit grant.
-Never copy a live database to create a second executor: bootstrap a distinct
-database using a replication packet, which preserves its distinct replica ID.
-
-An acknowledged version describes the operations known to that replica. It is
-not a claim that every disconnected peer's latest operation has been observed.
+The database identity scopes streams and local actors. An acknowledged
+version covers changes accepted by the owner. A disconnected editor may
+have additional work in its journal.
 
 ## Authoritative and derived data
 
-One `LoroDoc` represents a project. Named text containers store document text;
+Each loaded Thread owns one `LoroDoc`. Named text containers store document text;
 named maps store immutable catalog and discussion records. Cross-file reads can
 therefore pin a single retained project frontier.
 
@@ -100,7 +90,7 @@ A [Document](../../crates/workspace/src/document.rs) binds the full document
 ID to a Zed `BufferSnapshot`. Zed’s local buffer ID is a nonzero 64-bit
 handle scoped to that document. The full ID addresses the Loro container.
 The snapshot’s Rope shares unchanged SumTree nodes across local edits.
-On restart, import or checkout, the owner projects the visible Loro text
+On restart or checkout, the owner projects the visible Loro text
 at the requested frontier. Identical text can reuse the previous snapshot.
 Parser nodes, rope leaves, SQLite sequences, paths, and
 Neovim changedticks never serve as durable annotation identities.
@@ -122,7 +112,7 @@ must fall between Unicode scalar values. A batch's ranges address its captured
 base text and must not overlap. The owner passes byte ranges and borrowed
 replacement strings to Zed’s `Buffer::snapshot_with_edits`. For replacements
 containing a lone carriage return, the owner edits the Zed Rope directly
-to preserve the original bytes. The [replication layer](../../crates/workspace/src/crdt.rs) applies
+to preserve the original bytes. The [editing layer](../../crates/workspace/src/crdt.rs) applies
 the same ranges in descending order to Loro and verifies the postimage.
 Whole-file replacements use Loro’s refined diff to retain insertion IDs.
 After a detached edit rejoins the head, the merged text determines the
@@ -136,7 +126,8 @@ avoids treating an ABA change as an unchanged preimage.
 Each accepted operation records:
 
 ```text
-workspace_state:   full native snapshot, current frontier, workspace ID
+workspace_state or thread_heads: native snapshot and current frontier
+thread_deltas:     local position, Delta ID, metadata and publication link
 workspace_changes: operation ID, method, before/after frontiers, native update
 workspace_receipts: operation ID, canonical request fingerprint, exact result
 workspace_views:   retained observed frontiers
@@ -144,15 +135,19 @@ workspace_views:   retained observed frontiers
 
 These writes share one SQLite transaction. A failure restores the in-memory
 checkpoint; a retry with the same ID and parameters returns the durable receipt.
-The same ID with different parameters fails. Text-only export is insufficient
-for these guarantees and is not used as a replication format.
+The same ID with different parameters fails.
 
-Full-history packets are explicit JSON envelopes containing a native snapshot.
-Import validates the embedded workspace identity, causal completeness,
-document/cursor ownership, immutable-record preservation, and claim dependencies
-on an isolated fork before changing live state. An empty database may join an
-existing workspace. A nonempty unrelated workspace cannot be overwritten by an
-import. Import receipts remain local and do not generate synchronization loops.
+Each Thread owns only its local Deltas. The workspace store persists one
+Delta per mutation. A fork records the parent Thread and optional Delta,
+then begins with an empty log. See [Thread history](teammates.md#snapshots-on-one-thread).
+
+For example, an editor queues an insertion at the end of `abc` while another
+editor adds a prefix. On reconnect the owner checks the offline edit's
+sequence, base, byte boundaries and hashes, applies it at its observed
+frontier, then returns to the latest Loro state to merge the prefix.
+The next queued edit can cite `previous_op` to continue from the authored
+result. If the acknowledgement is lost, retrying the same operation returns
+its receipt without duplicating the insertion. See [shared editing](../shared-server.md).
 
 ## Positional annotations
 
@@ -181,7 +176,7 @@ struct AnnotationRecord {
 }
 ```
 
-The encoded native cursors survive serialization and replication. Compressed
+The encoded native cursors survive serialization and restart. Compressed
 original insertion spans establish whether original characters survive.
 The live selected span begins and ends at surviving original characters:
 insertions outside its two boundaries are excluded, while insertions inside it
@@ -207,7 +202,7 @@ document languages using its filetype mappings. Standalone and ACP clients can
 provide the same manifest with exact-path, filename, and extension associations.
 There is no production table of languages or syntax-node kinds and no embedded
 language grammar. Only local startup configuration can load a native library;
-replicated records and agent tools cannot introduce executable parsers.
+workspace records and agent tools cannot introduce executable parsers.
 
 Definition queries use Tree-sitter's `@definition.<kind>` and `@name` tagging
 convention, with an optional `@body` capture. Neovim discovers `teammates.scm` or
@@ -272,8 +267,8 @@ across a delete-and-insert code move.
 ## Agent context and execution
 
 The editors send explicit assignments and selection questions over the
-[ACP v2 jobs extension](../../crates/automation/README.md). Workspace
-replication, imports and annotation replay cannot dispatch agents.
+[ACP v2 jobs extension](../../crates/automation/README.md). Restoring a
+workspace or reading annotations cannot dispatch agents.
 Agent tools operate on a pinned document and version. The complete
 UTF-8 text determines the content hash, including a final newline.
 
@@ -311,7 +306,7 @@ Paths changed remotely pause the old attachment. Files are not automatically
 renamed or saved.
 
 `TeammatesUndo` uses per-document Loro undo managers for local user text during the
-current service session. Metadata, other documents, imported peer changes, and
+current service session. Metadata, other documents, other editors’ changes, and
 canonical agent changes are excluded. Undo effects persist; undo stacks do not
 survive restart. Native Neovim undo is an ordinary new text edit and is not
 advertised as collaborative selective undo.
@@ -320,7 +315,7 @@ advertised as collaborative selective undo.
 
 Documents are limited to 1 MiB. Annotation bodies and selected original evidence
 are limited to 64 KiB. Pinned annotation context is limited to 2 MiB. Protocol
-frames and full-history packet envelopes must fit 8 MiB. Oversized admission
+frames must fit 8 MiB. Oversized admission
 returns an error rather than terminating the sidecar. Large-history incremental
 transport, compaction, network relays, project-wide symbol identity, LSP-assisted
 refactor mapping, multi-file proposals, and ACP process resumption are not

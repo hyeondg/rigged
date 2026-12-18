@@ -32,7 +32,7 @@ impl UndoState {
     }
 }
 
-impl Thread {
+impl WorkspaceSession<'_> {
     pub(super) fn open_document(
         &mut self,
         path: &Path,
@@ -60,9 +60,9 @@ impl Thread {
         let text = match seed {
             Some(text) => text.to_owned(),
             None => {
-                let source = fs::canonicalize(self.context.root.join(path))
+                let source = fs::canonicalize(self.store.root.join(path))
                     .context("invalid_params: missing file; provide initial text")?;
-                if !source.starts_with(&self.context.root) {
+                if !source.starts_with(&self.store.root) {
                     bail!("invalid_params: file resolves outside the project root");
                 }
                 fs::read_to_string(source)
@@ -99,13 +99,13 @@ impl Thread {
         &mut self,
         id: &str,
         edit: LocalEdit<'_>,
-        delta: &mut thread::Delta,
+        delta: &mut thread::DeltaMetadata,
         staged: &mut Option<Arc<Document>>,
     ) -> Result<Value> {
         let client = edit.client.to_string();
         let seq = edit.sequence;
         let thread_id = self.id().to_string();
-        let previous: i64 = self.connection.query_row(
+        let previous: i64 = self.store.connection.query_row(
             "SELECT coalesce(max(chain_sequence),0) FROM shared_operations
              WHERE thread_id=? AND client=? AND document_id=? AND authored_version IS NOT NULL",
             params![thread_id, client, id],
@@ -115,7 +115,7 @@ impl Thread {
             bail!("dependency: expected sequence {}", previous + 1)
         }
         let base = match edit.base {
-            EditBase::Previous(dependency) => self.connection.query_row(
+            EditBase::Previous(dependency) => self.store.connection.query_row(
                 "SELECT authored_version FROM shared_operations
                  WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",
                 params![thread_id,client,id,dependency,previous],
@@ -125,7 +125,7 @@ impl Thread {
         };
         let authored_base = Version::parse(&base)?;
         let base_frontiers = authored_base.checked_frontiers(self.id())?;
-        let retained: bool = self.connection.query_row(
+        let retained: bool = self.store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
             [&base],
             |r| r.get(0),
@@ -133,7 +133,7 @@ impl Thread {
         if !retained {
             bail!("unavailable_history: unknown retained view")
         }
-        let owned: bool = self.connection.query_row(
+        let owned: bool = self.store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
               OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=? AND thread_id=?)
               OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND initial_version=?)",
@@ -168,7 +168,8 @@ impl Thread {
         delta.record_edit(authored_base, authored);
         Ok(view)
     }
-
+}
+impl Thread {
     pub(super) fn apply_edits(
         &mut self,
         mut edits: Vec<Edit<'_>>,
@@ -238,7 +239,7 @@ impl Thread {
         if let Some(branch) = agent_branch {
             self.doc.import_with(
                 &branch.export(ExportMode::updates(&self.doc.oplog_vv()))?,
-                "teammates/import",
+                "teammates/agent",
             )?;
         }
         self.pause_undo();
@@ -410,56 +411,27 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn offline_edits_converge_and_survive_duplicate_import_and_restart() {
-        let mut a = TestWorkspace::new();
-        let doc = a.create("main.rs", "abc");
-        let id = doc["document_id"].as_str().unwrap();
-        let mut b = TestWorkspace::new();
-        b.import(a.export());
-        a.edit(id, 1..1, "α");
-        b.edit(id, 1..1, "한");
-        let from_a = a.export();
-        let from_b = b.export();
-        a.import(from_b.clone());
-        b.import(from_a);
-        assert_eq!(a.read(id).text(), b.read(id).text());
-        assert!(a.read(id).text().contains('α'));
-        assert!(a.read(id).text().contains('한'));
-        let before = a.read(id).text();
-        a.import(from_b);
-        assert_eq!(a.read(id).text(), before);
-        let replica = a.workspace.primary.replica_id();
-        a.restart();
-        assert_eq!(a.read(id).text(), before);
-        assert_eq!(a.workspace.primary.replica_id(), replica);
-        assert_ne!(
-            a.workspace.primary.replica_id(),
-            b.workspace.primary.replica_id()
-        );
-    }
-
-    #[test]
     fn invalid_or_stale_edits_are_atomic() {
         let mut a = TestWorkspace::new();
         let doc = a.create("a.txt", "a🙂b");
         let id = doc["document_id"].as_str().unwrap();
-        let before = a.export();
+        let before = a.workspace.primary().current_version();
         let bad = a.workspace.request(
             Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","invalid-boundary"),"document_id":id,
             "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}),
         );
         assert!(bad.unwrap_err().to_string().contains("UTF-8"));
-        assert_eq!(before, a.export());
+        assert_eq!(before, a.workspace.primary().current_version());
         a.edit(id, 0..1, "x");
-        let before = a.export();
+        let before = a.workspace.primary().current_version();
         let stale = a.workspace.request(
             Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","stale"),"document_id":id,
             "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"z"}]}),
         );
         assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));
-        assert_eq!(before, a.export());
+        assert_eq!(before, a.workspace.primary().current_version());
         assert_eq!(a.read(id).text(), "x🙂b");
         a.edit(id, 0..1, "a");
         assert_eq!(a.read(id).text(), "a🙂b");
@@ -475,14 +447,12 @@ mod tests {
     }
 
     #[test]
-    fn selective_undo_excludes_other_documents_metadata_and_imported_edits() {
+    fn selective_undo_excludes_other_documents_and_metadata() {
         let mut a = TestWorkspace::new();
         let first = a.create("first.txt", "A");
         let second = a.create("second.txt", "B");
         let first_id = first["document_id"].as_str().unwrap();
         let second_id = second["document_id"].as_str().unwrap();
-        let mut b = TestWorkspace::new();
-        b.import(a.export());
         a.edit(first_id, 1..1, "local");
         a.edit(second_id, 1..1, "other");
         let annotation = a.request(
@@ -490,10 +460,8 @@ mod tests {
             json!({"document_id":first_id,
             "version":a.read(first_id).version,"start":0,"end":1,"body":"Keep this"}),
         );
-        b.edit(first_id, 0..0, "remote");
-        a.import(b.export());
         a.request(Method::DocumentUndo, json!({"document_id":first_id}));
-        assert_eq!(a.read(first_id).text(), "remoteA");
+        assert_eq!(a.read(first_id).text(), "A");
         assert_eq!(a.read(second_id).text(), "Bother");
         assert!(
             a.workspace
@@ -502,7 +470,7 @@ mod tests {
                 .is_ok()
         );
         a.request(Method::DocumentRedo, json!({"document_id":first_id}));
-        assert_eq!(a.read(first_id).text(), "remoteAlocal");
+        assert_eq!(a.read(first_id).text(), "Alocal");
         a.restart();
         assert!(
             a.workspace

@@ -29,10 +29,10 @@ The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
 [018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 8.
 [019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
-schema 8. Stored versions and deterministic Delta IDs use the originating
+schema 9. Stored versions and deterministic Delta IDs use the originating
 Thread ID, including for the primary Thread. The owner rejects earlier
 workspace schemas before applying any store migration. Start a new database
-and editor journals for schema 8. Preserve the original database with its WAL
+and editor journals for schema 9. Preserve the original database with its WAL
 and matching binary if you need access to earlier history.
 
 [020_document_snapshots.sql](../../migrations/020_document_snapshots.sql)
@@ -93,12 +93,14 @@ cargo test --locked -p teammates --test schema
   read receipt.
 - [fork.rs](src/fork.rs) persists a `StagedFork` inside the caller's
   transaction. It inserts the fork point, checkpoint and metadata. The
-  parent checkout in `thread_forks` is the only link to parent history.
+  pair `(parent_id, parent_delta_id)` identifies the inherited prefix.
+  A null Delta selects the parent’s initial checkout. The composite
+  foreign key prevents a fork from citing another Thread’s Delta.
   A dependent run and its fork can commit together.
-- [DeltaLog](../workspace/src/history.rs) appends one row per admitted
+- [append_delta](../workspace/src/history.rs) appends one row per admitted
   Delta to `thread_deltas`. The unique `(thread_id, position)` key orders
   each Thread from 1. The global `sequence` drives the scheduler, and
-  `change_sequence` identifies the publication that admitted the Delta.
+  the unique `change_sequence` links a Delta to its publication.
   A fork starts with zero Delta rows.
 - [schedule.rs](src/schedule.rs) stores versioned responsibility plans and
   occurrence slots. Weekly schedules use IANA zones and ISO weekdays.

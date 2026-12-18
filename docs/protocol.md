@@ -98,8 +98,8 @@ and `teammates provider --socket PATH` connect to this one owner. See
 same v1 envelope and 8 MiB limit as the stdio transport below.
 
 The Unix listener requires a private owner directory and a matching Linux peer
-UID. Each local editor has workspace and review authority. The server supplies author and origin. Native
-import, export, service records and executable configuration are unavailable
+UID. Each local editor has workspace and review authority. The server supplies author and origin. Private
+service records and executable configuration are unavailable
 on the endpoint. SSH stream-local forwarding preserves the wire protocol.
 
 For [WebSocket access](shared-server.md#websocket-access), upgrade
@@ -212,19 +212,19 @@ discussion grants and cannot enumerate the owner's history.
 
 | Item field | Meaning |
 | --- | --- |
-| `delta_id`, `method` | Stable identity across retries and replication, and the originating Workspace method. New local mutation receipts include the ID. |
+| `delta_id`, `method` | Stable identity across retries and restarts, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
 | `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
-| `before_version`, `after_version` | The owner's versions around local integration. Multiple imported Deltas can share this pair. |
-| `sequence`, `source` | Local admission order and provenance (`local` or `imported`). Use the native versions for causal relationships. |
+| `before_version`, `after_version` | The owner's versions immediately before and after admitting this Delta. |
+| `sequence` | Position in the selected history, including the inherited prefix. Use the native versions for causal relationships. |
 
 The `kind` field carries one of two roles, `human` or `agent`. Only an agent
 can have a parent. Actors without a parent omit `parent_id`.
-The parent link describes delegation. It grants no permissions. Imported
-identities and historical records cannot confer local authority.
+The parent link describes delegation. It grants no permissions. Historical
+records cannot confer local authority.
 
 Editor access is separate from tool permissions. The private owner can
 invoke editor methods. Shared connections can list and read shared resources.
@@ -252,17 +252,14 @@ a display name or supplying an `actor` parameter cannot change attribution.
 For a committed proposal the Agent is the author of the edit. Follow its
 `run_id` to the task events and their `task_id` to the Human assignment.
 
-Migration keeps earlier receipts unchanged and leaves unverifiable fields
-null. A historical bulk import remains a single receipt. On new imports,
-previously unseen operations are indexed once. Imported identities describe
-the sender's claims and confer no local authority. Reading or importing
-history never dispatches work.
-
 ### Thread trees and Worktrees
 
-The owner advertises `thread_tree`. The default Thread adopts the original
-version format and keeps its existing change feed. A child has an immutable
-`parent` link containing the parent Thread ID and fork version. The owner
+The owner advertises `thread_tree`. The primary has `parent: null`.
+A child's immutable `parent` contains `thread_id` and a nullable `delta_id`.
+A null Delta selects the parent's initial checkout, even if that checkout
+already inherits history. A non-null Delta selects the parent immediately
+after that local mutation. The response includes the corresponding
+`parent.version` for document reads. The owner
 issues a new version token for the child, even when both views contain
 identical text. Versions from another Thread are invalid.
 
@@ -287,10 +284,11 @@ following inputs reproduce the primary Thread test in
 | Operation ID | `815b6a67-9450-55f4-b152-99850cdf8f00` |
 | Delta ID | `cfa0b971-39b9-8242-9c6d-d2845ab9c4ba` |
 
-On import the owner checks the version against the selected Thread and
-the received snapshot. Each new operation must belong to that Thread.
-The owner verifies its Delta ID, base and authored versions, and their
-causal order. Inherited operations retain their original Thread IDs.
+Each new mutation publishes one Delta on the selected Thread. A fork creates
+an empty local sequence. The owner reconstructs inherited prefixes by following
+the stored parent links. Retrying a completed operation returns its original
+receipt without appending anything. An offline edit can merge with concurrent
+text and still occupies exactly one local position.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
@@ -310,7 +308,7 @@ and `revision` and pass `next` as `offset` until `done`. A fork or publication
 changes the revision. On `resnapshot`, restart at offset zero.
 
 Each `thread.ancestry` item contains the child's `thread_id` and
-`initial_version`, the exact `parent` pair (`thread_id`, `version`), and
+`initial_version`, the `parent` link (`thread_id`, `delta_id`, `version`), and
 `inherited_through`. The child's `initial_version` stays fixed at its first
 checkout. When `done` is false, pass `next` as the next `thread_id` on an
 unbound owner connection. Both methods default to 64 items and clamp
@@ -326,9 +324,8 @@ after Delta 5. Reading C's ancestry yields C → B at 5, followed by B → A
 at 3. Neither edge follows later edits. `thread.read` and `thread.history`
 on C return the direct parent and `inherited_through: 5`. Set `after` to 5
 to read only changes made in C. To access an inherited Delta at its own
-checkpoint, use its `origin_thread_id` and `after_version`. A publication
-can contain several Deltas, so a sequence number alone cannot identify a
-forkable checkpoint.
+checkpoint, use its `origin_thread_id` and `after_version`. Each Delta identifies one publication. A history
+sequence is relative to the selected view and cannot serve as a version.
 
 For example, to compare a proposed edit with its source, read the parent
 with `thread.read`, then call `thread.fork` with that version. Historical
@@ -365,11 +362,9 @@ and stream. Default subscriptions continue to receive `workspace.available`.
 
 **Scope.** The initial Worktree covers one root and registered text only.
 Provide an explicit seed for child `document.open`. The owner never checks
-out files during a fork. Child execution, shared guest grants, default
-language services and merge approval remain unavailable. Offline
-administration can exchange snapshots between replicas of the same child
-with a common fork checkpoint. The envelope and native ancestry must agree.
-A child packet cannot bootstrap a sibling or publish into its parent.
+out files during a fork. An offline editor resubmits `document.edit_local`
+on the original Thread. To move a reviewed child change to its parent,
+use the integration workflow.
 
 ### Thread Memory
 
@@ -427,8 +422,7 @@ of identity.
   and publication version. Use that tuple to reopen the source. After
   rebinding, the cited File ID may differ from the hit's. The owner
   includes available matching, latest and creation receipts, deduplicated
-  by Delta ID per hit. Imported attribution
-  remains a claim. For the complete sequence use `thread.history`.
+  by Delta ID per hit. For the complete sequence use `thread.history`.
 - The response includes `coverage` for each requested view with the
   inclusive history bound `through`. For search, compare `indexed_files`,
   `definition_coverage` and `reference_coverage` with `active_files`.
@@ -695,7 +689,7 @@ nor WebSocket guests can authorize a transfer.
 The private owner advertises `responsibilities` over JSONL and its local
 socket. WebSocket members cannot create, inspect or activate rules. A rule
 belongs to one Thread, one File ID and one configured Agent. Forking
-a Thread or exporting a workspace carries no schedule or credential.
+a Thread carries no schedule or credential.
 Set `allow_schedules` on the owner profile to opt in. It defaults to false.
 `_teammates/jobs.actors` reports this permission, `allow_drafts` and the profile revision.
 
@@ -752,7 +746,7 @@ For the answer, use `_teammates/jobs.get` with `run_id` and `run_thread_id` as i
 | `manual` | Only supervised runs. |
 | `interval` | Positive integer `every_seconds` up to 4,294,967,295. First due one interval after activation. Later times stay aligned to that anchor. |
 | `weekly` | IANA `timezone`, ISO `weekday` from Monday 1 to Sunday 7, `hour` 0–23, `minute` 0–59. Skip a nonexistent local time and use the first instant of a repeated one. |
-| `on_change` | `debounce_seconds` from 0 to 86,400. Observe local edits, replacements, renames, undo, redo and retirement on the selected Thread and File ID. The newest matching Delta pins the input. Ignore imports, historical indexing, other files, forks and duplicate deliveries. Retirement blocks dispatch, even if a replacement uses the old path. |
+| `on_change` | `debounce_seconds` from 0 to 86,400. Observe local edits, replacements, renames, undo, redo and retirement on the selected Thread and File ID. The newest matching Delta pins the input. Ignore historical indexing, other files, forks and duplicate deliveries. Retirement blocks dispatch, even if a replacement uses the old path. |
 
 The owner checks once a second while serving. It allows one active Run per
 responsibility and four concurrent responsibility Runs overall. Each uses
@@ -840,8 +834,8 @@ Follow `candidate_id` in the parent `thread.history` or `memory.for_file`
 evidence to `integration.get` for the reviewed change. The target Delta
 attributes a clean task change to the agent and a manual resolution to
 the Human, with the approving Human recorded separately. The trusted
-receipt stays on the owner. Replication of the target text cannot grant
-access to the source or import an approval.
+receipt stays on the owner. Reading the target text grants no access
+to the source or its approval.
 
 ### Shared mutations and source references
 
@@ -944,7 +938,7 @@ The `_teammates/context` callback accepts `memory_for_file` for the
 assigned file. All managed callbacks pass through the same task broker
 and receipt checks. Direct file writes are disabled.
 
-## Replicated workspace values
+## Shared workspace values
 
 `DocumentView = {document_id,path,text,version,content_hash,byte_length,line_count,
 path_candidates,retired}`. Text is UTF-8, ranges are half-open byte ranges, and hashes
@@ -952,22 +946,21 @@ cover the entire canonical text, including any final LF. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
 
 Clients treat `version` as an opaque token for one Thread checkout.
-Workspace schema 8 requires a fresh database. Earlier workspace schemas
-are rejected. Sync format `teammates-workspace-v3` still uses Thread-prefixed
-versions. SQLite log positions and fork history pages stay local to the owner.
+Workspace schema 9 requires a fresh database and editor journals. Earlier
+schemas are rejected. Native Loro checkpoints remain private to the owner.
 Do not compare versions as timestamps or ordered counters. A frontier covers
 the local project's text and immutable discussion records at one view.
 
 All mutating methods below require a unique `op_id` and canonical JSON params.
-An exact local retry returns the persisted result; changed parameters under the
-same ID fail. A replicated operation already observed from another peer returns
-`already_applied`; read current state to obtain its local projection.
+An exact retry returns the persisted result. Changed parameters under the
+same ID fail. After a lost acknowledgement, resend the original operation
+and its ID to the same owner and Thread.
 
 ### Document and synchronization methods
 
 | Method | Params | Result/behavior |
 | --- | --- | --- |
-| `workspace.status` | `{}` | Identity, frontier, engine/index, retention and undo scope |
+| `workspace.status` | `{}` | Identity, frontier, engine/index, retention, undo scope and `sync: "editor-journal"` |
 | `document.open` | `{op_id,path,text?}` | Create an unseen path or join its existing document; supplied text never overwrites an existing document |
 | `document.list` | `{}` | Document metadata and current frontier |
 | `document.read` | `{document_id,version?}` | Current or historical `DocumentView` |
@@ -975,8 +968,6 @@ same ID fail. A replicated operation already observed from another peer returns
 | `document.replace` | `{op_id,document_id,base_version,text,origin?:"agent"}` | Refined native diff; agent origin uses a distinct peer and is excluded from local user undo |
 | `document.rename` | `{op_id,document_id,path,author?}` | Append a path claim acknowledging observed renames; logical identity is preserved |
 | `document.undo` / `document.redo` | `{op_id,document_id}` | Selective local text effect within the current service session |
-| `workspace.export` | `{version?}` | `{format,workspace_id,version,data}`; base64 full-history native snapshot |
-| `workspace.import` | `{op_id,envelope}` | Validate and merge; return version and document metadata |
 
 Metadata-only changes do not invalidate a document edit base. Intervening text
 operations do, even when later undo restores the same bytes. Missing history,
@@ -1121,7 +1112,7 @@ In direct Rig sessions the agent requests permission through
 | `_teammates/jobs.assignments` | Optional `offset` | Return up to 50 recent assignments. |
 
 An editor converts a recognized mention into a separate assignment after
-the discussion write succeeds. Importing a comment cannot start an agent.
+the discussion write succeeds. Reading a comment cannot start an agent.
 The `_teammates/jobs.assignment_updated` notification includes the task ID,
 run ID, Thread ID, status and draft availability. Recover details through
 `_teammates/jobs.get`. A cancellation advances the generation and invalidates

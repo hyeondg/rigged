@@ -340,7 +340,7 @@ impl Store {
                     let mut events = self.connection.prepare_cached(
                         "SELECT d.sequence,d.delta_id,c.after_version,CAST(c.created_at AS INTEGER),count(*) OVER()
                         FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
-                        WHERE d.thread_id=? AND d.sequence>? AND d.source='local'
+                        WHERE d.thread_id=? AND d.sequence>?
                         AND json_extract(d.metadata,'$.file_id')=? AND c.method IN (
                         'document.edit','document.edit_local','document.replace','document.rename',
                         'document.undo','document.redo','document.retire') ORDER BY d.sequence DESC LIMIT 1",

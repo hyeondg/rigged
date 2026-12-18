@@ -83,8 +83,6 @@ thread.fork
 thread.history
 thread.read
 workspace.changes
-workspace.export
-workspace.import
 workspace.page
 workspace.record
 workspace.status

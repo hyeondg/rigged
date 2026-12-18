@@ -31,7 +31,7 @@ waits for a response. The frame limit is 8 MiB. The buffer body limit is
 
 [method.rs](src/method.rs) generates the enum, exact wire spellings and
 group predicates from one list. Unknown names map to `Method::Unknown`.
-A spelling change can affect persisted fingerprints and replicated history.
+A spelling change can affect persisted fingerprints and Thread history.
 When adding a method, check dispatch, transport access, replay behavior and
 the protocol reference together.
 

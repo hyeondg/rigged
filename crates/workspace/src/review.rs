@@ -59,9 +59,9 @@ impl Approval<'_> {
     }
 }
 
-impl Thread {
+impl WorkspaceSession<'_> {
     pub fn bind_source(&self, grant: &str, principal: &str, connection: &str) -> Result<Value> {
-        let encoded: Option<String> = self.connection.query_row(
+        let encoded: Option<String> = self.store.connection.query_row(
             "UPDATE workspace_reviews SET connection=? WHERE token_hash=? AND principal=? AND thread_id=? AND
              connection IS NULL AND state='issued' AND expires>unixepoch() RETURNING source",
             params![connection,hash(grant.as_bytes()),principal,self.id().to_string()],|row|row.get(0)).optional()?;
@@ -84,7 +84,7 @@ impl Thread {
             Method::SourceRead => self.read_source(input, principal, connection),
             Method::SourceRevoke => {
                 let source = string(input, "source_id")?;
-                let rows = self.connection.execute("UPDATE workspace_reviews SET state='revoked' WHERE source_id=? AND principal=? AND thread_id=? AND state IN ('issued','pending','sealed','revoked')",
+                let rows = self.store.connection.execute("UPDATE workspace_reviews SET state='revoked' WHERE source_id=? AND principal=? AND thread_id=? AND state IN ('issued','pending','sealed','revoked')",
                     params![source,principal,self.id().to_string()])?;
                 ensure!(
                     rows == 1,
@@ -124,16 +124,16 @@ impl Thread {
         );
         let source = Source {
             source_id: Uuid::new_v4(),
-            workspace_id: self.context.workspace_id,
+            workspace_id: self.store.workspace_id,
             thread_id: self.id(),
             document_id: document.id,
             version: document.version.clone(),
             path: document.path.clone(),
             content_hash: document.content_hash.clone(),
-            actor: self.agent_actor(agent, Some(name)),
+            actor: self.store.agent_actor(agent, Some(name)),
         };
         let grant = Uuid::new_v4().to_string();
-        let expires:i64 = self.connection.query_row(
+        let expires:i64 = self.store.connection.query_row(
             "INSERT INTO workspace_reviews(source_id,token_hash,principal,thread_id,source,expires,state)
              VALUES(?,?,?,?,?,unixepoch()+?,'issued') RETURNING expires",
             params![
@@ -151,6 +151,7 @@ impl Thread {
 
     fn delegation(&self, principal: &str, connection: &str) -> Result<(Source, Option<String>)> {
         let (source, receipt): (String, Option<String>) = self
+            .store
             .connection
             .query_row(
                 "SELECT source,read_receipt FROM workspace_reviews
@@ -163,7 +164,7 @@ impl Thread {
             .context("permission_denied: inactive delegation")?;
         let source: Source = serde_json::from_str(&source)?;
         ensure!(
-            source.workspace_id == self.context.workspace_id && source.thread_id == self.id(),
+            source.workspace_id == self.store.workspace_id && source.thread_id == self.id(),
             "permission_denied: workspace changed"
         );
         Ok((source, receipt))
@@ -187,7 +188,7 @@ impl Thread {
         let receipt = receipt.unwrap_or_else(|| Uuid::new_v4().to_string());
         let result =
             checked(json!({"source":source,"text":document.text(),"read_receipt":receipt}))?;
-        self.connection.execute(
+        self.store.connection.execute(
             "UPDATE workspace_reviews SET read_receipt=? WHERE connection=?",
             params![receipt, connection],
         )?;
@@ -215,7 +216,7 @@ impl Thread {
         };
         let encoded = serde_json::to_string(&candidate)?;
         let digest = hash(encoded.as_bytes());
-        let rows = self.connection.execute(
+        let rows = self.store.connection.execute(
             "UPDATE workspace_reviews SET state='pending', candidate_id=?, candidate=?, digest=?
              WHERE connection=? AND state='issued' AND expires>unixepoch()",
             params![
@@ -242,6 +243,7 @@ impl Thread {
             receipt,
             live,
         } = self
+            .store
             .connection
             .query_row(
                 "SELECT state, candidate, digest, fingerprint, receipt, expires > unixepoch()
@@ -265,7 +267,7 @@ impl Thread {
         ensure!(
             digest == hash(encoded.as_bytes())
                 && candidate.candidate_id.to_string() == id
-                && candidate.source.workspace_id == self.context.workspace_id
+                && candidate.source.workspace_id == self.store.workspace_id
                 && candidate.source.thread_id == self.id(),
             "source_mismatch: invalid candidate"
         );
@@ -283,7 +285,7 @@ impl Thread {
                 matches!(state.as_str(), "pending" | "sealed" | "rejected"),
                 "invalid_state: cannot reject"
             );
-            self.connection.execute(
+            self.store.connection.execute(
                 "UPDATE workspace_reviews SET state='rejected' WHERE candidate_id=?",
                 [id],
             )?;
@@ -294,7 +296,7 @@ impl Thread {
                 live && matches!(state.as_str(), "pending" | "sealed"),
                 "permission_denied: draft ineligible"
             );
-            self.connection.execute(
+            self.store.connection.execute(
                 "UPDATE workspace_reviews SET state='sealed' WHERE candidate_id=?",
                 [id],
             )?;
@@ -304,7 +306,7 @@ impl Thread {
             id,
             digest: &digest,
             fingerprint: hash(&serde_json::to_vec(input)?),
-            approver: self.local_actor(),
+            approver: self.store.local_actor(),
         };
         if let Some(receipt) = receipt {
             ensure!(
@@ -353,7 +355,7 @@ impl Thread {
             },
             |_| Ok(()),
         )?;
-        let receipt: String = self.connection.query_row(
+        let receipt: String = self.store.connection.query_row(
             "SELECT receipt FROM workspace_reviews WHERE candidate_id=?",
             [id],
             |row| row.get(0),

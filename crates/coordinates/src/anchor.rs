@@ -323,7 +323,7 @@ impl Anchors {
 
     /// Project onto the supplied checkout. Missing history yields
     /// [Resolution::Unavailable]. Invalid evidence or bounds return an error.
-    /// Validate imported evidence before calling this method.
+    /// Validate stored evidence before calling this method.
     pub fn resolve(&self, doc: &LoroDoc, root: &str) -> Result<Resolution> {
         let text = doc.get_text(root);
         self.validate_container(&text)?;

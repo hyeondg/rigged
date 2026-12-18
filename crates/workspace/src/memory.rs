@@ -160,7 +160,7 @@ impl Workspace {
             request
                 .workspace_id
                 .as_ref()
-                .is_none_or(|id| *id == self.primary.context.workspace_id),
+                .is_none_or(|id| *id == self.store.workspace_id),
             "workspace_mismatch: wrong Workspace"
         );
         ensure!(
@@ -295,7 +295,7 @@ impl Workspace {
         }
         let next = request.offset + items.len();
         checked(
-            json!({"workspace_id":self.primary.context.workspace_id,"root_id":self.primary.root_id(),"thread_id":active,
+            json!({"workspace_id":self.store.workspace_id,"root_id":self.primary.root_id(),"thread_id":active,
             "version":version,"scope":scope,"coverage":coverage,"index_revision":revision,"ambiguous":ambiguous,
             "items":items,"next":next,"done":next == count}),
         )
@@ -348,7 +348,10 @@ impl Workspace {
         let mut seen = BTreeSet::new();
         for delta in citations.flatten() {
             if seen.insert(delta) {
-                evidence.push(branch.memory_citation(&delta.to_string(), &doc, &history)?);
+                evidence.push(
+                    self.store
+                        .memory_citation(&delta.to_string(), &doc, &history)?,
+                );
             }
         }
         item["evidence"] = evidence.into();
@@ -374,7 +377,8 @@ impl Workspace {
             None => {
                 let branch = self.thread_by_id(thread_id)?;
                 branch.require_published(&version)?;
-                View::replay(branch, version)?
+                let session = self.select_id(thread_id)?;
+                View::replay(&session, version)?
             }
         };
         if let Some((semantics, revision)) = search
@@ -390,14 +394,14 @@ impl Workspace {
     }
 }
 
-impl super::Thread {
+impl super::WorkspaceStore {
     fn memory_citation(&self, delta: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
-        let (origin, version, source, metadata, position): (String, String, String, String, i64) =
+        let (origin, version, metadata, position): (String, String, String, i64) =
             self.connection.query_row(
-                "SELECT d.thread_id,c.after_version,d.source,d.metadata,d.position FROM thread_deltas d
+                "SELECT d.thread_id,c.after_version,d.metadata,d.position FROM thread_deltas d
                  JOIN workspace_changes c ON c.sequence=d.change_sequence WHERE d.delta_id=?",
                 [delta],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
         // Inherited checkpoints keep the originating Thread ID. Only use
         // frontiers present in this pinned descendant, never the parent's head.
@@ -413,18 +417,18 @@ impl super::Thread {
         let integration = self.integration_id(delta)?;
         Ok(
             json!({"thread_id":origin,"version":version,"path":document.path,"file_id":file,"delta_id":delta,"candidate_id":integration,
-            "source":source,"method":metadata["method"],"discussion_id":metadata["discussion_id"],
+            "method":metadata["method"],"discussion_id":metadata["discussion_id"],
             "actor":metadata["actor"],"actor_id":metadata["actor"]["id"]}),
         )
     }
 }
 
 impl View {
-    fn replay(workspace: &super::Thread, version: Version) -> Result<Self> {
+    fn replay(workspace: &super::WorkspaceSession<'_>, version: Version) -> Result<Self> {
         let doc = workspace.checkout(&version)?;
         let snapshot = workspace.snapshot_for_checkout(&doc)?;
         let mut view = Self {
-            history: Arc::new(workspace.history_at(&version)?),
+            history: Arc::new(workspace.store.history_at(&version)?),
             version,
             files: HashMap::new(),
             discussions: HashMap::new(),
@@ -468,7 +472,7 @@ impl View {
         for (file, discussion) in snapshot.annotation_bindings() {
             view.link_discussion(file, discussion)?;
         }
-        let mut statement = workspace.connection.prepare(
+        let mut statement = workspace.store.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
                     json_extract(d.metadata,'$.actor'),json_extract(d.metadata,'$.discussion_id'),i.candidate_id
              FROM thread_deltas d LEFT JOIN integrations i USING(delta_id)
@@ -476,7 +480,7 @@ impl View {
         )?;
         for segment in &view.history.segments {
             let mut rows =
-                statement.query(params![segment.log.thread_id.to_string(), segment.length])?;
+                statement.query(params![segment.thread_id.to_string(), segment.length])?;
             while let Some(row) = rows.next()? {
                 let Some(id) = row.get::<_, Option<String>>(2)? else {
                     continue;
@@ -1055,10 +1059,8 @@ mod tests {
                 .request(Method::AnnotationReply, reply(first, "orchard"))?,
             earlier
         );
-        let mut peer = TestWorkspace::new();
-        peer.import(owner.export());
-        peer.restart();
-        for instance in [&mut owner, &mut peer] {
+        {
+            let instance = &mut owner;
             for (operation, query, result) in
                 [(first, "orchard", &earlier), (second, "marsh", &later)]
             {
@@ -1408,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_and_rebindings_preserve_source_identity_across_multiple_renames() -> Result<()> {
+    fn restarts_and_rebindings_preserve_source_identity_across_multiple_renames() -> Result<()> {
         let mut peer = TestWorkspace::new();
         let file = peer.create("old", "initial");
         let target = peer.create("other", "new");
@@ -1417,8 +1419,8 @@ mod tests {
             json!({"document_id":file["document_id"],"version":file["version"],
             "start":0,"end":3,"body":"reconsider"}),
         );
-        let mut instance = TestWorkspace::new();
-        instance.import(peer.export());
+        let mut instance = peer;
+        instance.restart();
         let rebound = instance.request(
             Method::AnnotationRebind,
             json!({"annotation_id":note["annotation_id"],"document_id":target["document_id"],
@@ -1450,7 +1452,6 @@ mod tests {
         let moved = item(&results, &target)?;
         assert_eq!(moved["spans"][0]["annotation_id"], note["annotation_id"]);
         assert_eq!(moved["evidence"][0]["file_id"], file["document_id"]);
-        assert_eq!(moved["evidence"][0]["source"], "imported");
         assert_eq!(moved["evidence"][0]["delta_id"], note["delta_id"]);
         assert_eq!(moved["evidence"][1]["delta_id"], rebound["delta_id"]);
         instance.restart();

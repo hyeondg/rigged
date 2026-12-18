@@ -12,7 +12,7 @@ impl Service {
     fn actors(&self) -> Result<Value> {
         let actors = self.agents.profiles()
             .map(|(actor_id, profile)| {
-                let actor = self.workspace.primary().agent_actor(actor_id, profile.name.as_deref())
+                let actor = self.workspace.store().agent_actor(actor_id, profile.name.as_deref())
                     .with_grants(profile.grants.clone());
                 Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
                 "profile_revision":profile.revision()?,"kind":"agent",
@@ -313,7 +313,7 @@ impl Service {
         profile.grants.allow_drafts &= !input.delegate_drafts_only;
         let actor = self
             .workspace
-            .primary()
+            .store()
             .agent_actor(&input.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
         let mut context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
@@ -742,9 +742,13 @@ impl Service {
         let version = context["version"]
             .as_str()
             .context("missing pinned version")?;
+        let profile_actor = self
+            .workspace
+            .store()
+            .agent_actor(&actor, profile.name.as_deref());
         let branch = self.workspace.thread(thread)?;
         let document = branch.document(&file, Some(version))?;
-        let profile_actor = branch.agent_actor(&actor, profile.name.as_deref());
+
         let (identity, mut child_actor, fork) = if spawn {
             let child = author.delegated_agent(name.as_deref().unwrap_or(&profile_actor.name))?;
             (
@@ -922,7 +926,7 @@ impl Service {
             json!({"run_id":run.id,"actor_id":run.agent_id,"offer_id":expected["offer_id"]});
         next["actor"] = json!(
             self.workspace
-                .primary()
+                .store()
                 .agent_actor(actor, profile.name.as_deref())
                 .with_grants(profile.grants.clone())
         );

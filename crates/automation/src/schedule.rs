@@ -228,7 +228,7 @@ impl Service {
                 file_id: file.to_owned(),
                 actor_id: actor.to_owned(),
                 profile_revision: revision,
-                owner: json!(self.workspace.primary().local_actor()),
+                owner: json!(self.workspace.store().local_actor()),
                 prompt: text,
                 template_id: template.map(str::to_owned),
                 trigger: params(&input["trigger"])?,
@@ -277,7 +277,7 @@ impl Service {
             plan
         };
         plan.revision = expected.checked_add(1).context("revision exhausted")?;
-        plan.owner = json!(self.workspace.primary().local_actor());
+        plan.owner = json!(self.workspace.store().local_actor());
         let (receipt, cancelled) = self.store.save_plan(&command, &plan, method, now)?;
         if let Some(id) = cancelled {
             self.forget_confirmations(&id);
@@ -356,6 +356,11 @@ impl Service {
         let mut profile = profile.clone();
         profile.restrict(0);
         profile.grants.allow_drafts &= plan.allow_drafts;
+        let actor = self
+            .workspace
+            .store()
+            .agent_actor(&plan.actor_id, profile.name.as_deref())
+            .with_grants(profile.grants.clone());
         let branch = self.workspace.thread(&plan.thread_id)?;
         let document = branch.document(&plan.file_id, Some(&occurrence.source_version))?;
         if document.retired
@@ -368,9 +373,6 @@ impl Service {
             return Ok(Admission::Denied("path_unavailable"));
         }
         profile.grants.scope_to_path(document.path_str()?);
-        let actor = branch
-            .agent_actor(&plan.actor_id, profile.name.as_deref())
-            .with_grants(profile.grants.clone());
         let fork = if actor.grants.enabled(Permission::ProposeEdit) {
             Some(branch.stage_fork(&document.version, actor.clone())?)
         } else {
