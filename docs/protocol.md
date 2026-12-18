@@ -302,17 +302,24 @@ causal order. Inherited operations retain their original Thread IDs.
 | `worktree.list` | Optional `thread_id`, `root_id`, `version`, `offset`, `limit` | A logical directory manifest. Each file carries its ID, path candidates, content hash, byte length and retirement state. Reuse the returned version and pass `next` as the offset until `done`. |
 
 The owner advertises `thread_list` and `thread_ancestry`. Each listing entry
-includes `thread_id`, nullable `parent_id`, `kind`, `version`, `inherited_through`,
+includes `thread_id`, nullable `parent_id`, `kind`, `version`,
 and creation and update times (`created_at`, `updated_at`) in Unix milliseconds.
 The default list includes `primary`, `fork` and `scheduled` entries. Set
 `include_subagents` to true to include `subagent` entries. Preserve this filter
 and `revision` and pass `next` as `offset` until `done`. A fork or publication
 changes the revision. On `resnapshot`, restart at offset zero.
 
-For ancestry, each item contains the child's `thread_id`, its `initial_version`,
-the exact `parent` pair (`thread_id`, `version`), and `inherited_through`.
-When `done` is false, use `next` as the next `thread_id` on an unbound owner
-connection. Both methods default to 64 items and clamp `limit` to 1–64.
+Each `thread.ancestry` item contains the child's `thread_id` and
+`initial_version`, the exact `parent` pair (`thread_id`, `version`), and
+`inherited_through`. The child's `initial_version` stays fixed at its first
+checkout. When `done` is false, pass `next` as the next `thread_id` on an
+unbound owner connection. Both methods default to 64 items and clamp
+`limit` to 1–64.
+
+`inherited_through` is the last inherited sequence, or zero for an empty
+prefix. The owner follows the parent pins and sums the visible local Delta
+counts. The boundary stays fixed as the child publishes Deltas. Use
+`thread.read` to get it for a listed Thread.
 
 For example, suppose B forked from A after Delta 3 and C forked from B
 after Delta 5. Reading C's ancestry yields C → B at 5, followed by B → A
@@ -337,8 +344,12 @@ commands with the original binding, including during disconnection.
 The owner scopes receipts, undo state and streams separately. A fork never
 advances the parent's version or publication cursor.
 
-The inherited prefix shares the original Delta IDs. Its version tokens
-remain scoped to the origin. To read historical evidence, send the item's
+A new child owns an empty Delta log. History pages concatenate each
+ancestor's visible log range with the selected Thread's local log. The
+one-based `sequence` is a position in that combined view. For example, a
+child's first local Delta has sequence 6 if it inherited five Deltas.
+Inherited items retain their original Delta IDs and version tokens.
+To read historical evidence, send the item's
 `origin_thread_id` and original version on an unbound owner connection.
 To read current child text use the child's ID and version instead. A reply
 on the child creates a new local Delta. It leaves inherited records intact.
@@ -434,8 +445,8 @@ the caller supplies the old revision.
 The owner caches one view per selected Thread, up to four at a time.
 Changing the pinned version replaces that Thread's view. Revisiting an
 older pin reconstructs its files and evidence from the committed Loro
-checkout and SQLite history prefix. Each file records its current and
-historical paths. Filename searches inspect those same paths. Reply
+checkout and the local Delta ranges selected by the fork chain. Each file
+records its current and historical paths. Filename searches inspect those same paths. Reply
 citations resolve the operation at the pinned checkout.
 
 Only `memory.related` builds the view's in-memory FTS5 corpus and symbol
@@ -941,8 +952,9 @@ cover the entire canonical text, including any final LF. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
 
 Clients treat `version` as an opaque token for one Thread checkout.
-Workspace schema 7 and sync format `teammates-workspace-v3` require
-Thread-prefixed versions. Earlier databases and packets are rejected.
+Workspace schema 8 requires a fresh database. Earlier workspace schemas
+are rejected. Sync format `teammates-workspace-v3` still uses Thread-prefixed
+versions. SQLite log positions and fork history pages stay local to the owner.
 Do not compare versions as timestamps or ordered counters. A frontier covers
 the local project's text and immutable discussion records at one view.
 

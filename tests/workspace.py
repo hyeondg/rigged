@@ -235,7 +235,11 @@ class WorkspaceTests(WorkspaceFixture):
         self.assertEqual(inherited["origin_thread_id"], root["thread_id"])
         self.assertEqual(inherited["delta_id"], document["delta_id"])
         self.assertEqual(inherited["authored_version"].split(":")[0], root["thread_id"])
-        self.assertEqual(len(self.a.request("thread.list")["items"]), 3)
+        listed = self.a.request("thread.list")["items"]
+        self.assertEqual(len(listed), 3)
+        by_id = {item["thread_id"]: item for item in listed}
+        self.assertEqual(by_id[child["thread_id"]]["parent_id"], parent["thread_id"])
+        self.assertNotIn("inherited_through", by_id[child["thread_id"]])
 
     def test_branch_fencing_and_direct_parent_only(self):
         document = self.open("old")

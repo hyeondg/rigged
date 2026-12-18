@@ -4,21 +4,16 @@ use serde_json::Value;
 
 use super::now;
 
-/// The immutable checkpoint and history boundary prepared by the workspace.
+/// The immutable checkpoint prepared by the workspace.
 /// A dependent run and its fork must either both commit or both roll back.
 pub struct StagedFork {
     receipt: Value,
-    inherited: i64,
     snapshot: Vec<u8>,
 }
 
 impl StagedFork {
-    pub fn new(receipt: Value, inherited: i64, snapshot: Vec<u8>) -> Self {
-        Self {
-            receipt,
-            inherited,
-            snapshot,
-        }
+    pub fn new(receipt: Value, snapshot: Vec<u8>) -> Self {
+        Self { receipt, snapshot }
     }
 
     pub fn receipt(&self) -> &Value {
@@ -66,14 +61,9 @@ impl StagedFork {
             "fork"
         };
         tx.execute(
-            "INSERT INTO thread_metadata(branch_id,parent_id,kind,version,created_at,updated_at,inherited_through)
-             VALUES(?1,?2,?3,?4,?5,?5,?6)",
-            params![id, parent, kind, initial, created_at, self.inherited],
-        )?;
-        tx.execute(
-            "INSERT INTO thread_history_entries SELECT ?,sequence,delta_id FROM thread_history_entries
-            WHERE thread_id=? AND sequence<=? ORDER BY sequence",
-            params![id, parent, self.inherited],
+            "INSERT INTO thread_metadata(branch_id,kind,version,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?4)",
+            params![id, kind, initial, created_at],
         )?;
         Ok(())
     }

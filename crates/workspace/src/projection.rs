@@ -5,12 +5,11 @@ use loro::ContainerID;
 
 use super::*;
 
-/// A published file and annotation state on one thread. Cloning a node shares
-/// immutable documents. Its predecessor never crosses a fork boundary.
+/// A published file and annotation state on one thread. Clones share
+/// immutable documents. Use [`Thread::previous_version`] to walk publications.
 #[derive(Clone)]
 pub struct ThreadSnapshot {
     version: Version,
-    previous: Option<Version>,
     pub(super) annotation_indexes: BTreeMap<DocumentId, super::annotation::AnnotationIndex>,
     pub(super) attachments: super::annotation::AnnotationDirectory,
     pub(super) documents: BTreeMap<DocumentId, Arc<Document>>,
@@ -90,7 +89,6 @@ impl ThreadSnapshot {
         }
         Ok(Self {
             version: Version::current(thread_id, doc),
-            previous: None,
             annotation_indexes: BTreeMap::new(),
             attachments,
             documents,
@@ -100,11 +98,6 @@ impl ThreadSnapshot {
     /// The exact checkout for reading this node's files and annotations.
     pub fn version(&self) -> &Version {
         &self.version
-    }
-
-    /// The previous content publication on this edge, or `None` at its origin.
-    pub fn previous_version(&self) -> Option<&Version> {
-        self.previous.as_ref()
     }
 
     /// All files at this node, including disputed and retired documents.
@@ -134,9 +127,6 @@ impl ThreadSnapshot {
     }
 
     pub(super) fn publish(&mut self, mut next: Self, method: Method, document_id: Option<&str>) {
-        if next.version.thread_id() == self.version.thread_id() {
-            next.previous = Some(self.version.clone());
-        }
         next.annotation_indexes = std::mem::take(&mut self.annotation_indexes);
         match method {
             Method::AnnotationReply | Method::AnnotationSetStatus | Method::DocumentRename => {}
@@ -214,53 +204,56 @@ impl Thread {
             return Ok(Cow::Borrowed(self.head()));
         }
         let mut node = self.validate_project_at(doc, self.context.workspace_id, None, |_| true)?;
-        node.restore_history(&self.connection, self.child_id(), doc)?;
+        node.version = self.content_version(&revision)?;
         Ok(Cow::Owned(node))
     }
-}
 
-impl ThreadSnapshot {
-    pub(super) fn restore_history(
-        &mut self,
-        connection: &Connection,
-        child: Option<ThreadId>,
-        doc: &LoroDoc,
-    ) -> Result<()> {
-        // Publication order is local to this edge. Loro's causal parents and the
-        // inherited Delta prefix can each describe more than one predecessor.
-        let mut query = connection.prepare_cached(
+    pub(super) fn restore_head_version(&mut self) -> Result<()> {
+        self.head.version = self.content_version(self.head.version())?;
+        Ok(())
+    }
+
+    /// Returns the previous content publication on this Thread. At the
+    /// origin, use [`Self::parent`] to continue in the parent history.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign or unpublished revision or inconsistent stored history.
+    pub fn previous_version(&self, revision: &Version) -> Result<Option<Version>> {
+        self.require_published(revision)?;
+        let content = self.content_version(revision)?;
+        self.prior_publication(&content)?
+            .map(|prior| self.content_version(&prior))
+            .transpose()
+    }
+
+    fn content_version(&self, revision: &Version) -> Result<Version> {
+        let mut cursor = revision.clone();
+        while let Some(prior) = self.prior_publication(&cursor)? {
+            if advances(&self.doc, &prior, &cursor)? {
+                break;
+            }
+            cursor = prior;
+        }
+        Ok(cursor)
+    }
+
+    // A merge may carry several Deltas and a repeated import may carry
+    // none. Only the publication record identifies the preceding checkout.
+    fn prior_publication(&self, revision: &Version) -> Result<Option<Version>> {
+        let mut query = self.connection.prepare_cached(
             "SELECT before_version FROM workspace_changes
              WHERE branch_id IS ?1 AND after_version=?2 AND before_version<>after_version
              ORDER BY sequence DESC LIMIT 1",
         )?;
-        let branch = child.map(|id| id.to_string());
-        let mut cursor = self.version.clone();
-        let mut found = false;
-        loop {
-            let prior: Option<String> = query
-                .query_row(params![branch, cursor.to_string()], |row| row.get(0))
-                .optional()?;
-            let Some(prior) = prior else { break };
-            let prior = Version::parse(&prior)?;
-            ensure!(prior != cursor, "storage: cyclic thread publication");
-            if prior.thread_id() != cursor.thread_id() {
-                break;
-            }
-            if advances(doc, &prior, &cursor)? {
-                if found {
-                    break;
-                }
-                self.version = cursor;
-                found = true;
-            }
-            cursor = prior;
-        }
-        if found {
-            self.previous = Some(cursor);
-        } else {
-            self.version = cursor;
-        }
-        Ok(())
+        let branch = self.child_id().map(|id| id.to_string());
+        let prior: Option<String> = query
+            .query_row(params![branch, revision.to_string()], |row| row.get(0))
+            .optional()?;
+        let Some(prior) = prior else { return Ok(None) };
+        let prior = Version::parse(&prior)?;
+        // Bootstrap may replace an empty primary with another workspace.
+        Ok((prior.thread_id() == self.id()).then_some(prior))
     }
 }
 
@@ -336,7 +329,13 @@ mod tests {
         let file = owner.create("file.rs", "abc");
         let id = string(&file, "document_id")?;
         let opened = owner.workspace.primary().head().clone();
-        assert_eq!(opened.previous_version(), Some(&root));
+        assert_eq!(
+            owner
+                .workspace
+                .primary()
+                .previous_version(opened.version())?,
+            Some(root.clone())
+        );
         owner.create("file.rs", "abc");
         let record = uuid();
         owner.workspace.primary_mut().put_record(
@@ -375,7 +374,7 @@ mod tests {
         for expected in [&replaced, &replied, &annotated, opened.version(), &root] {
             let node = thread.snapshot_at(&cursor.context("missing predecessor")?)?;
             assert_eq!(node.version(), expected);
-            cursor = node.previous_version().cloned();
+            cursor = thread.previous_version(node.version())?;
         }
         assert!(cursor.is_none());
         let original = thread.annotation(
@@ -409,9 +408,12 @@ mod tests {
         let pin = thread.parent().context("missing parent")?;
         assert_eq!(pin.uuid, parent);
         assert_eq!(pin.version, base);
-        assert_eq!(thread.head().previous_version(), Some(&initial));
+        assert_eq!(
+            thread.previous_version(thread.head().version())?,
+            Some(initial.clone())
+        );
         let first = thread.snapshot_at(&initial)?;
-        assert!(first.previous_version().is_none());
+        assert!(thread.previous_version(first.version())?.is_none());
         assert_eq!(first.documents().next().context("file")?.text(), "abc");
         assert!(thread.snapshot_at(&base).is_err());
         Ok(())
@@ -424,7 +426,8 @@ mod tests {
         let id = string(&file, "document_id")?;
         let mut peer = TestWorkspace::new();
         peer.import(source.export());
-        assert!(peer.workspace.primary().head().previous_version().is_none());
+        let thread = peer.workspace.primary();
+        assert!(thread.previous_version(thread.head().version())?.is_none());
         peer.edit(id, 3..3, "!");
         let local = peer.workspace.primary().head().version().clone();
         source.edit(id, 0..0, "1");
@@ -443,7 +446,10 @@ mod tests {
         peer.restart();
         let head = peer.workspace.primary().head();
         assert_eq!(head.version(), &merged);
-        assert_eq!(head.previous_version(), Some(&local));
+        assert_eq!(
+            peer.workspace.primary().previous_version(head.version())?,
+            Some(local)
+        );
         assert_eq!(
             head.documents().next().context("merged file")?.text(),
             "21abc!"
@@ -469,7 +475,10 @@ mod tests {
         assert_eq!(stale.primary().head().version(), &before);
         owner.restart();
         let head = owner.workspace.primary().head();
-        assert_eq!(head.previous_version(), Some(&before));
+        assert_eq!(
+            owner.workspace.primary().previous_version(head.version())?,
+            Some(before)
+        );
         assert_eq!(head.documents().len(), 1);
         assert_eq!(head.documents().next().context("file")?.text(), "first");
         Ok(())

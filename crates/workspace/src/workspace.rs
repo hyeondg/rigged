@@ -49,7 +49,7 @@
 //!   for either kind, or [`Workspace::child`] when a child is required.
 //!   [`Thread::id`] identifies the selection and [`Thread::parent`] returns the
 //!   direct parent checkout captured at creation.
-//! - [`Thread::head`] is the latest content node. Walk [`ThreadSnapshot::previous_version`]
+//! - [`Thread::head`] is the latest content node. Walk [`Thread::previous_version`]
 //!   with [`Thread::snapshot_at`]. [`Thread::current_version`] includes service records.
 //! - Fork through [`Method::ThreadFork`] with a stable operation ID. Use
 //!   [`Thread::stage_fork`] only to include the fork in a larger transaction.
@@ -87,6 +87,7 @@ mod annotation;
 mod context;
 mod crdt;
 mod document;
+mod history;
 mod integration;
 mod memory;
 mod mutation;
@@ -141,6 +142,18 @@ fn load_checkpoint(thread_id: ThreadId, snapshot: &[u8], version: &str) -> Resul
     Ok(doc)
 }
 
+fn check_workspace_schema(connection: &Connection) -> Result<()> {
+    let schema: String = connection.query_row(
+        "SELECT value FROM workspace_meta WHERE key='schema_version'",
+        [],
+        |r| r.get(0),
+    )?;
+    if schema != protocol::WORKSPACE_SCHEMA {
+        bail!("storage: unsupported workspace schema {schema}");
+    }
+    Ok(())
+}
+
 fn observer_connection(db: &Path) -> Result<Connection> {
     let connection = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(std::time::Duration::from_secs(3))?;
@@ -190,14 +203,7 @@ impl Workspace {
         if !tx.table_exists(None, "workspace_meta")? {
             tx.execute_batch(include_str!("../../../migrations/019_workspace.sql"))?;
         }
-        let schema: String = tx.query_row(
-            "SELECT value FROM workspace_meta WHERE key='schema_version'",
-            [],
-            |r| r.get(0),
-        )?;
-        if schema != protocol::WORKSPACE_SCHEMA {
-            bail!("storage: unsupported workspace schema {schema}");
-        }
+        check_workspace_schema(&tx)?;
         let replica_id = match tx
             .query_row(
                 "SELECT value FROM workspace_meta WHERE key='replica_id'",
@@ -263,6 +269,7 @@ impl Workspace {
     pub fn observe(db: &Path, root: &Path) -> Result<Self> {
         let connection = observer_connection(db)?;
         connection.execute_batch("BEGIN")?;
+        check_workspace_schema(&connection)?;
         let (id, snapshot, replica, version): (String, Vec<u8>, String, String) = connection.query_row(
             "SELECT workspace_id,snapshot,(SELECT value FROM workspace_meta WHERE key='replica_id'),version
              FROM workspace_state WHERE singleton=1 AND (SELECT value FROM metadata WHERE key='project_root')=?",
@@ -755,6 +762,7 @@ impl Thread {
         let before_version = self.current_version();
         let before_vv = self.doc.oplog_vv();
         let before_context = Arc::clone(&self.context);
+        let before_log = self.deltas;
         let outcome = (|| -> Result<Value> {
             let mut deltas = Vec::new();
             let mut staged = None;
@@ -903,9 +911,7 @@ impl Thread {
             } else {
                 "local"
             };
-            for delta in deltas {
-                delta.append(&tx, &thread, change, source)?;
-            }
+            self.deltas.append(&tx, change, source, &deltas)?;
             if let Some(approval) = approval {
                 approval.record(&tx, &op_id, &result)?;
             }
@@ -969,6 +975,7 @@ impl Thread {
                         .context("storage: could not restore workspace checkpoint")?;
                     self.doc = restored;
                     self.context = before_context;
+                    self.deltas = before_log;
                     self.undo = Default::default();
                 }
                 Err(error)
@@ -1247,6 +1254,7 @@ impl Thread {
         if adopting {
             self.doc = candidate;
             Arc::make_mut(&mut self.context).workspace_id = remote_key;
+            self.deltas = history::DeltaLog::new(remote_thread);
             self.undo = Default::default();
         } else {
             self.doc.import_with(&bytes, "teammates/import")?;

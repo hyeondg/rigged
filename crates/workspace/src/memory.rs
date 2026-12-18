@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
@@ -13,6 +14,7 @@ use semantic::{ByteRange, SemanticIndex, Symbol, SymbolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::history::History;
 use super::{
     Workspace, checked, hash, read_map, read_record, string, validate_path, validate_text,
 };
@@ -61,7 +63,7 @@ pub(super) struct Memory {
 
 struct View {
     version: Version,
-    through: i64,
+    history: Arc<History>,
     files: HashMap<DocumentId, File>,
     discussions: HashMap<AnnotationId, Discussion>,
     actors: HashMap<ActorId, BTreeMap<DocumentId, DeltaId>>,
@@ -243,8 +245,7 @@ impl Workspace {
                 pin,
                 matches!(query, MemoryQuery::Related(_)).then_some((semantics, &revision)),
             )?;
-            let mut report =
-                json!({"thread_id":thread_id, "version":view.version,"through":view.through});
+            let mut report = json!({"thread_id":thread_id, "version":view.version,"through":view.history.through});
             let hits = match &query {
                 MemoryQuery::Thread => view
                     .files
@@ -318,7 +319,7 @@ impl Workspace {
             .as_ref()
             .and_then(|excerpt| excerpt.discussion_id);
         let origin = discussion.and_then(|id| view.discussions.get(&id)?.origin);
-        let through = view.through;
+        let history = Arc::clone(&view.history);
         let file_citations = [
             file.last_delta,
             file.last_edit,
@@ -347,7 +348,7 @@ impl Workspace {
         let mut seen = BTreeSet::new();
         for delta in citations.flatten() {
             if seen.insert(delta) {
-                evidence.push(branch.memory_citation(&delta.to_string(), &doc, through)?);
+                evidence.push(branch.memory_citation(&delta.to_string(), &doc, &history)?);
             }
         }
         item["evidence"] = evidence.into();
@@ -372,8 +373,8 @@ impl Workspace {
             Some(view) => view,
             None => {
                 let branch = self.thread_by_id(thread_id)?;
-                let through = branch.history_bound(&version)?;
-                View::replay(branch, version, through)?
+                branch.require_published(&version)?;
+                View::replay(branch, version)?
             }
         };
         if let Some((semantics, revision)) = search
@@ -390,19 +391,21 @@ impl Workspace {
 }
 
 impl super::Thread {
-    fn memory_citation(&self, delta: &str, doc: &LoroDoc, through: i64) -> Result<Value> {
-        let (origin, version, source, metadata): (String, String, String, String) =
+    fn memory_citation(&self, delta: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
+        let (origin, version, source, metadata, position): (String, String, String, String, i64) =
             self.connection.query_row(
-                "SELECT d.thread_id,c.after_version,d.source,d.metadata FROM thread_deltas d
-             JOIN workspace_changes c ON c.sequence=d.change_sequence
-             JOIN thread_history_entries e USING(delta_id)
-             WHERE d.delta_id=? AND e.thread_id=? AND e.sequence<=?",
-                params![delta, self.id().to_string(), through],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                "SELECT d.thread_id,c.after_version,d.source,d.metadata,d.position FROM thread_deltas d
+                 JOIN workspace_changes c ON c.sequence=d.change_sequence WHERE d.delta_id=?",
+                [delta],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )?;
         // Inherited checkpoints keep the originating Thread ID. Only use
         // frontiers present in this pinned descendant, never the parent's head.
         let origin = ThreadId::parse(&origin, "thread_id")?;
+        ensure!(
+            history.contains(origin, position),
+            "storage: evidence outside pinned history"
+        );
         let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(origin)?)?;
         let metadata: Value = serde_json::from_str(&metadata)?;
         let file = string(&metadata, "file_id")?;
@@ -417,12 +420,12 @@ impl super::Thread {
 }
 
 impl View {
-    fn replay(workspace: &super::Thread, version: Version, through: i64) -> Result<Self> {
+    fn replay(workspace: &super::Thread, version: Version) -> Result<Self> {
         let doc = workspace.checkout(&version)?;
         let snapshot = workspace.snapshot_for_checkout(&doc)?;
         let mut view = Self {
+            history: Arc::new(workspace.history_at(&version)?),
             version,
-            through,
             files: HashMap::new(),
             discussions: HashMap::new(),
             actors: HashMap::new(),
@@ -468,45 +471,48 @@ impl View {
         let mut statement = workspace.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
                     json_extract(d.metadata,'$.actor'),json_extract(d.metadata,'$.discussion_id'),i.candidate_id
-             FROM thread_history_entries e JOIN thread_deltas d USING(delta_id) LEFT JOIN integrations i USING(delta_id)
-             WHERE e.thread_id=? AND e.sequence<=? ORDER BY e.sequence",
+             FROM thread_deltas d LEFT JOIN integrations i USING(delta_id)
+             WHERE d.thread_id=? AND d.position<=? ORDER BY d.position",
         )?;
-        let mut rows = statement.query(params![workspace.id().to_string(), through])?;
-        while let Some(row) = rows.next()? {
-            let Some(id) = row.get::<_, Option<String>>(2)? else {
-                continue;
-            };
-            let id = DocumentId::parse(&id, "file_id")?;
-            let Some(file) = view.files.get_mut(&id) else {
-                continue;
-            };
-            let delta = DeltaId::parse(row.get_ref(0)?.as_str()?, "delta_id")?;
-            let method = Method::from_wire(row.get_ref(1)?.as_str()?);
-            if let Some((target, path)) = renames.remove(&delta)
-                && target == id
-            {
-                file.paths.entry(path).or_default().rename = Some(delta);
+        for segment in &view.history.segments {
+            let mut rows =
+                statement.query(params![segment.log.thread_id.to_string(), segment.length])?;
+            while let Some(row) = rows.next()? {
+                let Some(id) = row.get::<_, Option<String>>(2)? else {
+                    continue;
+                };
+                let id = DocumentId::parse(&id, "file_id")?;
+                let Some(file) = view.files.get_mut(&id) else {
+                    continue;
+                };
+                let delta = DeltaId::parse(row.get_ref(0)?.as_str()?, "delta_id")?;
+                let method = Method::from_wire(row.get_ref(1)?.as_str()?);
+                if let Some((target, path)) = renames.remove(&delta)
+                    && target == id
+                {
+                    file.paths.entry(path).or_default().rename = Some(delta);
+                }
+                if method == Method::AnnotationCreate
+                    && let Some(discussion) = row.get::<_, Option<String>>(4)?
+                {
+                    let discussion = AnnotationId::parse(&discussion, "discussion_id")?;
+                    view.discussions.entry(discussion).or_default().origin = Some(delta);
+                }
+                if method == Method::DocumentOpen && file.created.is_none() {
+                    file.created = Some(delta);
+                }
+                if method.is_document() {
+                    file.last_edit = Some(delta);
+                }
+                if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
+                    let actor: super::Actor = serde_json::from_str(record)?;
+                    view.actors.entry(actor.id).or_default().insert(id, delta);
+                }
+                if row.get_ref(5)?.as_str_or_null()?.is_some() {
+                    file.last_integration = Some(delta);
+                }
+                file.last_delta = Some(delta);
             }
-            if method == Method::AnnotationCreate
-                && let Some(discussion) = row.get::<_, Option<String>>(4)?
-            {
-                let discussion = AnnotationId::parse(&discussion, "discussion_id")?;
-                view.discussions.entry(discussion).or_default().origin = Some(delta);
-            }
-            if method == Method::DocumentOpen && file.created.is_none() {
-                file.created = Some(delta);
-            }
-            if method.is_document() {
-                file.last_edit = Some(delta);
-            }
-            if let Some(record) = row.get_ref(3)?.as_str_or_null()? {
-                let actor: super::Actor = serde_json::from_str(record)?;
-                view.actors.entry(actor.id).or_default().insert(id, delta);
-            }
-            if row.get_ref(5)?.as_str_or_null()?.is_some() {
-                file.last_integration = Some(delta);
-            }
-            file.last_delta = Some(delta);
         }
         Ok(view)
     }
@@ -944,6 +950,50 @@ mod tests {
             .iter()
             .find(|entry| entry["file_id"] == file["document_id"])
             .context("missing File ID")
+    }
+
+    #[test]
+    fn nested_memory_replays_only_the_pinned_ancestor_logs() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("base", "base");
+        let root = instance.request(Method::ThreadRead, json!({}));
+        let child = instance.request(Method::ThreadFork, json!({}));
+        let pinned = instance.request(
+            Method::DocumentReplace,
+            json!({
+                "thread_id":child["thread_id"],"document_id":file["document_id"],
+                "base_version":child["version"],"text":"pinned"
+            }),
+        );
+        instance.edit(string(&file, "document_id")?, 0..4, "future root");
+        instance.request(
+            Method::DocumentReplace,
+            json!({
+                "thread_id":child["thread_id"],"document_id":file["document_id"],
+                "base_version":pinned["version"],"text":"future child"
+            }),
+        );
+        let leaf = instance.request(
+            Method::ThreadFork,
+            json!({
+                "thread_id":child["thread_id"],"version":pinned["version"]
+            }),
+        );
+        instance.restart();
+        let result = lookup(
+            &mut instance,
+            Method::MemoryForFile,
+            json!({"thread_id":leaf["thread_id"],"file_id":file["document_id"]}),
+        )?;
+        let evidence = item(&result, &file)?["evidence"]
+            .as_array()
+            .context("evidence")?;
+        assert_eq!(evidence.len(), 2);
+        assert_eq!(evidence[0]["thread_id"], child["thread_id"]);
+        assert_eq!(evidence[0]["delta_id"], pinned["delta_id"]);
+        assert_eq!(evidence[1]["thread_id"], root["thread_id"]);
+        assert_eq!(evidence[1]["delta_id"], file["delta_id"]);
+        Ok(())
     }
 
     #[test]

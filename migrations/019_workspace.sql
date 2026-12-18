@@ -76,6 +76,7 @@ CREATE TABLE publications (
 CREATE TABLE thread_deltas (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position > 0),
     delta_id TEXT NOT NULL UNIQUE,
     change_sequence INTEGER NOT NULL REFERENCES workspace_changes(sequence),
     source TEXT NOT NULL CHECK (source IN ('local', 'imported')),
@@ -108,28 +109,20 @@ CREATE TABLE thread_updates (
     PRIMARY KEY (thread_id, sequence)
 );
 
-CREATE TABLE thread_history_entries (
-    thread_id TEXT NOT NULL,
-    sequence INTEGER NOT NULL,
-    delta_id TEXT NOT NULL REFERENCES thread_deltas(delta_id),
-    PRIMARY KEY (thread_id, sequence),
-    UNIQUE (thread_id, delta_id)
-);
-
 CREATE TABLE thread_metadata (
     revision INTEGER PRIMARY KEY,
     branch_id TEXT UNIQUE REFERENCES thread_forks(thread_id),
-    parent_id TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('primary','fork','subagent','scheduled')),
     version TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    inherited_through INTEGER NOT NULL DEFAULT 0 CHECK (inherited_through >= 0)
+    updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX shared_document_chain ON shared_operations(thread_id,client,document_id,chain_sequence);
 
-CREATE INDEX thread_history ON thread_deltas(thread_id, sequence);
+CREATE UNIQUE INDEX thread_history ON thread_deltas(thread_id, position);
+
+CREATE INDEX thread_delta_publications ON thread_deltas(thread_id, change_sequence, position);
 
 CREATE INDEX thread_children ON thread_forks(parent_id, ordinal);
 
@@ -138,7 +131,7 @@ CREATE INDEX thread_change_versions ON workspace_changes(branch_id, after_versio
 CREATE UNIQUE INDEX thread_metadata_primary ON thread_metadata((1)) WHERE branch_id IS NULL;
 
 CREATE INDEX threads_list_metadata ON thread_metadata(
-    updated_at DESC, revision DESC, created_at, branch_id, parent_id, kind, version, inherited_through
+    updated_at DESC, revision DESC, created_at, branch_id, kind, version
 );
 
 CREATE INDEX monitored_file_deltas
@@ -199,20 +192,6 @@ WHEN NEW.branch_id IS NOT NULL BEGIN
     FROM thread_updates WHERE thread_id=NEW.branch_id;
 END;
 
-CREATE TRIGGER append_thread_history AFTER INSERT ON thread_deltas BEGIN
-    INSERT INTO thread_history_entries(thread_id, sequence, delta_id)
-    SELECT NEW.thread_id,coalesce(max(sequence),0)+1,NEW.delta_id
-    FROM thread_history_entries WHERE thread_id=NEW.thread_id;
-END;
-
-CREATE TRIGGER thread_history_no_update BEFORE UPDATE ON thread_history_entries BEGIN
-    SELECT RAISE(ABORT, 'thread history is immutable');
-END;
-
-CREATE TRIGGER thread_history_no_delete BEFORE DELETE ON thread_history_entries BEGIN
-    SELECT RAISE(ABORT, 'thread history is immutable');
-END;
-
 CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     UPDATE thread_metadata
     SET revision=(SELECT max(revision)+1 FROM thread_metadata),
@@ -221,4 +200,4 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
 
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','7');
+INSERT INTO workspace_meta(key,value) VALUES ('schema_version','8');

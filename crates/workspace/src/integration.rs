@@ -212,13 +212,8 @@ impl Workspace {
             incoming.text()
         };
         let source_deltas = child
-            .connection
-            .prepare(
-                "SELECT delta_id FROM thread_deltas WHERE thread_id=? AND json_extract(metadata,'$.file_id')=?
-             AND json_extract(metadata,'$.method') GLOB 'document.*' ORDER BY sequence LIMIT 1025",
-            )?
-            .query_map(params![source, file], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .deltas
+            .document_edits(&child.connection, incoming.id, 1025)?;
         ensure!(
             source_deltas.len() <= 1024,
             "budget_exceeded: too many source edits"

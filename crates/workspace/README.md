@@ -61,7 +61,7 @@ renamed, disputed or reused after retirement.
 | Which branch? | `primary`, `thread` or `child` | `child` requires a nonprimary Thread. |
 | What content is published? | `Thread::head` | A `ThreadSnapshot` shares unchanged documents and tracks annotation indexes. |
 | What is the current Loro checkout? | `current_version` | Includes service records that may leave the content head unchanged. |
-| How do I walk back? | `previous_version` and `snapshot_at` | The local chain ends at the branch origin. Continue through `parent` at its pinned version. |
+| How do I walk back? | `Thread::previous_version(&version)` and `Thread::snapshot_at(&version)` | The local chain ends at the branch origin. Continue through `parent` at its pinned version. |
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
 
 [WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
@@ -70,10 +70,29 @@ supplies the routing key, version prefix and input for deterministic Delta
 IDs on every Thread. During bootstrap the receiver derives the primary
 Thread ID from the incoming workspace identity before adopting it.
 
-A child inherits history only through the selected fork point. Each inherited
-Delta retains its ID, original Thread and version tokens. The child receives
-its own version after committing the fork marker. Checkout checks the Thread
-ID and the causal fork boundary independently.
+[ForkPoint](src/thread.rs) pins two checkouts as `Identifier<ThreadId>`.
+`parent` selects the source checkout. `child` selects the first checkout
+after the child commits its fork marker. Both pins stay fixed as either
+Thread advances. Checkout checks the Thread ID and the causal fork boundary
+independently.
+
+Each Thread owns one append-only [DeltaLog](src/history.rs) in SQLite.
+The log starts empty. A mutation or import appends the Deltas admitted on
+this Thread in the same transaction as the publication. Each Delta has one
+origin and one local position. A fork stores no inherited Delta rows.
+
+For a history query, `Thread::history_at` follows the parent pins and finds
+the last local position visible at each checkout. It places these ranges
+in root-to-child order. Memory replays the same ranges and checks every
+citation against them. This walk reads fork metadata without opening the
+ancestors' Loro documents. The child's Loro snapshot still retains causal
+history for document checkout.
+
+`inherited_through` is the sum of the ancestor range lengths. If a child
+inherits three Deltas and publishes two, its local positions 1 and 2 appear
+at sequences 4 and 5 in `thread.history`. `thread.read` reports
+`inherited_through = 3` and `through = 5`. Pass `after = 3` to read just
+the two child Deltas. Each item retains its original ID and version tokens.
 
 [projection.rs](src/projection.rs) orders local content publications on
 one branch. A single import can merge concurrent operations into one
