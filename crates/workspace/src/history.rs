@@ -1,5 +1,8 @@
-use anyhow::{Context, Result, ensure};
-use protocol::{DeltaId, Frontiers, ThreadId};
+use std::cmp::Ordering;
+
+use anyhow::{Context, Result, bail, ensure};
+use loro::LoroDoc;
+use protocol::{DeltaId, Frontiers, ThreadId, decode_frontiers};
 use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 
@@ -25,8 +28,17 @@ pub(super) fn append_delta(
     Ok(())
 }
 
+fn at_or_before(doc: &LoroDoc, start: &Frontiers, end: &Frontiers) -> bool {
+    matches!(
+        doc.cmp_frontiers(start, end),
+        Ok(Some(Ordering::Less | Ordering::Equal))
+    )
+}
+
 impl Delta {
     pub(super) fn from_storage(
+        doc: &LoroDoc,
+        origin: &Frontiers,
         record: &str,
         frontiers: &str,
         content_changed: bool,
@@ -36,9 +48,28 @@ impl Delta {
             !fields.contains_key("frontiers") && !fields.contains_key("content_changed"),
             "storage: publication fields in operation record"
         );
+        let mut take_checkout = |key: &str| {
+            let Some(Value::String(token)) = fields.remove(key) else {
+                bail!("storage: invalid Delta record, expected {key}");
+            };
+            decode_frontiers(&token)
+                .with_context(|| format!("storage: invalid Delta record, malformed {key}"))
+        };
+        let base = take_checkout("base_frontiers")?;
+        let authored = take_checkout("authored_frontiers")?;
         fields.insert("frontiers".into(), frontiers.into());
         fields.insert("content_changed".into(), content_changed.into());
-        serde_json::from_value(Value::Object(fields)).context("storage: invalid Delta record")
+        let delta: Self = serde_json::from_value(Value::Object(fields))
+            .context("storage: invalid Delta record")?;
+        // An offline edit may be concurrent with the previous publication.
+        // Its own causal chain must still fit between the origin and this publication.
+        ensure!(
+            at_or_before(doc, origin, &base)
+                && at_or_before(doc, &base, &authored)
+                && at_or_before(doc, &authored, delta.frontiers()),
+            "storage: invalid Delta frontiers"
+        );
+        Ok(delta)
     }
 }
 
@@ -47,7 +78,7 @@ impl WorkspaceStore {
         &self,
         id: ThreadId,
         origin: &Frontiers,
-        doc: &loro::LoroDoc,
+        doc: &LoroDoc,
     ) -> Result<Vec<Delta>> {
         let mut query = self.connection.prepare_cached(
             "SELECT d.position,d.delta_id,d.metadata,d.content_changed,
@@ -60,6 +91,8 @@ impl WorkspaceStore {
         let mut deltas: Vec<Delta> = Vec::new();
         while let Some(row) = rows.next()? {
             let delta = Delta::from_storage(
+                doc,
+                origin,
                 row.get_ref(2)?.as_str()?,
                 row.get_ref(7)?.as_str()?,
                 row.get(3)?,
@@ -74,23 +107,11 @@ impl WorkspaceStore {
                     && row.get_ref(8)?.as_str_or_null()? == branch.as_deref(),
                 "storage: inconsistent Delta history"
             );
-            // An offline edit can be concurrent with the previous publication.
-            // Both its base and its authored result must lie inside this branch.
-            let base = delta.base_frontiers();
-            let authored = delta.authored_frontiers();
-            let frontiers = delta.frontiers();
-            let covers = |start: &Frontiers, end: &Frontiers| {
-                matches!(
-                    doc.cmp_frontiers(start, end),
-                    Ok(Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-                )
-            };
             ensure!(
-                covers(origin, base)
-                    && covers(base, authored)
-                    && covers(authored, frontiers)
-                    && covers(before, frontiers)
-                    && before != frontiers,
+                matches!(
+                    doc.cmp_frontiers(before, delta.frontiers()),
+                    Ok(Some(Ordering::Less))
+                ),
                 "storage: invalid Delta frontiers"
             );
             deltas.push(delta);

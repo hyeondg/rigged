@@ -27,7 +27,7 @@ pub struct Thread {
     pub(super) undo: crdt::UndoState,
 }
 
-/// A committed mutation at the resulting Loro checkout.
+/// A Thread publication. The operation record retains the author's checkouts.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delta {
@@ -38,10 +38,6 @@ pub struct Delta {
     pub(super) task_id: Option<TaskId>,
     pub(super) file_id: Option<DocumentId>,
     pub(super) discussion_id: Option<AnnotationId>,
-    #[serde(with = "protocol::frontiers")]
-    pub(super) base_frontiers: Frontiers,
-    #[serde(with = "protocol::frontiers")]
-    pub(super) authored_frontiers: Frontiers,
     #[serde(with = "protocol::frontiers")]
     pub(super) frontiers: Frontiers,
     pub(super) content_changed: bool,
@@ -74,16 +70,6 @@ impl Delta {
 
     pub fn discussion_id(&self) -> Option<AnnotationId> {
         self.discussion_id
-    }
-
-    /// The author's source checkout can precede the previous publication.
-    pub fn base_frontiers(&self) -> &Frontiers {
-        &self.base_frontiers
-    }
-
-    /// An offline edit has its own result before it rejoins concurrent work.
-    pub fn authored_frontiers(&self) -> &Frontiers {
-        &self.authored_frontiers
     }
 
     /// The published checkout includes the owner's operation record.
@@ -947,6 +933,8 @@ mod tests {
         let vscode = instance
             .workspace
             .request(Method::DocumentEditLocal, second)?;
+        // The next offline edit must resolve its private predecessor from durable state.
+        instance.restart();
         let next = instance
             .workspace
             .request(Method::DocumentEditLocal, third.clone())?;
@@ -980,24 +968,23 @@ mod tests {
         let check_log = |thread: &Thread| -> Result<()> {
             let log = thread.deltas();
             assert_eq!(log.len(), items.len());
-            assert_eq!(log[0].base_frontiers(), thread.origin());
+            let mut before = thread.origin();
             for (delta, item) in log.iter().zip(items) {
                 assert_eq!(delta.id().to_string(), item["delta_id"]);
-                assert_eq!(
-                    protocol::encode_frontiers(delta.base_frontiers()),
-                    item["base_frontiers"]
-                );
-                assert_eq!(
-                    protocol::encode_frontiers(delta.authored_frontiers()),
-                    item["authored_frontiers"]
-                );
+                assert_eq!(protocol::encode_frontiers(before), item["before_frontiers"]);
                 assert_eq!(
                     protocol::encode_frontiers(delta.frontiers()),
                     item["after_frontiers"]
                 );
+                assert_ne!(delta.frontiers(), &detached);
+                before = delta.frontiers();
             }
-            assert_eq!(log[3].base_frontiers(), log[2].authored_frontiers());
-            assert_ne!(log[3].base_frontiers(), log[2].frontiers());
+            assert_eq!(
+                items[0]["base_frontiers"],
+                protocol::encode_frontiers(thread.origin())
+            );
+            assert_ne!(items[3]["base_frontiers"], items[3]["before_frontiers"]);
+            assert_eq!(before, &thread.current_frontiers());
             Ok(())
         };
         check_log(&instance.workspace.primary())?;
@@ -1035,6 +1022,33 @@ mod tests {
                 .request(Method::ThreadHistory, cursor)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn delta_accepts_only_the_publication_checkout() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("demo", "text");
+        let mut publication = json!({
+            "delta_id": file["delta_id"],
+            "method": Method::DocumentOpen,
+            "file_id": file["document_id"],
+            "frontiers": file["frontiers"],
+            "content_changed": true,
+        });
+        let delta: Delta = serde_json::from_value(publication.clone())?;
+        assert_eq!(
+            delta.frontiers(),
+            &owner.workspace.primary().current_frontiers()
+        );
+        let origin = protocol::encode_frontiers(owner.workspace.primary().origin());
+        for key in ["base_frontiers", "authored_frontiers"] {
+            let mut invalid = publication.clone();
+            invalid[key] = json!(origin);
+            assert!(serde_json::from_value::<Delta>(invalid).is_err());
+        }
+        publication["frontiers"] = Value::Null;
+        assert!(serde_json::from_value::<Delta>(publication).is_err());
         Ok(())
     }
 
@@ -1129,8 +1143,8 @@ mod tests {
             assert_eq!(event.file_id(), None);
             assert_eq!(event.discussion_id(), None);
             assert!(!assignment.content_changed && !event.content_changed);
-            assert_eq!(event.base_frontiers(), assignment.frontiers());
-            assert_ne!(event.authored_frontiers(), event.frontiers());
+            assert_ne!(assignment.frontiers(), annotated.frontiers());
+            assert_ne!(event.frontiers(), assignment.frontiers());
             assert_eq!(thread.head_frontiers(), annotated.frontiers());
             assert_eq!(&thread.current_frontiers(), event.frontiers());
             Ok(())
@@ -1309,7 +1323,27 @@ mod tests {
             reject(&fields)?;
             fields.insert(field.into(), Value::Null);
             reject(&fields)?;
+            fields.insert(field.into(), "malformed!".into());
+            reject(&fields)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_a_base_after_the_authored_result() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("demo", "first");
+        let later = owner.edit(string(&file, "document_id")?, 0..5, "second");
+        let db = &owner.workspace.store.connection;
+        db.execute_batch("DROP TRIGGER thread_deltas_no_update;")?;
+        db.execute(
+            "UPDATE thread_deltas SET metadata=json_set(metadata,'$.base_frontiers',?) WHERE position=1",
+            [string(&later, "frontiers")?],
+        )?;
+        let error = Workspace::open(&owner.db, &owner.root)
+            .err()
+            .context("accepted a base from a later publication")?;
+        assert!(error.to_string().contains("Delta frontiers"), "{error}");
         Ok(())
     }
 

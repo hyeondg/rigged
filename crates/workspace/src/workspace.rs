@@ -899,10 +899,18 @@ impl WorkspaceSession<'_> {
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
                 result = self.view().annotation_view(&self.doc, id)?;
             }
+            let authored_frontiers = if method == Method::DocumentEditLocal {
+                Some(string(&record, "authored_frontiers")?)
+            } else {
+                None
+            };
             let after_frontiers = protocol::encode_frontiers(delta.frontiers());
             if let Some(object) = result.as_object_mut() {
                 object.insert("frontiers".into(), json!(after_frontiers));
                 object.insert("delta_id".into(), json!(delta.id()));
+                if let Some(authored) = authored_frontiers {
+                    object.insert("authored_frontiers".into(), authored.into());
+                }
             }
             enrich(&mut result)?;
             let result = checked(result)?;
@@ -1004,16 +1012,16 @@ impl WorkspaceSession<'_> {
                         input["annotation_id"]
                             .as_str()
                             .or(result["annotation_id"].as_str()),
-                        result["authored_frontiers"].as_str(),
+                        authored_frontiers,
                         input["sequence"].as_i64(),
                         thread
                     ],
                 )?;
             }
-            if let Some(v) = result["authored_frontiers"].as_str() {
+            if let Some(authored) = authored_frontiers {
                 tx.execute(
                     "INSERT OR IGNORE INTO workspace_views VALUES (?,?,?)",
-                    params![thread_id.to_string(), v, now()],
+                    params![thread_id.to_string(), authored, now()],
                 )?;
             }
             tx.commit()?;

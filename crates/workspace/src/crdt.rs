@@ -162,9 +162,8 @@ impl WorkspaceSession<'_> {
         self.undo.record(key, before, after);
         // Detached edits may merge with newer work when returning to head.
         let merged = Document::project(&self.doc, id, staged.as_ref())?;
-        let mut view = serde_json::to_value(merged.view(self.id(), self.current_frontiers()))?;
+        let view = serde_json::to_value(merged.view(self.id(), self.current_frontiers()))?;
         *staged = Some(merged);
-        view["authored_frontiers"] = json!(protocol::encode_frontiers(&authored));
         Ok(AppliedMutation {
             result: view,
             base_frontiers: authored_base,

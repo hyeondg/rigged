@@ -184,21 +184,30 @@ struct Delta {
     task_id: Option<TaskId>,
     file_id: Option<DocumentId>,
     discussion_id: Option<AnnotationId>,
-    base_frontiers: Frontiers,
-    authored_frontiers: Frontiers,
     frontiers: Frontiers,
     content_changed: bool,
 }
 ```
 
-All three checkouts are required, including for service records. A service
-record can advance the published checkout while leaving `content_changed`
-false. The content head then remains at the preceding content Delta or the
+The Thread log retains one checkout per Delta. The `frontiers` field identifies
+the published state after reconciliation and the owner's operation commit.
+The previous publication is the preceding local Delta or the Thread origin.
+A service record can advance the publication while leaving `content_changed`
+false. In that case the content head stays at the last content Delta or the
 Thread origin.
+
+The durable operation record retains `base_frontiers` and `authored_frontiers`.
+Restoration checks two independent causal relationships before appending each
+Delta to the in-memory log.
+
+- The Thread origin precedes or equals the author's base, the base precedes or equals the authored result, and the published state includes that result.
+- The published state strictly follows the previous publication. The authored result may be concurrent with that previous publication.
+
+### Operation identity and provenance
 
 - Derive one `DeltaId` from the Thread ID and operation key per committed mutation. The durable receipt identifies the Delta and its resulting version.
 - Keep `op_id` for idempotent admission. Qualify it with the authenticated writer, client journal and Thread. Bind it to a canonical fingerprint of public intent. A lost acknowledgement returns the stored receipt. Reuse with different input fails.
-- The enclosing Thread supplies the ID for all three frontier sets. `base_frontiers` describes the source checkout. `authored_frontiers` records the result before publication, which can exclude concurrent edits. `frontiers` identifies the merged result after the owner commits operation metadata. A history page derives `before_frontiers` from the previous publication or the Thread origin.
+- Scope each checkout to the originating Thread. Resolve an offline edit's `previous_op` through its client and document chain in `shared_operations`. Return the author's source and result through `thread.history`.
 - Use an initial seed record per file with retained bytes or a verified retrievable blob, content hash, encoding and optional Git OID. A root seed has no predecessor and is stored in the genesis record outside the ordinary Delta stream. A fork pins the parent Thread and optional local Delta and commits a new marker. Subsequent writes use the child ID and its own frontiers.
 - A causal predecessor, an explicit reason and a search correlation are different evidence. A message can motivate an edit even if many other changes were visible. Use an explicit evidence link to record that relationship. Never infer causation from a timestamp, similarity score or SQLite sequence.
 

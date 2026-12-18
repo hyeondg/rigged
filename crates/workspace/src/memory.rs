@@ -401,6 +401,8 @@ impl super::WorkspaceStore {
             "storage: evidence outside pinned history"
         );
         let delta = Delta::from_storage(
+            doc,
+            &self.thread_origin(origin)?,
             row.get_ref(2)?.as_str()?,
             row.get_ref(3)?.as_str()?,
             row.get(4)?,

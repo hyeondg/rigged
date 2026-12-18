@@ -41,11 +41,14 @@ view uses the composite key `(thread_id, frontiers)`. Separate uniqueness
 indexes cover primary and child publications because SQLite treats null
 branch keys as distinct.
 
-`thread_deltas.thread_id` supplies the scope for the base, authored and
-published frontiers. Restoration checks the local chain, ownership of
-each change and causal bounds against the Loro checkpoint. A detached
-edit can be concurrent with the previous publication. Its authored
-frontiers must still be reachable from the merged result.
+`thread_deltas.thread_id` scopes each operation's base and authored
+checkouts in `thread_deltas.metadata`. The linked change supplies
+`workspace_changes.after_frontiers`, the only checkout retained in a
+loaded Delta. Restoration validates the authoring checkouts against Loro
+and checks that each publication strictly advances the local chain.
+An offline edit can start before the previous publication. Its receipt in
+`shared_operations` preserves the authored result for the next queued edit.
+
 `snapshot_sources` saves the Thread ID alongside the document ID and
 frontiers so an agent capture can be verified outside its original session.
 

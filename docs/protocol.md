@@ -223,9 +223,11 @@ discussion grants and cannot enumerate the owner's history.
 | `sequence` | Position in the selected history, including the inherited prefix. Use the native versions for causal relationships. |
 
 Every history item includes non-null `base_frontiers`, `authored_frontiers`,
-`before_frontiers` and `after_frontiers`. The receipt’s `frontiers` equals
-`after_frontiers`. An offline edit may have a different `base_frontiers` from
-the immediately preceding publication identified by `before_frontiers`.
+`before_frontiers` and `after_frontiers`. The operation record supplies
+the first two fields. The previous and current publications supply the last two.
+The Delta's sole checkout and the receipt's `frontiers` both equal
+`after_frontiers`. For an offline chain, `previous_op` selects the preceding
+edit's `authored_frontiers`, which can differ from `before_frontiers`.
 
 The `kind` field carries one of two roles, `human` or `agent`. Only an agent
 can have a parent. Actors without a parent omit `parent_id`.

@@ -133,8 +133,6 @@ impl WorkspaceSession<'_> {
             task_id,
             file_id,
             discussion_id,
-            base_frontiers: applied.base_frontiers.clone(),
-            authored_frontiers: applied.authored_frontiers.clone(),
             frontiers,
             content_changed,
         };
