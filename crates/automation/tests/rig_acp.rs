@@ -1,15 +1,15 @@
-use protocol::Method;
+use std::process::Stdio;
 use std::time::Duration;
-use teammates::store::Store;
-use teammates::workspace::Workspace;
-use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
+use protocol::Method;
 use serde_json::{Value, json};
-use std::process::Stdio;
+use teammates::store::Store;
+use teammates::workspace::Workspace;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{ChildStdin, ChildStdout, Command};
+use uuid::Uuid;
 
 async fn model_reply(listener: &TcpListener, message: Value, stop: &str) -> Result<Value> {
     let (stream, _) = listener.accept().await?;
@@ -148,13 +148,21 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     let editor = async {
-        controller.request("hello",json!({
-            "client_instance_id":Uuid::new_v4(),"workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"]
-        })).await?;
-        let run = controller.request("agent.start",json!({
-            "op_id":Uuid::new_v4(),"actor_id":"review","thread_id":thread,"version":document["version"],
-            "file_id":document["document_id"],"prompt":"Read the file."
-        })).await?;
+        let enrollment = json!({
+            "client_instance_id": Uuid::new_v4(),
+            "workspace_id": cursor["workspace_id"],
+            "stream_id": cursor["stream_id"]
+        });
+        controller.request("hello", enrollment).await?;
+        let task = json!({
+            "op_id": Uuid::new_v4(),
+            "actor_id": "review",
+            "thread_id": thread,
+            "version": document["version"],
+            "file_id": document["document_id"],
+            "prompt": "Read the file."
+        });
+        let run = controller.request("agent.start", task).await?;
         let scope = json!({"run_id":run["run_id"],"thread_id":thread});
         loop {
             let event = controller.next().await?;

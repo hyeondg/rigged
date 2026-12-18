@@ -116,7 +116,7 @@ class Jobs(Client):
 class Automation:
     def __init__(self, test, root, owner, *, config=None, env=None, database=None):
         self.test = test
-        self.endpoint = root / "jobs"
+        self.endpoint = owner.parent / "jobs"
         self.args = [
             AUTOMATION,
             "--workspace-socket",

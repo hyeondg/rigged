@@ -1002,6 +1002,7 @@ python3 tests/workspace.py
 python3 tests/acp.py
 python3 tests/treesitter.py
 python3 tests/shared.py
+python3 tests/lsp.py
 nvim --headless -u NONE -l tests/neovim.lua
 nvim --headless -u NONE -l tests/neovim_integration.lua
 nvim --headless -u NONE -l tests/neovim_workspace.lua

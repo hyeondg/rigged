@@ -1041,6 +1041,44 @@ class RigSessionTests(unittest.TestCase):
         )
         self.assertTrue(self.requests.empty())
 
+    def test_queued_retry_runs_once_after_the_preceding_turn(self):
+        session = self.client.new_session(self.root)
+        accepted = self.client.response(self.prompt(session, "hold"))["result"]
+        self.requests.get(timeout=TIMEOUT)
+        queued = self.prompt(session, "second", "next")
+        retry = self.prompt(session, "second", "next")
+        self.assertEqual(len(self.client.request("session/list", {})["sessions"]), 1)
+        self.assertTrue(self.requests.empty())
+        self.release.set()
+        self.assertEqual(self.client.idle(session)["stopReason"], "end_turn")
+        receipt = self.client.response(queued)["result"]
+        self.assertNotEqual(receipt, accepted)
+        self.assertEqual(self.client.response(retry)["result"], receipt)
+        self.assertEqual(self.client.idle(session)["stopReason"], "end_turn")
+        request = self.requests.get(timeout=TIMEOUT)
+        self.assertEqual(
+            [message["content"] for message in request["messages"][-3:]],
+            ["hold", "response", "second"],
+        )
+        self.assertTrue(self.requests.empty())
+
+    def test_interrupted_prompt_replays_without_another_model_call(self):
+        session = self.client.new_session(self.root)
+        receipt = self.client.response(self.prompt(session, "hold", "crash"))["result"]
+        self.requests.get(timeout=TIMEOUT)
+        self.client.process.kill()
+        self.client.close()
+        self.release.set()
+        self.client = self.connect()
+        replay = self.replay(session)
+        self.assertEqual(len(replay), 3)
+        self.assertEqual(replay[0]["messageId"], receipt["messageId"])
+        self.assertEqual(
+            self.client.response(self.prompt(session, "hold", "crash"))["result"],
+            receipt,
+        )
+        self.assertTrue(self.requests.empty())
+
     def test_concurrent_sessions_and_withdrawal(self):
         first = self.client.new_session(self.root)
         second = self.client.new_session(self.root)
@@ -1061,25 +1099,25 @@ class RigSessionTests(unittest.TestCase):
         self.release.set()
         self.assertTrue(self.requests.empty())
 
-    def test_scoped_workspace_review(self):
-        def provider(delegated=False):
-            command = [
-                "provider",
-                "--db",
-                str(self.root / "workspace.sqlite"),
-                "--root",
-                str(self.root),
-            ]
-            if delegated:
-                command.append("--delegated")
-            client = Client(endpoint=command)
-            self.addCleanup(client.close)
-            client.initialize()
-            return client
+    def provider(self, delegated=False):
+        command = [
+            "provider",
+            "--db",
+            str(self.root / "workspace.sqlite"),
+            "--root",
+            str(self.root),
+        ]
+        if delegated:
+            command.append("--delegated")
+        client = Client(endpoint=command)
+        self.addCleanup(client.close)
+        client.initialize()
+        return client
 
-        journal = {"client_instance_id": str(uuid.uuid4())}
-        editor = provider()
-        editor.request("_teammates/workspace.attach", journal)
+    def scoped_workspace(self):
+        self.journal = {"client_instance_id": str(uuid.uuid4())}
+        editor = self.provider()
+        editor.request("_teammates/workspace.attach", self.journal)
         document = editor.request(
             "_teammates/document.open",
             {"path": "file.rs", "text": "before", "op_id": str(uuid.uuid4())},
@@ -1094,8 +1132,10 @@ class RigSessionTests(unittest.TestCase):
             ),
         )
         editor.close()
-        delegate = provider(True)
-        delegate.request("_teammates/workspace.attach", {"grant": captured["grant"]})
+        self.delegate = self.provider(delegated=True)
+        self.delegate.request(
+            "_teammates/workspace.attach", {"grant": captured["grant"]}
+        )
         self.client.close()
         config = json.loads(self.config.read_text())
         config["agents"]["review"]["tool_permissions"] = {
@@ -1113,6 +1153,53 @@ class RigSessionTests(unittest.TestCase):
             }
         )
         session = self.client.new_session(self.root)
+        self.document = document
+        return session, captured["source"]
+
+    def test_closing_permission_wait_cancels_queued_prompt_and_fences_late_approval(
+        self,
+    ):
+        session, source = self.scoped_workspace()
+        self.responses.put(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "read",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        first = self.client.start(
+            "session/prompt",
+            {
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "Review"}],
+                "_meta": {"teammates": {"source": source}},
+            },
+        )
+        self.client.response(first)["result"]
+        self.requests.get(timeout=TIMEOUT)
+        permission = self.client.permission()
+        queued = self.prompt(session, "must not run")
+        self.client.request("session/close", {"sessionId": session})
+        self.assertEqual(self.client.response(queued)["error"]["code"], -32800)
+        self.assertEqual(self.client.idle(session)["stopReason"], "cancelled")
+        self.client.decide(permission, "allow-once")
+        self.client.request("session/list", {})
+        self.assertFalse(
+            any(
+                frame.get("method") == "_teammates/document.read"
+                for frame in self.client.observed
+            )
+        )
+        self.assertTrue(self.requests.empty())
+
+    def test_scoped_workspace_review(self):
+        session, source = self.scoped_workspace()
 
         def tool(identifier, name, **arguments):
             return {
@@ -1143,7 +1230,7 @@ class RigSessionTests(unittest.TestCase):
             {
                 "sessionId": session,
                 "prompt": [{"type": "text", "text": "Review this file"}],
-                "_meta": {"teammates": {"source": captured["source"]}},
+                "_meta": {"teammates": {"source": source}},
             },
         )
 
@@ -1151,7 +1238,7 @@ class RigSessionTests(unittest.TestCase):
             callback = self.client.wait(lambda frame: frame.get("method") == method)
             params = callback["params"].copy()
             self.assertEqual(params.pop("sessionId"), session)
-            result = delegate.request(method, params)
+            result = self.delegate.request(method, params)
             self.client.send({"jsonrpc": "2.0", "id": callback["id"], "result": result})
             return result
 
@@ -1163,9 +1250,9 @@ class RigSessionTests(unittest.TestCase):
         self.assertIn(
             "prior_read_required", json.dumps(self.requests.get(timeout=TIMEOUT))
         )
-        delegate.close()
-        editor = provider()
-        editor.request("_teammates/workspace.attach", journal)
+        self.delegate.close()
+        editor = self.provider()
+        editor.request("_teammates/workspace.attach", self.journal)
         review = {"candidate_id": staged["candidate_id"], "digest": staged["digest"]}
         self.assertEqual(
             editor.request(
@@ -1173,11 +1260,21 @@ class RigSessionTests(unittest.TestCase):
             )["candidate"]["text"],
             "reviewed",
         )
+        original = editor.request(
+            "_teammates/document.read",
+            dict(
+                document_id=self.document["document_id"],
+                version=self.document["version"],
+            ),
+        )
+        self.assertEqual(original["text"], "before")
         editor.request("_teammates/candidate.seal", review)
         receipt = editor.request(
             "_teammates/candidate.commit",
             dict(
-                **review, expected_version=document["version"], op_id=str(uuid.uuid4())
+                **review,
+                expected_version=self.document["version"],
+                op_id=str(uuid.uuid4()),
             ),
         )
         self.assertEqual(receipt["document"]["text"], "reviewed")

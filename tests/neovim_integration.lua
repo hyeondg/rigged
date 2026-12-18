@@ -115,8 +115,8 @@ local function integration()
     same(count, 1, 'reopen does not repeat the prompt')
     preview(buf)
     decide('Reject')
-    same(request('agent.get', saved).draft.status, 'rejected', 'rejection recorded')
     same(#request('integration.list', target).items, 0, 'rejected draft leaves the inbox')
+    same(request('agent.get', saved).draft.status, 'rejected', 'rejection recorded')
     same(vim.fn.readfile(path), disk, 'recovery leaves disk unchanged')
     return
   end
