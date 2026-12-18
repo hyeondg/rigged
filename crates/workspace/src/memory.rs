@@ -400,11 +400,10 @@ impl super::Thread {
                 params![delta, self.id().to_string(), through],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
-        // Inherited checkpoints keep the origin's version namespace. Only use
+        // Inherited checkpoints keep the originating Thread ID. Only use
         // frontiers present in this pinned descendant, never the parent's head.
         let origin = ThreadId::parse(&origin, "thread_id")?;
-        let scope = self.scope_for_thread(origin);
-        let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(scope)?)?;
+        let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(origin)?)?;
         let metadata: Value = serde_json::from_str(&metadata)?;
         let file = string(&metadata, "file_id")?;
         let document = super::Document::project(&checkpoint, file, None)?;

@@ -657,7 +657,9 @@ pages through the complete history and can include delegated subagents.
 A Thread contains the Workspace's registered files and discussions. Each
 editor comment thread remains a discussion with its original ID and source
 anchors. A child starts with a read-only prefix of the parent's history.
-Edits in either Thread then advance independently.
+Edits in either Thread then advance independently. Every [version token](docs/protocol.md#thread-trees-and-worktrees)
+starts with the owning Thread ID, including on the primary Thread. Keep
+inherited versions paired with their originating Thread.
 
 1. Connect to the private owner and let pending edits synchronize.
 2. Run **Teammates: Fork Synchronized Thread** in VS Code or
@@ -731,10 +733,11 @@ check in the Rust test suite.
   `shared-v2.journal` for the default Thread and adds a separate file per
   child. Finish queued work before updating the editors and owner together.
 - Stop the owner and back up the database, WAL files and journals together.
-  The store accepts workspace schema 6 and upgrades store version 7 to 8
-  only when every snapshot has a workspace binding. Keep the original
-  installation and database together if any checks fail. Use a fresh
-  database and journal for unsupported formats.
+  **Workspace schema 7 requires a fresh database and editor journals.**
+  Earlier workspaces and sync packets cannot be converted or imported.
+  Keep the original installation with its data to access earlier history.
+  Upgrade all replicas together and bootstrap them from a new
+  `teammates-workspace-v3` export.
 - ACP jobs use their negotiated method names in receipt fingerprints.
   Replaying an operation issued under a different name returns a conflict.
   Check the existing outcome before submitting another job.

@@ -20,7 +20,7 @@ impl ThreadSnapshot {
     pub(super) fn project(
         doc: &LoroDoc,
         workspace_id: WorkspaceId,
-        scope: VersionScope,
+        thread_id: ThreadId,
         previous: Option<&Self>,
         staged: Option<&Arc<Document>>,
         refresh: impl Fn(&str) -> bool,
@@ -89,7 +89,7 @@ impl ThreadSnapshot {
             }
         }
         Ok(Self {
-            version: Version::current(scope, doc),
+            version: Version::current(thread_id, doc),
             previous: None,
             annotation_indexes: BTreeMap::new(),
             attachments,
@@ -134,7 +134,7 @@ impl ThreadSnapshot {
     }
 
     pub(super) fn publish(&mut self, mut next: Self, method: Method, document_id: Option<&str>) {
-        if next.version.scope() == self.version.scope() {
+        if next.version.thread_id() == self.version.thread_id() {
             next.previous = Some(self.version.clone());
         }
         next.annotation_indexes = std::mem::take(&mut self.annotation_indexes);
@@ -160,7 +160,7 @@ impl ThreadSnapshot {
 // new operations. Native containers also distinguish replacing text with
 // identical bytes from a retry that leaves insertion identities untouched.
 pub(super) fn advances(doc: &LoroDoc, before: &Version, after: &Version) -> Result<bool> {
-    if before.scope() != after.scope() {
+    if before.thread_id() != after.thread_id() {
         // An empty replica can adopt a different workspace's root.
         return Ok(true);
     }
@@ -209,7 +209,7 @@ impl Thread {
     }
 
     pub(super) fn snapshot_for_checkout(&self, doc: &LoroDoc) -> Result<Cow<'_, ThreadSnapshot>> {
-        let revision = Version::current(self.scope(), doc);
+        let revision = Version::current(self.id(), doc);
         if &revision == self.head.version() || revision == self.current_version() {
             return Ok(Cow::Borrowed(self.head()));
         }
@@ -243,7 +243,7 @@ impl ThreadSnapshot {
             let Some(prior) = prior else { break };
             let prior = Version::parse(&prior)?;
             ensure!(prior != cursor, "storage: cyclic thread publication");
-            if prior.scope() != cursor.scope() {
+            if prior.thread_id() != cursor.thread_id() {
                 break;
             }
             if advances(doc, &prior, &cursor)? {

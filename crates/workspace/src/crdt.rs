@@ -124,7 +124,7 @@ impl Thread {
             EditBase::Version(version) => version.to_owned(),
         };
         let authored_base = Version::parse(&base)?;
-        let base_frontiers = authored_base.checked_frontiers(self.scope())?;
+        let base_frontiers = authored_base.checked_frontiers(self.id())?;
         let retained: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
             [&base],

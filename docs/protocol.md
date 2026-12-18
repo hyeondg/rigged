@@ -68,7 +68,7 @@ and retries. A document keeps its UUID across edits and renames. A retry
 reuses the exact operation UUID. Requests and stored records must use the same UUID format.
 
 A pinned entity pairs its UUID with the observed `Version`. The version
-contains a scope UUID and Loro state frontiers. It selects a causal checkout.
+contains the owning Thread UUID and Loro state frontiers. It selects a causal checkout.
 SQLite publication sequences order the local history. Configuration and
 scheduling revisions remain numeric where their own contracts require it.
 
@@ -82,7 +82,7 @@ scheduling revisions remain numeric where their own contracts require it.
 A standalone `Identifier` serializes as `{"uuid":"…","version":"…"}`.
 Existing endpoints keep their field names. The owner verifies the version
 against the selected Thread and its fork boundary. A document UUID can
-appear in several Threads, each with its own version namespace.
+appear in several Threads, each with its own version history.
 
 The owner uses UUIDv4 for new entities and derives reproducible UUIDv8
 values from domain-separated SHA-256 inputs for deterministic identities.
@@ -268,15 +268,29 @@ identical text. Versions from another Thread are invalid.
 
 Keep the `thread_id` and `version` returned by `thread.read` together. The
 ID selects a history. The token identifies a checkout in that history.
-For compatibility, the primary Thread uses the full Workspace ID as its token
-prefix and a separate, derived ID for routing. A child uses its Thread ID
-for both. Clients should pass tokens through unchanged. Replacing the prefix
-cannot supply the fork marker required to read a child checkout.
+The version encoding is `<thread UUID>:<base64 Loro frontiers>`. Every
+Thread uses its routing UUID as the prefix. The primary Thread ID comes
+from `stable_uuid("thread", workspace_id.to_string())`. Clients should
+use the returned ID and pass the entire version through unchanged.
+Changing a prefix cannot supply a missing fork marker.
 
-On import, each new operation must declare the selected Thread's version
-namespace. The owner verifies its Delta ID, base and authored versions, and
-their causal order. Inherited operations retain their original namespace.
-The token format and deterministic Delta IDs remain unchanged.
+An operation record contains `thread_id`. The owner derives its Delta ID
+with `stable_uuid("delta", format!("{thread_id}/{operation}"))` using the
+admitted operation UUID after any branch qualification. For example, the
+following inputs reproduce the primary Thread test in
+[thread.rs](../crates/workspace/src/thread.rs).
+
+| Field | Value |
+| --- | --- |
+| Workspace ID | `10000000-0000-4000-8000-000000000001` |
+| Primary Thread ID and version prefix | `637e13af-85ee-8bda-a3c5-5eb1ada6f1b6` |
+| Operation ID | `815b6a67-9450-55f4-b152-99850cdf8f00` |
+| Delta ID | `cfa0b971-39b9-8242-9c6d-d2845ab9c4ba` |
+
+On import the owner checks the version against the selected Thread and
+the received snapshot. Each new operation must belong to that Thread.
+The owner verifies its Delta ID, base and authored versions, and their
+causal order. Inherited operations retain their original Thread IDs.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
@@ -926,7 +940,9 @@ path_candidates,retired}`. Text is UTF-8, ranges are half-open byte ranges, and 
 cover the entire canonical text, including any final LF. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
 
-A `version` is opaque: a workspace UUID plus an encoded native causal frontier.
+Clients treat `version` as an opaque token for one Thread checkout.
+Workspace schema 7 and sync format `teammates-workspace-v3` require
+Thread-prefixed versions. Earlier databases and packets are rejected.
 Do not compare versions as timestamps or ordered counters. A frontier covers
 the local project's text and immutable discussion records at one view.
 
@@ -967,7 +983,7 @@ These calls are read-only and are unavailable to shared WebSocket members.
 | `context.page` | The previous page's `next` object | Next discussions at the same frontier |
 | `context.read` | `{context,annotation_id}` | Full thread and evidence for a member of that selection |
 
-Use UTF-8 byte ranges and the desired workspace frontier. Depth 0 requests
+Use UTF-8 byte ranges and the desired Thread frontier. Depth 0 requests
 native discussions only. The default depth of 1 adds Tree-sitter declarations
 and captures from `@reference.<kind>` patterns in the trusted query. Other
 depths are rejected. `semantic.references[].targets` and `semantic.enclosing`
@@ -993,7 +1009,7 @@ selections with a source range, inspect `coverage.lsp` first.
 | `mirror_limit`, `frame_limit` | Mirroring or encoding the extra data would exceed a limit. |
 
 The direct selection and local syntax results remain available independently.
-For `ready` or `partial`, `lsp.version` identifies the workspace frontier.
+For `ready` or `partial`, `lsp.version` identifies the Thread frontier.
 `lsp.provider` records the language ID, process generation, position encoding,
 source document ID, hash and server document version. All returned positions
 and half-open ranges use UTF-8 bytes.

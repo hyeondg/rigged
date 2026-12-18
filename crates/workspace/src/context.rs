@@ -347,10 +347,7 @@ mod tests {
     #[test]
     fn selection_ranges_preserve_wire_fields_and_context_identity() -> Result<()> {
         let id = Uuid::new_v4();
-        let version = Version::current(
-            VersionScope::primary(WorkspaceId::from(id)),
-            &LoroDoc::new(),
-        );
+        let version = Version::current(ThreadId::from(Uuid::new_v4()), &LoroDoc::new());
         let wire = format!(r#"{{"version":"{version}","document_id":"{id}","start":3,"end":3}}"#);
         let seed: super::Seed = serde_json::from_str(&wire)?;
         assert_eq!(serde_json::to_string(&seed)?, wire);

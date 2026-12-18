@@ -42,12 +42,12 @@ Replicated text and annotations remain Teammates extension operations.
 
 [Entity IDs](../protocol.md#workspace-identifiers) are stable UUIDs. A
 typed `Identifier` couples one entity with its observed checkout. The
-`Version` carries the owning scope and Loro state frontiers. A file edit
+`Version` carries the owning Thread ID and Loro state frontiers. A file edit
 advances the frontier and preserves the document ID. A metadata write may
 advance the replication version while the latest content node stays fixed.
 
 `DocumentView::identifier()` captures a pin without retaining a buffer.
-`Thread::document_at(&pin)` reopens it after scope and lineage checks.
+`Thread::document_at(&pin)` reopens it after Thread ID and lineage checks.
 The original document can be shared by several views.
 
 | Value | Meaning | Persisted representation |
@@ -56,7 +56,7 @@ The original document can be shared by several views.
 | Document ID | Logical file identity, independent of path | Document ID in the document catalog |
 | Replica ID | Durable identity of one local executor/database | Replica ID in `workspace_meta` |
 | Loro peer ID | Native operation-producing identity | Fresh native peer on startup and on canonical agent forks |
-| Version | One local causal view of the whole project | Workspace or child Thread ID plus encoded Loro frontiers |
+| Version | A causal checkout on one Thread | Thread ID plus encoded Loro frontiers |
 | Annotation ID | Immutable discussion root | Annotation ID in the annotation map |
 | Claim ID | One immutable rebinding or status decision | Operation ID |
 | Operation ID | Idempotency identity for one mutation | Operation ID bound to the request fingerprint and result receipt |
@@ -89,7 +89,7 @@ struct DocumentView {
 }
 ```
 
-A view pins the immutable document at a workspace frontier. Unrelated edits
+A view pins the immutable document at a Thread frontier. Unrelated edits
 can advance the frontier while the view and the new head share the same
 document. The [wire representation](../protocol.md) exposes the document
 fields directly. Serialization reads text from the Rope and obtains byte

@@ -197,7 +197,7 @@ impl Thread {
         value["reopened_by_reply_ids"] = serde_json::to_value(reopened_by_reply_ids)?;
         value["status_claims"] =
             serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
-        value["version"] = json!(Version::current(self.scope(), doc));
+        value["version"] = json!(Version::current(self.id(), doc));
         value["resolution"] = json!({"status":status,"targets":targets,
         "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
         Ok(value)
@@ -440,7 +440,7 @@ impl Thread {
         doc: &LoroDoc,
         document: &Document,
     ) -> Result<AnnotationIndex> {
-        let current = &Version::current(self.scope(), doc) == self.head.version();
+        let current = &Version::current(self.id(), doc) == self.head.version();
         if current && let Some(index) = self.head.annotation_indexes.get(&document.id) {
             return Ok(index.clone());
         }

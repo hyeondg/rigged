@@ -64,11 +64,16 @@ renamed, disputed or reused after retirement.
 | How do I walk back? | `previous_version` and `snapshot_at` | The local chain ends at the branch origin. Continue through `parent` at its pinned version. |
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
 
-[thread.rs](src/thread.rs) derives the primary routing ID from the workspace
-UUID. Its version scope is the workspace UUID. A child uses its Thread ID
-as the new scope and inherits history only through the selected fork point.
-The owner checks both the namespace and the causal fork boundary. Changing
-a token prefix cannot reconstruct an ancestor.
+[WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
+same primary Thread UUID on every replica. [Thread::id](src/thread.rs)
+supplies the routing key, version prefix and input for deterministic Delta
+IDs on every Thread. During bootstrap the receiver derives the primary
+Thread ID from the incoming workspace identity before adopting it.
+
+A child inherits history only through the selected fork point. Each inherited
+Delta retains its ID, original Thread and version tokens. The child receives
+its own version after committing the fork marker. Checkout checks the Thread
+ID and the causal fork boundary independently.
 
 [projection.rs](src/projection.rs) orders local content publications on
 one branch. A single import can merge concurrent operations into one
@@ -161,7 +166,7 @@ and independent replicas.
 
 ```sh
 cargo test --locked -p workspace
-cargo test --locked -p workspace version_scope_and_fork_ancestry_are_independent_checks
+cargo test --locked -p workspace thread_id_and_fork_ancestry_are_independent_checks
 cargo test --locked -p workspace failed_checkpoint_keeps_the_published_projection
 cargo build --workspace --locked
 python3 tests/workspace.py

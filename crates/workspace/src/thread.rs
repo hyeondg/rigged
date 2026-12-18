@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
-use protocol::{
-    DocumentId, Method, OperationId, RootId, ThreadId, Version, VersionScope, WorkspaceId,
-};
+use protocol::{DocumentId, Method, OperationId, RootId, ThreadId, Version, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,17 +66,13 @@ pub(super) struct Delta {
     authored_version: Option<Version>,
 }
 
-fn root_thread(workspace: WorkspaceId) -> ThreadId {
-    stable_uuid("thread", workspace.to_string()).into()
-}
-
-fn delta_id(scope: VersionScope, operation: &str) -> DeltaId {
-    stable_uuid("delta", format!("{scope}/{operation}")).into()
+fn delta_id(thread_id: ThreadId, operation: &str) -> DeltaId {
+    stable_uuid("delta", format!("{thread_id}/{operation}")).into()
 }
 
 impl Delta {
     pub(super) fn local(
-        scope: VersionScope,
+        thread_id: ThreadId,
         operation: &str,
         method: Method,
         actor: Option<Actor>,
@@ -86,7 +80,7 @@ impl Delta {
         base_version: Option<Version>,
     ) -> Self {
         Self {
-            delta_id: delta_id(scope, operation),
+            delta_id: delta_id(thread_id, operation),
             method,
             actor,
             run_id,
@@ -160,16 +154,16 @@ impl Delta {
 
     pub(super) fn from_record(
         remote: &LoroDoc,
-        scope: VersionScope,
+        thread_id: ThreadId,
         operation: &str,
         record: &Value,
     ) -> Result<Self> {
         OperationId::parse(operation, "op_id")?;
         ensure!(
-            record["scope"] == scope.to_string(),
+            record["thread_id"] == thread_id.to_string(),
             "thread_mismatch: operation outside the selected Thread"
         );
-        let id = delta_id(scope, operation);
+        let id = delta_id(thread_id, operation);
         let method = Method::from_wire(string(record, "method")?);
         ensure!(
             method.is_workspace_mutation() && method != Method::WorkspaceImport,
@@ -194,12 +188,12 @@ impl Delta {
             .base_version
             .as_ref()
             .context("invalid_params: missing Delta base")?
-            .checked_frontiers(scope)?;
+            .checked_frontiers(thread_id)?;
         let authored = delta
             .authored_version
             .as_ref()
             .context("invalid_params: missing authored version")?
-            .checked_frontiers(scope)?;
+            .checked_frontiers(thread_id)?;
         ensure!(
             matches!(
                 remote.cmp_frontiers(base, authored),
@@ -252,7 +246,7 @@ impl Thread {
     }
 
     pub(super) fn primary_thread_id(&self) -> ThreadId {
-        root_thread(self.context.workspace_id)
+        self.context.workspace_id.primary_thread_id()
     }
 
     /// Accepts a missing `thread_id` or one matching this thread.
@@ -272,29 +266,6 @@ impl Thread {
 
     pub(super) fn child_id(&self) -> Option<ThreadId> {
         self.fork.as_ref().map(|fork| fork.thread_id)
-    }
-
-    pub(super) fn scope_for_thread(&self, id: ThreadId) -> VersionScope {
-        if id == self.primary_thread_id() {
-            VersionScope::primary(self.context.workspace_id)
-        } else {
-            VersionScope::fork(id)
-        }
-    }
-
-    pub(super) fn checked_version(&self, thread_id: ThreadId, token: &str) -> Result<Version> {
-        let version = Version::parse(token)?;
-        version.checked_frontiers(self.scope_for_thread(thread_id))?;
-        Ok(version)
-    }
-
-    pub(super) fn scope(&self) -> VersionScope {
-        self.scope_for_workspace(self.context.workspace_id)
-    }
-
-    pub(super) fn scope_for_workspace(&self, workspace: WorkspaceId) -> VersionScope {
-        self.child_id()
-            .map_or_else(|| VersionScope::primary(workspace), VersionScope::fork)
     }
 
     pub(super) fn root_id(&self) -> RootId {
@@ -415,11 +386,15 @@ impl Thread {
             thread_id,
             parent: super::Identifier {
                 uuid: parent_id,
-                version: self
-                    .checked_version(parent_id, row.get_ref("parent_version")?.as_str()?)?,
+                version: Version::parse_for_thread(
+                    row.get_ref("parent_version")?.as_str()?,
+                    parent_id,
+                )?,
             },
-            initial_version: self
-                .checked_version(thread_id, row.get_ref("initial_version")?.as_str()?)?,
+            initial_version: Version::parse_for_thread(
+                row.get_ref("initial_version")?.as_str()?,
+                thread_id,
+            )?,
             inherited_through: row.get("inherited_through")?,
         })
     }
@@ -431,13 +406,7 @@ impl Thread {
             [key.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let doc = LoroDoc::new();
-        doc.import(&snapshot)?;
-        let version = Version::current(VersionScope::fork(key), &doc);
-        ensure!(
-            version.to_string() == head,
-            "storage: inconsistent child checkpoint"
-        );
+        let doc = super::load_checkpoint(key, &snapshot, &head)?;
         let db = std::path::Path::new(
             self.connection
                 .path()
@@ -457,12 +426,12 @@ impl Thread {
         doc: LoroDoc,
         fork: Option<ForkPoint>,
     ) -> Result<Self> {
-        let scope = fork.as_ref().map_or_else(
-            || VersionScope::primary(context.workspace_id),
-            |point| VersionScope::fork(point.thread_id),
+        let thread_id = fork.as_ref().map_or_else(
+            || context.workspace_id.primary_thread_id(),
+            |point| point.thread_id,
         );
         let mut head =
-            ThreadSnapshot::project(&doc, context.workspace_id, scope, None, None, |_| true)?;
+            ThreadSnapshot::project(&doc, context.workspace_id, thread_id, None, None, |_| true)?;
         head.restore_history(
             &connection,
             fork.as_ref().map(|point| point.thread_id),
@@ -623,7 +592,7 @@ impl Thread {
     }
 
     pub(super) fn require_published(&self, version: &Version) -> Result<()> {
-        version.checked_frontiers(self.scope())?;
+        version.checked_frontiers(self.id())?;
         if self
             .fork
             .as_ref()
@@ -728,7 +697,7 @@ impl Thread {
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
-        let initial = Version::current(VersionScope::fork(id), &child);
+        let initial = Version::current(id, &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         let receipt = checked(
             json!({"thread_id":id,"parent":link,"workspace_id":self.context.workspace_id,
@@ -766,7 +735,7 @@ impl Thread {
         let next = offset + files.len();
         checked(
             json!({"workspace_id":self.context.workspace_id,"root_id":root,"thread_id":self.id(),
-            "version":Version::current(self.scope(),&doc),"files":files,"next":next,"done":next==ids.len()}),
+            "version":Version::current(self.id(),&doc),"files":files,"next":next,"done":next==ids.len()}),
         )
     }
 
@@ -893,7 +862,7 @@ impl Thread {
             branch.map(|id| id.to_string()),
         ])?;
         let row = rows.next()?.context("thread_mismatch: unknown Thread")?;
-        let version = self.checked_version(selected, row.get_ref(0)?.as_str()?)?;
+        let version = Version::parse_for_thread(row.get_ref(0)?.as_str()?, selected)?;
         let through: i64 = row.get(1)?;
         let stream = self.stream_for(branch);
         let mut response = json!({
@@ -1016,7 +985,7 @@ impl Thread {
                 .get::<_, Option<String>>(1)?
                 .map(|id| ThreadId::parse(&id, "parent_id"))
                 .transpose()?;
-            let version = self.checked_version(thread_id, row.get_ref(3)?.as_str()?)?;
+            let version = Version::parse_for_thread(row.get_ref(3)?.as_str()?, thread_id)?;
             items.push(json!({
                 "thread_id": thread_id, "version": version, "parent_id": parent_id,
                 "kind": row.get_ref(2)?.as_str()?,
@@ -1063,16 +1032,16 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn existing_primary_and_fork_delta_ids_are_stable() -> Result<()> {
+    fn delta_ids_use_the_routing_thread_id() -> Result<()> {
         let workspace = WorkspaceId::parse("10000000-0000-4000-8000-000000000001", "workspace_id")?;
         let child = ThreadId::parse("20000000-0000-4000-8000-000000000002", "thread_id")?;
         let operation = "815b6a67-9450-55f4-b152-99850cdf8f00";
         assert_eq!(
-            super::delta_id(VersionScope::primary(workspace), operation).to_string(),
-            "835bf544-74f6-8c57-bc32-963f5b78f479"
+            super::delta_id(workspace.primary_thread_id(), operation).to_string(),
+            "cfa0b971-39b9-8242-9c6d-d2845ab9c4ba"
         );
         assert_eq!(
-            super::delta_id(VersionScope::fork(child), operation).to_string(),
+            super::delta_id(child, operation).to_string(),
             "cf82169f-7d0a-8e17-8b79-ba8fef1cf11f"
         );
         Ok(())
@@ -1334,41 +1303,42 @@ mod tests {
         let mut first = TestWorkspace::new();
         let mut second = TestWorkspace::new();
         let original = second.workspace.request(Method::ThreadRead, json!({}))?;
+        let operation = "815b6a67-9450-55f4-b152-99850cdf8f00";
+        let workspace_id = first.workspace.primary.context.workspace_id;
         first.request(
             Method::DocumentOpen,
-            json!({"op_id":"815b6a67-9450-55f4-b152-99850cdf8f00","path":"demo.rs","text":"a"}),
+            json!({"op_id":operation,"path":"demo.rs","text":"a"}),
         );
-        let record = require_record(
-            &first.workspace.primary.doc,
-            "operations",
-            "815b6a67-9450-55f4-b152-99850cdf8f00",
-        )?;
+        let record = require_record(&first.workspace.primary.doc, "operations", operation)?;
         for key in [
-            "scope",
+            "thread_id",
             "delta_id",
             "base_version",
             "authored_version",
             "method",
         ] {
             let mut altered = record.clone();
-            if key == "scope" {
-                // Keep the Delta and both tokens valid. Only its enclosing namespace differs.
-                altered["scope"] = original["workspace_id"].clone();
+            if key == "thread_id" {
+                // Keep the Delta and both tokens valid. Only its enclosing Thread ID differs.
+                altered["thread_id"] = original["thread_id"].clone();
+            } else if key == "delta_id" {
+                altered["delta"][key] =
+                    json!(stable_uuid("delta", format!("{workspace_id}/{operation}")));
+            } else if key == "method" {
+                altered["method"] = json!("wrong");
+                altered["delta"]["method"] = json!("wrong");
             } else {
-                altered["delta"][key] = json!("wrong");
-                if key == "method" {
-                    altered["method"] = json!("wrong");
-                }
+                let (_, frontiers) = string(&record["delta"], key)?
+                    .split_once(':')
+                    .context("missing Thread ID")?;
+                altered["delta"][key] = json!(format!("{workspace_id}:{frontiers}"));
             }
             first
                 .workspace
                 .primary
                 .doc
                 .get_map(map_root("operations"))
-                .insert(
-                    "815b6a67-9450-55f4-b152-99850cdf8f00",
-                    serde_json::to_string(&altered)?,
-                )?;
+                .insert(operation, serde_json::to_string(&altered)?)?;
             first.workspace.primary.doc.commit();
             let packet = first.export();
             let result = second.workspace.request(
@@ -1376,7 +1346,7 @@ mod tests {
                 json!({"op_id":protocol::stable_uuid("test","attempt"),"envelope":packet}),
             );
             let error = result.expect_err("invalid Delta must fail");
-            let prefix = if key == "scope" {
+            let prefix = if key == "thread_id" {
                 "thread_mismatch:"
             } else {
                 "invalid_params:"
@@ -1441,7 +1411,7 @@ mod tests {
             .get_map(map_root("identity"))
             .delete(string(&child, "thread_id")?)?;
         damaged.commit();
-        let version = Version::current(selected.scope(), &damaged);
+        let version = Version::current(selected.id(), &damaged);
         selected.connection.execute(
             "UPDATE thread_heads SET snapshot=?,version=? WHERE thread_id=?",
             params![
@@ -1498,29 +1468,36 @@ mod tests {
     }
 
     #[test]
-    fn version_scope_and_fork_ancestry_are_independent_checks() -> Result<()> {
+    fn thread_id_and_fork_ancestry_are_independent_checks() -> Result<()> {
         let mut instance = TestWorkspace::new();
         instance.create("file.txt", "base");
         let owner = &mut instance.workspace;
         let root = owner.request(Method::ThreadRead, json!({}))?;
         let child = fork(owner, &root, "child")?;
         let base = string(&root, "version")?;
-        let (scope, frontiers) = base.split_once(':').context("missing scope")?;
-        assert_eq!(scope, string(&root, "workspace_id")?);
-        assert_ne!(scope, string(&root, "thread_id")?);
+        let (prefix, frontiers) = base.split_once(':').context("missing Thread ID")?;
+        assert_eq!(prefix, string(&root, "thread_id")?);
+        let workspace_id = string(&root, "workspace_id")?;
+        assert_ne!(prefix, workspace_id);
+        assert!(
+            owner
+                .primary
+                .at_version(&format!("{workspace_id}:{frontiers}"))
+                .is_err()
+        );
 
         let id = string(&child, "thread_id")?;
         let branch = owner.thread(id)?;
-        assert_eq!(branch.current_version().scope().to_string(), id);
+        assert_eq!(branch.current_version().thread_id().to_string(), id);
         // The child retains the parent's operations, but its fork marker
         // did not exist at the inherited frontier.
         let original = Version::parse(base)?;
         assert!(branch.doc.fork_at(original.frontiers()).is_ok());
-        assert!(original.into_checked_frontiers(branch.scope()).is_err());
+        assert!(original.into_checked_frontiers(branch.id()).is_err());
         let relabelled = format!("{id}:{frontiers}");
         assert!(
             Version::parse(&relabelled)?
-                .into_checked_frontiers(branch.scope())
+                .into_checked_frontiers(branch.id())
                 .is_ok()
         );
         let error = branch

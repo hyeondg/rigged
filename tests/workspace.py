@@ -95,6 +95,49 @@ class WorkspaceFixture(unittest.TestCase):
 class WorkspaceTests(WorkspaceFixture):
     binary = BIN
 
+    def test_thread_versions_across_replication_and_restart(self):
+        root = self.a.request("thread.read")
+        thread_id = root["thread_id"]
+        self.assertNotEqual(thread_id, root["workspace_id"])
+        self.assertEqual(root["version"].split(":")[0], thread_id)
+        document = self.open("primary")
+        packet = self.a.request("workspace.export")
+        self.assertEqual(packet["format"], "teammates-workspace-v3")
+        self.assertEqual(packet["version"], document["version"])
+        prefix, frontier = packet["version"].split(":")
+        self.assertEqual(prefix, thread_id)
+        workspace_version = root["workspace_id"] + ":" + frontier
+        invalid_read = self.a.request_raw(
+            "document.read",
+            dict(document_id=document["document_id"], version=workspace_version),
+        )
+        self.assertEqual(invalid_read["error"]["code"], "invalid_params")
+
+        replica = self.client("replica")
+        original = replica.request("thread.read")
+        for invalid in (
+            dict(packet, format="teammates-workspace-v2"),
+            dict(packet, version=workspace_version),
+            dict(packet, version=root["version"]),
+        ):
+            result = replica.request_raw(
+                "workspace.import", dict(op_id=str(uuid.uuid4()), envelope=invalid)
+            )
+            self.assertEqual(result["error"]["code"], "invalid_params")
+            self.assertEqual(replica.request("thread.read"), original)
+
+        self.mutate(replica, "workspace.import", {"envelope": packet})
+        replica.close()
+        replica = self.client("replica")
+        restored = replica.request("thread.read")
+        self.assertEqual(restored["thread_id"], thread_id)
+        self.assertEqual(restored["version"], document["version"])
+        delta = replica.request("thread.history", restored)["items"][0]
+        self.assertEqual(delta["delta_id"], document["delta_id"])
+        self.assertEqual(delta["origin_thread_id"], thread_id)
+        for field in ("base_version", "authored_version", "after_version"):
+            self.assertEqual(delta[field].split(":")[0], thread_id)
+
     def test_integration_composes_rename_and_disjoint_edits_without_child_discussions(
         self,
     ):
@@ -169,6 +212,10 @@ class WorkspaceTests(WorkspaceFixture):
         self.edit(document, [dict(start=0, end=8, text="advanced")])
         parent = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
         child = self.mutate(self.a, "thread.fork", dict(thread_id=parent["thread_id"]))
+        for edge in (parent, child):
+            self.assertEqual(edge["version"].split(":")[0], edge["thread_id"])
+            origin = edge["parent"]
+            self.assertEqual(origin["version"].split(":")[0], origin["thread_id"])
         first = self.a.request(
             "thread.ancestry", dict(thread_id=child["thread_id"], limit=1)
         )
@@ -184,7 +231,10 @@ class WorkspaceTests(WorkspaceFixture):
         history = self.a.request("thread.history", head)
         self.assertEqual(history["inherited_through"], 1)
         self.assertEqual(history["parent"], child["parent"])
-        self.assertEqual(history["items"][0]["origin_thread_id"], root["thread_id"])
+        inherited = history["items"][0]
+        self.assertEqual(inherited["origin_thread_id"], root["thread_id"])
+        self.assertEqual(inherited["delta_id"], document["delta_id"])
+        self.assertEqual(inherited["authored_version"].split(":")[0], root["thread_id"])
         self.assertEqual(len(self.a.request("thread.list")["items"]), 3)
 
     def test_branch_fencing_and_direct_parent_only(self):

@@ -51,13 +51,15 @@ A standalone `Identifier` has fields `uuid` and `version`. Endpoints can
 carry the same information under specific names such as `document_id`
 and `version`.
 
-A `Version` encodes a scope UUID and base64 Loro state frontiers. The
-primary Thread uses the workspace UUID as its scope. A fork uses the child
-Thread UUID. This matters when a document appears in two siblings.
+A `Version` pairs a `ThreadId` with Loro state frontiers. The wire format is
+`<thread UUID>:<base64 frontiers>`. The UUID is the same ID used to route
+requests, including on the primary Thread. Siblings can retain the same
+frontiers while their versions remain distinct.
 
-1. Decode with `Version::parse`. Treat the token as opaque on the client.
-2. Obtain the expected scope from the owning Thread and use
-   `checked_frontiers` when resolving that Thread's version.
+1. Clients should keep the entire token opaque and retain its `thread_id`.
+2. Use `Version::parse_for_thread(token, thread_id)` when the expected
+   Thread is known. `Version::parse` alone checks only the encoding.
+   For a decoded value use `version.checked_frontiers(thread_id)`.
 3. Let the [workspace](../workspace/README.md) check history availability
    and ancestry. Parsing a token alone cannot establish either property.
 
@@ -96,7 +98,7 @@ cargo test --locked -p protocol
 cargo test --locked -p protocol delegation_never_expands_either_set_of_grants
 ```
 
-The unit tests cover version namespaces, wire spellings, actor decoding
+The unit tests cover Thread identity in version tokens, wire spellings, actor decoding
 and policy composition. For a client change, also build the binary with
 `cargo build --workspace --locked` and run [tests/protocol.py](../../tests/protocol.py)
 with Python 3.

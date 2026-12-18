@@ -212,7 +212,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
         row.get::<_, Vec<u8>>(0)
     })?;
     db.execute(
-        "UPDATE workspace_meta SET value='5' WHERE key='schema_version'",
+        "UPDATE workspace_meta SET value='6' WHERE key='schema_version'",
         [],
     )?;
     assert!(Store::open_workspace(&path, root).is_err());
@@ -223,12 +223,38 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
             [],
             |row| row.get::<_, String>(0)
         )?,
-        "5"
+        "6"
     );
     assert_eq!(
         db.query_row("SELECT snapshot FROM workspace_state", [], |row| row
             .get::<_, Vec<u8>>(0))?,
         original
     );
+    Ok(())
+}
+
+#[test]
+fn primary_checkpoint_rejects_a_workspace_prefixed_version() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("checkpoint.sqlite3");
+    migrate(&path, root)?;
+    Workspace::observe(&path, root)?;
+    Connection::open(&path)?.execute(
+        "UPDATE workspace_state SET version = workspace_id || substr(version, instr(version, ':'))",
+        [],
+    )?;
+    for result in [
+        Workspace::open(&path, root),
+        Workspace::observe(&path, root),
+    ] {
+        let error = result
+            .err()
+            .context("accepted a workspace-prefixed checkpoint")?;
+        assert!(
+            error.to_string().contains("inconsistent Thread checkpoint"),
+            "{error}"
+        );
+    }
     Ok(())
 }

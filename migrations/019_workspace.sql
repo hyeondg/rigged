@@ -221,4 +221,4 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
 
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','6');
+INSERT INTO workspace_meta(key,value) VALUES ('schema_version','7');

@@ -50,7 +50,7 @@ impl Thread {
         Ok(AnchoredRange {
             document_id: view.id,
             path: view.path.clone(),
-            version: Version::current(self.scope(), doc),
+            version: Version::current(self.id(), doc),
             bytes: range,
             quote,
             anchors,
@@ -68,8 +68,8 @@ pub(super) fn validate_anchored_range(
     if range.bytes.start > range.bytes.end || range.bytes.len() != range.quote.len() {
         bail!("invalid_params: invalid original annotation range");
     }
-    let id = range.version.scope().to_string();
-    if range.version.scope() != VersionScope::primary(workspace)
+    let id = range.version.thread_id().to_string();
+    if range.version.thread_id() != workspace.primary_thread_id()
         && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
     {
         bail!("workspace_mismatch: annotation version is outside this thread lineage");
@@ -114,7 +114,7 @@ impl Thread {
         };
         Ok(
             json!({"status":status,"document_id":range.document_id,"path":view.path,
-        "version":Version::current(self.scope(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
+        "version":Version::current(self.id(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
         "original_characters":projection.original_count,"surviving_original_characters":projection.surviving_count}),
         )
     }
@@ -143,7 +143,9 @@ mod tests {
             .get_map(map_root("annotations"))
             .insert(id, serde_json::to_string(&record)?)?;
         forged.commit();
+        let version = Version::current(thread.id(), &forged);
         let mut envelope = source.export();
+        envelope["version"] = json!(version);
         envelope["data"] = BASE64.encode(forged.export(ExportMode::Snapshot)?).into();
 
         let mut receiver = TestWorkspace::new();

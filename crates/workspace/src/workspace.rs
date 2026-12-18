@@ -102,15 +102,14 @@ pub use document::{Document, DocumentView, Edit};
 use mutation::{Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, Identifier,
-    OperationId, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, VersionScope,
-    WorkspaceId,
+    OperationId, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version, WorkspaceId,
 };
 pub use thread::Thread;
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
 const MAX_SELECTION: usize = 64 * 1024;
-const FORMAT: &str = "teammates-workspace-v2";
+const FORMAT: &str = "teammates-workspace-v3";
 const MAPS: &[&str] = &[
     "identity",
     "documents",
@@ -131,6 +130,15 @@ struct WorkspaceContext {
     workspace_id: WorkspaceId,
     replica_id: ReplicaId,
     local_name: String,
+}
+
+fn load_checkpoint(thread_id: ThreadId, snapshot: &[u8], version: &str) -> Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(snapshot)?;
+    if Version::current(thread_id, &doc).to_string() != version {
+        bail!("storage: inconsistent Thread checkpoint");
+    }
+    Ok(doc)
 }
 
 fn observer_connection(db: &Path) -> Result<Connection> {
@@ -208,25 +216,21 @@ impl Workspace {
                 id
             }
         };
-        let state: Option<(String, Vec<u8>)> = tx
+        let state: Option<(String, Vec<u8>, String)> = tx
             .query_row(
-                "SELECT workspace_id,snapshot FROM workspace_state WHERE singleton=1",
+                "SELECT workspace_id,snapshot,version FROM workspace_state WHERE singleton=1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let doc = LoroDoc::new(); // Fresh process peer; never reuse a concurrent writer's peer.
-        let workspace_id = match state {
-            Some((id, snapshot)) => {
-                doc.import(&snapshot)?;
-                if require_record(&doc, "identity", "workspace")?["format"] != FORMAT {
-                    bail!(
-                        "unsupported_format: this workspace predates UUID keys. Open a new database and retain the original for export"
-                    );
-                }
-                WorkspaceId::parse(&id, "workspace_id")?
+        let (workspace_id, doc) = match state {
+            Some((id, snapshot, version)) => {
+                let id = WorkspaceId::parse(&id, "workspace_id")?;
+                let doc = load_checkpoint(id.primary_thread_id(), &snapshot, &version)?;
+                (id, doc)
             }
             None => {
+                let doc = LoroDoc::new();
                 let id = WorkspaceId::from(Uuid::new_v4());
                 insert_record(
                     &doc,
@@ -240,7 +244,7 @@ impl Workspace {
                     params![
                         id.to_string(),
                         doc.export(ExportMode::Snapshot)?,
-                        Version::current(VersionScope::primary(id), &doc).to_string(),
+                        Version::current(id.primary_thread_id(), &doc).to_string(),
                     ],
                 )?;
                 tx.execute(
@@ -248,7 +252,7 @@ impl Workspace {
                          SELECT 'primary',version,?1,?1 FROM workspace_state WHERE singleton=1",
                     [now()],
                 )?;
-                id
+                (id, doc)
             }
         };
         tx.commit()?;
@@ -259,17 +263,17 @@ impl Workspace {
     pub fn observe(db: &Path, root: &Path) -> Result<Self> {
         let connection = observer_connection(db)?;
         connection.execute_batch("BEGIN")?;
-        let (id, snapshot, replica): (String, Vec<u8>, String) = connection.query_row(
-            "SELECT workspace_id,snapshot,(SELECT value FROM workspace_meta WHERE key='replica_id')
+        let (id, snapshot, replica, version): (String, Vec<u8>, String, String) = connection.query_row(
+            "SELECT workspace_id,snapshot,(SELECT value FROM workspace_meta WHERE key='replica_id'),version
              FROM workspace_state WHERE singleton=1 AND (SELECT value FROM metadata WHERE key='project_root')=?",
-            [root.to_string_lossy().as_ref()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            [root.to_string_lossy().as_ref()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).context("root_mismatch: no workspace checkpoint at this root")?;
-        let doc = LoroDoc::new();
-        doc.import(&snapshot)?;
+        let workspace_id = WorkspaceId::parse(&id, "workspace_id")?;
+        let doc = load_checkpoint(workspace_id.primary_thread_id(), &snapshot, &version)?;
         let workspace = Self::restore_workspace(
             connection,
             root.to_path_buf(),
-            WorkspaceId::parse(&id, "workspace_id")?,
+            workspace_id,
             ReplicaId::parse(&replica, "replica_id")?,
             doc,
         )?;
@@ -657,7 +661,7 @@ impl Thread {
                 let version = optional_string(&input, "version")?;
                 let observed = self.observed_version(version)?;
                 return checked(json!({
-                    "documents": self.document_metadata(version)?, "version": Version::current(self.scope(), &observed),
+                    "documents": self.document_metadata(version)?, "version": Version::current(self.id(), &observed),
                 }));
             }
             Method::WorkspaceExport => return self.export(&input),
@@ -689,7 +693,7 @@ impl Thread {
                     }
                 }
                 return checked(
-                    json!({"annotations": annotations, "version":Version::current(self.scope(),&doc)}),
+                    json!({"annotations": annotations, "version":Version::current(self.id(),&doc)}),
                 );
             }
             _ => {}
@@ -764,7 +768,7 @@ impl Thread {
             } else {
                 let command = Mutation::parse(method, &input, &before_version)?;
                 let mut delta = thread::Delta::local(
-                    self.scope(),
+                    self.id(),
                     &op_id,
                     method,
                     actor,
@@ -796,7 +800,7 @@ impl Thread {
                     &self.doc,
                     "operations",
                     &op_id,
-                    &json!({"method":method,"request_hash":request_hash,"replica_id":self.context.replica_id,"scope":self.scope(),"delta":delta,
+                    &json!({"method":method,"request_hash":request_hash,"replica_id":self.context.replica_id,"thread_id":self.id(),"delta":delta,
                         "document_id":input.get("document_id"),
                         "origin":optional_string(&input,"origin")?.unwrap_or("editor/unknown")}),
                 )?;
@@ -1077,7 +1081,7 @@ impl Thread {
     /// Current Loro revision for replication, optimistic writes and receipts.
     /// Service records may change it without advancing [`Self::head`].
     pub fn current_version(&self) -> Version {
-        Version::current(self.scope(), &self.doc)
+        Version::current(self.id(), &self.doc)
     }
 
     fn at_version(&self, version: &str) -> Result<LoroDoc> {
@@ -1085,7 +1089,7 @@ impl Thread {
     }
 
     fn checkout(&self, version: &Version) -> Result<LoroDoc> {
-        let frontiers = version.checked_frontiers(self.scope())?;
+        let frontiers = version.checked_frontiers(self.id())?;
         // The owner serializes reads. A reference clone is sufficient at the head.
         if frontiers == &self.doc.state_frontiers() {
             return Ok(self.doc.clone());
@@ -1125,7 +1129,7 @@ impl Thread {
     fn export(&self, input: &Value) -> Result<Value> {
         let document = self.observed_version(optional_string(input, "version")?)?;
         let mut envelope = json!({"format":FORMAT,"workspace_id":self.context.workspace_id,
-            "version":Version::current(self.scope(),&document),"data":BASE64.encode(document.export(ExportMode::Snapshot)?)});
+            "version":Version::current(self.id(),&document),"data":BASE64.encode(document.export(ExportMode::Snapshot)?)});
         if let Some(child) = self.child_id() {
             envelope["thread_id"] = json!(child);
         }
@@ -1139,6 +1143,10 @@ impl Thread {
         let remote_id = string(envelope, "workspace_id")?;
         let remote_key = WorkspaceId::parse(remote_id, "workspace_id")?;
         self.check_packet_scope(envelope, remote_key)?;
+        let remote_thread = self
+            .child_id()
+            .unwrap_or_else(|| remote_key.primary_thread_id());
+        let version = Version::parse_for_thread(string(envelope, "version")?, remote_thread)?;
         let bytes = BASE64
             .decode(string(envelope, "data")?)
             .context("invalid_params: invalid sync base64")?;
@@ -1151,6 +1159,9 @@ impl Thread {
             .context("invalid_params: invalid Loro snapshot")?;
         if remote.export_pending_updates()?.is_some() {
             bail!("invalid_params: sync envelope is not causally complete");
+        }
+        if version.frontiers() != &remote.state_frontiers() {
+            bail!("invalid_params: sync version differs from snapshot");
         }
         self.check_lineage(&remote)?;
         self.validate_project_at(&remote, remote_key, None, |_| true)?;
@@ -1205,8 +1216,12 @@ impl Thread {
                     range.verify_import(anchor_history.get_or_insert_with(|| remote.fork()))?;
                 }
                 if *namespace == "operations" && !local.contains_key(&id) {
-                    let scope = self.scope_for_workspace(remote_key);
-                    deltas.push(thread::Delta::from_record(&remote, scope, &id, &value)?);
+                    deltas.push(thread::Delta::from_record(
+                        &remote,
+                        remote_thread,
+                        &id,
+                        &value,
+                    )?);
                 }
                 expected.insert(id, value);
             }
@@ -1259,7 +1274,8 @@ impl Thread {
         ThreadSnapshot::project(
             doc,
             workspace_id,
-            self.scope_for_workspace(workspace_id),
+            self.child_id()
+                .unwrap_or_else(|| workspace_id.primary_thread_id()),
             Some(self.head()),
             staged,
             refresh,
@@ -1347,7 +1363,7 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
         "annotations" => validate_ids(&value["original"])?,
         "bindings" => validate_ids(&value["target"])?,
         "operations" => {
-            parse_uuid(string(value, "scope")?, "scope")?;
+            ThreadId::parse(string(value, "thread_id")?, "thread_id")?;
             validate_ids(&value["delta"])?;
         }
         "assignments" | "task_events" => {
@@ -1613,7 +1629,7 @@ impl Thread {
             .head
             .documents
             .get(&DocumentId::parse(id, "document_id")?);
-        if self.head.version() == &Version::current(self.scope(), doc) {
+        if self.head.version() == &Version::current(self.id(), doc) {
             return previous
                 .cloned()
                 .with_context(|| format!("not_found: documents record {id} does not exist"));
@@ -1624,7 +1640,7 @@ impl Thread {
     fn document_view(&self, doc: &LoroDoc, id: &str) -> Result<DocumentView> {
         Ok(self
             .projected(doc, id)?
-            .view(Version::current(self.scope(), doc)))
+            .view(Version::current(self.id(), doc)))
     }
 }
 
@@ -1893,6 +1909,7 @@ mod tests {
             .unwrap();
         forged.commit();
         let bad = json!({"format":FORMAT,"workspace_id":before["workspace_id"],
+            "version":Version::current(a.workspace.primary.id(), &forged),
             "data":BASE64.encode(forged.export(ExportMode::Snapshot).unwrap())});
         let error = a
             .workspace

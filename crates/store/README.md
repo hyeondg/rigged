@@ -29,11 +29,14 @@ The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
 [018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 8.
 [019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
-schema 6. The two counters are checked independently. A nonempty unrecognized
-database, unsupported version or mismatched project root fails startup.
+schema 7. Stored versions and deterministic Delta IDs use the originating
+Thread ID, including for the primary Thread. The owner rejects earlier
+workspace schemas before applying any store migration. Start a new database
+and editor journals for schema 7. Preserve the original database with its WAL
+and matching binary if you need access to earlier history.
 
 [020_document_snapshots.sql](../../migrations/020_document_snapshots.sql)
-upgrades store version 7 after verifying that every snapshot is bound to
+upgrades the independent store version from 7 to 8 after verifying that every snapshot is bound to
 a workspace document and version. The transaction removes three unused
 editor fields. An unbound snapshot prevents the upgrade. Back up the database
 and WAL before upgrading. Open the owner once before reading the archive.
