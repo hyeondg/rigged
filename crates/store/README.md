@@ -29,11 +29,17 @@ The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
 [018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 8.
 [019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
-schema 9. Stored versions and deterministic Delta IDs use the originating
+schema 10. Stored versions and deterministic Delta IDs use the originating
 Thread ID, including for the primary Thread. The owner rejects earlier
 workspace schemas before applying any store migration. Start a new database
-and editor journals for schema 9. Preserve the original database with its WAL
+and editor journals for schema 10. Preserve the original database with its WAL
 and matching binary if you need access to earlier history.
+
+`workspace_state.origin` holds the primary Thread's first checkout.
+`thread_forks.origin` holds each child's first checkout. The store checks
+the Thread ID in each token against the expected routing key. Later
+publications update `workspace_state.version` or `thread_heads.version`
+and leave the origin fixed. The first local Delta must start at that origin.
 
 [020_document_snapshots.sql](../../migrations/020_document_snapshots.sql)
 upgrades the independent store version from 7 to 8 after verifying that every snapshot is bound to

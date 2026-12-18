@@ -136,7 +136,7 @@ impl WorkspaceSession<'_> {
         let owned: bool = self.store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
               OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=? AND thread_id=?)
-              OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND initial_version=?)",
+              OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND origin=?)",
             params![base, self.child_id().map(|id| id.to_string()), base, client, id, thread_id, thread_id, base],
             |r| r.get(0),
         )?;

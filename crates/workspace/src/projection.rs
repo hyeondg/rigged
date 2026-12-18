@@ -197,7 +197,7 @@ impl Thread {
         if &revision == self.head.version() || revision == self.current_version() {
             return Ok(Cow::Borrowed(self.head()));
         }
-        let mut node = self.validate_project_at(doc, self.workspace_id, None, |_| true)?;
+        let mut node = self.validate_project_at(doc, None, |_| true)?;
         node.version = self.content_version(&revision)?;
         Ok(Cow::Owned(node))
     }
@@ -223,10 +223,7 @@ impl Thread {
             return Ok(None);
         }
         Ok(Some(
-            content
-                .next()
-                .map_or(self.initial_version(), Delta::version)
-                .clone(),
+            content.next().map_or(self.origin(), Delta::version).clone(),
         ))
     }
 
@@ -236,7 +233,7 @@ impl Thread {
             .iter()
             .rev()
             .find(|delta| delta.content_changed)
-            .map_or(self.initial_version(), Delta::version)
+            .map_or(self.origin(), Delta::version)
             .clone())
     }
 }

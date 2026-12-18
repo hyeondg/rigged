@@ -65,8 +65,25 @@ renamed, disputed or reused after retirement.
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
 
 [WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
-primary Thread UUID. [Thread::id](src/thread.rs) supplies the routing key,
-version prefix and input for deterministic Delta IDs on every Thread.
+primary Thread UUID. Each [Thread](src/thread.rs) stores one immutable
+`origin: Version`. `Thread::id()` returns `self.origin.thread_id()`. This UUID
+routes requests, scopes version tokens and determines Delta IDs.
+
+`Thread::origin()` identifies the checkout immediately after the workspace
+identity or child fork marker commits. The live `LoroDoc` retains the
+operations needed to reopen it. Each local Delta records the resulting
+checkout after publication.
+
+| Observation | Empty child | After an edit | After a service record |
+| --- | --- | --- | --- |
+| `origin()` | B0 | B0 | B0 |
+| `deltas().last().map(Delta::version)` | `None` | B1 | B2 |
+| `current_version()` at rest | B0 | B1 | B2 |
+| `head().version()` for files and annotations | B0 | B1 | B1 |
+
+B0, B1 and B2 stand for opaque versions on the same child. The parent
+checkout lives on a different Thread. Forking from B0 therefore links
+the new child to B with a null parent Delta.
 
 A Thread owns a `Vec<Delta>` in admission order. `Thread::deltas()` borrows
 this local sequence. A new Thread starts empty, even when its initial

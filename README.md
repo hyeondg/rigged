@@ -661,6 +661,10 @@ empty log. Its parent link pins a Thread ID and the last included local
 Delta ID. A null Delta pins the parent’s initial checkout. History pages show
 the parent's changes through that checkout followed by the child's own
 changes. Later parent edits stay outside the child's history.
+
+The child's **origin** is its first checkout, recorded immediately after
+the fork marker. `thread.ancestry` returns this fixed `origin` even after
+edits advance the current `version` returned by `thread.read`.
 Every [version token](docs/protocol.md#thread-trees-and-worktrees)
 starts with the owning Thread ID, including on the primary Thread. Keep
 inherited versions paired with their originating Thread.
@@ -737,7 +741,7 @@ check in the Rust test suite.
   `shared-v2.journal` for the default Thread and adds a separate file per
   child. Finish queued work before updating the editors and owner together.
 - Stop the owner and back up the database, WAL files and journals together.
-  **Workspace schema 9 requires a fresh database and editor journals.**
+  **Workspace schema 10 requires a fresh database and editor journals.**
   There is no upgrade from earlier workspace schemas. Keep the original
   installation with its data to access earlier history. Editors reconnect to
   the same owner and submit queued edits from their journals. Native checkpoints

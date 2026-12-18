@@ -56,6 +56,11 @@ A `Version` pairs a `ThreadId` with Loro state frontiers. The wire format is
 requests, including on the primary Thread. Siblings can retain the same
 frontiers while their versions remain distinct.
 
+The immutable `origin` in a `thread.ancestry` item is the child's first
+`Version`. It equals the `version` issued by `thread.fork`. Use `thread.read`
+for the latest committed version and `parent.version` to reopen the exact
+parent checkout.
+
 1. Clients should keep the entire token opaque and retain its `thread_id`.
 2. Use `Version::parse_for_thread(token, thread_id)` when the expected
    Thread is known. `Version::parse` alone checks only the encoding.

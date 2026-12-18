@@ -25,8 +25,8 @@ pub(super) fn append_delta(
 }
 
 impl WorkspaceStore {
-    pub(super) fn load_deltas(&self, initial: &Version, head: &Version) -> Result<Vec<Delta>> {
-        let id = initial.thread_id();
+    pub(super) fn load_deltas(&self, origin: &Version, head: &Version) -> Result<Vec<Delta>> {
+        let id = origin.thread_id();
         let mut query = self.connection.prepare_cached(
             "SELECT d.position,d.delta_id,d.metadata,d.content_changed,
                     c.op_id,c.method,c.before_version,c.after_version
@@ -37,7 +37,7 @@ impl WorkspaceStore {
         let mut deltas: Vec<Delta> = Vec::new();
         while let Some(row) = rows.next()? {
             let metadata: DeltaMetadata = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            let before = deltas.last().map_or(initial, Delta::version);
+            let before = deltas.last().map_or(origin, Delta::version);
             let version = Version::parse_for_thread(row.get_ref(7)?.as_str()?, id)?;
             ensure!(
                 row.get::<_, i64>(0)? == i64::try_from(deltas.len())? + 1
@@ -62,22 +62,22 @@ impl WorkspaceStore {
             });
         }
         ensure!(
-            deltas.last().map_or(initial, Delta::version) == head,
+            deltas.last().map_or(origin, Delta::version) == head,
             "storage: Delta history differs from Thread head"
         );
         Ok(deltas)
     }
 
-    pub(super) fn initial_version(&self, id: ThreadId) -> Result<Version> {
+    pub(super) fn thread_origin(&self, id: ThreadId) -> Result<Version> {
         let token: String = if id == self.workspace_id.primary_thread_id() {
             self.connection.query_row(
-                "SELECT initial_version FROM workspace_state WHERE singleton=1",
+                "SELECT origin FROM workspace_state WHERE singleton=1",
                 [],
                 |row| row.get(0),
             )?
         } else {
             self.connection.query_row(
-                "SELECT initial_version FROM thread_forks WHERE thread_id=?",
+                "SELECT origin FROM thread_forks WHERE thread_id=?",
                 [id.to_string()],
                 |row| row.get(0),
             )?
@@ -87,7 +87,7 @@ impl WorkspaceStore {
 
     pub(super) fn parent_checkout(&self, id: ThreadId, delta: Option<DeltaId>) -> Result<Version> {
         let Some(delta) = delta else {
-            return self.initial_version(id);
+            return self.thread_origin(id);
         };
         let token: String = self.connection.query_row(
             "SELECT c.after_version FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
@@ -99,7 +99,7 @@ impl WorkspaceStore {
 
     pub(super) fn history_at(&self, version: &Version) -> Result<History> {
         let mut id = version.thread_id();
-        let mut length = if *version == self.initial_version(id)? {
+        let mut length = if *version == self.thread_origin(id)? {
             0
         } else {
             self.connection.query_row(

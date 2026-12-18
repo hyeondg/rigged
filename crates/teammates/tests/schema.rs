@@ -212,7 +212,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
         row.get::<_, Vec<u8>>(0)
     })?;
     db.execute(
-        "UPDATE workspace_meta SET value='8' WHERE key='schema_version'",
+        "UPDATE workspace_meta SET value='9' WHERE key='schema_version'",
         [],
     )?;
     assert!(Store::open_workspace(&path, root).is_err());
@@ -224,7 +224,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
             [],
             |row| row.get::<_, String>(0)
         )?,
-        "8"
+        "9"
     );
     assert_eq!(
         db.query_row("SELECT snapshot FROM workspace_state", [], |row| row

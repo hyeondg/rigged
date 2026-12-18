@@ -703,12 +703,10 @@ mod benchmark {
                 .insert_utf8(0, &source)?;
         }
         workspace.primary.doc.commit();
-        workspace.primary.head = workspace.primary.validate_project_at(
-            &workspace.primary.doc,
-            workspace.primary.workspace_id,
-            None,
-            |_| true,
-        )?;
+        workspace.primary.head =
+            workspace
+                .primary
+                .validate_project_at(&workspace.primary.doc, None, |_| true)?;
         let call = SOURCE.rfind("retry").context("missing call")?;
         let mut records = Vec::with_capacity(threads);
         for number in 0..documents {
@@ -752,12 +750,10 @@ mod benchmark {
         }
         workspace.primary.doc.commit();
         let started = Instant::now();
-        workspace.primary.head = workspace.primary.validate_project_at(
-            &workspace.primary.doc,
-            workspace.primary.workspace_id,
-            None,
-            |_| true,
-        )?;
+        workspace.primary.head =
+            workspace
+                .primary
+                .validate_project_at(&workspace.primary.doc, None, |_| true)?;
         println!(
             "projection_ms={:.3}",
             started.elapsed().as_secs_f64() * 1000.

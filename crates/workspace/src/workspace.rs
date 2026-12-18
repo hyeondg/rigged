@@ -306,7 +306,7 @@ impl Workspace {
                 )?;
                 doc.commit_with(CommitOptions::new().origin("teammates/meta"));
                 tx.execute(
-                    "INSERT INTO workspace_state VALUES (1,?1,?3,?2,?3)",
+                    "INSERT INTO workspace_state(singleton,workspace_id,origin,snapshot,version) VALUES (1,?1,?3,?2,?3)",
                     params![
                         id.to_string(),
                         doc.export(ExportMode::Snapshot)?,
@@ -883,19 +883,14 @@ impl WorkspaceSession<'_> {
             let result = checked(result)?;
             // A local document command only changes its returned document.
             let projection = if projection::advances(&self.doc, &before_version, &after_version)? {
-                Some(self.validate_project_at(
-                    &self.doc,
-                    self.store.workspace_id,
-                    staged.as_ref(),
-                    |id| {
-                        match method {
-                            method if method.is_annotation() => false,
-                            _ => result["document_id"]
-                                .as_str()
-                                .is_none_or(|changed| changed == id),
-                        }
-                    },
-                )?)
+                Some(self.validate_project_at(&self.doc, staged.as_ref(), |id| {
+                    match method {
+                        method if method.is_annotation() => false,
+                        _ => result["document_id"]
+                            .as_str()
+                            .is_none_or(|changed| changed == id),
+                    }
+                })?)
             } else {
                 None
             };
@@ -1194,15 +1189,13 @@ impl Thread {
     fn validate_project_at(
         &self,
         doc: &LoroDoc,
-        workspace_id: WorkspaceId,
         staged: Option<&Arc<Document>>,
         refresh: impl Fn(&str) -> bool,
     ) -> Result<ThreadSnapshot> {
         ThreadSnapshot::project(
             doc,
-            workspace_id,
-            self.child_id()
-                .unwrap_or_else(|| workspace_id.primary_thread_id()),
+            self.workspace_id,
+            self.id(),
             Some(self.head()),
             staged,
             refresh,

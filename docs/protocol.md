@@ -307,10 +307,14 @@ The default list includes `primary`, `fork` and `scheduled` entries. Set
 and `revision` and pass `next` as `offset` until `done`. A fork or publication
 changes the revision. On `resnapshot`, restart at offset zero.
 
-Each `thread.ancestry` item contains the child's `thread_id` and
-`initial_version`, the `parent` link (`thread_id`, `delta_id`, `version`), and
-`inherited_through`. The child's `initial_version` stays fixed at its first
-checkout. When `done` is false, pass `next` as the next `thread_id` on an
+Each `thread.ancestry` item contains the child's `thread_id`, `origin`,
+`parent` link (`thread_id`, `delta_id`, `version`) and `inherited_through`.
+`origin` is the child-scoped version returned by `thread.fork` immediately
+after the marker commit. It stays fixed as the child advances. Use the
+child ID and `origin` to reopen its files before the first local Delta.
+Use `parent.thread_id` and `parent.version` for the source checkout.
+
+When `done` is false, pass `next` as the next `thread_id` on an
 unbound owner connection. Both methods default to 64 items and clamp
 `limit` to 1–64.
 
@@ -946,7 +950,7 @@ cover the entire canonical text, including any final LF. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
 
 Clients treat `version` as an opaque token for one Thread checkout.
-Workspace schema 9 requires a fresh database and editor journals. Earlier
+Workspace schema 10 requires a fresh database and editor journals. Earlier
 schemas are rejected. Native Loro checkpoints remain private to the owner.
 Do not compare versions as timestamps or ordered counters. A frontier covers
 the local project's text and immutable discussion records at one view.

@@ -18,10 +18,9 @@ use super::{WorkspaceSession, WorkspaceStore};
 
 /// One branch of the workspace. Only mutations on this branch enter its log.
 pub struct Thread {
-    id: ThreadId,
+    origin: Version,
     pub(super) workspace_id: WorkspaceId,
     parent: Option<(ThreadId, Option<DeltaId>)>,
-    initial_version: Version,
     pub(super) deltas: Vec<Delta>,
     pub(super) doc: LoroDoc,
     pub(super) head: ThreadSnapshot,
@@ -156,8 +155,13 @@ impl DeltaMetadata {
 }
 
 impl Thread {
+    /// The checkout before any local Delta, including the fork marker on a child.
+    pub fn origin(&self) -> &Version {
+        &self.origin
+    }
+
     pub fn id(&self) -> ThreadId {
-        self.id
+        self.origin.thread_id()
     }
 
     /// None identifies the primary. A missing parent Delta pins the parent origin.
@@ -167,10 +171,6 @@ impl Thread {
 
     pub fn deltas(&self) -> &[Delta] {
         &self.deltas
-    }
-
-    pub fn initial_version(&self) -> &Version {
-        &self.initial_version
     }
 
     pub(super) fn primary_thread_id(&self) -> ThreadId {
@@ -193,7 +193,7 @@ impl Thread {
     }
 
     pub(super) fn child_id(&self) -> Option<ThreadId> {
-        self.parent.map(|_| self.id)
+        self.parent.map(|_| self.id())
     }
 
     pub(super) fn root_id(&self) -> RootId {
@@ -226,7 +226,7 @@ impl Workspace {
             return Ok(None);
         }
         let id = ThreadId::parse(string(input, "thread_id")?, "thread_id")?;
-        Ok((id != self.primary.primary_thread_id()).then_some(id))
+        Ok((id != self.primary.id()).then_some(id))
     }
 
     /// Resolves a primary or child routing ID. The first access to a child
@@ -241,7 +241,7 @@ impl Workspace {
     }
 
     pub(super) fn thread_by_id(&mut self, id: ThreadId) -> Result<&mut Thread> {
-        if id == self.primary.primary_thread_id() {
+        if id == self.primary.id() {
             Ok(&mut self.primary)
         } else {
             self.load_child(id)
@@ -321,22 +321,31 @@ impl WorkspaceStore {
         doc: LoroDoc,
         parent: Option<(ThreadId, Option<DeltaId>)>,
     ) -> Result<Thread> {
-        let initial = self.initial_version(id)?;
-        self.validate_lineage(id, &doc)?;
-        let deltas = self.load_deltas(&initial, &Version::current(id, &doc))?;
+        let origin = self.thread_origin(id)?;
+        self.validate_lineage(origin.clone(), &doc)?;
+        let deltas = self.load_deltas(&origin, &Version::current(id, &doc))?;
         super::validate_stored_ids(&doc)?;
-        Thread::from_document(self.workspace_id, initial, parent, doc, deltas)
+        Thread::from_document(self.workspace_id, origin, parent, doc, deltas)
     }
 
-    fn validate_lineage(&self, mut id: ThreadId, doc: &LoroDoc) -> Result<()> {
+    fn validate_lineage(&self, mut origin: Version, doc: &LoroDoc) -> Result<()> {
         let mut markers = super::read_raw_map(doc, "identity")?;
         let mut through = doc.state_frontiers();
-        while let Some((parent, delta)) = self.parent_of(id)? {
-            let key = id.to_string();
+        loop {
+            ensure!(
+                matches!(
+                    doc.cmp_frontiers(origin.frontiers(), &through),
+                    Ok(Some(Ordering::Equal | Ordering::Less))
+                ),
+                "storage: checkout precedes its Thread origin"
+            );
+            let Some((parent, delta)) = self.parent_of(origin.thread_id())? else {
+                break;
+            };
+            let key = origin.thread_id().to_string();
             let marker = markers
                 .remove(&key)
                 .context("storage: missing fork marker")?;
-            let initial = self.initial_version(id)?;
             let base = self.parent_checkout(parent, delta)?;
             ensure!(
                 marker["thread_id"] == key
@@ -345,16 +354,13 @@ impl WorkspaceStore {
             );
             ensure!(
                 matches!(
-                    doc.cmp_frontiers(initial.frontiers(), &through),
-                    Ok(Some(Ordering::Equal | Ordering::Less))
-                ) && matches!(
-                    doc.cmp_frontiers(base.frontiers(), initial.frontiers()),
+                    doc.cmp_frontiers(base.frontiers(), origin.frontiers()),
                     Ok(Some(Ordering::Less))
                 ),
                 "storage: invalid fork checkpoint"
             );
             through = base.frontiers().clone();
-            id = parent;
+            origin = self.thread_origin(parent)?;
         }
         ensure!(
             markers.len() == 1 && markers.contains_key("workspace"),
@@ -367,18 +373,17 @@ impl WorkspaceStore {
 impl Thread {
     fn from_document(
         workspace_id: WorkspaceId,
-        initial_version: Version,
+        origin: Version,
         parent: Option<(ThreadId, Option<DeltaId>)>,
         doc: LoroDoc,
         deltas: Vec<Delta>,
     ) -> Result<Self> {
-        let id = initial_version.thread_id();
-        let head = ThreadSnapshot::project(&doc, workspace_id, id, None, None, |_| true)?;
+        let head =
+            ThreadSnapshot::project(&doc, workspace_id, origin.thread_id(), None, None, |_| true)?;
         let mut thread = Self {
-            id,
+            origin,
             workspace_id,
             parent,
-            initial_version,
             deltas,
             doc,
             head,
@@ -461,10 +466,7 @@ impl Thread {
             );
             ensure!(
                 matches!(
-                    document.cmp_frontiers(
-                        self.initial_version.frontiers(),
-                        &document.state_frontiers()
-                    ),
+                    document.cmp_frontiers(self.origin().frontiers(), &document.state_frontiers()),
                     Ok(Some(Ordering::Equal | Ordering::Less))
                 ),
                 "thread_mismatch: missing child checkpoint"
@@ -474,8 +476,8 @@ impl Thread {
     }
 
     pub(super) fn published_len(&self, version: &Version) -> Result<usize> {
-        version.checked_frontiers(self.id)?;
-        if version == &self.initial_version {
+        version.checked_frontiers(self.id())?;
+        if version == self.origin() {
             return Ok(0);
         }
         self.deltas
@@ -558,12 +560,12 @@ impl Thread {
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
         child.commit_with(CommitOptions::new().origin("teammates/fork"));
-        let initial = Version::current(id, &child);
+        let origin = Version::current(id, &child);
         let snapshot = child.export(ExportMode::Snapshot)?;
         link["version"] = json!(base);
         let receipt = checked(
             json!({"thread_id":id,"parent":link,"workspace_id":self.workspace_id,
-            "root_id":self.root_id(),"version":initial,"actor":marker["actor"]}),
+            "root_id":self.root_id(),"version":origin,"actor":marker["actor"]}),
         )?;
         Ok(StagedFork::new(receipt, snapshot))
     }
@@ -848,7 +850,7 @@ impl WorkspaceSession<'_> {
             items.push(json!({
                 "thread_id": segment.thread_id,
                 "parent": self.store.parent_json(parent)?,
-                "initial_version": self.store.initial_version(segment.thread_id)?,
+                "origin": self.store.thread_origin(segment.thread_id)?,
                 "inherited_through": segment.offset,
             }));
             current = parent.0;
@@ -877,12 +879,72 @@ mod tests {
             &json!({"workspace_id":workspace,"format":FORMAT}),
         )?;
         doc.commit();
-        let initial = Version::current(workspace.primary_thread_id(), &doc);
-        let thread = Thread::from_document(workspace, initial.clone(), None, doc, Vec::new())?;
-        assert_eq!(thread.current_version(), initial);
+        let origin = Version::current(workspace.primary_thread_id(), &doc);
+        let thread = Thread::from_document(workspace, origin.clone(), None, doc, Vec::new())?;
+        assert_eq!(thread.id(), workspace.primary_thread_id());
+        assert_eq!(thread.origin(), &origin);
+        assert_eq!(thread.current_version(), origin);
         assert!(thread.parent().is_none());
         assert!(thread.deltas().is_empty());
-        assert!(thread.previous_version(&initial)?.is_none());
+        assert!(thread.previous_version(&origin)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn primary_and_child_keep_their_origins_across_publication_and_restart() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let primary_origin = instance.workspace.primary().origin().clone();
+        let file = instance.create("source", "base");
+        let fork = instance.request(Method::ThreadFork, json!({}));
+        let child_id = string(&fork, "thread_id")?;
+        let child_origin = Version::parse(string(&fork, "version")?)?;
+        let parent_base = Version::parse(string(&file, "version")?)?;
+        assert_ne!(child_origin.frontiers(), parent_base.frontiers());
+        let child = instance.workspace.child(child_id)?;
+        assert_eq!(child.current_version(), child_origin);
+        assert!(child.deltas().is_empty());
+
+        instance.request(
+            Method::DocumentOpen,
+            json!({"thread_id":child_id,"path":"local","text":"only on the child"}),
+        );
+        instance.restart();
+
+        for origin in [primary_origin, child_origin] {
+            let thread = instance.workspace.thread(&origin.thread_id().to_string())?;
+            assert_eq!(thread.origin(), &origin);
+            assert_eq!(thread.id(), origin.thread_id());
+            assert_eq!(thread.published_len(&origin)?, 0);
+            assert_eq!(thread.snapshot_at(&origin)?.version(), &origin);
+            let first = thread.deltas().first().context("missing first Delta")?;
+            assert_eq!(first.version(), &thread.current_version());
+            assert_eq!(thread.previous_version(first.version())?, Some(origin));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_a_child_origin_from_another_thread() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let fork = instance.request(Method::ThreadFork, json!({}));
+        let child_id = string(&fork, "thread_id")?;
+        instance.workspace.store.connection.execute_batch(
+            "DROP TRIGGER thread_forks_no_update;
+             UPDATE thread_forks SET origin=(SELECT origin FROM workspace_state);",
+        )?;
+        instance.restart();
+        let error = instance
+            .workspace
+            .child(child_id)
+            .err()
+            .context("accepted a foreign origin")?;
+        assert!(
+            error
+                .to_string()
+                .contains("version belongs to another workspace or thread"),
+            "{error}"
+        );
+        assert!(instance.workspace.branches.is_empty());
         Ok(())
     }
 
@@ -1720,7 +1782,7 @@ mod metadata_tests {
         let ancestry = instance.request(Method::ThreadAncestry, json!({"thread_id":id}));
         let edge = &ancestry["items"][0];
         assert_eq!(edge["thread_id"], id);
-        assert_eq!(edge["initial_version"], fork["version"]);
+        assert_eq!(edge["origin"], fork["version"]);
         assert_eq!(edge["parent"], fork["parent"]);
 
         head["after"] = head["inherited_through"].clone();
@@ -1845,9 +1907,9 @@ mod metadata_tests {
         assert_eq!(
             ancestry["items"],
             json!([
-                {"thread_id":child["thread_id"],"initial_version":child["version"],
+                {"thread_id":child["thread_id"],"origin":child["version"],
                  "parent":{"thread_id":parent["thread_id"],"delta_id":edit["delta_id"],"version":edit["version"]},"inherited_through":2},
-                {"thread_id":parent["thread_id"],"initial_version":parent["version"],
+                {"thread_id":parent["thread_id"],"origin":parent["version"],
                  "parent":{"thread_id":root["thread_id"],"delta_id":file["delta_id"],"version":root["version"]},"inherited_through":1}
             ])
         );

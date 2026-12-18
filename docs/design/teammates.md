@@ -75,7 +75,7 @@ index and looks up the direct parent in `thread_forks` by child ID.
 
 [Staging a fork](../../crates/workspace/src/thread.rs) verifies a published
 parent checkout. The Thread finds the local Delta ending at the requested
-version, or uses `None` for its initial version. Loro forks there and commits
+version, or uses `None` at the parent’s origin. Loro forks there and commits
 a marker carrying the parent Thread ID and that optional Delta ID.
 [Persistence](../../crates/store/src/fork.rs) writes the edge, child snapshot,
 initial view and receipt atomically. A dependent run can share that transaction.
@@ -108,8 +108,9 @@ flowchart TD
 
 A [Thread](../../crates/workspace/src/thread.rs) owns its Loro document,
 current [ThreadSnapshot](../../crates/workspace/src/projection.rs) and local
-undo state. A child also records its immutable fork point. Solid arrows show
-local snapshot order. The dashed link records ancestry. The child origin has
+undo state. Its immutable `origin` combines the routing UUID and starting
+Loro frontiers. In this example the child’s origin is C0 and its parent
+link identifies P2. Solid arrows show local snapshot order. The dashed link records ancestry. The child origin has
 no local predecessor. Follow the immutable parent pin to continue traversal.
 
 A publication creates one node if it changes text, a file record, a path,
@@ -133,13 +134,13 @@ scope check alone.
 
 | Priority | Invariant and change | Risk |
 | --- | --- | --- |
-| P0 | Keep the child UUID. `stage_fork` generates it, `persist` keys the head by it and `Thread::id` routes later operations. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
+| P0 | Derive `Thread::id()` from `origin.thread_id()`. `stage_fork` creates the UUID and `persist` validates the origin before writing the head. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
 | P0 | Keep `parent_id` and `parent_delta_id` together on the fork. Staging writes the parent ID and optional Delta ID into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
-| P0 | Keep `initial_version` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. A Thread ID check alone admits relabelled frontiers. |
+| P0 | Capture `origin: Version` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. A Thread ID check alone admits relabelled frontiers. |
 | P0 | Derive `inherited_through` from the local log ranges at the pinned ancestor checkouts. A child stores only its direct parent link. | A later parent edit must stay out of a child. A global sequence includes unrelated Threads. |
 | P1 | Consolidate edge decoding in `parent_of`. Parent ordinals decrease toward the primary. On first load, `validate_lineage` checks every native marker against the stored edge and rejects missing or extra markers before caching. | A cold load reads one edge per generation. It opens no ancestor snapshots. Previously tolerated inconsistent snapshots can now fail to open. |
 | P1 | Keep the transaction boundary. `fork_thread` checks the operation fingerprint and replays an existing receipt before resolving an omitted version. `StagedFork::persist` lets a caller publish a dependent run and its fork atomically. | Re-resolving the head on retry can create a second fork at a different base. Separate commits can leave a partial run. |
-| P2 | Keep publication traversal on `Thread`. `ThreadSnapshot` holds the materialized state at a version. | External Rust callers must call `Thread::previous_version(&version)`. Workspace schema 9 requires a fresh database. |
+| P2 | Keep publication traversal on `Thread`. `ThreadSnapshot` holds the materialized state at a version. | External Rust callers must call `Thread::previous_version(&version)`. Workspace schema 10 requires a fresh database. |
 
 #### Choosing the public thread API
 
@@ -649,7 +650,7 @@ Treat native Loro history as authoritative for file contents and shared records.
 
 The [store](../../crates/store/README.md#opening-a-database) checks the SQLite
 and workspace versions separately. Back up the stopped database and editor
-journals before upgrading. Workspace schema 9 requires a new database and journals. Opening a database must never dispatch agent requests.
+journals before upgrading. Workspace schema 10 requires a new database and journals. Opening a database must never dispatch agent requests.
 
 
 ### Synchronization and editor experience

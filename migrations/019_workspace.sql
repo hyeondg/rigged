@@ -6,7 +6,7 @@ CREATE TABLE workspace_meta (
 CREATE TABLE workspace_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     workspace_id TEXT NOT NULL,
-    initial_version TEXT NOT NULL,
+    origin TEXT NOT NULL,
     snapshot BLOB NOT NULL,
     version TEXT NOT NULL
 );
@@ -91,7 +91,7 @@ CREATE TABLE thread_forks (
     workspace_id TEXT NOT NULL,
     parent_id TEXT NOT NULL,
     parent_delta_id TEXT,
-    initial_version TEXT NOT NULL UNIQUE,
+    origin TEXT NOT NULL UNIQUE,
     op_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     receipt TEXT NOT NULL CHECK (json_valid(receipt)),
@@ -201,4 +201,4 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
 
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','9');
+INSERT INTO workspace_meta(key,value) VALUES ('schema_version','10');

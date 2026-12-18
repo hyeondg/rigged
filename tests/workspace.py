@@ -190,17 +190,19 @@ class WorkspaceTests(WorkspaceFixture):
         child = self.mutate(self.a, "thread.fork", dict(thread_id=parent["thread_id"]))
         for edge in (parent, child):
             self.assertEqual(edge["version"].split(":")[0], edge["thread_id"])
-            origin = edge["parent"]
-            self.assertEqual(origin["version"].split(":")[0], origin["thread_id"])
+            source = edge["parent"]
+            self.assertEqual(source["version"].split(":")[0], source["thread_id"])
         first = self.a.request(
             "thread.ancestry", dict(thread_id=child["thread_id"], limit=1)
         )
         self.assertFalse(first["done"])
+        self.assertEqual(first["items"][0]["origin"], child["version"])
         self.assertEqual(first["items"][0]["parent"], child["parent"])
         self.assertEqual(first["next"], parent["thread_id"])
         last = self.a.request("thread.ancestry", dict(thread_id=first["next"], limit=1))
         self.assertTrue(last["done"])
         self.assertIsNone(last["next"])
+        self.assertEqual(last["items"][0]["origin"], parent["version"])
         self.assertEqual(last["items"][0]["parent"], parent["parent"])
         self.assertEqual(last["items"][0]["parent"]["version"], root["version"])
         head = self.a.request("thread.read", dict(thread_id=child["thread_id"]))

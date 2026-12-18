@@ -195,9 +195,7 @@ impl Workspace {
             request.offset == 0 || request.version.is_some(),
             "invalid_params: pin the version before paging"
         );
-        let active = request
-            .thread_id
-            .unwrap_or_else(|| self.primary.primary_thread_id());
+        let active = request.thread_id.unwrap_or_else(|| self.primary.id());
         let version = match request.version {
             Some(version) => version,
             None => self.thread_by_id(active)?.current_version(),
