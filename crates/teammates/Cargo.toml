@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "A Neovim agent workspace with durable sessions and version-checked edits"
+description = "Versioned workspace and ACP v2 provider for collaborative editors"
 default-run = "teammates"
 
 [lib]
@@ -13,9 +13,7 @@ path = "src/teammates.rs"
 
 [dependencies]
 acp.workspace = true
-agent.workspace = true
 anyhow.workspace = true
-assignment.workspace = true
 clap.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
@@ -30,6 +28,8 @@ uuid.workspace = true
 workspace.workspace = true
 
 [dev-dependencies]
+agent.workspace = true
+assignment.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -169,11 +169,17 @@ exports.run = async () => {
         ),
       "preserved composer",
     );
-    await v.commands.executeCommand("teammates.assign", moved());
-    await until(() => !r.j.state.queue.length, "explicit assignment");
-    const tasks = (await r.wire.request("task.list")).tasks;
-    assert.equal(tasks.length, 1);
-    assert.equal(tasks[0].agent_id, "edit");
+    if (process.env.TEAMMATES_TEST_LEGACY === "true") {
+      await v.commands.executeCommand("teammates.assign", moved());
+      await until(() => !r.j.state.queue.length, "explicit assignment");
+      const tasks = (await r.wire.request("task.list")).tasks;
+      assert.equal(tasks.length, 1);
+      assert.equal(tasks[0].agent_id, "edit");
+    } else {
+      assert.equal(r.wire.agentTasks, false);
+      await assert.rejects(r.wire.request("task.list"), /agent_configuration/);
+      assert.deepEqual(r.j.state.agents, []);
+    }
     const active = await v.window.showTextDocument(target);
     active.selection = new v.Selection(0, 0, 0, 3);
     const page = await v.commands.executeCommand("teammates.context");
@@ -186,7 +192,7 @@ exports.run = async () => {
       await r.wire.request("context.selection", page.context.seed),
     );
     console.log(
-      "Selection, relocation, reply and single ACP assignment verified",
+      "Selection, relocation, reply and execution capabilities verified",
     );
   } finally {
     nv.kill();

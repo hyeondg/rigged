@@ -10,12 +10,12 @@ use uuid::Uuid;
 
 use super::*;
 
-struct Call {
-    member: Option<std::sync::Arc<websocket::Member>>,
-    connection: std::sync::Arc<String>,
-    client: String,
-    request: Request,
-    reply: oneshot::Sender<Value>,
+pub struct Call {
+    pub member: Option<std::sync::Arc<websocket::Member>>,
+    pub connection: std::sync::Arc<String>,
+    pub client: String,
+    pub request: Request,
+    pub reply: oneshot::Sender<Value>,
 }
 
 // A debug host can exit without running extension deactivation. The owner
@@ -33,10 +33,8 @@ pub async fn debug_server(root: PathBuf) -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&owner_lock)?;
     let result = listen_inner(
         directory.path().join("owner.sock"),
-        Store::open(&db, &root)?,
+        Store::open_workspace(&db, &root)?,
         Workspace::open(&db, &root)?,
-        Assignments::open(&db)?,
-        root,
         SemanticIndex::from_config(None)?.into(),
         Mode::Development,
     )
@@ -70,8 +68,6 @@ pub async fn listen(
     path: PathBuf,
     store: Store,
     workspace: Workspace,
-    assignments: Assignments,
-    root: PathBuf,
     language_services: impl Into<LanguageServices>,
     remote: Option<websocket::Endpoint>,
 ) -> Result<()> {
@@ -79,8 +75,6 @@ pub async fn listen(
         path,
         store,
         workspace,
-        assignments,
-        root,
         language_services.into(),
         Mode::Normal(remote),
     )
@@ -91,61 +85,21 @@ async fn listen_inner(
     path: PathBuf,
     store: Store,
     workspace: Workspace,
-    assignments: Assignments,
-    root: PathBuf,
     language_services: LanguageServices,
     mode: Mode,
 ) -> Result<()> {
-    let (listener, uid) = bind_owner(&path).await?;
-    let (events, _) = broadcast::channel(64);
-    let (runtime_tx, mut runtime) = mpsc::channel(64);
-    let (tx, mut calls) = mpsc::channel::<Call>(64);
-    let LanguageServices {
-        semantics,
-        languages,
-    } = language_services;
-    let service = Service {
-        confirmations: HashMap::new(),
-        waiting_peers: HashMap::new(),
-        agents: agent::Registry::load()?,
-        store,
-        workspace: workspace.with_local_name(identity::username(&root).await)?,
-        assignments,
-        root,
-        semantics,
-        runtime_tx,
-        tasks: HashMap::new(),
-        output: Output::Shared(events.clone()),
-    };
-    let accept = accept_connections(listener, uid, tx.clone(), events.clone());
-    let network = async {
-        match mode {
-            Mode::Normal(Some(endpoint)) => endpoint.serve(tx.clone(), events.clone()).await,
-            Mode::Normal(None) => std::future::pending().await,
-            Mode::Development => watch_debug_host(&path).await,
-        }
-    };
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut owner = Owner {
-        service,
-        uid,
-        languages,
-        pending: FuturesUnordered::new(),
-        connections: HashMap::new(),
-    };
-    let result = tokio::select! {
-        result=accept=>result,
-        result=network=>result,
-        result=owner.run(&mut calls,&mut runtime)=>result,
-        _=term.recv()=>Ok(()),
-        _=tokio::signal::ctrl_c()=>Ok(()),
-    };
-    owner.service.shutdown();
-    fs::remove_file(&path)?;
-    result
+    let name = identity::username(workspace.root()).await;
+    run_owner(
+        workspace.with_local_name(name)?,
+        language_services,
+        WorkspaceTransport::Socket(path),
+        Some(store),
+        mode,
+    )
+    .await
 }
 
-async fn bind_owner(path: &std::path::Path) -> Result<(UnixListener, u32)> {
+pub async fn bind_owner(path: &std::path::Path) -> Result<(UnixListener, u32)> {
     let directory = path
         .parent()
         .context("socket needs a private parent directory")?;
@@ -167,7 +121,7 @@ async fn bind_owner(path: &std::path::Path) -> Result<(UnixListener, u32)> {
     Ok((listener, uid))
 }
 
-async fn accept_connections(
+pub async fn accept_connections(
     listener: UnixListener,
     uid: u32,
     tx: mpsc::Sender<Call>,
@@ -193,204 +147,41 @@ async fn accept_connections(
 
 // No transport reads or writes run on the owner. A replacement hello is
 // ordered with every mutation, including any still queued by the old socket.
-type Pending = FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>;
+pub type Pending =
+    FuturesUnordered<futures_util::future::BoxFuture<'static, (Call, lsp::Completion)>>;
 
-struct Owner {
-    languages: lsp::Manager,
-    pending: Pending,
-    service: Service,
-    uid: u32,
-    connections: HashMap<String, std::sync::Weak<String>>,
-}
-
-impl Owner {
-    async fn run(
-        &mut self,
-        calls: &mut mpsc::Receiver<Call>,
-        runtime: &mut mpsc::Receiver<RuntimeMessage>,
-    ) -> Result<()> {
-        let mut head = self.service.workspace.primary().cursor()?;
-        let mut schedule = self.service.schedule_timer()?;
-        loop {
-            tokio::select! {
-                _ = schedule.0.tick() => self.service.poll_schedule(&mut schedule.1).await?,
-                Some(message) = runtime.recv() => self.service.runtime_message(message).await?,
-                Some(call) = calls.recv() => self.handle(call, &head).await?,
-                Some((call, done)) = self.pending.next(), if !self.pending.is_empty() => {
-                    let active = self.connections.get(&call.client).and_then(std::sync::Weak::upgrade);
-                    let result = if active.as_deref() == Some(&call.connection) {
-                        let page = done.finish(&mut self.service.workspace, &self.service.semantics);
-                        self.service.request(&call.request,Some(page)).await
-                    } else {
-                        Err(anyhow::anyhow!("fenced: reconnect with hello"))
-                    };
-                    self.reply(call,result).await?;
-                }
-            }
-            let next = self.service.workspace.primary().cursor()?;
-            if next != head {
-                head = next;
-                self.service.emit("workspace.available", &head).await?;
-            }
-        }
+pub fn access(store: &Store, workspace: &Workspace, request: &Request) -> Result<Value> {
+    ensure!(
+        request.v == 1,
+        "unsupported_protocol: expected protocol version 1"
+    );
+    if request.method == Method::AccessList {
+        return store.github_accounts();
     }
-
-    async fn handle(&mut self, mut call: Call, head: &Value) -> Result<()> {
-        let req = &mut call.request;
-        let principal = call
-            .member
-            .as_ref()
-            .map_or_else(|| format!("uid:{}", self.uid), |member| member.principal());
-        let active = self
-            .connections
-            .get(&call.client)
-            .and_then(std::sync::Weak::upgrade);
-        let result = if req.method == Method::Hello && req.v == 1 {
-            self.connections.retain(|_, weak| weak.strong_count() > 0);
-            self.connections.insert(
-                call.client.clone(),
-                std::sync::Arc::downgrade(&call.connection),
+    let id = request.params["id"]
+        .as_i64()
+        .context("invalid_params: numeric GitHub ID required")?;
+    match request.method {
+        Method::AccessGrant => {
+            let grants: store::github::Grants = params(&request.params["access"])?;
+            ensure!(
+                !grants.sessions.is_empty() || !grants.threads.is_empty(),
+                "select a session or thread"
             );
-            if let Some(member) = &call.member {
-                let mut hello = json!({"protocol_version":1,"principal_id":principal,"capabilities":["shared_discussions"]});
-                if let Some(id) = member.github_id {
-                    if let Err(error) = self.service.store.github_login(id, &member.name) {
-                        self.connections.remove(&call.client);
-                        return self.reply(call, Err(error)).await;
-                    }
-                    hello["username"] = member.name.clone().into();
-                }
-                Ok(hello)
-            } else {
-                enroll(
-                    &mut self.service.workspace,
-                    req,
-                    &call.connection,
-                    &principal,
-                    head,
-                )
-                .map(|mut result| {
-                    if result.get("thread_id").is_none() && req.params.get("grant").is_none() {
-                        result["acp"] = self
-                            .service
-                            .agents
-                            .info_for(&self.service.workspace.primary().replica_id());
-                    }
-                    result
-                })
+            for session in &grants.sessions {
+                store.get_session(session)?;
             }
-        } else if active.as_deref() != Some(&call.connection) {
-            Err(anyhow::anyhow!("fenced: reconnect with hello"))
-        } else if let Some(member) = &call.member {
-            member
-                .request(&mut self.service, &call.client, self.uid, req)
-                .await
-        } else if req.method.is_review()
-            || (req.method.is_integration() && req.params["_threads_only"] == true)
-        {
-            let result = review(
-                &mut self.service.workspace,
-                req,
-                &call.client,
-                self.uid,
-                &principal,
-                &call.connection,
-            );
-            if let Ok(outcome) = &result {
-                if let Some(cursor) = &outcome.child_change {
-                    self.service.emit("thread.available", cursor).await?;
-                } else if outcome.primary_change {
-                    self.service.workspace_changed().await?;
-                }
+            for thread in &grants.threads {
+                workspace.primary().annotation(thread, None)?;
             }
-            result.map(|outcome| outcome.value)
-        } else if req.method.is_access() {
-            self.service
-                .workspace
-                .primary()
-                .check_thread_scope(&req.params)
-                .and_then(|()| self.access(req))
-        } else {
-            match normalize(
-                &self.service.workspace,
-                &call.client,
-                self.uid,
-                &principal,
-                req,
-            )
-            .and_then(|()| self.service.prepare(req, &self.languages))
-            {
-                Ok(Preparation::Waiting(job, page)) => {
-                    self.pending
-                        .push(Box::pin(async move { (call, job.run(page).await) }));
-                    return Ok(());
-                }
-                Ok(Preparation::Ready(page)) => self.service.request(req, page).await,
-                Err(error) => Err(error),
-            }
-        };
-        self.reply(call, result).await
-    }
-
-    fn access(&self, request: &Request) -> Result<Value> {
-        ensure!(
-            request.v == 1,
-            "unsupported_protocol: expected protocol version 1"
-        );
-        let store = &self.service.store;
-        if request.method == Method::AccessList {
-            return store.github_accounts();
+            store.set_github_access(id, Some(grants))
         }
-        let id = request.params["id"]
-            .as_i64()
-            .context("invalid_params: numeric GitHub ID required")?;
-        match request.method {
-            Method::AccessGrant => {
-                let grants: store::github::Grants = params(&request.params["access"])?;
-                ensure!(
-                    !grants.sessions.is_empty() || !grants.threads.is_empty(),
-                    "select a session or thread"
-                );
-                for session in &grants.sessions {
-                    store.get_session(session)?;
-                }
-                for thread in &grants.threads {
-                    self.service.workspace.primary().annotation(thread, None)?;
-                }
-                store.set_github_access(id, Some(grants))
-            }
-            Method::AccessRevoke => store.set_github_access(id, None),
-            _ => bail!("method_not_found: unsupported access method"),
-        }
-    }
-
-    async fn reply(&self, call: Call, mut result: Result<Value>) -> Result<()> {
-        let req = &call.request;
-        if req.method == Method::WorkspaceStatus
-            && let Ok(status) = &mut result
-        {
-            status["sync"] = "automatic".into();
-            status["undo_scope"] = "client-document-current-service-session".into();
-        }
-        let answer = if call.member.is_some() {
-            response(req, result, &lsp::Manager::default())
-        } else {
-            response(req, result, &self.languages)
-        };
-        if req.method == Method::RunStart
-            && let Some(run) = answer.get("result")
-            && run.get("acp_retry").is_none()
-        {
-            self.service.emit("run.started", run).await?;
-        }
-        if call.reply.send(answer).is_err() {
-            eprintln!("workspace client disconnected before acknowledgment");
-        }
-        Ok(())
+        Method::AccessRevoke => store.set_github_access(id, None),
+        _ => bail!("method_not_found: unsupported access method"),
     }
 }
 
-fn enroll(
+pub fn enroll(
     workspace: &mut Workspace,
     request: &Request,
     connection: &str,
@@ -402,10 +193,10 @@ fn enroll(
             .child(string(&request.params, "thread_id")?)?
             .cursor()?;
         json!({"workspace_id":cursor["workspace_id"],"stream_id":cursor["stream_id"],"thread_id":cursor["thread_id"],
-          "capabilities":["responsibilities","agent_coordination","thread_integration","agent_tasks","thread_tree","thread_history","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]})
+          "capabilities":["thread_integration","thread_tree","thread_history","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1"]})
     } else {
         json!({"workspace_id":head["workspace_id"],"stream_id":head["stream_id"],"primary_thread_id":workspace.primary().id(),
-          "capabilities":["responsibilities","agent_coordination","thread_integration","agent_tasks","thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","run_selection_context","local_symbol_context"]})
+          "capabilities":["thread_integration","thread_tree","thread_history","thread_list","thread_ancestry","thread_memory","automatic_sync","edit_local","normalized_lf_v1","native_selection_context","local_symbol_context"]})
     };
     result["protocol_version"] = json!(PROTOCOL_VERSION);
     result["connection_id"] = json!(connection);
@@ -430,7 +221,7 @@ fn selected<'a>(workspace: &'a mut Workspace, params: &Value) -> Result<&'a mut 
     }
 }
 
-fn review(
+pub fn review(
     workspace: &mut Workspace,
     request: &mut Request,
     client: &str,
@@ -459,7 +250,7 @@ fn review(
     })
 }
 
-fn normalize(
+pub fn normalize(
     workspace: &Workspace,
     client: &str,
     uid: u32,
@@ -738,12 +529,22 @@ pub enum WorkspaceTransport {
 }
 
 pub async fn workspace_owner(
-    mut workspace: Workspace,
+    workspace: Workspace,
     services: LanguageServices,
     transport: WorkspaceTransport,
 ) -> Result<()> {
+    run_owner(workspace, services, transport, None, Mode::Normal(None)).await
+}
+
+async fn run_owner(
+    mut workspace: Workspace,
+    services: LanguageServices,
+    transport: WorkspaceTransport,
+    store: Option<Store>,
+    mode: Mode,
+) -> Result<()> {
     let LanguageServices {
-        semantics,
+        mut semantics,
         languages,
     } = services;
     let uid = rustix::process::geteuid().as_raw();
@@ -769,15 +570,19 @@ pub async fn workspace_owner(
                     "unsupported_protocol: expected version 1"
                 );
                 if req.method == Method::Hello {
-                    let mut result =
-                        enroll(&mut workspace, req, &call.connection, &principal, &head)?;
-                    result["capabilities"] = json!([
-                        "automatic_sync",
-                        "edit_local",
-                        "normalized_lf_v1",
-                        "thread_tree",
-                        "thread_history"
-                    ]);
+                    let result = if let Some(member) = &call.member {
+                        let mut hello = json!({"protocol_version":1,"principal_id":member.principal(),"capabilities":["shared_discussions"]});
+                        if let Some(id) = member.github_id {
+                            store
+                                .as_ref()
+                                .context("guest access unavailable")?
+                                .github_login(id, &member.name)?;
+                            hello["username"] = json!(member.name);
+                        }
+                        hello
+                    } else {
+                        enroll(&mut workspace, req, &call.connection, &principal, &head)?
+                    };
                     connections.retain(|_, weak| weak.strong_count() > 0);
                     connections.insert(
                         call.client.clone(),
@@ -792,9 +597,39 @@ pub async fn workspace_owner(
                     active.as_deref() == Some(&call.connection),
                     "fenced: reconnect with hello"
                 );
+                if let Some(member) = &call.member {
+                    let store = store.as_ref().context("guest access unavailable")?;
+                    let value = member.request(
+                        store,
+                        &mut workspace,
+                        &semantics,
+                        &call.client,
+                        uid,
+                        req,
+                    )?;
+                    return Ok(Preparation::Ready(Some(value)));
+                }
+                if req.method.is_access() {
+                    workspace.primary().check_thread_scope(&req.params)?;
+                    let store = store
+                        .as_ref()
+                        .context("permission_denied: administrative API disabled")?;
+                    return Ok(Preparation::Ready(Some(access(store, &workspace, req)?)));
+                }
                 if let Some(done) = completion {
                     return Ok(Preparation::Ready(Some(
                         done.finish(&mut workspace, &semantics),
+                    )));
+                }
+                if req.method.is_semantic() {
+                    normalize(&workspace, &call.client, uid, &principal, req)?;
+                    return Ok(Preparation::Ready(Some(
+                        super::standalone::semantic_request(
+                            &workspace,
+                            &mut semantics,
+                            req,
+                            false,
+                        )?,
                     )));
                 }
                 if req.method.is_evidence() {
@@ -827,6 +662,9 @@ pub async fn workspace_owner(
                     invalidate(&events, "thread.available", cursor);
                 }
                 let mut result = outcome.value;
+                if req.method == Method::WorkspaceChanges {
+                    protocol::project_workspace_changes(&mut result);
+                }
                 if req.method == Method::WorkspaceStatus {
                     result["sync"] = "automatic".into();
                     result["undo_scope"] = "client-document-current-service-session".into();
@@ -841,7 +679,12 @@ pub async fn workspace_owner(
                 Ok(Preparation::Ready(value)) => value.context("missing workspace response"),
                 Err(error) => Err(error),
             };
-            if call.reply.send(response(req, result, &languages)).is_err() {
+            let answer = if call.member.is_some() {
+                response(req, result, &lsp::Manager::default())
+            } else {
+                response(req, result, &languages)
+            };
+            if call.reply.send(answer).is_err() {
                 // A lost acknowledgement must not suppress a durable publication.
                 eprintln!("workspace client disconnected before acknowledgment");
             }
@@ -864,8 +707,18 @@ pub async fn workspace_owner(
             let (listener, uid) = bind_owner(&path).await?;
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let network = async {
+                match mode {
+                    Mode::Normal(Some(endpoint)) => {
+                        endpoint.serve(tx.clone(), events.clone()).await
+                    }
+                    Mode::Normal(None) => std::future::pending().await,
+                    Mode::Development => watch_debug_host(&path).await,
+                }
+            };
             let result = tokio::select! {
-                result=accept_connections(listener,uid,tx,events.clone())=>result,
+                result=network=>result,
+                result=accept_connections(listener,uid,tx.clone(),events.clone())=>result,
                 result=owner=>result,
                 _=term.recv()=>Ok(()),
                 _=tokio::signal::ctrl_c()=>Ok(()),

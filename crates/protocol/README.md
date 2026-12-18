@@ -7,6 +7,7 @@ endpoint parameters. The [service](../service/README.md) decides which
 requests each connection may execute.
 
 [lifecycle.rs](src/lifecycle.rs) isolates the v1 conversation and job records.
+Historical decoding does not authorize a method. `project_workspace_changes` preserves the sequence and version of old execution publications as `workspace.checkpoint` entries.
 Their public Rust re-exports and serialized fields remain stable. The
 [baseline](../../tests/v1-methods.txt) freezes the original 92 wire names.
 The additional review and language messages are routed through a separate

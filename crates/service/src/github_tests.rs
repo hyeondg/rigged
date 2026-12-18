@@ -1,4 +1,3 @@
-use assignment::Assignments;
 use protocol::Method;
 use semantic::SemanticIndex;
 use store::Store;
@@ -130,8 +129,6 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         path.clone(),
         store,
         workspace,
-        Assignments::open(&db)?,
-        root.path().into(),
         SemanticIndex::default(),
         Some(endpoint),
     );

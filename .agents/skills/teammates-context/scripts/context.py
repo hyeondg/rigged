@@ -1,27 +1,40 @@
-"""Read a snapshot of Teammates discussions over the shared owner's JSONL socket."""
+"""Read a snapshot of Teammates discussions through the ACP v2 workspace provider."""
 
 import argparse
 import json
 import os
-import socket
+import select
+import subprocess
 import sys
 import uuid
 
 
 def request(stream, method, **params):
     request_id = uuid.uuid4().hex
-    message = {"v": 1, "id": request_id, "method": method, "params": params}
-    stream.write(json.dumps(message).encode() + b"\n")
-    stream.flush()
-    while True:
-        line = stream.readline(8 * 1024 * 1024 + 1)
-        if not line.endswith(b"\n"):
-            raise ValueError("incomplete or oversized owner response")
-        reply = json.loads(line)
-        if reply.get("id") == request_id:
-            if "error" in reply:
-                raise ValueError(f"{method}: {reply['error']}")
-            return reply["result"]
+    name = method if method == "initialize" else "_teammates/" + method
+    message = {"jsonrpc": "2.0", "id": request_id, "method": name, "params": params}
+    stream.stdin.write(json.dumps(message).encode() + b"\n")
+    stream.stdin.flush()
+    if not select.select([stream.stdout], [], [], 35)[0]:
+        raise ValueError("provider timed out")
+    line = stream.stdout.readline(8 * 1024 * 1024 + 1)
+    if not line.endswith(b"\n"):
+        raise ValueError("incomplete or oversized provider response")
+    reply = json.loads(line)
+    if reply.get("jsonrpc") != "2.0" or reply.get("id") != request_id:
+        raise ValueError("unexpected provider response")
+    if "error" in reply:
+        raise ValueError(f"{method}: {reply['error']}")
+    return reply["result"]
+
+
+def renew(stream, handle):
+    # Each invocation attaches a fresh connection. A saved digest by itself
+    # cannot authorize a continuation on that connection.
+    page = request(stream, "context.selection", **handle["seed"])
+    if page["context"] != handle:
+        raise ValueError("the pinned context has changed")
+    return page["context"]
 
 
 def discussion(note):
@@ -44,15 +57,29 @@ def discussion(note):
 
 
 def context(stream, args):
-    hello = request(stream, "hello", client_instance_id=str(uuid.uuid4()))
-    if hello["protocol_version"] != 1:
-        raise ValueError("unsupported owner protocol")
+    initialized = request(
+        stream,
+        "initialize",
+        protocolVersion=2,
+        info={"name": "teammates-context", "version": "1"},
+        capabilities={},
+    )
+    meta = initialized["capabilities"]["_meta"]
+    if initialized["protocolVersion"] != 2 or any(
+        meta[group]["version"] != 1
+        for group in ("teammates/workspace", "teammates/context")
+    ):
+        raise ValueError("unsupported provider protocol")
+    hello = request(stream, "workspace.attach", client_instance_id=str(uuid.uuid4()))
     result = {"workspace_id": hello["workspace_id"]}
-    if args.run:
-        return dict(result, run_context=request(stream, "run.context", run_id=args.run))
     if args.page:
+        page = json.loads(args.page)
+        handle = renew(stream, page["context"])
         return dict(
-            result, selection=request(stream, "context.page", **json.loads(args.page))
+            result,
+            selection=request(
+                stream, "context.page", context=handle, offset=page["offset"]
+            ),
         )
     if args.seed:
         return dict(
@@ -68,7 +95,7 @@ def context(stream, args):
                 stream,
                 "context.read",
                 annotation_id=args.thread,
-                context=json.loads(args.handle),
+                context=renew(stream, json.loads(args.handle)),
             )
         else:
             note = request(stream, "annotation.read", **params)
@@ -120,6 +147,11 @@ def context(stream, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary", default=os.environ.get("TEAMMATES_BIN", "teammates")
+    )
+    parser.add_argument("--db", help="local archive database for --run")
+    parser.add_argument("--root", help="project root for --run")
     parser.add_argument("--socket", default=os.environ.get("TEAMMATES_SOCKET"))
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
@@ -144,7 +176,9 @@ def main():
         "--version", help="workspace version for a selection, thread or continued list"
     )
     args = parser.parse_args()
-    if not args.socket:
+    if args.run and not (args.db and args.root):
+        parser.error("--run requires --db and --root")
+    if not args.run and not args.socket:
         parser.error("set TEAMMATES_SOCKET or pass --socket")
     if not 1 <= args.limit <= 100 or args.offset < 0:
         parser.error("limit must be 1–100 and offset must be nonnegative")
@@ -157,12 +191,43 @@ def main():
     if args.offset and (args.selection or args.focus or args.thread):
         parser.error("use --page with a selection continuation")
     try:
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(35)
-            client.connect(args.socket)
-            with client.makefile("rwb") as stream:
-                print(json.dumps(context(stream, args), ensure_ascii=False))
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        if args.run:
+            raw = subprocess.check_output(
+                [
+                    args.binary,
+                    "archive",
+                    "--db",
+                    args.db,
+                    "--root",
+                    args.root,
+                    "context",
+                    args.run,
+                ],
+                timeout=35,
+            )
+            result = {"run_context": json.loads(raw)}
+        else:
+            with subprocess.Popen(
+                [args.binary, "provider", "--socket", args.socket],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            ) as client:
+                try:
+                    result = context(client, args)
+                finally:
+                    client.stdin.close()
+                    try:
+                        client.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        client.kill()
+        print(json.dumps(result, ensure_ascii=False))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as error:
         sys.exit(f"Teammates context unavailable: {error}")
 
 

@@ -1,10 +1,10 @@
 mod access;
-use std::fs::OpenOptions;
+mod archive;
 use std::path::PathBuf;
+use teammates::lock_workspace;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use teammates::assignment::Assignments;
 use teammates::semantic::SemanticIndex;
 use teammates::store::Store;
 use teammates::workspace::Workspace;
@@ -19,6 +19,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect historical sessions locally without migration or job recovery.
+    Archive {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        root: PathBuf,
+        #[command(subcommand)]
+        action: archive::Action,
+    },
     /// Start a temporary local owner, print its socket, and stop when stdin closes.
     DebugServer {
         #[arg(long)]
@@ -66,26 +75,9 @@ enum Command {
         #[arg(long)]
         delegated: bool,
     },
-    /// Expose the supported Agent Client Protocol v2 session/review interface.
-    Acp {
-        #[arg(long, required_unless_present = "socket", conflicts_with = "socket")]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        #[arg(long)]
-        root: PathBuf,
-        /// Registered ACP agent for this adapter's turns.
-        #[arg(long)]
-        agent_id: Option<String>,
-        #[arg(long, conflicts_with = "socket")]
-        treesitter_config: Option<PathBuf>,
-        /// Trusted language server commands for selection context.
-        #[arg(long, conflicts_with = "socket")]
-        lsp_config: Option<PathBuf>,
-    },
-    /// Serve JSONL on a private Unix socket, or use legacy stdin/stdout when omitted.
+    /// Serve the workspace over a private Unix socket or JSONL stdio.
     Serve {
-        /// Run the private editor owner without agent processes, registry or scheduling.
+        /// Disable the administrative API and WebSocket listener.
         #[arg(long, requires = "socket", conflicts_with = "listen")]
         workspace_only: bool,
         /// Loopback WebSocket address. Use a TLS reverse proxy for remote clients.
@@ -115,10 +107,22 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     match command {
+        Command::Archive { db, root, action } => action.run(store::Archive::open(&db, &root)?)?,
         Command::DebugServer { root } => service::shared::debug_server(root).await?,
         Command::Access { socket, action } => action.run(&socket).await?,
         Command::Connect { server } => service::shared::websocket::connect(&server).await?,
-        Command::Rig { agent_id, state } => teammates::agent::serve_rig(&agent_id, &state).await?,
+        Command::Rig { agent_id, state } => {
+            use std::os::unix::process::CommandExt;
+            let executable = std::env::current_exe()?.with_file_name("teammates-rig");
+            let error = std::process::Command::new(executable)
+                .arg("--agent-id")
+                .arg(agent_id)
+                .arg("--state")
+                .arg(state)
+                .exec();
+            return Err(error)
+                .context("install teammates-rig next to teammates to run a Rig agent");
+        }
         Command::Provider {
             socket,
             db,
@@ -153,14 +157,6 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::Acp {
-            socket,
-            db,
-            root,
-            agent_id,
-            treesitter_config,
-            lsp_config,
-        } => acp::serve(socket, db, root, agent_id, treesitter_config, lsp_config).await?,
         Command::Serve {
             workspace_only,
             listen,
@@ -185,9 +181,8 @@ async fn main() -> Result<()> {
                 )
                 .await;
             }
-            let store = Store::open(&db, &root)?;
+            let store = Store::open_workspace(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
-            let assignments = Assignments::open(&db)?;
             if let Some(path) = socket {
                 let remote = match listen {
                     Some(address) => Some(
@@ -196,51 +191,12 @@ async fn main() -> Result<()> {
                     ),
                     None => None,
                 };
-                service::shared::listen(
-                    path,
-                    store,
-                    workspace,
-                    assignments,
-                    root,
-                    language_services,
-                    remote,
-                )
-                .await?;
+                service::shared::listen(path, store, workspace, language_services, remote).await?;
             } else {
-                service::serve(store, workspace, assignments, root, language_services).await?;
+                service::serve(workspace, language_services).await?;
             }
             drop(owner_lock);
         }
     }
     Ok(())
-}
-
-fn lock_workspace(root: PathBuf, db: PathBuf) -> Result<(PathBuf, PathBuf, std::fs::File)> {
-    let root = root.canonicalize().context("project root does not exist")?;
-    anyhow::ensure!(root.is_dir(), "project root must be a directory");
-    if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).context("cannot create state directory")?;
-    }
-    let db = if db.exists() {
-        db.canonicalize().context("cannot resolve state file")?
-    } else {
-        let parent = db
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        parent
-            .canonicalize()?
-            .join(db.file_name().context("database file name is missing")?)
-    };
-    let lock_path = db.with_extension("sqlite3.lock");
-    let owner_lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .context("cannot open workspace ownership lock")?;
-    fs2::FileExt::try_lock_exclusive(&owner_lock)
-        .context("another Teammates sidecar owns this state database")?;
-    Ok((root, db, owner_lock))
 }

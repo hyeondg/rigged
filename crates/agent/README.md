@@ -6,7 +6,9 @@ ordering. [rig_agent.rs](src/rig_agent.rs) drives model calls and tool execution
 
 ## Direct Rig sessions
 
-Launch `teammates rig --agent-id review --state /private/review.db` with a Rig
+Build with `cargo build --locked -p agent`. The executable can run independently.
+The `teammates rig` shorthand executes the adjacent `teammates-rig` binary.
+Launch `teammates-rig --agent-id review --state /private/review.db` with a Rig
 profile. A command profile is already an ACP endpoint. Launch that command
 directly. Rig accepts ordinary text prompts without workspace metadata.
 The endpoint never opens a workspace or polls a schedule.

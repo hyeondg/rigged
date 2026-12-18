@@ -11,7 +11,7 @@ import time
 import unittest
 from protocol import fixture_uuid
 
-from shared import BIN, Client
+from shared import BIN, LEGACY, Client
 
 
 def span(start, end):
@@ -162,7 +162,7 @@ class LanguageServerTests(unittest.TestCase):
         manifest.write_text(json.dumps({"schema_version": 1, "servers": [config]}))
         process = subprocess.Popen(
             [
-                BIN,
+                LEGACY if "assignment" in self._testMethodName else BIN,
                 "serve",
                 "--socket",
                 socket,

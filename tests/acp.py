@@ -29,6 +29,9 @@ BINARY = Path(
         "TEAMMATES_BIN", Path(__file__).resolve().parents[1] / "target/debug/teammates"
     )
 ).resolve()
+LEGACY = Path(
+    os.environ.get("TEAMMATES_LEGACY_BIN", BINARY.with_name("teammates-legacy"))
+).resolve()
 TIMEOUT = 12.0
 
 
@@ -105,7 +108,7 @@ class Client:
             agent_config or Path(__file__).with_name("agents.json").resolve()
         )
         command = [
-            str(BINARY),
+            str(LEGACY),
             "acp",
             "--db",
             str(db),
@@ -361,7 +364,7 @@ class ProviderTests(unittest.TestCase):
             document.capture source.revoke annotation.create annotation.list annotation.read
             annotation.resolve annotation.reply annotation.rebind annotation.set_status
             thread.read thread.list thread.history thread.ancestry thread.children thread.fork worktree.list
-            integration.prepare integration.get integration.resolve integration.verify integration.commit integration.reject
+            integration.list integration.prepare integration.get integration.resolve integration.verify integration.commit integration.reject
             candidate.read candidate.seal candidate.commit candidate.reject
             memory.for_file memory.for_thread memory.related
             context.selection context.page context.read
@@ -752,6 +755,21 @@ class ProviderTests(unittest.TestCase):
         self.client.close()
         self.client = self.connect()
         self.attach()
+        sources = self.call("integration.list", file_id=document["document_id"])
+        self.assertEqual(
+            sources,
+            {
+                "items": [{"source_thread_id": child["thread_id"]}],
+                "done": True,
+                "next": 1,
+            },
+        )
+        self.assertEqual(
+            self.call("integration.list", file_id=document["document_id"], after=1)[
+                "items"
+            ],
+            [],
+        )
         comparison = self.call(
             "integration.prepare",
             source_thread_id=child["thread_id"],

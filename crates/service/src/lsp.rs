@@ -65,13 +65,13 @@ struct Snapshot {
     positions: BTreeSet<usize>,
 }
 
-pub(super) struct Job {
+pub struct Job {
     config: Arc<Config>,
     session: OwnedMutexGuard<Option<Server>>,
     snapshot: Snapshot,
 }
 
-pub(super) struct Completion {
+pub struct Completion {
     // Keep exclusive access until the owner validates this exact mirror.
     session: OwnedMutexGuard<Option<Server>>,
     answer: Value,
@@ -131,7 +131,7 @@ impl Manager {
             .get(Path::new(path).extension()?.to_str()?)
     }
 
-    pub(super) fn advertise(&self, result: &mut Value) {
+    pub fn advertise(&self, result: &mut Value) {
         if !self.by_extension.is_empty()
             && let Some(capabilities) = result.get_mut("capabilities").and_then(Value::as_array_mut)
         {
@@ -139,7 +139,7 @@ impl Manager {
         }
     }
 
-    pub(super) fn prepare(
+    pub fn prepare(
         &self,
         workspace: &Workspace,
         operation: Method,
@@ -257,7 +257,7 @@ impl Manager {
 }
 
 impl Job {
-    pub(super) async fn run(mut self, answer: Value) -> Completion {
+    pub async fn run(mut self, answer: Value) -> Completion {
         let duration = Duration::from_millis(self.config.timeout_ms.unwrap_or(1500));
         let result = tokio::time::timeout(duration, async {
             if self.session.as_mut().is_none_or(Server::exited) {
@@ -286,7 +286,7 @@ impl Job {
 }
 
 impl Completion {
-    pub(super) fn finish(mut self, workspace: &mut Workspace, semantics: &SemanticIndex) -> Value {
+    pub fn finish(mut self, workspace: &mut Workspace, semantics: &SemanticIndex) -> Value {
         let snapshot = &self.snapshot;
         let status = if snapshot.version != workspace.primary().current_version().to_string()
             || snapshot.documents.values().any(|doc| {

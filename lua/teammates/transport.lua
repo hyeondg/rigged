@@ -174,7 +174,29 @@ function Transport:start()
   return true
 end
 
+local execution = {
+  actor = true,
+  agent = true,
+  buffer = true,
+  permission = true,
+  proposal = true,
+  responsibility = true,
+  run = true,
+  session = true,
+  task = true,
+  ['annotation.assign'] = true,
+  ['document.capture'] = true,
+  ['memory.search'] = true,
+}
+
 function Transport:request(method, params, callback)
+  if self.agent_tasks == false and (execution[method] or execution[method:match('^([^.]+)%.')]) then
+    call(callback, {
+      code = 'agent_configuration',
+      message = 'This owner only synchronizes workspaces. Connect your ACP client directly to the agent.',
+    }, nil)
+    return nil
+  end
   if self.closed or not self.process then
     call(callback, { code = 'transport_closed', message = 'Sidecar is not running' }, nil)
     return nil

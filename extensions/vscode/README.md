@@ -10,6 +10,12 @@ Only socket mode synchronizes files. Reload the window after changing
 socket settings. In socket mode the extension shares
 open tracked text files with that server, including dirty contents.
 
+The default owner provides document synchronization, discussions, history
+and child review. Use a separate [ACP v2 agent connection](../../docs/acp-provider.md)
+for conversations. Assignment, agent review and scheduling commands require
+the [compatibility owner](../../crates/legacy/README.md). Mentions on a
+workspace-only connection are ordinary text.
+
 ## Connect to shared discussions
 
 1. Install `teammates` on the workspace host. Click **Teammates** in the Activity

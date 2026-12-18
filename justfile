@@ -37,7 +37,7 @@ serve port='8787':
     elif [ ! -f "$state/members.json" ]; then
         echo "WebSocket access disabled. Set TEAMMATES_GITHUB_CLIENT_ID and restart to enable GitHub sign-in."
     fi
-    exec cargo run --locked -- serve "$@"
+    exec cargo run -p teammates --locked -- serve "$@"
 
 # Review GitHub users, grant access to specific items, or revoke access.
 [positional-arguments]
@@ -45,7 +45,7 @@ access +args:
     #!/bin/sh
     set -eu
     state="${TEAMMATES_STATE:-$HOME/.local/state/teammates/demo}"
-    exec cargo run --quiet --locked -- access --socket "$state/owner.sock" "$@"
+    exec cargo run -p teammates --quiet --locked -- access --socket "$state/owner.sock" "$@"
 
 release:
     cargo build --release --locked
@@ -60,7 +60,10 @@ schema-check:
 
 check: fmt-check clippy schema-check
 
-test: build
+legacy:
+    cargo build --locked -p teammates-legacy
+
+test: build legacy
     cargo test --workspace --locked
     python3 tests/protocol.py
     python3 tests/workspace.py
@@ -74,11 +77,11 @@ test: build
 extension:
     cd extensions/vscode && npm ci && npm run typecheck && npm test && npm run package
 
-shared: build
+shared: build legacy
     python3 tests/shared.py
     TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_offline.lua
 
-host: build extension
+host: build legacy extension
     cd extensions/vscode && npm run host
 
 # Build both sides of the F5 session, including JS dependencies on first use.
@@ -97,4 +100,4 @@ debug-nvim file='README.md':
 
 # Print a private development socket and serve until Ctrl+C or stdin EOF.
 debug-server:
-    cargo run --locked -- debug-server --root "$PWD"
+    cargo run -p teammates --locked -- debug-server --root "$PWD"

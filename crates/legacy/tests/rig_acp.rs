@@ -83,7 +83,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         .to_string(),
     )?;
     std::fs::write(root.join("demo.rs"), "disk")?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_teammates"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teammates-legacy"))
         .args(["serve", "--root"])
         .arg(root)
         .arg("--db")

@@ -463,7 +463,7 @@ local function agent_review_choices()
 end
 
 local function service()
-  local binary = vim.env.TEAMMATES_BIN
+  local binary = vim.env.TEAMMATES_LEGACY_BIN or (vim.env.TEAMMATES_BIN and vim.fn.fnamemodify(vim.env.TEAMMATES_BIN, ':h') .. '/teammates-legacy')
   if not binary or binary == '' then
     return
   end

@@ -24,6 +24,7 @@ dependencies = [
  "acp",
  "agent-client-protocol",
  "anyhow",
+ "clap",
  "fs2",
  "futures-util",
  "protocol",
@@ -3235,9 +3236,7 @@ dependencies = [
 name = "service"
 version = "0.1.0"
 dependencies = [
- "agent",
  "anyhow",
- "assignment",
  "coordinates",
  "fs2",
  "futures-util",
@@ -3543,6 +3542,33 @@ dependencies = [
  "service",
  "sha2 0.10.9",
  "store",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "workspace",
+]
+
+[[package]]
+name = "teammates-legacy"
+version = "0.1.0"
+dependencies = [
+ "acp",
+ "agent",
+ "agent-client-protocol",
+ "anyhow",
+ "assignment",
+ "clap",
+ "coordinates",
+ "futures-util",
+ "protocol",
+ "semantic",
+ "serde",
+ "serde_json",
+ "service",
+ "sha2 0.10.9",
+ "store",
+ "teammates",
  "tempfile",
  "tokio",
  "tokio-util",

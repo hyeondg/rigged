@@ -13,10 +13,18 @@ start a thread, reply, and keep working offline. Teammates merges edits and
 submitted comments when you reconnect. The original quote and source version
 stay with the thread as the code changes.
 
-One Rust server owns the workspace, history, and agent tasks. **Editing and
-commenting need no agent configuration.** When you want an agent to act, assign
-a thread or mention a configured ACP agent such as `@reviewer`. The default is a proposal
-you can review.
+One Rust server owns workspace synchronization, Thread history and Memory.
+Connect an ACP v2 client directly to a command agent or `teammates-rig` for
+conversations. Use the [workspace provider](docs/acp-provider.md) on a separate
+connection for source access, language evidence and reviewed changes.
+
+**Upgrading an existing owner.** The default `teammates serve` ignores agent
+configuration and never resumes jobs. Pause recurring plans and reconcile
+pending proposals before switching. Existing users of editor assignments,
+mentions, peer delegation or scheduling can explicitly run
+[teammates-legacy](crates/legacy/README.md) until those workflows migrate.
+Use [archive](crates/teammates/README.md#historical-sessions) to inspect
+historical conversations without launching a job.
 
 [Quick start](#quick-start) · [Editor commands](#editor-commands) ·
 [Thread context](#thread-context-for-agents) · [Agent review](#agent-review) · [Offline recovery](#offline-recovery) ·
@@ -45,7 +53,7 @@ and build artifacts.
 | VS Code client | VS Code 1.96 or later, built-in Git extension, a trusted workspace, Git and either util-linux `/usr/bin/flock` on Linux or `/usr/bin/python3` from the Xcode Command Line Tools on macOS |
 | VSIX build | Node.js 24 and npm 11. The extension includes an `.nvmrc` and a lockfile. |
 | Neovim client | Neovim with LuaJIT and libuv. CI covers 0.10.4 and 0.13.0. |
-| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. ACP agents configured on the owner. |
+| Optional features | Native Tree-sitter grammars for semantic indexing and optional language servers for cross-file lookups. Separate ACP v2 agent endpoints. |
 
 You can use either editor individually. The walkthrough uses both.
 
@@ -100,8 +108,7 @@ editor configurations below. For an installed executable, run
 `cargo install --path crates/teammates --locked` and use `teammates` in place of
 `./target/debug/teammates`.
 
-The server holds an exclusive database lock. Closing an editor or ACP adapter
-leaves the server and admitted tasks running. Stop the owner with Ctrl-C or
+The server holds an exclusive database lock. Closing an editor leaves the server running. Stop the owner with Ctrl-C or
 SIGTERM. To resume, start it with the same root, database, and socket.
 
 ### 3. Connect VS Code
@@ -160,6 +167,13 @@ Teammates does not save, stage, or commit source files. Editor autosave can
 still write them. Use separate checkouts if both editors may save at once.
 
 ## Editor commands
+
+Agent commands, including assignment, session search, prompt submission
+and scheduled work, require a compatibility owner advertising `agent_tasks`.
+With the default owner, mentions remain discussion text. Both editors can
+still review shared child edits. New conversations use the
+[separate ACP endpoints](#separate-acp-v2-endpoints).
+
 
 ### VS Code
 
@@ -253,15 +267,16 @@ server keep the original selection? Check the Teammates threads for
 For agents that discover project skills in `.agents/skills`, the skill is
 already in this checkout. For another project, copy the entire
 `teammates-context` directory into that project's skills directory. Set
-`TEAMMATES_SOCKET` in the agent's environment to the private socket for that
-project. With Python 3.9+ you can also inspect the same JSON directly.
+`TEAMMATES_SOCKET` in the trusted caller’s environment to the private socket for that
+project. Install `teammates` on PATH or set `TEAMMATES_BIN`. Keep the socket
+and archive private and pass only selected evidence to untrusted agents. With Python 3.9+ you can also inspect the same JSON directly.
 
 ```sh
 export TEAMMATES_SOCKET="$HOME/.local/state/teammates/demo/owner.sock"
 python3 .agents/skills/teammates-context/scripts/context.py --path crates/workspace/src/workspace.rs
 python3 .agents/skills/teammates-context/scripts/context.py --focus '<id-from-list>'
 python3 .agents/skills/teammates-context/scripts/context.py --selection '<document-id>' 12 24
-python3 .agents/skills/teammates-context/scripts/context.py --run '<run-id>'
+python3 .agents/skills/teammates-context/scripts/context.py --run '<run-id>' --db "$HOME/.local/state/teammates/demo/state.sqlite3" --root "$PWD"
 ```
 
 Selections use UTF-8 byte offsets with an exclusive end. Pass `--version` to
@@ -274,6 +289,11 @@ Threads may include unsaved code and private comments. Only supply them to
 a model authorized to see that workspace. Offline changes appear after sync.
 
 ## Actor permissions
+
+The following permission and task examples apply to the
+[compatibility owner](crates/legacy/README.md). New ACP clients use
+[single-use source grants and checked review](docs/acp-provider.md).
+
 
 Teammates recognizes two roles. Humans have full access on the private owner
 connection. WebSocket guests remain limited to the resources shared with
@@ -492,7 +512,7 @@ never writes the working tree during approval.
 
 ## Agent review
 
-The [same registry](#agent-tasks) serves annotation assignments and editor
+The [compatibility registry](#agent-tasks) serves annotation assignments and editor
 sessions. Editing, discussion and context lookup work with an empty registry.
 To register executable agents over stdio, follow these steps.
 
@@ -607,10 +627,10 @@ startup to enable language analysis. Both are optional.
 ### ACP sessions through the compatibility adapter
 
 Configure an [Agent Client Protocol](https://agentclientprotocol.com/) client
-to launch the adapter with the shared endpoint and its local project root.
+to launch the adapter with the `teammates-legacy serve` socket and its local project root.
 
 ```sh
-./target/debug/teammates acp --root "$PWD" \
+./target/debug/teammates-legacy acp --root "$PWD" \
   --socket "$HOME/.local/state/teammates/demo/owner.sock" --agent-id reviewer
 ```
 
@@ -629,7 +649,7 @@ session returns to `idle`. The final `state_update` carries `stopReason`.
 Attach a registered document with `"_meta":{"teammates":{"document_id":"<document-id>"}}`.
 Approval applies the proposal through the shared version checks. An external
 attachment retains a draft for explicit application. See the
-[adapter guide](crates/acp/README.md) for linked files, cancellation and retries.
+[adapter guide](crates/legacy/README.md) for linked files, cancellation and retries.
 Teammates does not offer terminal execution or accept nonempty MCP server lists.
 
 ## Offline recovery
@@ -727,8 +747,7 @@ model or embedding service.
   citation carries the version and path needed to reopen its source.
 
 Queries stay on the active Thread unless an unbound owner explicitly
-selects additional versions. These are server methods. The editors'
-existing session search continues to use `memory.search`.
+selects additional versions. Use `teammates archive search` for older session text.
 
 ### Data and upgrades
 
@@ -747,7 +766,7 @@ check in the Rust test suite.
 - VS Code stores journals by root, endpoint and Thread. Neovim preserves
   `shared-v2.journal` for the default Thread and adds a separate file per
   child. Preserve older pending JSON files for standalone recovery.
-- **Teammates requires a fresh database and new editor journals.**
+- **Only pre-rename databases require a fresh database and new editor journals.**
   The server stores documents under the `teammates` namespace. Databases
   and replication packets created before the rename are incompatible,
   including those that already use UUID keys. Reconfigure the editors with
@@ -946,11 +965,11 @@ limits and fallback behavior.
 flowchart LR
     V[VS Code and journal] <--> S[Rust workspace owner]
     N[Neovim and journal] <--> S
-    A[ACP client] <--> B[ACP adapter]
+    A[ACP client] <--> B[Workspace provider]
     B <--> S
     S <--> D[(SQLite)]
     S --> P[Tree-sitter]
-    S --> R[ACP agent tasks]
+    A <--> R[ACP agent]
 ```
 
 Each [Document](crates/workspace/src/document.rs) has a UUID and an immutable
@@ -984,14 +1003,15 @@ must fit a frame. VS Code can page through annotation IDs. See the
 
 ## Standalone compatibility
 
-For a private Neovim sidecar, install the executable and omit both `socket` and `server`.
+For a private Neovim sidecar with the original agent commands, install the compatibility executable and omit both `socket` and `server`.
 
 ```sh
-cargo install --path crates/teammates --locked
+cargo install --path crates/legacy --locked
 ```
 
 ```lua
 require('teammates').setup({
+  binary = 'teammates-legacy',
   agent_id = 'reviewer',
 })
 ```
@@ -1012,7 +1032,7 @@ Standalone replicas can exchange full-history packets with
 `:TeammatesSyncExport` and `:TeammatesSyncImport`. Bootstrap a new replica by
 importing before attaching buffers and give each replica a separate database.
 These commands are disabled on the shared socket. For standalone ACP use
-`teammates acp --db /absolute/state.sqlite3 --root /absolute/project`.
+`teammates-legacy acp --db /absolute/state.sqlite3 --root /absolute/project`.
 Never start a second owner on a running server's database.
 
 ## Development
@@ -1128,12 +1148,13 @@ dependencies among members of the root workspace.
 
 | Crate | Responsibility | Direct workspace dependencies |
 | --- | --- | --- |
-| [`teammates`](crates/teammates/README.md) | CLI, access commands and public Rust API | `acp`, `agent`, `assignment`, `protocol`, `semantic`, `service`, `store`, `workspace` |
-| [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [task coordinator](crates/service/src/coordinator.rs) | `agent`, `assignment`, `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
+| [`teammates`](crates/teammates/README.md) | CLI, access commands and public Rust API | `acp`, `protocol`, `semantic`, `service`, `store`, `workspace` |
+| [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and versioned evidence | `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
 | [`workspace`](crates/workspace/README.md) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees, Deltas and history queries](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `coordinates`, `protocol`, `semantic`, `store` |
 | [`store`](crates/store/README.md) | SQLite sessions, [task receipts](crates/store/src/task.rs), schedules and atomic fork persistence | `protocol` |
-| [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
-| [`acp`](crates/acp/README.md) | ACP server adapter for editor sessions and reviews | `protocol` |
+| [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `acp`, `protocol` |
+| [`acp`](crates/acp/README.md) | ACP v2 workspace extension endpoint | `protocol` |
+| [`teammates-legacy`](crates/legacy/README.md) | Opt-in v1 job owner and session adapter | `acp`, `agent`, `assignment`, `coordinates`, `protocol`, `semantic`, `service`, `store`, `teammates`, `workspace` |
 | [`assignment`](crates/assignment/README.md) | Local execution grants, assignments and commit journal | `protocol` |
 | [`semantic`](crates/semantic/README.md) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | `coordinates` |
 | [`coordinates`](crates/coordinates/README.md) | UTF-8 ranges, Loro anchors, rope edits, LSP positions and Tree-sitter coordinates | None |

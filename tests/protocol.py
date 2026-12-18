@@ -2,7 +2,7 @@
 """Black-box tests for the real Teammates JSONL service; only loopback model fixtures are used.
 
 Build the sidecar first, then run ``python3 tests/protocol.py``. Set
-TEAMMATES_BIN to exercise another built executable. Each child uses an isolated agent configuration.
+TEAMMATES_LEGACY_BIN to exercise another built executable. Each child uses an isolated agent configuration.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import queue
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,7 +30,7 @@ def fixture_uuid(label):
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 BINARY = Path(
-    os.environ.get("TEAMMATES_BIN", REPOSITORY / "target/debug/teammates")
+    os.environ.get("TEAMMATES_LEGACY_BIN", REPOSITORY / "target/debug/teammates-legacy")
 ).resolve()
 TIMEOUT = 10.0
 
@@ -49,6 +50,7 @@ class Client:
         *,
         legacy_config: Path | None = None,
         acp_config: Path | None = None,
+        binary: Path = BINARY,
     ) -> None:
         environment = os.environ.copy()
         environment["TEAMMATES_ACP_CONFIG"] = str(
@@ -62,7 +64,7 @@ class Client:
         environment["TEAMMATES_TEST_KEY"] = "private-fixture-key"
         self.plan = database.with_suffix(".fixture.json")
         environment["TEAMMATES_FIXTURE_PLAN"] = str(self.plan)
-        command = [str(BINARY), "serve", "--db", str(database), "--root", str(root)]
+        command = [str(binary), "serve", "--db", str(database), "--root", str(root)]
         if treesitter_config is not None:
             command.extend(["--treesitter-config", str(treesitter_config)])
         self.process = subprocess.Popen(
@@ -1970,7 +1972,7 @@ class ProtocolTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         if not BINARY.is_file():
             raise RuntimeError(
-                f"Teammates executable not found at {BINARY}; run cargo build first or set TEAMMATES_BIN"
+                f"Teammates executable not found at {BINARY}; run cargo build -p teammates-legacy first or set TEAMMATES_LEGACY_BIN"
             )
 
     def setUp(self) -> None:
@@ -2017,6 +2019,118 @@ class ProtocolTests(unittest.TestCase):
         )
         self.assertEqual(snapshot["content_hash"], content_hash(captured))
         return session, snapshot
+
+    def test_workspace_cutover_preserves_pending_run_and_private_archive(self):
+        session, snapshot = self.capture(title="Historical discussion")
+        run = self.start_agent(session, snapshot, delay_ms=10000)
+        pinned = self.client.request("run.context", {"run_id": run["id"]})
+        self.client.close(kill=True)
+        production = Path(
+            os.environ.get("TEAMMATES_BIN", BINARY.with_name("teammates"))
+        )
+        archive = [production, "archive", "--root", self.root, "--db", self.database]
+
+        def history(*args):
+            return json.loads(subprocess.check_output([*archive, *args], timeout=10))
+
+        before = history("events", session["id"])
+        self.assertEqual(history("sessions")["sessions"][0]["id"], session["id"])
+        self.assertEqual(history("context", run["id"]), pinned)
+        helper = REPOSITORY / ".agents/skills/teammates-context/scripts/context.py"
+        saved = subprocess.check_output(
+            [
+                sys.executable,
+                helper,
+                "--binary",
+                production,
+                "--db",
+                self.database,
+                "--root",
+                self.root,
+                "--run",
+                run["id"],
+            ],
+            timeout=10,
+        )
+        self.assertEqual(json.loads(saved)["run_context"], pinned)
+        self.assertTrue(history("search", "copper")["events"])
+        first = history("events", session["id"], "--limit", "1")["events"][0]
+        self.assertEqual(
+            history("events", session["id"], "--after", str(first["sequence"]))[
+                "events"
+            ],
+            before["events"][1:],
+        )
+        wrong_root = subprocess.run(
+            [
+                production,
+                "archive",
+                "--db",
+                self.database,
+                "--root",
+                self.directory,
+                "sessions",
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotEqual(wrong_root.returncode, 0)
+        self.assertFalse(wrong_root.stdout)
+        with sqlite3.connect(self.database) as connection:
+            sequence = connection.execute(
+                "INSERT INTO publications(method,after_version,subject) SELECT 'task.created',version,? FROM workspace_state",
+                (run["id"],),
+            ).lastrowid
+        client = Client(
+            self.root,
+            self.database,
+            binary=production,
+            acp_config=self.root / "absent.json",
+        )
+        self.addCleanup(client.close)
+        self.assertNotIn("acp", client.request("hello"))
+        for method in (
+            "agent.list",
+            "annotation.assign",
+            "buffer.capture",
+            "session.open",
+            "session.events",
+            "run.context",
+            "run.start",
+            "run.cancel",
+            "permission.respond",
+            "task.list",
+            "responsibility.list",
+            "memory.search",
+            "proposal.commit",
+        ):
+            with self.subTest(method=method):
+                self.assertEqual(
+                    client.request_raw(method)["error"]["code"], "unknown_method"
+                )
+        head = client.request("workspace.subscribe")
+        page = client.request(
+            "workspace.changes", {"stream_id": head["stream_id"], "after": sequence - 1}
+        )
+        self.assertEqual(
+            page["events"],
+            [
+                {
+                    "method": "workspace.checkpoint",
+                    "sequence": sequence,
+                    "version": head["version"],
+                }
+            ],
+        )
+        client.close()
+        self.assertEqual(history("events", session["id"]), before)
+        self.assertEqual(history("context", run["id"]), pinned)
+        self.client = self.start_client()
+        events = self.client.request("session.events", {"session_id": session["id"]})[
+            "events"
+        ]
+        self.assertEqual(events[-1]["kind"], "run.interrupted")
+        self.assertEqual(events[:-1], before["events"])
 
     def start_agent(self, session: dict, snapshot: dict, *, delay_ms: int = 0) -> dict:
         self.client.plan.write_text(

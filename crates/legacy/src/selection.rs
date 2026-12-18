@@ -2,11 +2,6 @@ use protocol::Method;
 
 use super::*;
 
-pub(super) enum Preparation {
-    Ready(Option<Value>),
-    Waiting(Box<lsp::Job>, Value),
-}
-
 impl Service {
     pub(super) fn prepare(
         &mut self,

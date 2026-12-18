@@ -27,7 +27,7 @@ async fn read_name(command: &mut Command) -> Option<String> {
     Some(text.to_owned())
 }
 
-pub(super) async fn username(root: &Path) -> String {
+pub async fn username(root: &Path) -> String {
     // Leave OAuth credentials with gh. A token inherited from CI or editor
     // tooling can belong to a different account than the signed-in user.
     let mut github = Command::new("gh");

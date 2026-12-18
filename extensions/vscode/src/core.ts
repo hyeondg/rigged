@@ -98,6 +98,7 @@ function openServer(endpoint: string, github?: boolean): Duplex {
 }
 
 export class Wire {
+  agentTasks = false;
   private socket;
   private seq = 0;
   private pending = new Map<
@@ -164,6 +165,15 @@ export class Wire {
   request(method: string, params: object = {}): Promise<any> {
     return new Promise((resolve, reject) => {
       if (this.socket.destroyed) throw Error("Disconnected");
+      if (
+        !this.agentTasks &&
+        /^(agent|actor|buffer|session|run|permission|proposal|responsibility|task)\.|^(annotation\.assign|document\.capture|memory\.search)$/.test(
+          method,
+        )
+      )
+        throw Error(
+          "agent_configuration: This owner only synchronizes workspaces. Connect your ACP client directly to the agent.",
+        );
       const id = String(++this.seq);
       if (this.threadId) {
         if ("thread_id" in params && params.thread_id !== this.threadId)

@@ -382,7 +382,8 @@ local function service(callback)
       client:stop()
       return
     end
-    state.selection_runs = vim.tbl_contains(hello.capabilities or {}, 'run_selection_context')
+    client.agent_tasks = vim.tbl_contains(hello.capabilities or {}, 'agent_tasks')
+    state.selection_runs = client.agent_tasks and vim.tbl_contains(hello.capabilities or {}, 'run_selection_context')
     state.username = hello.username
     state.agents = hello.acp and hello.acp.agents or {}
     state.default_agent = hello.acp and type(hello.acp.default) == 'string' and hello.acp.default or nil

@@ -108,9 +108,10 @@ impl Workspace {
             let after = input
                 .get("after")
                 .map_or(Ok(0), |_| integer(input, "after"))?;
-            return store
-                .context("permission_denied: task listings unavailable")?
-                .review_sources(target, file, after);
+            if let Some(store) = store {
+                return store.review_sources(target, file, after);
+            }
+            return parent.changed_children(target, file, after);
         }
         let id = string(input, "candidate_id")?;
         let mut candidate = parent.load_candidate(id)?;
@@ -257,6 +258,28 @@ impl Workspace {
 }
 
 impl Thread {
+    fn changed_children(&self, target: &str, file: &str, after: usize) -> Result<Value> {
+        let mut statement = self.connection.prepare(
+            "SELECT f.thread_id FROM thread_forks f
+             WHERE f.parent_id=?1
+               AND NOT EXISTS (SELECT 1 FROM integrations WHERE source=f.thread_id)
+               AND EXISTS (
+                   SELECT 1 FROM thread_deltas d WHERE d.thread_id=f.thread_id
+                     AND json_extract(d.metadata,'$.file_id')=?2
+                     AND json_extract(d.metadata,'$.method') GLOB 'document.*'
+               )
+             ORDER BY f.ordinal DESC LIMIT 51 OFFSET ?3",
+        )?;
+        let mut items = statement
+            .query_map(params![target, file, i64::try_from(after)?], |row| {
+                Ok(json!({"source_thread_id": row.get::<_,String>(0)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let done = items.len() <= 50;
+        items.truncate(50);
+        Ok(json!({"items":items,"done":done,"next":after+items.len()}))
+    }
+
     fn live_file(&self, file: &str) -> Result<DocumentView> {
         let document = self.document(file, None)?;
         ensure!(

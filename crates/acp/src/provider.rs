@@ -76,6 +76,7 @@ const EDITOR: &[Extension] = &[
     Extension::new("thread", "thread.children", Method::ThreadChildren),
     Extension::new("thread", "thread.fork", Method::ThreadFork),
     Extension::new("thread", "worktree.list", Method::WorktreeList),
+    Extension::new("thread", "integration.list", Method::IntegrationList),
     Extension::new("thread", "integration.prepare", Method::IntegrationPrepare),
     Extension::new("thread", "integration.get", Method::IntegrationGet),
     Extension::new("thread", "integration.resolve", Method::IntegrationResolve),
@@ -379,6 +380,9 @@ impl Enrollment {
                     )
                 });
             }
+        }
+        if method == Method::WorkspaceChanges {
+            protocol::project_workspace_changes(&mut result);
         }
         if method == Method::WorkspaceSubscribe {
             self.subscribed = true;

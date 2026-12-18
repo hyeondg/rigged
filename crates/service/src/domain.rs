@@ -1,17 +1,17 @@
 use super::*;
 
-pub(super) struct Projection<'a> {
+pub struct Projection<'a> {
     pub workspace: &'a Workspace,
     pub semantics: &'a SemanticIndex,
 }
 
-pub(super) struct Domain<'a> {
+pub struct Domain<'a> {
     pub workspace: &'a mut Workspace,
     pub semantics: &'a SemanticIndex,
     pub local_root: Option<&'a PathBuf>,
 }
 
-pub(super) struct Outcome {
+pub struct Outcome {
     pub value: Value,
     pub primary_change: bool,
     pub child_change: Option<Value>,
@@ -189,10 +189,7 @@ impl Domain<'_> {
 }
 
 impl Projection<'_> {
-    pub(super) fn parse_document(
-        &self,
-        document: &workspace::DocumentView,
-    ) -> Result<ParsedDocument> {
+    pub fn parse_document(&self, document: &workspace::DocumentView) -> Result<ParsedDocument> {
         self.semantics.extract(
             &document.id.to_string(),
             document.path_str()?,
@@ -201,7 +198,7 @@ impl Projection<'_> {
         )
     }
 
-    pub(super) fn parsed_documents(&self, version: Option<&str>) -> Result<Vec<ParsedDocument>> {
+    pub fn parsed_documents(&self, version: Option<&str>) -> Result<Vec<ParsedDocument>> {
         self.workspace
             .primary()
             .documents(version)?
@@ -210,7 +207,7 @@ impl Projection<'_> {
             .collect()
     }
 
-    pub(super) fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
+    pub fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
         let document = self.workspace.primary().document(
             string(input, "document_id")?,
             Some(string(input, "version")?),
@@ -229,7 +226,7 @@ impl Projection<'_> {
         Ok(())
     }
 
-    pub(super) fn enrich_annotation(&self, annotation: &mut Value) -> Result<()> {
+    pub fn enrich_annotation(&self, annotation: &mut Value) -> Result<()> {
         if annotation["semantic"].is_null() {
             return Ok(());
         }
@@ -237,7 +234,7 @@ impl Projection<'_> {
         Self::enrich_with_documents(annotation, &documents)
     }
 
-    pub(super) fn enrich_with_documents(
+    pub fn enrich_with_documents(
         annotation: &mut Value,
         documents: &[ParsedDocument],
     ) -> Result<()> {

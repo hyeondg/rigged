@@ -11,6 +11,23 @@ uses the same owner projections and restricts queries to the attached Thread.
 The private `memory.search` method searches conversation history and has no
 workspace extension.
 
+## Endpoint availability
+
+`teammates serve` accepts workspace, Thread, discussion, Memory, language
+and review operations. The socket also supports administration and scoped
+guest projections when enabled. The command never starts a registry or
+recovers execution jobs. Older execution publications appear as
+`workspace.checkpoint` with their original sequence and version.
+
+Only [teammates-legacy](../crates/legacy/README.md) accepts the v1
+`actor.*`, `agent.*`, `buffer.*`, `session.*`, `task.*`, `run.*`, `proposal.*`,
+`permission.*` and `responsibility.*` families, `annotation.assign`,
+`document.capture` and `memory.search`. These sections document existing
+deployments. Use the ACP agent directly for session operations. The
+provider's `_teammates/document.capture` issues a scoped source grant.
+Use the [local archive](../crates/teammates/README.md#historical-sessions)
+to read old transcripts without reactivating the compatibility owner.
+
 ## Workspace identifiers
 
 Use canonical lowercase, hyphenated, non-nil UUIDs for routing, storage
@@ -51,13 +68,12 @@ no migration. The owner rejects v1 workspace databases and sync packets.
 ## Shared owner
 
 Start `teammates serve --socket PATH --db FILE --root DIR`. VS Code, Neovim
-and `teammates acp --socket PATH --root DIR` connect to this one owner. See
+and `teammates provider --socket PATH` connect to this one owner. See
 [deployment and recovery](shared-server.md). All use UTF-8 JSONL, with the
 same v1 envelope and 8 MiB limit as the compatibility transport below.
 
 The Unix listener requires a private owner directory and a matching Linux peer
-UID. Each local connection has the owner's session, review, cancellation, assignment
-and permission rights. The server supplies author and origin. Native
+UID. Each local editor has workspace and review authority. The server supplies author and origin. Native
 import, export, service records and executable configuration are unavailable
 on the endpoint. SSH stream-local forwarding preserves the wire protocol.
 
@@ -812,7 +828,7 @@ The standalone server applies the same local username when a request omits
 
 The sidecar command is `teammates serve --db <absolute SQLite file> --root <project root>`.
 Pass `--treesitter-config <local manifest>` to load native Tree-sitter grammars
-and declaration queries. This option is also accepted by `teammates acp`; the ACP
+and declaration queries. This option is also accepted by `teammates-legacy acp`; the ACP
 adapter forwards it to the database-owning service. With no manifest, semantic
 indexing is unconfigured and positional annotation operations remain available.
 stdin/stdout are UTF-8 JSON lines; stderr is diagnostics. Each frame is limited to
@@ -1227,7 +1243,7 @@ selected agent from its registry on every turn. Client capabilities, supplied
 roles, grants and display names cannot change that decision. Each approval
 applies only to the specific tool call or proposal under review.
 
-`teammates acp --db <file> --root <root> [--agent-id <id>]`
+`teammates-legacy acp --db <file> --root <root> [--agent-id <id>]`
 speaks [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) using
 newline-delimited JSON-RPC 2.0. Both peers supply `info` and `capabilities`
 at initialization. A v1-only peer cannot establish an agent session. The

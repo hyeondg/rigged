@@ -28,7 +28,7 @@ the same database, root and endpoint. Keep the socket path short enough for
 Unix-domain sockets. Use a separate private directory for every owner.
 
 All processes authenticated as the owner's effective UID have full access to
-that workspace, including private sessions, agent actions, grants and review.
+that workspace, including source grants, access control and review.
 The server checks the kernel peer credential. Treat the endpoint like access
 to that account. For separate trust domains use different accounts and
 databases. The editor client ID only selects the retry and undo scope.
@@ -246,21 +246,18 @@ and Git remotes do not identify the collaboration workspace.
    **Teammates: Sync Status** and `:lua print(vim.inspect(require('teammates').status()))`
    show delivery state. Use Teammates Undo and Redo for selective history.
    Native editor undo can publish a new local edit.
-4. To assign work, [configure ACP agents](../README.md#agent-review) on
-   the owner and restart it. Mention a registered ID such as `@reviewer`
-   in a comment or reply, or assign the thread explicitly. Use Neovim or
-   ACP to review proposals. Ordinary commenting requires no agents.
-
-For an ACP client use the same endpoint and local project root
+4. Attach the trusted ACP client to the workspace using the following
+   command. Connect separately to the chosen command agent or Rig.
+   The [extension reference](acp-provider.md) describes both connections.
 
 ```sh
-target/debug/teammates acp --root /work/app --socket /home/me/.local/state/teammates/demo/owner.sock --agent-id reviewer
+target/debug/teammates provider --socket /home/me/.local/state/teammates/demo/owner.sock
 ```
 
-Closing an adapter leaves the owner and admitted tasks running. Interrupting
-the owner itself can leave uncertain tasks. Review the stored session and
-task outcome before explicitly assigning new work. Restart never dispatches
-agent tasks by scanning comments.
+Existing deployments that need v1 assignments, scheduling or the chat
+adapter must opt into [the compatibility owner](../crates/legacy/README.md).
+Stop and reconcile the old writer before changing owners. The workspace
+service never infers assignments by scanning comments.
 
 ## Storage and recovery
 

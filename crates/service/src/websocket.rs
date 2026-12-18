@@ -36,27 +36,29 @@ fn config() -> WebSocketConfig {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Member {
+pub struct Member {
     #[serde(skip)]
-    pub(super) name: String,
+    pub name: String,
     #[serde(skip)]
-    pub(super) github_id: Option<i64>,
+    pub github_id: Option<i64>,
     token_sha256: String,
     #[serde(flatten)]
     grants: Grants,
 }
 
 impl Member {
-    pub(super) fn principal(&self) -> String {
+    pub fn principal(&self) -> String {
         self.github_id.map_or_else(
             || format!("member:{}", self.name),
             |id| format!("github:{id}"),
         )
     }
 
-    pub(super) async fn request(
+    pub fn request(
         &self,
-        service: &mut super::Service,
+        store: &store::Store,
+        workspace: &mut workspace::Workspace,
+        semantics: &semantic::SemanticIndex,
         client: &str,
         uid: u32,
         req: &mut super::Request,
@@ -67,7 +69,7 @@ impl Member {
         );
         let current;
         let access = if let Some(id) = self.github_id {
-            current = service.store.github_access(id)?;
+            current = store.github_access(id)?;
             &current
         } else {
             &self.grants
@@ -77,11 +79,11 @@ impl Member {
             Method::SharedList => {
                 let mut items = Vec::new();
                 for id in &access.sessions {
-                    let session = service.store.get_session(id)?;
+                    let session = store.get_session(id)?;
                     items.push(json!({"id":id, "kind":"session", "title":session.title}));
                 }
                 for id in &access.threads {
-                    let note = service.workspace.primary().annotation(id, None)?;
+                    let note = workspace.primary().annotation(id, None)?;
                     items.push(
                         json!({"id":id, "kind":"thread", "title":note["original"]["path"], "reply":access.reply}),
                     );
@@ -94,7 +96,7 @@ impl Member {
                     .filter(|session| access.sessions.contains(session))
                     .context("permission_denied: item or action not shared")?;
                 let after = req.params["after"].as_str().unwrap_or("0");
-                let page = service.store.event_page(&session, after, 100, true)?;
+                let page = store.event_page(&session, after, 100, true)?;
                 let mut text = String::new();
                 let mut author_lines = Vec::new();
                 let mut line = 0;
@@ -120,7 +122,7 @@ impl Member {
             Method::SharedRead
                 if req.params["kind"] == "thread" && access.threads.iter().any(|s| s == id) =>
             {
-                let note = service.workspace.primary().annotation(id, None)?;
+                let note = workspace.primary().annotation(id, None)?;
                 let original = &note["original"];
                 let mut text = format!(
                     "{} @ {}\n\n{}\n",
@@ -160,15 +162,15 @@ impl Member {
                     params: json!({"annotation_id":id,"op_id":super::string(&req.params,"op_id")?,"body":req.params["body"].as_str().context("invalid_params: body is required")?}),
                 };
                 let principal = self.principal();
-                super::normalize(&service.workspace, client, uid, &principal, &mut reply)?;
+                super::normalize(workspace, client, uid, &principal, &mut reply)?;
                 let author = self.github_id.map(|_| format!("github:{}", self.name));
-                let actor = service
-                    .workspace
-                    .primary()
-                    .human_actor(&principal, &self.name);
-                service
-                    .request_as(&reply, None, Some(actor), author.as_deref())
-                    .await?;
+                let actor = workspace.primary().human_actor(&principal, &self.name);
+                super::Domain {
+                    workspace,
+                    semantics,
+                    local_root: None,
+                }
+                .request(&reply, Some(actor), author.as_deref())?;
                 Ok(json!({"posted":true}))
             }
             _ => anyhow::bail!("permission_denied: item or action not shared"),
@@ -234,7 +236,7 @@ impl Endpoint {
         })
     }
 
-    pub(super) async fn serve(
+    pub async fn serve(
         self,
         tx: mpsc::Sender<Call>,
         events: broadcast::Sender<Value>,

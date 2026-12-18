@@ -1,11 +1,11 @@
 vim.env.TEAMMATES_ACP_CONFIG = vim.fn.getcwd() .. '/tests/agents.json'
 -- Build first with cargo build. Then, from the repository root:
--- TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_integration.lua
+-- TEAMMATES_LEGACY_BIN="$PWD/target/debug/teammates-legacy" nvim --headless -u NONE -l tests/neovim_integration.lua
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
 vim.cmd('runtime plugin/teammates.lua')
 local teammates = require('teammates')
 local uv = vim.uv or vim.loop
-local binary = vim.env.TEAMMATES_BIN or (vim.fn.getcwd() .. '/target/debug/teammates')
+local binary = vim.env.TEAMMATES_LEGACY_BIN or (vim.fn.getcwd() .. '/target/debug/teammates-legacy')
 local checks = 0
 local root, database, fixture
 local child = vim.env.TEAMMATES_REOPEN_CHILD == '1'
@@ -73,7 +73,7 @@ local function reopen_child()
 end
 
 local function integration()
-  check(vim.fn.executable(binary) == 1, 'TEAMMATES_BIN must name the built sidecar')
+  check(vim.fn.executable(binary) == 1, 'TEAMMATES_LEGACY_BIN must name the built sidecar')
   if child then
     reopen_child()
     return
@@ -211,7 +211,7 @@ local function integration()
     .system({ vim.v.progpath, '--headless', '-u', 'NONE', '-l', 'tests/neovim_integration.lua' }, {
       text = true,
       env = {
-        TEAMMATES_BIN = binary,
+        TEAMMATES_LEGACY_BIN = binary,
         TEAMMATES_REOPEN_CHILD = '1',
         TEAMMATES_TEST_ROOT = root,
         TEAMMATES_TEST_DB = database,

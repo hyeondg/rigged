@@ -15,6 +15,7 @@ from protocol import fixture_uuid
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parents[1] / "target/debug/teammates"
+LEGACY = Path(os.environ.get("TEAMMATES_LEGACY_BIN", BIN.with_name("teammates-legacy")))
 
 
 def sha(s):
@@ -182,10 +183,10 @@ class Shared(unittest.TestCase):
         self.path = self.root / "socket"
         self.start()
 
-    def start(self, *extra, env=None, config=None):
+    def start(self, *extra, env=None, config=None, binary=BIN):
         self.server = subprocess.Popen(
             [
-                BIN,
+                binary,
                 "serve",
                 "--db",
                 self.root / "state.sqlite3",
@@ -236,7 +237,8 @@ class Shared(unittest.TestCase):
         config.write_text(json.dumps(dict(agents=dict(reviewer=profile))))
         env = os.environ.copy()
         env.pop("TEAMMATES_UNSET_CREDENTIAL", None)
-        self.start(env=env, config=config)
+        self.start(binary=LEGACY, env=env, config=config)
+        self.assertIn("responsibilities", self.b.hello["capabilities"])
         view = self.open()
         thread = self.a.call("thread.read")["thread_id"]
         plan = self.a.call(
@@ -272,7 +274,7 @@ class Shared(unittest.TestCase):
         self.assertEqual(denial["denial"], "credential_unavailable")
         self.assertEqual(denial["revision"], active["revision"])
         self.stop()
-        self.start(env=env, config=config)
+        self.start(binary=LEGACY, env=env, config=config)
         (item,) = self.a.call("responsibility.events", **identity)["items"]
         self.assertEqual(item["task_id"], denial["task_id"])
         self.assertEqual(
@@ -294,7 +296,7 @@ class Shared(unittest.TestCase):
             text="child\n",
         )
         scope = dict(thread_id=parent["thread_id"])
-        self.assertIn("responsibilities", self.b.hello["capabilities"])
+        self.assertNotIn("responsibilities", self.b.hello["capabilities"])
         self.assertIn("thread_integration", self.b.hello["capabilities"])
         candidate = self.a.call(
             "integration.prepare",
@@ -506,6 +508,8 @@ echo octo-test
         self.open()
 
     def test_websocket_members(self):
+        self.stop()
+        self.start(binary=LEGACY)
         view = self.open()
 
         def thread(op):
@@ -561,7 +565,7 @@ echo octo-test
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{listener.getsockname()[1]}"
-        self.start("--listen", address, "--members", members)
+        self.start("--listen", address, "--members", members, binary=LEGACY)
         server = "http://" + address
         for url, token in [(server, "x" * 64), ("http://example.org", "a" * 64)]:
             denied = subprocess.run(
@@ -672,6 +676,8 @@ echo octo-test
         bob.call("shared.list")
 
     def test_selection_run_survives_restart_and_excludes_unrelated_discussions(self):
+        self.stop()
+        self.start(binary=LEGACY)
         view = self.open()
 
         def post(op, start, body):
@@ -735,7 +741,7 @@ echo octo-test
         self.server.kill()
         self.server.wait(5)
         self.path = self.root / "reopened.sock"
-        self.start()
+        self.start(binary=LEGACY)
         self.assertEqual(self.a.call("run.context", run_id=run["id"]), pinned)
         events = self.a.call("session.events", session_id=session)["events"]
         self.assertEqual(
@@ -781,6 +787,28 @@ echo octo-test
         )
         with self.assertRaisesRegex(ValueError, "idempotency_conflict"):
             replaced.call("document.replace", **{**edit, "text": "altered"})
+
+    def test_default_owner_is_workspace_only(self):
+        self.assertNotIn("acp", self.a.hello)
+        self.assertNotIn("agent_tasks", self.a.hello["capabilities"])
+        for method in (
+            "session.open",
+            "run.start",
+            "agent.list",
+            "annotation.assign",
+            "task.list",
+            "permission.respond",
+            "responsibility.list",
+        ):
+            with (
+                self.subTest(method=method),
+                self.assertRaisesRegex(ValueError, "unknown_method"),
+            ):
+                self.a.call(method)
+        self.open()
+        self.assertEqual(
+            self.b.call("document.read", document_id=self.doc)["text"], "abc\n"
+        )
 
     def test_workspace_only_owner_ignores_registry_and_rejects_lifecycle(self):
         self.stop()
@@ -898,6 +926,8 @@ echo octo-test
         )
 
     def test_acp_and_owner_share_selection_and_replay(self):
+        self.stop()
+        self.start(binary=LEGACY)
         from acp import Client as AcpClient
 
         view = self.open()
@@ -948,7 +978,16 @@ echo octo-test
             )
             return json.loads(
                 subprocess.check_output(
-                    [sys.executable, script, "--socket", self.path, *args], timeout=10
+                    [
+                        sys.executable,
+                        script,
+                        "--binary",
+                        BIN,
+                        "--socket",
+                        self.path,
+                        *args,
+                    ],
+                    timeout=10,
                 )
             )
 
@@ -1206,6 +1245,8 @@ echo octo-test
         )
 
     def test_agent_survives_disconnect(self):
+        self.stop()
+        self.start(binary=LEGACY)
         import acp
 
         v = self.open()

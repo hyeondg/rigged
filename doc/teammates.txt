@@ -16,14 +16,17 @@ receive automatic updates. Use a separate outbox for each active client and
 reuse it for recovery. Submitted comments and edits are journaled offline.
 Use :lua print(vim.inspect(require('teammates').status().workspace)) for queue
 and error details. Parser settings and ACP profiles belong on the owner.
-The same endpoint accepts teammates acp --socket PATH --root DIR.
+Attach a trusted ACP client with teammates provider --socket PATH.
+Use a separate ACP agent connection for conversations. Session, assignment,
+proposal and scheduling commands below require a teammates-legacy owner.
+Ordinary owners synchronize documents, comments and Thread reviews.
 
 STANDALONE MODE                                            *teammates-standalone*
 
-From the plugin root, run `cargo install --path crates/teammates --locked`.
+From the plugin root, run `cargo install --path crates/legacy --locked`.
 Then configure the sidecar as follows.
 >lua
-    require('teammates').setup({ agent_id = 'reviewer' })
+    require('teammates').setup({ binary = 'teammates-legacy', agent_id = 'reviewer' })
 <
 Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
 path. `root` and `db` override the project root and local SQLite state file.
@@ -180,9 +183,9 @@ interrupted and need a new explicit assignment.
 
 ACP                                                         *teammates-acp*
 
-An ACP client may launch:
+For existing v1 jobs only, a compatibility client may launch
 >
-    teammates acp --db /absolute/state.sqlite3 --root /absolute/project
+    teammates-legacy acp --db /absolute/state.sqlite3 --root /absolute/project
 <
 The adapter speaks ACP v2. Use session/list and session/resume to reconnect.
 Set replayFrom to {"type":"start"} for history. A prompt response reports

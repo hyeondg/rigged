@@ -1,5 +1,8 @@
 # assignment
 
+This crate belongs to the [v1 compatibility executable](../legacy/README.md).
+The production provider uses [source grants and candidates](../../docs/acp-provider.md) for review.
+
 This crate records which local executor accepted an annotation assignment,
 which run it started and whether a direct edit is authorized. A replicated
 discussion can describe a task. Only the owner's local database holds the
@@ -32,7 +35,7 @@ local records in insertion order.
 
 ## From annotation to proposal
 
-1. The [service](../service/src/service.rs) checks `previous(op_id, input)`
+1. The [service](../legacy/src/legacy.rs) checks `previous(op_id, input)`
    before launching work. An identical retry returns the saved task.
    Different input under the same operation ID yields `operation_reused`.
 2. The service resolves the target, checks the agent's context access and

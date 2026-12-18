@@ -402,7 +402,9 @@ class Root {
         s.agents = h.acp?.agents ?? [];
         this.actors = h.acp?.actors ?? {};
         debugSidebar?.showAgents(s.agents ?? []);
-        this.selectionRuns = h.capabilities.includes("run_selection_context");
+        w.agentTasks = h.capabilities.includes("agent_tasks");
+        this.selectionRuns =
+          w.agentTasks && h.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;
         s.stream = h.stream_id;
         this.j.save();
@@ -756,6 +758,10 @@ export async function activate(context: v.ExtensionContext) {
     if (!document) throw Error("Open a synchronized file first.");
     const root = route(document),
       binding = root.bindings.get(document);
+    if (start && !root.wire?.agentTasks)
+      throw Error(
+        "Connect your ACP client directly to the agent. This owner only synchronizes workspaces.",
+      );
     if (start && root.threadId)
       throw Error("Start a teammate from the default Thread.");
     const wire = root.wire,
@@ -1002,6 +1008,10 @@ export async function activate(context: v.ExtensionContext) {
         source = f.capture;
         params.supersedes = a.resolution.claim_ids;
       } else if (action === "assign") {
+        if (!m.root.wire?.agentTasks)
+          throw Error(
+            "Assignment requires a compatibility owner. Use an ACP agent for new conversations.",
+          );
         params.agent_id = await chooseAgent(m.root);
         if (!params.agent_id) return;
         if (m.root.fenced || m.root.stopped) throw Error("Attachment changed");

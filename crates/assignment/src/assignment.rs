@@ -281,16 +281,7 @@ impl Assignments {
     }
 }
 
-pub fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    let field = value[key]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid_params: {key} is required"))?;
-    ensure!(
-        !field.trim().is_empty() && field.len() <= 1024 && !field.contains('\0'),
-        "invalid_params: {key} must contain 1..1024 bytes without NUL"
-    );
-    Ok(field)
-}
+pub use protocol::string;
 
 fn fingerprint(value: &Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))

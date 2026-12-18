@@ -10,17 +10,18 @@ members = [
     "crates/teammates",
     "crates/semantic",
     "crates/service",
+    "crates/legacy",
     "crates/store",
     "crates/workspace",
 ]
-default-members = ["crates/teammates"]
+default-members = ["crates/teammates", "crates/agent"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
-repository = "https://github.com/hyeondg/rigged"
+repository = "https://github.com/hyeondg/teammates"
 
 [workspace.dependencies]
 coordinates = { path = "crates/coordinates" }

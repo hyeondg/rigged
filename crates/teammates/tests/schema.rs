@@ -3,11 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use assignment::Assignments;
 use protocol::Method;
 use rusqlite::Connection;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use teammates::assignment::Assignments;
 use teammates::store::Store;
 use teammates::workspace::Workspace;
 use uuid::Uuid;

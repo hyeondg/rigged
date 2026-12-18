@@ -3,16 +3,17 @@ name: teammates-context
 description: Read Teammates threads and paired code when explaining design decisions, reviewing changes, or investigating unresolved feedback in a Teammates workspace.
 ---
 
-Use the running owner's private Unix socket. Use only the endpoint configured
+Use the ACP v2 workspace provider with the running owner's private Unix socket.
+The helper runs `teammates provider` from PATH or `TEAMMATES_BIN`. Use only the endpoint configured
 for this project through `TEAMMATES_SOCKET` or explicitly supplied with `--socket`.
 If unavailable, report the missing context. Never guess a socket, start an
-owner, or open the database.
+owner, or guess an archive location.
 
 Run the bundled Python 3 helper relative to this skill's directory.
 
 Start with the most specific evidence available.
 
-- For a saved run, use `python3 scripts/context.py --run "$RUN_ID"`. Read
+- For a saved run, use the read-only local archive only when the owner supplies the database and root. Run `python3 scripts/context.py --db "$DB" --root "$ROOT" --run "$RUN_ID"`. Read
   `run_context.selection` to see the exact first page saved at admission.
 - For a registered selection, use half-open UTF-8 bytes in the LF-normalized
   source. For a focal thread, use its ID. Supply the observed workspace

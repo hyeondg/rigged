@@ -28,7 +28,13 @@ from parser_fixtures import (
     rust_parser,
     write_config,
 )
-from protocol import BINARY, Client
+from protocol import Client
+
+BINARY = Path(
+    os.environ.get(
+        "TEAMMATES_BIN", Path(__file__).resolve().parents[1] / "target/debug/teammates"
+    )
+).resolve()
 
 
 class TreeSitterTests(unittest.TestCase):
@@ -39,7 +45,7 @@ class TreeSitterTests(unittest.TestCase):
         self.db = self.root / "state.sqlite3"
 
     def connect(self, config: Path | None = None) -> Client:
-        client = Client(self.root, self.db, treesitter_config=config)
+        client = Client(self.root, self.db, treesitter_config=config, binary=BINARY)
         self.addCleanup(client.close)
         client.request("hello")
         return client

@@ -2,6 +2,8 @@
 //! lock before `open`, including startup reconciliation. No method performs
 //! agent calls or applies file/editor changes.
 
+mod archive;
+pub use archive::Archive;
 mod fork;
 pub use fork::StagedFork;
 pub mod github;
@@ -68,6 +70,11 @@ impl Store {
     /// Initialize shared storage without taking ownership of any agent jobs.
     pub fn initialize_workspace(db: &Path, root: &Path) -> Result<()> {
         Self::migrate(db, root).map(drop)
+    }
+
+    /// Open workspace and access-control storage without starting recovery of legacy jobs.
+    pub fn open_workspace(db: &Path, root: &Path) -> Result<Self> {
+        Self::migrate(db, root)
     }
 
     fn migrate(db: &Path, root: &Path) -> Result<Self> {

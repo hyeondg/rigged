@@ -3,7 +3,7 @@ const fs = require("node:fs"),
   path = require("node:path"),
   os = require("node:os");
 const { spawn, execFileSync } = require("node:child_process");
-async function main() {
+async function main(legacy) {
   // Keep the Unix socket short and pass the same physical root to both editors.
   const temp = process.platform === "darwin" ? "/tmp" : os.tmpdir();
   const home = fs.realpathSync(fs.mkdtempSync(path.join(temp, "teammates-")));
@@ -41,7 +41,11 @@ async function main() {
     }),
   );
   const server = spawn(
-    path.resolve("../../target/debug/teammates"),
+    path.resolve(
+      legacy
+        ? "../../target/debug/teammates-legacy"
+        : "../../target/debug/teammates",
+    ),
     [
       "serve",
       "--socket",
@@ -64,6 +68,7 @@ async function main() {
       extensionTestsPath: path.resolve("test/suite.js"),
       extensionTestsEnv: {
         TEAMMATES_TEST_HOME: home,
+        TEAMMATES_TEST_LEGACY: String(legacy),
         TEAMMATES_NVIM: execFileSync("which", ["nvim"], {
           encoding: "utf8",
         }).trim(),
@@ -82,7 +87,9 @@ async function main() {
     server.kill();
   }
 }
-main().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+main(false)
+  .then(() => main(true))
+  .catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });

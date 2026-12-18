@@ -5,7 +5,7 @@ use workspace::DocumentView;
 
 use super::*;
 
-pub(super) fn prepare(
+pub fn prepare(
     workspace: &mut Workspace,
     semantics: &SemanticIndex,
     languages: &lsp::Manager,

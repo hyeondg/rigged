@@ -11,10 +11,11 @@ workspace change. A conversation ID has no meaning to the provider.
 | `teammates provider --socket PATH --delegated` | One agent's restricted callback route | Single-use grant bound to one connection |
 | `teammates provider --db FILE --root DIR` | Exclusive workspace access over stdio | In-process workspace owner. Also supports `--delegated` |
 | `teammates rig --agent-id ID --state FILE` | Standalone agent with reusable sessions | Private SQLite transcript scoped to the profile and its revision |
-| `teammates acp` | Existing chat and review clients during migration | Legacy owner and its job store |
+| `teammates-legacy acp` | Existing chat and review clients during migration | Legacy owner and its job store |
 
-Run `teammates serve --workspace-only --root DIR --db FILE --socket PATH`
+Run `teammates serve --root DIR --db FILE --socket PATH`
 for a shared owner without registry lookup, agent startup or scheduling.
+Add `--workspace-only` to disable access administration and the WebSocket listener.
 Its socket directory must be owned by the server user with mode 0700.
 The same owner serializes local editor requests, approvals and revocations.
 It initializes the shared SQLite schema for compatibility without reconciling
@@ -74,7 +75,7 @@ envelope as a command.
 | `workspace` | `annotation.create`, `annotation.list`, `annotation.read`, `annotation.resolve`, `annotation.reply`, `annotation.rebind`, `annotation.set_status` |
 | `workspace` | `document.capture`, `source.revoke` |
 | `thread` | `thread.read`, `thread.list`, `thread.history`, `thread.ancestry`, `thread.children`, `thread.fork`, `worktree.list` |
-| `thread` | `integration.prepare`, `integration.get`, `integration.resolve`, `integration.verify`, `integration.commit`, `integration.reject` |
+| `thread` | `integration.list`, `integration.prepare`, `integration.get`, `integration.resolve`, `integration.verify`, `integration.commit`, `integration.reject` |
 | `memory` | `memory.for_file`, `memory.for_thread`, `memory.related` |
 | `context` | `context.selection`, `context.page`, `context.read` |
 | `treesitter` | `treesitter.status`, `treesitter.symbols`, `treesitter.references`, `treesitter.enclosing` |
@@ -93,6 +94,15 @@ parameters return `-32602`. Workspace errors include `error.data.code`,
 for example `thread_mismatch`, `permission_denied`, `stale_version`,
 `idempotency_conflict` or `resnapshot`. A denied operation must never be
 retried through a connection with greater authority.
+
+`integration.list` takes `file_id` and an optional numeric `after` offset.
+It returns `items` containing only `source_thread_id`, plus `done` and `next`.
+These are unintegrated direct children with document changes to the given
+file. Preparing a candidate independently validates both heads.
+
+Existing mixed publication logs retain their cursors. A `workspace.checkpoint`
+entry carries only the old sequence and version. Advance the cursor over
+that entry without looking up a task or inferring a text change.
 
 ## Pinned evidence
 
