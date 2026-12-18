@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent ACP v1 test agent. No access to Teammates internals."""
+"""Independent ACP v2 test agent. No access to Teammates internals."""
 
 import json
 import os
@@ -29,12 +29,25 @@ def call(method, **args):
     return message["result"]
 
 
-init = respond("initialize", {"protocolVersion": 1, "agentCapabilities": {}})
-capabilities = init["clientCapabilities"]["fs"]
-assert bool(capabilities.get("readTextFile")) == (mode != "restricted")
-assert not capabilities.get("writeTextFile")
-assert "subagents" in init["clientCapabilities"]
-meta = init["clientCapabilities"]["_meta"]
+def update(kind, **fields):
+    send(
+        method="session/update",
+        params={"sessionId": session, "update": {"sessionUpdate": kind, **fields}},
+    )
+
+
+init = respond(
+    "initialize",
+    {
+        "protocolVersion": 2,
+        "info": {"name": "fixture", "version": "1"},
+        "capabilities": {"session": {}},
+    },
+)
+assert init["protocolVersion"] == 2 and init["info"]["name"] == "teammates"
+assert "fs" not in init["capabilities"]
+meta = init["capabilities"]["_meta"]
+assert bool(meta.get("teammates/read_text_file")) == (mode != "restricted")
 assert bool(meta.get("teammates/propose_edit")) == (
     mode not in {"review", "restricted"}
 )
@@ -42,7 +55,7 @@ access = meta["teammates/access"]
 assert access == {
     "role": "agent",
     "grants": {
-        "allow_read_file": bool(capabilities.get("readTextFile")),
+        "allow_read_file": bool(meta.get("teammates/read_text_file")),
         "allow_read_context": mode != "restricted",
         "allow_drafts": bool(meta.get("teammates/propose_edit")),
     },
@@ -52,6 +65,11 @@ respond("session/new", {"sessionId": session})
 frame = json.loads(input())
 assert frame["method"] == "session/prompt" and frame["params"]["sessionId"] == session
 assert frame["params"]["_meta"]["teammates"]["access"] == access
+if mode != "restricted":
+    send(id=frame["id"], result={"messageId": "user"})
+update("state_update", state="idle")
+update("user_message", messageId="user", content=frame["params"]["prompt"])
+update("state_update", state="running")
 blocks = frame["params"]["prompt"]
 context = json.loads(blocks[-2]["text"])
 prompt = blocks[-1]["text"]
@@ -67,7 +85,7 @@ if plan.get("observe_cancel"):
         "params": {"sessionId": session},
     }
     Path(path).with_suffix(".cancelled").touch()
-    send(id=frame["id"], result={"stopReason": "cancelled"})
+    update("state_update", state="idle", stopReason="cancelled")
     sys.exit(0)
 time.sleep(plan.get("delay", {"slow": 30, "echo": 0.25}.get(mode, 0.05)))
 if mode == "restricted":
@@ -85,12 +103,12 @@ if mode == "restricted":
     )
     send(
         id="child-read",
-        method="fs/read_text_file",
+        method="_teammates/read_text_file",
         params={"sessionId": "child", "path": "src/main.rs"},
     )
     assert "inactive session" in json.loads(input())["error"]["message"]
     for method, arguments in [
-        ("fs/read_text_file", {"path": str(Path.cwd() / "src/main.rs")}),
+        ("_teammates/read_text_file", {"path": str(Path.cwd() / "src/main.rs")}),
         (
             "_teammates/propose_edit",
             {"path": str(Path.cwd() / "src/main.rs"), "content": "forged"},
@@ -133,15 +151,18 @@ elif mode == "coordinate":
     answer = result[1]["answer"]
 elif mode == "review":
     assert (
-        call("session/request_permission", options=[], toolCall={"toolCallId": "test"})[
-            "outcome"
-        ]["outcome"]
+        call(
+            "session/request_permission",
+            title="Test",
+            options=[{"optionId": "yes", "name": "Allow once", "kind": "allow_once"}],
+            subject={"type": "tool_call", "toolCall": {"toolCallId": "test"}},
+        )["outcome"]["outcome"]
         == "cancelled"
     )
     answer = f"reviewed with {len(context['history'])} prior messages"
 else:
     path = context["path"]
-    source = call("fs/read_text_file", path=path)["content"]
+    source = call("_teammates/read_text_file", path=path)["content"]
     replacement = plan.get("lines")
     if replacement is None:
         if mode == "echo":
@@ -164,14 +185,17 @@ else:
     assert draft == {"status": "draft", "applied": False}
     answer = "Prepared a replacement for review."
 for chunk in [mode + ": ", answer]:
-    send(
-        method="session/update",
-        params={
-            "sessionId": session,
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": chunk},
-            },
-        },
+    update(
+        "agent_message_chunk",
+        messageId="answer",
+        content={"type": "text", "text": chunk},
     )
-send(id=frame["id"], result={"stopReason": "end_turn"})
+update(
+    "agent_message",
+    messageId="answer",
+    content=[{"type": "text", "text": mode + ": " + answer}],
+)
+update("state_update", state="idle", stopReason="end_turn")
+if mode == "restricted":
+    send(id=frame["id"], result={"messageId": "user"})
+assert respond("session/close", {})["sessionId"] == session

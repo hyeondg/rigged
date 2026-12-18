@@ -144,6 +144,7 @@ pub struct Event {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartParams {
+    pub acp_prompt_key: Option<String>,
     pub selection: Option<RunSelection>,
     pub session_id: SessionId,
     pub snapshot_id: SnapshotId,

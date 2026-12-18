@@ -36,7 +36,7 @@ enum Command {
         #[arg(long)]
         server: String,
     },
-    /// Expose the supported Agent Client Protocol v1 session/review interface.
+    /// Expose the supported Agent Client Protocol v2 session/review interface.
     Acp {
         #[arg(long, required_unless_present = "socket", conflicts_with = "socket")]
         db: Option<PathBuf>,

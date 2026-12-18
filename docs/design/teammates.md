@@ -478,7 +478,7 @@ remains a design target.
 flowchart TD
     UI["Editors and schedules"] --> Owner["Teammates owner"]
     Owner --> Journal["Run journal"]
-    Owner --> Client["ACP v1 client"]
+    Owner --> Client["ACP v2 client"]
     Client <-->|stdio| Command["Configured command"]
     Client <-->|duplex stream| Rig["Rig ACP server"]
     Rig --> Provider["Chat Completions"]
@@ -669,7 +669,7 @@ Build a narrow working path first. The first demonstration ends when a Human can
 
 | Order | Changes to land together | Acceptance gate |
 | --- | --- | --- |
-| 0. Baseline and dependency spike | Lock down current v1 fixtures. Verify the pinned Rig release with a loopback model and one ACP file callback. Test Loro fork isolation and measure history growth. | No ACP subprocess or provider key required for the fixture. Existing server and client suites remain green. |
+| 0. Baseline and dependency spike | Verify the owner v1 and ACP v2 fixtures. Verify the pinned Rig release with a loopback model and one ACP file callback. Test Loro fork isolation and measure history growth. | No ACP subprocess or provider key required for the fixture. Existing server and client suites remain green. |
 | 1. Actor and Delta attribution | Add identity resolution, default Thread, schema gates, durable origin links and historical reader. | Reopen an upgraded database twice. Old IDs and evidence resolve. New Human writes from two editors carry one Actor and distinct journal scopes. |
 | 2. Thread tree and Worktrees | Fork at retained versions, branch-scoped state, subscriptions, offline edits and read-only inherited history. | A three-level tree survives restart. Parent, siblings and children advance independently. Reordered same-branch operations converge. |
 | 3. Memory without embeddings | Add exact maps, reverse associations, FTS5, symbol expansion, source citations and index replay. | From an old name and a fresh path reach the same File ID. A same-path replacement stays distinct. Restricted edges never appear. |

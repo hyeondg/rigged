@@ -30,6 +30,13 @@ now hold an editor session and a task session with independent visibility
 and approval rules. `reviewable_task_drafts` checks membership, generation
 and parent completion before exposing a draft for integration.
 
+[Migration 016](../../migrations/016_acp_prompts.sql) adds the `acp_prompts`
+receipt table when the store opens. For an ACP v2 prompt carrying an
+`idempotencyKey`, the run transaction records the session ID, SHA-256 digest
+of the key and run ID. The session and digest form the primary key.
+`acp_prompt_run` lets the adapter acknowledge a retry without starting a
+second worker. Existing sessions and the SQLite version marker are unchanged.
+
 ## Following a session through storage
 
 | Step | API | Durable evidence |

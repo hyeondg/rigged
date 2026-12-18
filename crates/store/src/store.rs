@@ -155,6 +155,7 @@ impl Store {
         if version < 7 {
             connection.execute_batch(include_str!("../../../migrations/015_task_runs.sql"))?;
         }
+        connection.execute_batch(include_str!("../../../migrations/016_acp_prompts.sql"))?;
         let mut store = Self { connection, root };
         store.reconcile_startup()?;
         Ok(store)
@@ -207,12 +208,23 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT id,title,root,created_at FROM sessions
              WHERE NOT EXISTS(SELECT 1 FROM runs r JOIN task_runs t ON t.run_id=r.id WHERE r.session_id=sessions.id)
-             ORDER BY rowid DESC",
+             ORDER BY (SELECT MAX(sequence) FROM events WHERE session_id=sessions.id) DESC, rowid DESC",
         )?;
         let values = statement
             .query_map([], session_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(values)
+    }
+
+    pub fn acp_prompt_run(&self, session: &SessionId, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT run_id FROM acp_prompts WHERE session_id=? AND key_hash=?",
+                params![session.to_string(), key],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn get_session(&self, id: &SessionId) -> Result<Session> {
@@ -477,6 +489,16 @@ impl Store {
                 now()
             ],
         )?;
+        if let Some(key) = &input.acp_prompt_key {
+            ensure!(
+                key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid_params: invalid ACP prompt key digest"
+            );
+            tx.execute(
+                "INSERT INTO acp_prompts(session_id,key_hash,run_id) VALUES(?,?,?)",
+                params![run.session_id.to_string(), key, run.id],
+            )?;
+        }
         let capture_parent: String = tx.query_row(
             "SELECT capture_event_id FROM snapshots WHERE id=?",
             [snapshot.id.to_string()],
@@ -1584,6 +1606,7 @@ mod tests {
         store
             .start_with_context(
                 &StartParams {
+                    acp_prompt_key: None,
                     selection: None,
                     session_id: session.id,
                     snapshot_id: snapshot.id,
@@ -2017,6 +2040,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.history(&a.id).unwrap(), messages());
         let bad = StartParams {
+            acp_prompt_key: None,
             selection: None,
             session_id: a.id,
             snapshot_id: sb.id,
@@ -2039,6 +2063,7 @@ mod tests {
         let (session, snapshot) = setup(&mut store);
         let run = start(&mut store, &session, &snapshot, "first");
         let duplicate = StartParams {
+            acp_prompt_key: None,
             selection: None,
             session_id: session.id,
             snapshot_id: snapshot.id,

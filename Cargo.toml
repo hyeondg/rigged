@@ -33,7 +33,7 @@ service = { path = "crates/service" }
 store = { path = "crates/store" }
 workspace = { path = "crates/workspace" }
 
-agent-client-protocol = "5.9"
+agent-client-protocol = { version = "5.9", features = ["unstable_protocol_v2"] }
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }

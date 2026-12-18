@@ -393,7 +393,8 @@ The private socket and standalone JSONL service advertise `agent_tasks`.
 and `actor.list` share one registry. Each profile ID selects an ACP
 endpoint. Requests cannot override its credentials, command, provider,
 instructions or policy. Both `agent.start` and `run.start` use
-`initialize`, `session/new` and `session/prompt`. A task pins a Thread
+the ACP v2 sequence `initialize`, `session/new`, `session/prompt` and
+`session/close`. A task pins a Thread
 version, while an editor session uses its captured snapshot.
 
 1. Call `actor.list` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
@@ -479,7 +480,7 @@ Only the active root session may send requests. A batch looks like this.
 Each batch must contain at least one call with a distinct, nonempty ID
 of at most 256 bytes. The client assigns a turn to the batch and checks
 the remaining turn and tool budgets before dispatch. Results form an
-array in call order. The single-file callbacks `fs/read_text_file` and
+array in call order. The single-file callbacks `_teammates/read_text_file` and
 `_teammates/propose_edit` use the same receipt checks. For task context
 send `_teammates/context` with `name: "memory_for_file"` and the assigned
 `file_id` in `arguments`.
@@ -932,15 +933,15 @@ Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
 
-Each run opens an ACP v1 connection, initializes it, creates a session and
+Each run opens an ACP v2 connection, initializes it, creates a session and
 sends the user's prompt. The owner supplies the same `access` value in
-`initialize.params.clientCapabilities._meta["teammates/access"]` and
-`session/prompt.params._meta.teammates.access`. Teammates uses ACP v1 metadata
+`initialize.params.capabilities._meta["teammates/access"]` and
+`session/prompt.params._meta.teammates.access`. Teammates uses ACP v2 metadata
 for these extensions. Agents can ignore them.
 
 | Permission | Advertised client capability | Callback |
 | --- | --- | --- |
-| `ReadFile` | `fs.readTextFile` | `fs/read_text_file` |
+| `ReadFile` | `_meta["teammates/read_text_file"]` | `_teammates/read_text_file` |
 | `ReadContext` | `_meta["teammates/context"]` when granted | `_teammates/context` |
 | `ProposeEdit` | `_meta["teammates/propose_edit"]` | `_teammates/propose_edit` |
 
@@ -952,14 +953,21 @@ The `allow_drafts` grant also requires file access and a successful read.
 Direct assignments additionally require a live document-specific grant.
 `acp.request_prepared` records the prompt before dispatch. The subsequent
 `acp.request_outcome` records success or failure if a result is available.
-Only root session text chunks form the answer. The client advertises
-`subagents` and records `subagent_update` notifications from the root or a
+The client requires ACP v2 with `capabilities.session`
+before it sends a prompt. A command and the embedded Rig endpoint use
+the same protocol. The client waits for prompt acceptance and a transition
+from active work back to idle, then closes the session. The initial idle
+snapshot cannot complete a run. An explicit stop reason other than `end_turn`
+fails the run. The client accepts an idle transition without a stop reason.
+
+The client assembles root text by `messageId`. Chunks append to that message,
+and a snapshot with `content` replaces its accumulated content. The client
+records `subagent_update` notifications from the root or a
 known child as `acp.subagent_update` events. Each event includes the parent
 ACP session ID, the ACP update and a local delegated actor. A child session
 keeps its actor UUID within one run, including across title changes.
-Child sessions cannot invoke tools or contribute to the root answer. Only `end_turn` completes
-the run. `session/request_permission` returns a cancelled outcome.
-`fs/read_text_file` accepts the full captured path. After reading it,
+Child sessions cannot invoke tools or contribute to the root answer. `session/request_permission` returns a cancelled outcome.
+`_teammates/read_text_file` accepts the full captured path. After reading it,
 `_teammates/propose_edit` accepts `{sessionId,path,content}` and stages one
 full replacement for review. The reply is `{"status":"draft","applied":false}`.
 Agents previously using `fs/write_text_file` for drafts must migrate to this
@@ -1199,19 +1207,37 @@ answer for later requests in the same session.
 
 Select an upstream agent with `--agent-id` or override it per prompt with
 `_meta.teammates.agent_id`. Without either, the owner resolves its default.
-The edit permission tool call and final prompt result include the selected
+The edit permission tool call and terminal idle update include the selected
 actor under `_meta.teammates.actor` and its effective permissions under
 `_meta.teammates.access` when the owner supplies them. The private adapter
 reports the human editor's access separately in
-`agentCapabilities._meta["teammates/editorAccess"]`. The owner resolves the
+`capabilities._meta["teammates/editorAccess"]`. The owner resolves the
 selected agent from its registry on every turn. Client capabilities, supplied
-roles, grants and display names cannot change that decision. Each approval applies only to the specific tool call or proposal under review.
+roles, grants and display names cannot change that decision. Each approval
+applies only to the specific tool call or proposal under review.
+
 `teammates acp --db <file> --root <root> [--agent-id <id>]`
-uses stable v1 JSON-RPC 2.0 over newline-delimited stdio. Supported standard
-methods are `initialize`, `session/new`, `session/load`, `session/prompt`, and
-`session/cancel`, with standard `session/update` and
-`session/request_permission` messages and optional client `fs/read_text_file`.
-The adapter advertises its supported subset and rejects nonempty `mcpServers`.
+speaks [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) using
+newline-delimited JSON-RPC 2.0. Both peers supply `info` and `capabilities`
+at initialization. A v1-only peer cannot establish an agent session. The
+[adapter guide](../crates/acp/README.md) includes example frames.
+
+| Method | Behavior |
+| --- | --- |
+| `session/new` | Require the project `cwd` and reject nonempty `mcpServers`. |
+| `session/list` | List editor sessions in most recent activity order, optionally filtering by `cwd`. |
+| `session/resume` | Synchronize session information and state. With `replayFrom: {"type":"start"}`, first replay stored events and send `replay_complete`. |
+| `session/prompt` | Return `messageId` after insertion. A matching `idempotencyKey` in that session recovers the original ID, including across restarts. |
+| `session/update` | Identify messages and tool calls by ID. Report `running`, `requires_action` and `idle` through `state_update`. An error after insertion appears on the terminal idle update. |
+| `session/request_permission` | Supply a title, options and a `subject` of type `tool_call`. Only selection of the offered `allow-once` option authorizes the operation. |
+| `$/cancel_request` | Withdraw a pending request by `requestId`. A prompt cancelled before insertion receives `-32800`. |
+| `session/cancel` | Cancel foreground work and pending prompts in the session. |
+| `session/close` | Cancel outstanding work, release the session and retain durable history. |
+
+For a linked file the editor must advertise `"teammates/read_text_file":true`
+in `capabilities._meta`. The adapter sends `_teammates/read_text_file` with
+`sessionId` and the absolute `path`. The editor returns `{"content":"..."}`.
+Embedded resources and registered documents need no file callback.
 
 `_teammates/<local.method>` forwards workspace requests using their local params.
 `session/prompt` accepts `_meta.teammates.document_id` as a registered-document
@@ -1231,16 +1257,15 @@ target. For a versioned range, set `_meta.teammates.selection` alongside it.
 The adapter advertises `teammates/selectionContext` and reads that document at
 the requested version before capture. Use `_teammates/context.selection`,
 `_teammates/context.page`, `_teammates/context.read` and `_teammates/run.context` with
-their owner API parameters. Allowing a document-bound edit invokes the canonical broker. An external
-file attachment without a document binding yields a retained reviewed proposal;
-it does not cause a non-atomic `fs/write_text_file` call. Session replay never
-requests permissions or replays edits.
+their owner API parameters. Allowing a document-bound edit invokes the canonical broker. An attachment
+without a document binding yields a retained reviewed proposal for explicit
+application. Replay never requests permission or applies edits.
 
-The [Rust SDK](https://crates.io/crates/agent-client-protocol) handles ACP v1
+The [Rust SDK](https://crates.io/crates/agent-client-protocol) handles ACP v2
 dispatch, request IDs for client calls, responses and notifications. Teammates
 uses the SDK's line transport with an 8 MiB limit. Teammates retains its own
 owner protocol, request deduplication and review policy. For the outbound
 agent connection, see the [ACP client](../crates/agent/README.md).
 
-This adapter does not implement MCP servers, terminals, ACP v2, or every optional
-ACP method. Replication remains a Teammates extension rather than an ACP guarantee.
+This adapter does not implement MCP servers, terminals or every optional
+ACP method. Replication remains a Teammates extension.

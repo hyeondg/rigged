@@ -298,6 +298,12 @@ impl Service {
             Method::SessionList => Ok(json!({"sessions": self.store.list_sessions()?})),
             Method::SessionResume => {
                 let p: SessionRef = params(&request.params)?;
+                if let Some(key) = request.params["acp_prompt_key"].as_str() {
+                    return Ok(json!({"run_id": self.store.acp_prompt_run(&p.session_id, key)?}));
+                }
+                if request.params["metadata_only"] == true {
+                    return Ok(json!({"session": self.store.get_session(&p.session_id)?}));
+                }
                 self.resume_view(&p.session_id)
             }
             Method::SessionEvents => self.store.event_page(
@@ -568,6 +574,11 @@ impl Service {
     }
 
     fn start_run(&mut self, mut p: StartParams, page: Option<Value>) -> Result<Value> {
+        if let Some(key) = &p.acp_prompt_key
+            && let Some(run) = self.store.acp_prompt_run(&p.session_id, key)?
+        {
+            return Ok(json!({"acp_retry":run}));
+        }
         let (id, profile) = self.agents.resolve(&p.agent_id)?;
         p.agent_id = id;
         ensure!(
@@ -1523,7 +1534,7 @@ pub async fn serve(
             for _ in 0..repeats {
                 output_tx.send(answer.clone()).await?;
             }
-            if started && let Some(run) = answer.get("result") {
+            if started && let Some(run) = answer.get("result") && run.get("acp_retry").is_none() {
                 output_tx.send(protocol::notification("run.started", run)).await?;
             }
         }

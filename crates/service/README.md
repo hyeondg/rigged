@@ -92,9 +92,10 @@ and approval rules apply.
 | `message`, `spawn_agent` or accepted handoff | The coordinator checks the destination, intersects permissions and commits the dependent run or transfer before opening another ACP session. |
 | Scheduled responsibility | [schedule.rs](src/schedule.rs) validates the plan revision and current grants. The occurrence receipt prevents duplicate dispatch. |
 
-The worker calls the [ACP client](../agent/src/agent.rs). It tags each
-notice with a run ID and generation and drains queued notices before
-reporting completion. `runtime_message` handles confirmations, lookups,
+The worker calls the [ACP v2 client](../agent/src/agent.rs). The client
+waits for both prompt insertion and the end of foreground work. The
+worker tags each notice with a run ID and generation and drains queued
+notices before reporting completion. `runtime_message` handles confirmations, lookups,
 tool invocations, durable events and terminal results. Cancellation fences
 the generation and signals the active ACP session. The owner never calls
 a model provider directly.

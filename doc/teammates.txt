@@ -184,15 +184,16 @@ An ACP client may launch:
 >
     teammates acp --db /absolute/state.sqlite3 --root /absolute/project
 <
-The stable v1 session/review subset supports initialization, new/load, prompt,
-cancel, tool updates, client attachment reads, permissions, and paginated replay.
-Use _meta.teammates.document_id for a registered shared target. _teammates/<method>
-forwards workspace extension requests. Approved document-bound proposals use
-the canonical broker. External file drafts remain pending explicit checked
-application; no unversioned client file-write request is issued.
+The adapter speaks ACP v2. Use session/list and session/resume to reconnect.
+Set replayFrom to {"type":"start"} for history. A prompt response reports
+the inserted message ID. Process session/update and permission requests until
+the active session returns to idle. Use session/cancel to stop work and
+session/close to release the session.
 
-MCP server lists, terminals, ACP v2, and optional methods outside this documented
-subset are unsupported. The Neovim plugin uses the local workspace protocol for
-continuous text synchronization and comments.
+Use _meta.teammates.document_id for a registered shared target. The adapter
+checks the shared version before committing an approved edit. Linked files
+require the _teammates/read_text_file extension. Their drafts require explicit
+application. MCP servers and terminals are unsupported. The Neovim plugin
+uses the local workspace protocol for text synchronization and comments.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

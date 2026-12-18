@@ -1,4 +1,4 @@
-//! ACP v1 connection to the durable Teammates owner. The SDK handles JSON-RPC,
+//! ACP v2 connection to the durable Teammates owner. The SDK handles JSON-RPC,
 //! while the owner serializes document mutations and reviewed commits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -9,11 +9,11 @@ use agent_client_protocol::{self as sdk, Agent, Client, UntypedMessage};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use protocol::{MAX_FRAME_BYTES, Method};
-use sdk::v1::schema::{
-    ContentBlock, EmbeddedResourceResource, SessionUpdate, StopReason, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+use sdk::v2::schema::{
+    ContentBlock, EmbeddedResourceResource, SessionUpdate, StateUpdate, StopReason,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
-use sdk::v1::{ConnectionTo, Dispatch, Responder, schema};
+use sdk::v2::{ConnectionTo, Dispatch, Responder, schema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -23,9 +23,13 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 enum Input {
     Request(UntypedMessage, Responder),
-    Cancel(schema::CancelNotification),
-    Read(String, sdk::Result<schema::ReadTextFileResponse>),
-    Permission(String, sdk::Result<schema::RequestPermissionResponse>),
+    Cancel(schema::CancelSessionNotification),
+    Withdraw(schema::CancelRequestNotification),
+    Read(schema::RequestId, sdk::Result<Value>),
+    Permission(
+        schema::RequestId,
+        sdk::Result<schema::RequestPermissionResponse>,
+    ),
 }
 
 #[derive(Debug, Clone)]
@@ -55,7 +59,8 @@ enum Stage {
 
 #[derive(Debug)]
 struct Turn {
-    request_id: String,
+    requests: Vec<String>,
+    key: Option<String>,
     prompt: String,
     selection: Option<protocol::RunSelection>,
     run_id: Option<String>,
@@ -75,7 +80,22 @@ enum Pending {
     ToolDecision(String),
     Forward(String),
     New(String),
-    Load { id: String, session: String },
+    List(String),
+    Resume {
+        id: String,
+        session: String,
+        replay: bool,
+    },
+    Replay {
+        id: String,
+        session: String,
+        title: String,
+    },
+    Lookup {
+        session: String,
+        target: Target,
+        read: Value,
+    },
     ReadDocument(String),
     Capture(String),
     Start(String),
@@ -87,14 +107,19 @@ enum Pending {
 impl Pending {
     fn belongs_to_turn(&self, session: &str) -> bool {
         match self {
-            Self::ToolDecision(id)
+            Self::Lookup { session: id, .. }
+            | Self::ToolDecision(id)
             | Self::ReadDocument(id)
             | Self::Capture(id)
             | Self::Start(id)
             | Self::Cancel(id)
             | Self::Commit(id)
             | Self::Reject(id) => id == session,
-            Self::Forward(_) | Self::New(_) | Self::Load { .. } => false,
+            Self::Forward(_)
+            | Self::New(_)
+            | Self::List(_)
+            | Self::Resume { .. }
+            | Self::Replay { .. } => false,
         }
     }
 }
@@ -115,6 +140,7 @@ enum ClientRequest {
 struct ReplayTools {
     calls: HashMap<String, VecDeque<(String, String)>>,
     session_runs: HashMap<String, HashSet<String>>,
+    next_tool: HashMap<String, u64>,
 }
 
 impl ReplayTools {
@@ -139,6 +165,7 @@ impl ReplayTools {
         if let Some(runs) = self.session_runs.remove(session) {
             for run in runs {
                 self.calls.remove(&run);
+                self.next_tool.remove(&run);
             }
         }
     }
@@ -158,15 +185,17 @@ struct Adapter {
     next_id: u64,
     sessions: HashSet<String>,
     loading: HashSet<String>,
+    closing: HashMap<String, Vec<String>>,
+    held: HashMap<String, VecDeque<(String, schema::PromptRequest)>>,
+    inserted: HashMap<String, HashMap<String, String>>,
     turns: HashMap<String, Turn>,
     pending: HashMap<String, Pending>,
-    client_pending: HashMap<String, ClientRequest>,
+    client_pending: HashMap<schema::RequestId, ClientRequest>,
     seen: HashMap<String, String>,
     completed_ids: HashSet<String>,
     replies: HashMap<String, sdk::Result<Value>>,
     reply_bytes: usize,
     replay_tools: ReplayTools,
-    replay_counter: u64,
 }
 
 /// Connect to a shared owner or use the legacy standalone --db option.
@@ -238,7 +267,7 @@ pub async fn serve(
             writer.flush().await?;
             Ok(writer)
         });
-    let agent = Agent.v1().name("teammates").on_receive_dispatch(
+    let agent = Agent.v2().name("teammates").on_receive_dispatch(
         async move |message: Dispatch, _| {
             // Never wait for a turn in the dispatch loop. The client can cancel it
             // or answer a permission request while the owner is still running.
@@ -249,6 +278,14 @@ pub async fn serve(
                         return Ok(());
                     };
                     Input::Cancel(cancel)
+                }
+                Dispatch::Notification(notification)
+                    if notification.method == "$/cancel_request" =>
+                {
+                    let Ok(cancel) = serde_json::from_value(notification.params) else {
+                        return Ok(());
+                    };
+                    Input::Withdraw(cancel)
                 }
                 Dispatch::Notification(_) => return Ok(()),
                 Dispatch::Response(result, router) => return router.route_with_result(result),
@@ -276,6 +313,9 @@ pub async fn serve(
                 next_id: 0,
                 sessions: HashSet::new(),
                 loading: HashSet::new(),
+                closing: HashMap::new(),
+                held: HashMap::new(),
+                inserted: HashMap::new(),
                 turns: HashMap::new(),
                 pending: HashMap::new(),
                 client_pending: HashMap::new(),
@@ -284,7 +324,6 @@ pub async fn serve(
                 replies: HashMap::new(),
                 reply_bytes: 0,
                 replay_tools: ReplayTools::default(),
-                replay_counter: 0,
             };
             let mut owner = FramedRead::new(child_stdout, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
             let result: Result<()> = async {
@@ -298,6 +337,7 @@ pub async fn serve(
                         _ = adapter.client.incoming_closed() => break,
                         _ = tokio::signal::ctrl_c() => break,
                     }
+                    adapter.advance().await?;
                 }
                 Ok(())
             }
@@ -353,13 +393,28 @@ impl Adapter {
 
     fn update(&self, session: &str, update: SessionUpdate) -> Result<()> {
         self.client
-            .send_notification(schema::SessionNotification::new(session.to_owned(), update))?;
+            .send_notification(schema::UpdateSessionNotification::new(
+                session.to_owned(),
+                update,
+            ))?;
         Ok(())
+    }
+
+    fn state(&self, session: &str, state: StateUpdate) -> Result<()> {
+        self.update(session, SessionUpdate::StateUpdate(state))
+    }
+
+    fn running(&self, session: &str) -> Result<()> {
+        self.state(
+            session,
+            StateUpdate::Running(schema::RunningStateUpdate::new()),
+        )
     }
 
     fn text(
         &self,
         session: &str,
+        message_id: &str,
         kind: fn(schema::ContentChunk) -> SessionUpdate,
         text: &str,
     ) -> Result<()> {
@@ -368,9 +423,10 @@ impl Adapter {
             let text: String = chunk.iter().collect();
             self.update(
                 session,
-                kind(schema::ContentChunk::new(ContentBlock::Text(
-                    schema::TextContent::new(text),
-                ))),
+                kind(schema::ContentChunk::new(
+                    ContentBlock::Text(schema::TextContent::new(text)),
+                    message_id.to_owned(),
+                )),
             )?;
         }
         Ok(())
@@ -384,8 +440,9 @@ impl Adapter {
         };
         self.update(
             session,
-            SessionUpdate::ToolCall(
-                ToolCall::new(call, name)
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(call)
+                    .title(name)
                     .kind(kind)
                     .status(ToolCallStatus::InProgress)
                     .raw_input(bounded_value(input)),
@@ -401,16 +458,14 @@ impl Adapter {
         output: Option<Value>,
         message: Option<&str>,
     ) -> Result<()> {
-        let mut fields = ToolCallUpdateFields::new()
-            .status(status)
-            .raw_output(output);
+        let mut fields = ToolCallUpdate::new(call).status(status);
+        if let Some(output) = output {
+            fields = fields.raw_output(output);
+        }
         if let Some(text) = message {
             fields = fields.content(vec![text_content(text)]);
         }
-        self.update(
-            session,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call, fields)),
-        )
+        self.update(session, SessionUpdate::ToolCallUpdate(fields))
     }
 
     fn fresh_id(&mut self) -> String {
@@ -440,6 +495,10 @@ impl Adapter {
                 return self.cancel(&cancel.session_id.0).await;
             }
             Input::Cancel(_) => return Ok(()),
+            Input::Withdraw(cancel) => {
+                let id = serde_json::to_string(&cancel.request_id)?;
+                return self.withdraw(&id).await;
+            }
             Input::Read(id, result) => {
                 let Some(ClientRequest::Read { session, path }) = self.client_pending.remove(&id)
                 else {
@@ -448,7 +507,11 @@ impl Adapter {
                 if self.cancelled_or_missing(&session).await? {
                     return Ok(());
                 }
-                let Ok(file) = result else {
+                let Some(text) = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|file| file["content"].as_str())
+                else {
                     return self
                         .turn_error(
                             &session,
@@ -457,7 +520,7 @@ impl Adapter {
                         )
                         .await;
                 };
-                return self.capture(&session, &path, &file.content, false).await;
+                return self.capture(&session, &path, text, false).await;
             }
             Input::Permission(id, result) => {
                 let Some(ClientRequest::Permission {
@@ -467,9 +530,16 @@ impl Adapter {
                 else {
                     return Ok(());
                 };
+                self.running(&session)?;
                 if let Some(request_id) = request_id {
                     let approved = matches!(result.map(|response| response.outcome),
                         Ok(schema::RequestPermissionOutcome::Selected(option)) if option.option_id.0.as_ref() == "allow-once");
+                    let status = if approved {
+                        ToolCallStatus::Completed
+                    } else {
+                        ToolCallStatus::Cancelled
+                    };
+                    self.tool_finished(&session, request_id.clone(), status, None, None)?;
                     return self.request_owner(Method::PermissionRespond,
                         json!({"request_id":request_id,"decision":if approved {"allow_once"} else {"deny"}}),
                         Pending::ToolDecision(session)).await;
@@ -526,18 +596,21 @@ impl Adapter {
         }
         match method {
             "initialize" => {
-                if self.initialized {
-                    return self.error(id, -32600, "Connection is already initialized");
-                }
                 let Ok(initialize) = serde_json::from_value::<schema::InitializeRequest>(params)
                 else {
                     return self.error(id, -32602, "Invalid initialize parameters");
                 };
-                self.client_can_read = initialize.client_capabilities.fs.read_text_file;
+                self.client_can_read = initialize
+                    .capabilities
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("teammates/read_text_file"))
+                    == Some(&Value::Bool(true));
                 self.initialized = true;
                 self.reply(id, serde_json::to_value(initialize_result())?)
             }
-            "session/new" | "session/load" => {
+            "session/new" | "session/resume" => {
+                let replay = !params["replayFrom"].is_null();
                 let session = match session_setup(&self.root, method, params) {
                     Ok(session) => session,
                     Err(error) => return self.error(id, -32602, &error.to_string()),
@@ -547,9 +620,13 @@ impl Adapter {
                         return self.error(id, -32602, "Session is busy");
                     }
                     self.request_owner(
-                        Method::SessionEvents,
-                        json!({"session_id":session,"after_sequence":"0","limit":100,"conversation_only":true}),
-                        Pending::Load { id, session },
+                        Method::SessionResume,
+                        json!({"session_id":session,"metadata_only":true}),
+                        Pending::Resume {
+                            id,
+                            session,
+                            replay,
+                        },
                     )
                     .await
                 } else {
@@ -561,7 +638,45 @@ impl Adapter {
                     .await
                 }
             }
-            "session/prompt" => self.prompt(id, params).await,
+            "session/list" => {
+                let Ok(request) = serde_json::from_value::<schema::ListSessionsRequest>(params)
+                else {
+                    return self.error(id, -32602, "Invalid session list parameters");
+                };
+                if request.cursor.is_some() {
+                    return self.error(id, -32602, "Invalid session list cursor");
+                }
+                if let Some(cwd) = request.cwd {
+                    if !cwd.0.is_absolute() {
+                        return self.error(id, -32602, "Absolute cwd required");
+                    }
+                    if cwd.0.canonicalize().ok().as_ref() != Some(&self.root) {
+                        return self.reply(id, json!({"sessions":[]}));
+                    }
+                }
+                self.request_owner(Method::SessionList, json!({}), Pending::List(id))
+                    .await
+            }
+            "session/close" => {
+                let Ok(request) = serde_json::from_value::<schema::CloseSessionRequest>(params)
+                else {
+                    return self.error(id, -32602, "Invalid close request");
+                };
+                let session = request.session_id.to_string();
+                if !self.sessions.contains(&session) {
+                    return self.reply(id, json!({}));
+                }
+                self.closing.entry(session.clone()).or_default().push(id);
+                self.cancel(&session).await?;
+                self.finish_close(&session)
+            }
+            "session/prompt" => {
+                let params = match serde_json::from_value::<schema::PromptRequest>(params) {
+                    Ok(params) => params,
+                    Err(error) => return self.error(id, -32602, &error.to_string()),
+                };
+                self.prompt(id, params).await
+            }
             _ if method.starts_with("_teammates/") => {
                 let native = Method::from_wire(&method["_teammates/".len()..]);
                 if native == Method::Unknown {
@@ -574,17 +689,83 @@ impl Adapter {
         }
     }
 
-    async fn prompt(&mut self, id: String, params: Value) -> Result<()> {
-        let params = match serde_json::from_value::<schema::PromptRequest>(params) {
-            Ok(params) => params,
-            Err(error) => return self.error(id, -32602, &error.to_string()),
-        };
-        let session = params.session_id.to_string();
-        if !self.sessions.contains(&session) {
-            return self.error(id, -32002, "Session is not active; create or load it first");
+    fn missing_session(&mut self, id: String, session: &str) -> Result<()> {
+        self.answer(
+            id,
+            Err(schema::Error::session_not_found(session.to_owned()).into()),
+        )
+    }
+
+    fn finish_close(&mut self, session: &str) -> Result<()> {
+        if !self.turns.contains_key(session)
+            && let Some(ids) = self.closing.remove(session)
+        {
+            self.sessions.remove(session);
+            self.inserted.remove(session);
+            for id in ids {
+                self.reply(id, json!({}))?;
+            }
         }
-        if self.turns.contains_key(&session) || self.loading.contains(&session) {
-            return self.error(id, -32602, "Session already has an active turn");
+        Ok(())
+    }
+
+    async fn advance(&mut self) -> Result<()> {
+        let sessions: Vec<_> = self.held.keys().cloned().collect();
+        for session in sessions {
+            while !self.turns.contains_key(&session) {
+                let Some((id, params)) = self.held.get_mut(&session).and_then(VecDeque::pop_front)
+                else {
+                    self.held.remove(&session);
+                    break;
+                };
+                let key = params.idempotency_key.clone();
+                self.prompt(id, params).await?;
+                if key.is_some()
+                    && let Some(turn) = self.turns.get_mut(&session)
+                    && let Some(queue) = self.held.get_mut(&session)
+                {
+                    queue.retain(|(id, prompt)| {
+                        if key == prompt.idempotency_key {
+                            turn.requests.push(id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn prompt(&mut self, id: String, params: schema::PromptRequest) -> Result<()> {
+        let session = params.session_id.to_string();
+        if !self.sessions.contains(&session)
+            || self.closing.contains_key(&session)
+            || self.loading.contains(&session)
+        {
+            return self.missing_session(id, &session);
+        }
+        let key = params
+            .idempotency_key
+            .as_ref()
+            .map(|key| format!("{:x}", Sha256::digest(key.as_str())));
+        if let Some(key) = &key
+            && let Some(run) = self.inserted.get(&session).and_then(|keys| keys.get(key))
+        {
+            return self.reply(id, json!({"messageId":run}));
+        }
+        if let Some(turn) = self.turns.get_mut(&session) {
+            if key.is_some() && turn.key == key && !turn.cancelled {
+                turn.requests.push(id);
+                return Ok(());
+            }
+            let queue = self.held.entry(session).or_default();
+            if queue.len() >= 64 {
+                return self.error(id, -32603, "Prompt queue capacity exceeded");
+            }
+            queue.push_back((id, params));
+            return Ok(());
         }
         let (prompt, target) = match parse_prompt(&self.root, &params) {
             Ok(parsed) => parsed,
@@ -594,7 +775,7 @@ impl Adapter {
             return self.error(
                 id,
                 -32602,
-                "Reading a resource link requires client fs.readTextFile; embed its text or attach a Teammates document",
+                "Reading a resource link requires client _teammates/read_text_file; embed its text or attach a Teammates document",
             );
         }
         if self.turns.len() >= 64 {
@@ -635,7 +816,8 @@ impl Adapter {
             session.clone(),
             Turn {
                 selection,
-                request_id: id,
+                requests: vec![id],
+                key: key.clone(),
                 prompt,
                 run_id: None,
                 actor: None,
@@ -649,6 +831,29 @@ impl Adapter {
                 next_tool: 0,
             },
         );
+        if let Some(key) = key {
+            return self
+                .request_owner(
+                    Method::SessionResume,
+                    json!({"session_id":session,"acp_prompt_key":key}),
+                    Pending::Lookup {
+                        session,
+                        target,
+                        read,
+                    },
+                )
+                .await;
+        }
+        self.read_target(session, target, read).await
+    }
+
+    async fn read_target(
+        &mut self,
+        session: String,
+        target: Target,
+        mut read: Value,
+    ) -> Result<()> {
+        self.running(&session)?;
         match target {
             Target::Workspace(document_id) => {
                 read["document_id"] = document_id.into();
@@ -656,19 +861,19 @@ impl Adapter {
                     .await
             }
             Target::ClientFile { path } => {
-                let key = self.fresh_id();
-                let callback = key.clone();
                 let tx = self.callbacks.clone();
-                self.client
-                    .prepare_request(schema::ReadTextFileRequest::new(
-                        session.clone(),
-                        self.root.join(&path),
-                    ))
-                    .on_receiving_result(async move |result| {
-                        tx.send(Input::Read(callback, result))
-                            .await
-                            .map_err(|_| sdk::Error::internal_error())
-                    })?;
+                let read = UntypedMessage::new(
+                    "_teammates/read_text_file",
+                    json!({"sessionId":session,"path":self.root.join(&path)}),
+                )?;
+                let request = self.client.prepare_request(read);
+                let key = request.id().clone();
+                let callback = key.clone();
+                request.on_receiving_result(async move |result| {
+                    tx.send(Input::Read(callback, result))
+                        .await
+                        .map_err(|_| sdk::Error::internal_error())
+                })?;
                 self.client_pending
                     .insert(key, ClientRequest::Read { session, path });
                 Ok(())
@@ -730,11 +935,18 @@ impl Adapter {
                     // Another owner connection may already have answered or the request expired.
                     Pending::ToolDecision(_) if error["code"] == "permission_denied" => Ok(()),
                     Pending::ToolDecision(session) => self.turn_error(&session, code, text).await,
-                    Pending::Forward(id) | Pending::New(id) => self.error(id, code, text),
-                    Pending::Load { id, session } => {
+                    Pending::List(id) | Pending::Forward(id) | Pending::New(id) => {
+                        self.error(id, code, text)
+                    }
+                    Pending::Lookup { session, .. } => self.turn_error(&session, code, text).await,
+                    Pending::Resume { id, session, .. } | Pending::Replay { id, session, .. } => {
                         self.loading.remove(&session);
                         self.replay_tools.finish_session(&session);
-                        self.error(id, code, text)
+                        if code == -32002 {
+                            self.missing_session(id, &session)
+                        } else {
+                            self.error(id, code, text)
+                        }
                     }
                     Pending::Cancel(session)
                         if self.turns.get(&session).is_some_and(|t| t.cancelled) =>
@@ -761,10 +973,68 @@ impl Adapter {
         Ok(())
     }
 
+    async fn replay_page(
+        &mut self,
+        id: String,
+        session: String,
+        title: String,
+        cursor: &str,
+    ) -> Result<()> {
+        self.request_owner(Method::SessionEvents,
+            json!({"session_id":session,"after_sequence":cursor,"limit":100,"conversation_only":true}),
+            Pending::Replay{id,session,title}).await
+    }
+
+    fn resume(&mut self, id: String, session: String, title: String) -> Result<()> {
+        self.loading.remove(&session);
+        self.sessions.insert(session.clone());
+        self.update(
+            &session,
+            SessionUpdate::SessionInfoUpdate(schema::SessionInfoUpdate::new().title(title)),
+        )?;
+        self.state(&session, StateUpdate::Idle(schema::IdleStateUpdate::new()))?;
+        self.reply(
+            id,
+            serde_json::to_value(schema::ResumeSessionResponse::new())?,
+        )
+    }
+
+    fn retry(&mut self, session: &str, run: &str) -> Result<()> {
+        let turn = self.turns.remove(session).context("missing retry")?;
+        if let Some(key) = turn.key {
+            self.inserted
+                .entry(session.to_owned())
+                .or_default()
+                .insert(key, run.to_owned());
+        }
+        for id in turn.requests {
+            self.reply(id, json!({"messageId":run}))?;
+        }
+        self.finish_close(session)
+    }
+
     async fn owner_reply(&mut self, pending: Pending, result: Value) -> Result<()> {
         match pending {
             Pending::ToolDecision(_) => Ok(()),
             Pending::Forward(id) => self.reply(id, result),
+            Pending::List(id) => {
+                let sessions = result["sessions"]
+                    .as_array()
+                    .context("missing sessions")?
+                    .iter()
+                    .map(|session| {
+                        Ok(schema::SessionInfo::new(
+                            session["id"].as_str().context("missing id")?.to_owned(),
+                            self.root.clone(),
+                        )
+                        .title(session["title"].as_str().unwrap_or_default().to_owned()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.reply(
+                    id,
+                    serde_json::to_value(schema::ListSessionsResponse::new(sessions))?,
+                )
+            }
             Pending::New(id) => {
                 let session = result["id"]
                     .as_str()
@@ -773,10 +1043,26 @@ impl Adapter {
                 self.sessions.insert(session.clone());
                 self.reply(
                     id,
-                    serde_json::to_value(schema::NewSessionResponse::new(session))?,
-                )
+                    serde_json::to_value(schema::NewSessionResponse::new(session.clone()))?,
+                )?;
+                self.state(&session, StateUpdate::Idle(schema::IdleStateUpdate::new()))
             }
-            Pending::Load { id, session } => {
+            Pending::Resume {
+                id,
+                session,
+                replay,
+            } => {
+                let title = result["session"]["title"]
+                    .as_str()
+                    .context("missing session title")?
+                    .to_owned();
+                if replay {
+                    self.replay_page(id, session, title, "0").await
+                } else {
+                    self.resume(id, session, title)
+                }
+            }
+            Pending::Replay { id, session, title } => {
                 let events = result["events"]
                     .as_array()
                     .context("owner returned no history")?;
@@ -784,24 +1070,29 @@ impl Adapter {
                     self.replay(&session, event)?;
                 }
                 if result["done"] == true {
-                    self.loading.remove(&session);
                     self.replay_tools.finish_session(&session);
-                    self.sessions.insert(session);
-                    self.reply(
-                        id,
-                        serde_json::to_value(schema::LoadSessionResponse::new())?,
-                    )
+                    self.update(
+                        &session,
+                        SessionUpdate::ReplayComplete(schema::ReplayComplete::new()),
+                    )?;
+                    self.resume(id, session, title)
                 } else {
                     let cursor = result["next_sequence"]
                         .as_str()
                         .context("history cursor missing")?;
                     ensure!(!events.is_empty(), "history page made no progress");
-                    self.request_owner(
-                        Method::SessionEvents,
-                        json!({"session_id":session,"after_sequence":cursor,"limit":100,"conversation_only":true}),
-                        Pending::Load { id, session },
-                    )
-                    .await
+                    self.replay_page(id, session, title, cursor).await
+                }
+            }
+            Pending::Lookup {
+                session,
+                target,
+                read,
+            } => {
+                if let Some(run) = result["run_id"].as_str() {
+                    self.retry(&session, run)
+                } else {
+                    self.read_target(session, target, read).await
                 }
             }
             Pending::ReadDocument(session) => {
@@ -837,6 +1128,9 @@ impl Adapter {
                 turn.stage = Stage::Starting;
                 let mut args =
                     json!({"session_id":session,"snapshot_id":result["id"],"prompt":turn.prompt});
+                if let Some(key) = &turn.key {
+                    args["acp_prompt_key"] = json!(key);
+                }
                 if let Some(selection) = &turn.selection {
                     args["selection"] = serde_json::to_value(selection)?;
                 }
@@ -847,6 +1141,10 @@ impl Adapter {
                     .await
             }
             Pending::Start(session) => {
+                if let Some(run) = result["acp_retry"].as_str() {
+                    self.retry(&session, run)?;
+                    return self.state(&session, StateUpdate::Idle(schema::IdleStateUpdate::new()));
+                }
                 let Some(turn) = self.turns.get_mut(&session) else {
                     return Ok(());
                 };
@@ -854,7 +1152,23 @@ impl Adapter {
                 turn.actor = serde_json::from_value(result["actor"].clone())?;
                 turn.run_id = Some(run.clone());
                 turn.stage = Stage::Running;
-                if turn.cancelled {
+                let cancelled = turn.cancelled;
+                let prompt = turn.prompt.clone();
+                let requests = std::mem::take(&mut turn.requests);
+                if let Some(key) = &turn.key {
+                    self.inserted
+                        .entry(session.clone())
+                        .or_default()
+                        .insert(key.clone(), run.clone());
+                }
+                for id in requests {
+                    self.reply(
+                        id,
+                        serde_json::to_value(schema::PromptResponse::new(run.clone()))?,
+                    )?;
+                }
+                self.text(&session, &run, SessionUpdate::UserMessageChunk, &prompt)?;
+                if cancelled {
                     self.request_owner(
                         Method::RunCancel,
                         json!({"run_id":run}),
@@ -897,9 +1211,9 @@ impl Adapter {
                 self.tool_finished(
                     &session,
                     tool,
-                    ToolCallStatus::Failed,
+                    ToolCallStatus::Cancelled,
                     None,
-                    Some("Proposal rejected; no edit was applied."),
+                    Some("Proposal rejected. No edit was applied."),
                 )?;
                 self.maybe_finish(&session).await
             }
@@ -931,10 +1245,18 @@ impl Adapter {
                     "{} requests {} on {}",
                     data["name"], data["tool"], data["target"]
                 );
-                let tool = ToolCall::new(id.to_owned(), title)
+                let tool = ToolCallUpdate::new(id.to_owned())
+                    .title(title.clone())
                     .status(ToolCallStatus::Pending)
                     .raw_input(data.clone());
-                self.ask_permission(&session, tool, "Allow once", "Deny", Some(id.to_owned()))
+                self.ask_permission(
+                    &session,
+                    tool,
+                    &title,
+                    "Allow once",
+                    "Deny",
+                    Some(id.to_owned()),
+                )
             }
             "tool.called" => {
                 let turn = self
@@ -983,7 +1305,13 @@ impl Adapter {
                     .context("missing active turn")?
                     .completed = true;
                 if let Some(answer) = data["answer"].as_str() {
-                    self.text(&session, SessionUpdate::AgentMessageChunk, answer)?;
+                    let run = event_run.context("missing completed run")?;
+                    self.text(
+                        &session,
+                        &format!("{run}:answer"),
+                        SessionUpdate::AgentMessageChunk,
+                        answer,
+                    )?;
                 }
                 self.maybe_finish(&session).await
             }
@@ -1018,12 +1346,13 @@ impl Adapter {
             json!({"proposal_id":proposal["id"],"canonical_document":canonical,
             "actor":turn.actor,"access":turn.actor.as_ref().map(protocol::Actor::access_metadata),"application":"_teammates/proposal.commit"}),
         );
-        let tool = ToolCall::new(tool, title)
+        let tool = ToolCallUpdate::new(tool)
+            .title(title)
             .kind(ToolKind::Edit)
             .status(ToolCallStatus::Pending)
             .content(vec![proposal_diff(&self.root, &proposal)?])
             .meta(meta);
-        self.update(session, SessionUpdate::ToolCall(tool.clone()))?;
+        self.update(session, SessionUpdate::ToolCallUpdate(tool.clone()))?;
         if cancelled {
             return self
                 .request_owner(
@@ -1038,20 +1367,21 @@ impl Adapter {
         } else {
             "Keep draft for explicit checked application"
         };
-        self.ask_permission(session, tool, name, "Reject proposal", None)
+        self.ask_permission(session, tool, title, name, "Reject proposal", None)
     }
 
     fn ask_permission(
         &mut self,
         session: &str,
-        tool: ToolCall,
+        tool: ToolCallUpdate,
+        title: &str,
         name: &str,
         reject: &str,
         request_id: Option<String>,
     ) -> Result<()> {
         let permission = schema::RequestPermissionRequest::new(
             session.to_owned(),
-            tool.into(),
+            title,
             vec![
                 schema::PermissionOption::new(
                     "allow-once",
@@ -1064,17 +1394,23 @@ impl Adapter {
                     schema::PermissionOptionKind::RejectOnce,
                 ),
             ],
-        );
-        let key = self.fresh_id();
-        let callback = key.clone();
+        )
+        .subject(schema::RequestPermissionSubject::from(
+            schema::ToolCallPermissionSubject::new(tool),
+        ));
+        self.state(
+            session,
+            StateUpdate::RequiresAction(schema::RequiresActionStateUpdate::new()),
+        )?;
         let tx = self.callbacks.clone();
-        self.client
-            .prepare_request(permission)
-            .on_receiving_result(async move |result| {
-                tx.send(Input::Permission(callback, result))
-                    .await
-                    .map_err(|_| sdk::Error::internal_error())
-            })?;
+        let request = self.client.prepare_request(permission);
+        let key = request.id().clone();
+        let callback = key.clone();
+        request.on_receiving_result(async move |result| {
+            tx.send(Input::Permission(callback, result))
+                .await
+                .map_err(|_| sdk::Error::internal_error())
+        })?;
         self.client_pending.insert(
             key,
             ClientRequest::Permission {
@@ -1092,7 +1428,7 @@ impl Adapter {
     ) -> Result<()> {
         use schema::RequestPermissionOutcome;
         let selected = match result.map(|response| response.outcome) {
-            Ok(RequestPermissionOutcome::Cancelled) => return self.cancel(&session).await,
+            Ok(RequestPermissionOutcome::Cancelled(_)) => return self.cancel(&session).await,
             Ok(RequestPermissionOutcome::Selected(option)) => {
                 option.option_id.0.as_ref() == "allow-once"
             }
@@ -1146,7 +1482,66 @@ impl Adapter {
         }
     }
 
+    async fn withdraw(&mut self, id: &str) -> Result<()> {
+        for queue in self.held.values_mut() {
+            if let Some(index) = queue.iter().position(|(request, _)| request == id) {
+                queue.remove(index);
+                return self.answer(id.to_owned(), Err(sdk::Error::request_cancelled()));
+            }
+        }
+        for (session, turn) in &mut self.turns {
+            if let Some(index) = turn.requests.iter().position(|request| request == id) {
+                if turn.requests.len() > 1 {
+                    turn.requests.remove(index);
+                    return self.answer(id.to_owned(), Err(sdk::Error::request_cancelled()));
+                }
+                // RunStart may already have committed the insertion.
+                if turn.stage != Stage::Starting {
+                    let session = session.clone();
+                    return self.cancel_active(&session).await;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_callbacks(&mut self, session: &str) -> Result<()> {
+        let pending: Vec<_> = self
+            .client_pending
+            .iter()
+            .filter_map(|(key, request)| {
+                let target = match request {
+                    ClientRequest::Read { session, .. }
+                    | ClientRequest::Permission { session, .. } => session,
+                };
+                (target == session).then(|| key.clone())
+            })
+            .collect();
+        for key in pending {
+            self.client.send_cancel_request(key.clone())?;
+            if let Some(ClientRequest::Permission {
+                request_id: Some(id),
+                ..
+            }) = self.client_pending.remove(&key)
+            {
+                self.tool_finished(session, id, ToolCallStatus::Cancelled, None, None)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn cancel(&mut self, session: &str) -> Result<()> {
+        if let Some(queue) = self.held.remove(session) {
+            for (id, _) in queue {
+                self.answer(id, Err(sdk::Error::request_cancelled()))?;
+            }
+        }
+        self.cancel_active(session).await
+    }
+
+    async fn cancel_active(&mut self, session: &str) -> Result<()> {
+        self.cancel_callbacks(session)?;
         let Some(turn) = self.turns.get_mut(session) else {
             return Ok(());
         };
@@ -1154,10 +1549,6 @@ impl Adapter {
             return Ok(());
         }
         turn.cancelled = true;
-        self.client_pending.retain(|_, p| match p {
-            ClientRequest::Read { session: s, .. }
-            | ClientRequest::Permission { session: s, .. } => s != session,
-        });
         match turn.stage {
             Stage::Committing | Stage::Rejecting | Stage::Starting | Stage::Capturing => Ok(()),
             Stage::Reviewing => {
@@ -1209,32 +1600,37 @@ impl Adapter {
         Ok(())
     }
 
-    fn clear_turn_requests(&mut self, session: &str) {
+    fn clear_turn_requests(&mut self, session: &str) -> Result<()> {
         // The owner can publish run.cancelled before replying to run.cancel.
         // A late reply must never finish a subsequent turn in this session.
         self.pending
             .retain(|_, request| !request.belongs_to_turn(session));
-        self.client_pending.retain(|_, request| match request {
-            ClientRequest::Read { session: id, .. }
-            | ClientRequest::Permission { session: id, .. } => id != session,
-        });
+        self.cancel_callbacks(session)
     }
 
     async fn finish(&mut self, session: &str, reason: StopReason) -> Result<()> {
         let Some(turn) = self.turns.remove(session) else {
             return Ok(());
         };
-        self.clear_turn_requests(session);
+        self.clear_turn_requests(session)?;
+        let status = if matches!(reason, StopReason::Cancelled) {
+            ToolCallStatus::Cancelled
+        } else {
+            ToolCallStatus::Failed
+        };
         for (_, call) in turn.open_tools {
             self.tool_finished(
                 session,
                 call,
-                ToolCallStatus::Failed,
+                status.clone(),
                 None,
                 Some("Turn ended before the tool completed."),
             )?;
         }
-        let mut response = schema::PromptResponse::new(reason);
+        for id in turn.requests {
+            self.answer(id, Err(sdk::Error::request_cancelled()))?;
+        }
+        let mut response = schema::IdleStateUpdate::new().stop_reason(reason);
         if let Some(actor) = turn.actor {
             let mut meta = schema::Meta::new();
             meta.insert(
@@ -1243,27 +1639,31 @@ impl Adapter {
             );
             response = response.meta(meta);
         }
-        self.reply(turn.request_id, serde_json::to_value(response)?)
+        self.state(session, StateUpdate::Idle(response))?;
+        self.finish_close(session)
     }
 
     async fn turn_error(&mut self, session: &str, code: i32, message: &str) -> Result<()> {
         if self.turns.get(session).is_some_and(|t| t.cancelled) {
             return self.finish(session, StopReason::Cancelled).await;
         }
-        if let Some(turn) = self.turns.remove(session) {
-            self.clear_turn_requests(session);
-            if let Some(proposal) = &turn.proposal {
+        if let Some(turn) = self.turns.get_mut(session) {
+            let requests = std::mem::take(&mut turn.requests);
+            if let Some(proposal) = turn.proposal.as_ref().map(review_tool_id) {
                 self.tool_finished(
                     session,
-                    review_tool_id(proposal),
+                    proposal,
                     ToolCallStatus::Failed,
                     None,
                     Some(message),
                 )?;
             }
-            self.error(turn.request_id, code, message)?;
+            for id in requests {
+                self.error(id, code, message)?;
+            }
         }
-        Ok(())
+        let failure = schema::ErrorStopReason::new().error(schema::Error::new(code, message));
+        self.finish(session, StopReason::Error(failure)).await
     }
 
     fn replay(&mut self, session: &str, event: &Value) -> Result<()> {
@@ -1272,24 +1672,28 @@ impl Adapter {
         match event["kind"].as_str().unwrap_or("") {
             "run.started" => self.text(
                 session,
+                &run,
                 SessionUpdate::UserMessageChunk,
                 payload["prompt"].as_str().unwrap_or(""),
             ),
             "run.completed" => self.text(
                 session,
+                &format!("{run}:answer"),
                 SessionUpdate::AgentMessageChunk,
                 payload["answer"].as_str().unwrap_or(""),
             ),
             "run.failed" | "run.interrupted" | "run.cancelled" => self.text(
                 session,
+                &format!("{run}:answer"),
                 SessionUpdate::AgentMessageChunk,
                 payload["message"]
                     .as_str()
                     .unwrap_or("The prior run was cancelled or interrupted."),
             ),
             "tool.called" => {
-                self.replay_counter += 1;
-                let call = format!("replay:{run}:{}", self.replay_counter);
+                let number = self.replay_tools.next_tool.entry(run.clone()).or_default();
+                *number += 1;
+                let call = format!("{run}:tool:{number}");
                 let name = payload["name"].as_str().unwrap_or("tool").to_owned();
                 self.replay_tools
                     .started(session, &run, name.clone(), call.clone());
@@ -1312,11 +1716,12 @@ impl Adapter {
             }
             "proposal.created" => self.update(
                 session,
-                SessionUpdate::ToolCall(
-                    ToolCall::new(
-                        format!("proposal:{}", payload["proposal_id"].as_str().unwrap_or("")),
-                        "Stored review proposal",
-                    )
+                SessionUpdate::ToolCallUpdate(
+                    ToolCallUpdate::new(format!(
+                        "proposal:{}",
+                        payload["proposal_id"].as_str().unwrap_or("")
+                    ))
+                    .title("Stored review proposal")
                     .kind(ToolKind::Edit)
                     .status(ToolCallStatus::Completed)
                     .raw_output(payload.clone())
@@ -1343,51 +1748,53 @@ fn initialize_result() -> schema::InitializeResponse {
         json!({"canonicalApply":"_teammates/proposal.commit","clientFilesystemWrites":false}),
     );
     meta.insert("teammates/externalMcp".into(), json!(false));
-    schema::InitializeResponse::new(sdk::schema::ProtocolVersion::V1)
-        .agent_info(
-            schema::Implementation::new("teammates", env!("CARGO_PKG_VERSION"))
-                .title("Teammates".to_string()),
-        )
-        .agent_capabilities(
-            schema::AgentCapabilities::new()
-                .load_session(true)
-                .prompt_capabilities(schema::PromptCapabilities::new().embedded_context(true))
-                .meta(meta),
-        )
+    let prompt = schema::PromptCapabilities::new()
+        .embedded_context(schema::PromptEmbeddedContextCapabilities::new());
+    schema::InitializeResponse::new(
+        sdk::schema::ProtocolVersion::V2,
+        schema::Implementation::new("teammates", env!("CARGO_PKG_VERSION"))
+            .title("Teammates".to_string()),
+    )
+    .capabilities(
+        schema::AgentCapabilities::new()
+            .session(schema::SessionCapabilities::new().prompt(prompt))
+            .meta(meta),
+    )
 }
 
 fn session_setup(root: &Path, method: &str, params: Value) -> Result<Option<String>> {
-    let (cwd, mcp, additional, system_prompt, session) = if method == "session/new" {
+    let (cwd, mcp, system_prompt, session) = if method == "session/new" {
         let request: schema::NewSessionRequest = serde_json::from_value(params)?;
         (
             request.cwd,
             request.mcp_servers,
-            request.additional_directories,
             request.system_prompt,
             None,
         )
     } else {
-        let request: schema::LoadSessionRequest = serde_json::from_value(params)?;
+        let request: schema::ResumeSessionRequest = serde_json::from_value(params)?;
         ensure!(!request.session_id.0.is_empty(), "sessionId is required");
+        ensure!(
+            matches!(
+                request.replay_from,
+                None | Some(schema::ReplayFrom::Start(_))
+            ),
+            "Unsupported replay cursor"
+        );
         (
             request.cwd,
             request.mcp_servers,
-            request.additional_directories,
             request.system_prompt,
             Some(request.session_id.to_string()),
         )
     };
     ensure!(
-        cwd.is_absolute() && cwd.canonicalize()? == root,
+        cwd.0.is_absolute() && cwd.0.canonicalize()? == root,
         "cwd must match the configured absolute project root"
     );
     ensure!(
         mcp.is_empty(),
         "This adapter supports mcpServers: [] only; external MCP tools are not enabled"
-    );
-    ensure!(
-        additional.is_empty(),
-        "Additional directories are not supported"
     );
     ensure!(
         system_prompt.is_none(),
@@ -1565,12 +1972,39 @@ fn proposal_diff(root: &Path, proposal: &Value) -> Result<ToolCallContent> {
         root,
         base["path"].as_str().context("proposal path missing")?,
     )?;
-    Ok(schema::Diff::new(
-        root.join(relative),
-        snapshot_text(base, &proposal["replacement_lines"])?,
-    )
-    .old_text(snapshot_text(base, &base["lines"])?)
-    .into())
+    let path = root.join(relative);
+    let before = snapshot_text(base, &base["lines"])?;
+    let after = snapshot_text(base, &proposal["replacement_lines"])?;
+    let patch = replacement_patch(
+        path.to_str().context("invalid proposal path")?,
+        &before,
+        &after,
+    );
+    let change = schema::DiffChange::new(schema::DiffChangeOperation::Modify(
+        schema::DiffPathChange::new(path),
+    ));
+    Ok(schema::Diff::patch(patch, vec![change]).into())
+}
+
+fn replacement_patch(path: &str, before: &str, after: &str) -> String {
+    let path = if path.contains(['"', '\\']) || path.chars().any(char::is_control) {
+        format!("{path:?}")
+    } else {
+        path.to_owned()
+    };
+    let mut patch = format!("diff --git {path} {path}\n--- {path}\n+++ {path}\n");
+    let range = |text: &str| format!("{},{}", usize::from(!text.is_empty()), text.lines().count());
+    patch.push_str(&format!("@@ -{} +{} @@\n", range(before), range(after)));
+    for (prefix, text) in [('-', before), ('+', after)] {
+        for line in text.split_inclusive('\n') {
+            patch.push(prefix);
+            patch.push_str(line);
+            if !line.ends_with('\n') {
+                patch.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    patch
 }
 
 fn review_tool_id(proposal: &Value) -> String {
@@ -1578,9 +2012,7 @@ fn review_tool_id(proposal: &Value) -> String {
 }
 
 fn text_content(text: &str) -> ToolCallContent {
-    ToolCallContent::Content(schema::Content::new(ContentBlock::Text(
-        schema::TextContent::new(text),
-    )))
+    ContentBlock::Text(schema::TextContent::new(text)).into()
 }
 
 fn bounded_value(value: &Value) -> Value {
@@ -1655,16 +2087,17 @@ mod tests {
     }
 
     #[test]
-    fn stable_initialization_advertises_only_implemented_capabilities() {
+    fn v2_initialization_advertises_only_implemented_capabilities() {
         let response = serde_json::to_value(initialize_result()).unwrap();
-        assert_eq!(response["protocolVersion"], 1);
-        assert_eq!(response["agentCapabilities"]["loadSession"], true);
-        assert_eq!(
-            response["agentCapabilities"]["promptCapabilities"]["image"],
-            false
+        assert_eq!(response["protocolVersion"], 2);
+        assert!(response["capabilities"]["session"]["prompt"]["embeddedContext"].is_object());
+        assert!(
+            response["capabilities"]["session"]["prompt"]
+                .get("image")
+                .is_none()
         );
         assert_eq!(
-            response["agentCapabilities"]["_meta"]["teammates/review"]["clientFilesystemWrites"],
+            response["capabilities"]["_meta"]["teammates/review"]["clientFilesystemWrites"],
             false
         );
         assert!(response.get("v").is_none());
@@ -1729,7 +2162,7 @@ mod tests {
         let diff = proposal_diff(Path::new("/project"), &proposal).unwrap();
         assert_eq!(
             serde_json::to_value(diff).unwrap(),
-            json!({"type":"diff","path":"/project/a.rs","oldText":"old\n","newText":"new\n"})
+            json!({"type":"diff","changes":[{"operation":"modify","path":"/project/a.rs"}],"patch":{"format":"git_patch","text":"diff --git /project/a.rs /project/a.rs\n--- /project/a.rs\n+++ /project/a.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n"}})
         );
         assert_eq!(review_tool_id(&proposal), "proposal:p");
     }

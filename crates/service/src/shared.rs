@@ -341,6 +341,7 @@ impl Owner {
         };
         if req.method == Method::RunStart
             && let Some(run) = answer.get("result")
+            && run.get("acp_retry").is_none()
         {
             self.service.emit("run.started", run).await?;
         }

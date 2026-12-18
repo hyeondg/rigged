@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Process tests for the stable Teammates ACP v1 adapter; all successful turns use a local ACP agent.
+"""Process tests for the Teammates ACP v2 adapter; all successful turns use a local ACP agent.
 
-Exercise the agent-client-protocol v1 connection as an independent JSON-RPC client.
+Exercise the agent-client-protocol v2 connection as an independent JSON-RPC client.
 Run after building: python3 tests/acp.py. TEAMMATES_BIN selects another binary.
 """
 
@@ -30,7 +30,7 @@ TIMEOUT = 12.0
 
 
 def validate_envelope(message: dict) -> None:
-    """Check the stable wire subset on every emitted frame, including notifications."""
+    """Check the v2 wire subset on every emitted frame, including notifications."""
     assert message.get("jsonrpc") == "2.0", message
     assert "v" not in message and "event" not in message, message
     if "error" in message:
@@ -44,31 +44,35 @@ def validate_envelope(message: dict) -> None:
         assert kind in {
             "agent_message_chunk",
             "user_message_chunk",
-            "tool_call",
+            "state_update",
+            "replay_complete",
+            "session_info_update",
             "tool_call_update",
         }, message
         if kind.endswith("message_chunk"):
+            assert update["messageId"], message
             assert update["content"]["type"] == "text", message
             assert isinstance(update["content"]["text"], str), message
-        else:
+        elif kind == "state_update":
+            assert update["state"] in {"running", "requires_action", "idle"}
+        elif kind == "tool_call_update":
             assert isinstance(update["toolCallId"], str), message
-            if kind == "tool_call":
-                assert isinstance(update["title"], str), message
             if "status" in update:
-                # Stable v1 ToolCallStatus has no `cancelled` enum member.
                 assert update["status"] in {
                     "pending",
                     "in_progress",
                     "completed",
                     "failed",
+                    "cancelled",
                 }, message
             for content in update.get("content", []):
                 if content["type"] == "diff":
-                    assert Path(content["path"]).is_absolute(), content
-                    assert isinstance(content["newText"], str), content
+                    assert Path(content["changes"][0]["path"]).is_absolute(), content
+                    assert content["patch"]["format"] == "git_patch", content
     if message.get("method") == "session/request_permission":
         params = message["params"]
-        assert params["toolCall"]["toolCallId"], message
+        assert params["title"] and params["subject"]["type"] == "tool_call"
+        assert params["subject"]["toolCall"]["toolCallId"], message
         assert params["options"], message
         assert all(
             option["kind"] in {"allow_once", "reject_once"}
@@ -198,8 +202,9 @@ class Client:
         return self.request(
             "initialize",
             {
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": can_read}},
+                "protocolVersion": 2,
+                "info": {"name": "test-client", "version": "1"},
+                "capabilities": {"_meta": {"teammates/read_text_file": can_read}},
             },
         )
 
@@ -207,6 +212,29 @@ class Client:
         return self.request("session/new", {"cwd": str(root), "mcpServers": []})[
             "sessionId"
         ]
+
+    def idle(self, session: str) -> dict:
+        def complete(message):
+            if (
+                message.get("method") != "session/update"
+                or message["params"]["sessionId"] != session
+            ):
+                return False
+            update = message["params"]["update"]
+            return update.get("state") == "idle" and "stopReason" in update
+
+        return self.wait(complete)["params"]["update"]
+
+    def finish(self, session: str, turn: int) -> dict:
+        response = self.response(turn)
+        assert set(response["result"]) == {"messageId"}, response
+        idle = self.idle(session)
+        assert any(
+            m.get("params", {}).get("update", {}).get("messageId")
+            == response["result"]["messageId"]
+            for m in self.observed
+        )
+        return idle
 
     def permission(self) -> dict:
         return self.wait(lambda m: m.get("method") == "session/request_permission")
@@ -273,10 +301,13 @@ class AcpTests(unittest.TestCase):
         )
         self.assertEqual(error["error"]["code"], -32600)
         capabilities = self.client.initialize()
-        self.assertEqual(capabilities["protocolVersion"], 1)
-        self.assertTrue(capabilities["agentCapabilities"]["loadSession"])
+        self.assertEqual(capabilities["protocolVersion"], 2)
+        self.assertEqual(capabilities["info"]["name"], "teammates")
+        self.assertIn(
+            "embeddedContext", capabilities["capabilities"]["session"]["prompt"]
+        )
         self.assertEqual(
-            capabilities["agentCapabilities"]["_meta"]["teammates/editorAccess"],
+            capabilities["capabilities"]["_meta"]["teammates/editorAccess"],
             {
                 "role": "human",
                 "grants": {
@@ -286,9 +317,7 @@ class AcpTests(unittest.TestCase):
                 },
             },
         )
-        self.assertFalse(
-            capabilities["agentCapabilities"]["_meta"]["teammates/externalMcp"]
-        )
+        self.assertFalse(capabilities["capabilities"]["_meta"]["teammates/externalMcp"])
         unknown = self.client.response(self.client.start("not/a/method", {}))
         self.assertEqual(unknown["error"]["code"], -32601)
         external = self.client.response(
@@ -298,6 +327,7 @@ class AcpTests(unittest.TestCase):
                     "cwd": str(self.root),
                     "mcpServers": [
                         {
+                            "type": "stdio",
                             "name": "unapproved",
                             "command": "/bin/false",
                             "args": [],
@@ -309,6 +339,159 @@ class AcpTests(unittest.TestCase):
         )
         self.assertEqual(external["error"]["code"], -32602)
         self.assertIn("MCP", external["error"]["message"])
+
+    def test_v2_negotiation(self) -> None:
+        def initialize(version):
+            return self.client.response(
+                self.client.start(
+                    "initialize",
+                    {
+                        "protocolVersion": version,
+                        "info": {"name": "client", "version": "1"},
+                        "capabilities": {},
+                    },
+                )
+            )
+
+        self.assertEqual(initialize(65536)["error"]["code"], -32602)
+        rejected = initialize(1)["error"]
+        self.assertEqual(rejected["code"], -32022)
+        self.assertEqual(rejected["data"], {"requested": 1, "supported": [2]})
+        self.assertEqual(initialize(3)["result"]["protocolVersion"], 2)
+        self.client.initialize()
+        self.assertEqual(self.client.request("session/list", {}), {"sessions": []})
+        self.assertEqual(initialize(2)["error"]["code"], -32600)
+        self.assertEqual(
+            self.client.response(self.client.start("session/load", {}))["error"][
+                "code"
+            ],
+            -32601,
+        )
+
+    def test_keyed_prompt_survives_close_and_restart(self) -> None:
+        self.client.initialize()
+        session = self.client.new_session(self.root)
+        params = {
+            "sessionId": session,
+            "idempotencyKey": str(uuid.uuid4()),
+            "prompt": [{"type": "text", "text": "Please review."}],
+            "_meta": {"teammates": {"document_id": self.document()["document_id"]}},
+        }
+        invalid = self.client.start("session/prompt", {**params, "idempotencyKey": ""})
+        self.assertEqual(self.client.response(invalid)["error"]["code"], -32602)
+        first = self.client.start("session/prompt", params)
+        second = self.client.start("session/prompt", params)
+        accepted = self.client.response(first)["result"]
+        self.assertTrue(accepted["messageId"])
+        self.assertEqual(self.client.response(second)["result"], accepted)
+        self.client.decide(self.client.permission(), "reject-once")
+        self.assertEqual(self.client.idle(session)["stopReason"], "end_turn")
+        self.assertEqual(self.client.request("session/prompt", params), accepted)
+        self.assertEqual(
+            self.client.request("session/close", {"sessionId": session}), {}
+        )
+        self.assertEqual(
+            self.client.request("session/close", {"sessionId": session}), {}
+        )
+        inactive = self.client.start("session/prompt", params)
+        self.assertEqual(self.client.response(inactive)["error"]["code"], -32002)
+        self.client.close()
+        self.client = self.connect()
+        self.client.initialize()
+        listed = self.client.request("session/list", {"cwd": str(self.root)})[
+            "sessions"
+        ]
+        self.assertEqual([item["sessionId"] for item in listed], [session])
+        self.client.request(
+            "session/resume",
+            {
+                "sessionId": session,
+                "cwd": str(self.root),
+                "replayFrom": {"type": "start"},
+            },
+        )
+        updates = [
+            m["params"]["update"]
+            for m in self.client.observed
+            if m.get("method") == "session/update"
+        ]
+        self.assertEqual(
+            [
+                u["messageId"]
+                for u in updates
+                if u["sessionUpdate"] == "user_message_chunk"
+            ],
+            [accepted["messageId"]],
+        )
+        self.assertEqual(
+            [u["sessionUpdate"] for u in updates[-3:]],
+            ["replay_complete", "session_info_update", "state_update"],
+        )
+        self.assertEqual(self.client.request("session/prompt", params), accepted)
+        self.assertFalse(
+            any(
+                m.get("method") == "session/request_permission"
+                for m in self.client.observed
+            )
+        )
+
+    def test_close_cancels_permission_and_pending_prompts(self) -> None:
+        self.client.initialize()
+        session = self.client.new_session(self.root)
+        document = self.document()
+        active = self.prompt(session, document)
+        self.assertTrue(self.client.response(active)["result"]["messageId"])
+        permission = self.client.permission()
+        held = self.prompt(session, document)
+        withdrawn = self.prompt(session, document)
+        self.client.notification("$/cancel_request", {"requestId": withdrawn})
+        self.assertEqual(self.client.response(withdrawn)["error"]["code"], -32800)
+        self.client.request("session/close", {"sessionId": session})
+        self.assertEqual(self.client.response(held)["error"]["code"], -32800)
+        cancel = self.client.wait(lambda m: m.get("method") == "$/cancel_request")
+        self.assertEqual(cancel["params"]["requestId"], permission["id"])
+        self.assertEqual(self.client.idle(session)["stopReason"], "cancelled")
+        self.assertEqual(self.client.observed[-1]["result"], {})
+
+    def test_held_prompt_runs_after_review(self) -> None:
+        self.client.initialize()
+        session = self.client.new_session(self.root)
+        document = self.document()
+        first = self.prompt(session, document)
+        permission = self.client.permission()
+        second = self.prompt(session, document, agent_id="review")
+        self.client.decide(permission, "reject-once")
+        self.assertEqual(self.client.finish(session, first)["stopReason"], "end_turn")
+        self.assertEqual(self.client.finish(session, second)["stopReason"], "end_turn")
+        updates = [
+            m["params"]["update"]
+            for m in self.client.observed
+            if m.get("method") == "session/update"
+        ]
+        self.assertEqual(
+            [u["state"] for u in updates if u.get("state")],
+            [
+                "idle",
+                "running",
+                "requires_action",
+                "running",
+                "idle",
+                "running",
+                "idle",
+            ],
+        )
+        answers = [
+            u["content"]["text"]
+            for u in updates
+            if u["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(
+            answers,
+            [
+                "edit: Prepared a replacement for review.",
+                "review: reviewed with 2 prior messages",
+            ],
+        )
 
     def test_sdk_retry_and_invalid_attachment(self) -> None:
         self.client.initialize()
@@ -359,7 +542,7 @@ class AcpTests(unittest.TestCase):
                 self.assertIsInstance(session, str)
                 self.assertEqual(
                     client.request(
-                        "session/load",
+                        "session/resume",
                         {"sessionId": session, "cwd": str(self.root), "mcpServers": []},
                     ),
                     {},
@@ -413,15 +596,16 @@ class AcpTests(unittest.TestCase):
         for operation in ("read_context", "read_file", "propose_edit"):
             request = self.client.permission()
             self.assertEqual(
-                request["params"]["toolCall"]["rawInput"]["tool"], operation
+                request["params"]["subject"]["toolCall"]["rawInput"]["tool"], operation
             )
             self.client.decide(request, "allow-once")
         review = self.client.permission()
-        self.assertEqual(
-            review["params"]["toolCall"]["content"][0]["newText"], "after\n"
+        self.assertIn(
+            "+after\n",
+            review["params"]["subject"]["toolCall"]["content"][0]["patch"]["text"],
         )
         self.client.decide(review, "reject-once")
-        self.assertEqual(self.client.response(turn)["result"]["stopReason"], "end_turn")
+        self.assertEqual(self.client.finish(session, turn)["stopReason"], "end_turn")
         self.assertEqual(
             self.client.request(
                 "_teammates/document.read", {"document_id": document["document_id"]}
@@ -436,19 +620,19 @@ class AcpTests(unittest.TestCase):
         session = self.client.new_session(self.root)
         turn = self.prompt(session, document)
         permission = self.client.permission()
-        diff = permission["params"]["toolCall"]["content"][0]
-        self.assertEqual(diff["oldText"], "before\n")
-        self.assertEqual(diff["newText"], "after\n")
+        diff = permission["params"]["subject"]["toolCall"]["content"][0]
+        self.assertIn("-before\n+after\n", diff["patch"]["text"])
         unchanged = self.client.request(
             "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(unchanged["text"], "before\n")
         self.client.decide(permission, "allow-once")
-        result = self.client.response(turn)["result"]
+        result = self.client.finish(session, turn)
         self.assertEqual(result["stopReason"], "end_turn")
         access = result["_meta"]["teammates"]["access"]
         self.assertEqual(
-            access, permission["params"]["toolCall"]["_meta"]["teammates"]["access"]
+            access,
+            permission["params"]["subject"]["toolCall"]["_meta"]["teammates"]["access"],
         )
         self.assertEqual(access["role"], "agent")
         self.assertTrue(access["grants"]["allow_drafts"])
@@ -456,7 +640,8 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(actor["name"], "teammates")
         self.assertTrue(uuid.UUID(actor["id"]).int)
         self.assertEqual(
-            permission["params"]["toolCall"]["_meta"]["teammates"]["actor"], actor
+            permission["params"]["subject"]["toolCall"]["_meta"]["teammates"]["actor"],
+            actor,
         )
         updated = self.client.request(
             "_teammates/document.read", {"document_id": document["document_id"]}
@@ -466,10 +651,10 @@ class AcpTests(unittest.TestCase):
 
     def test_prompt_metadata_cannot_elevate_the_selected_agent(self) -> None:
         capabilities = self.client.initialize()
-        editor = capabilities["agentCapabilities"]["_meta"]["teammates/editorAccess"]
+        editor = capabilities["capabilities"]["_meta"]["teammates/editorAccess"]
         session = self.client.new_session(self.root)
         turn = self.prompt(session, self.document(), agent_id="review", access=editor)
-        result = self.client.response(turn)["result"]["_meta"]["teammates"]
+        result = self.client.finish(session, turn)["_meta"]["teammates"]
         self.assertEqual(result["actor"]["name"], "Code Reviewer")
         self.assertEqual(
             result["access"],
@@ -499,7 +684,8 @@ class AcpTests(unittest.TestCase):
             },
         )
         self.client.decide(permission, "allow-once")
-        response = self.client.response(turn)
+        response = self.client.finish(session, turn)
+        self.assertEqual(response["stopReason"], "error")
         self.assertIn("error", response)
         self.assertRegex(response["error"]["message"], "stale|changed|match")
         current = self.client.request(
@@ -526,7 +712,9 @@ class AcpTests(unittest.TestCase):
                 ],
             },
         )
-        read = self.client.wait(lambda m: m.get("method") == "fs/read_text_file")
+        read = self.client.wait(
+            lambda m: m.get("method") == "_teammates/read_text_file"
+        )
         self.assertEqual(read["params"]["path"], str(path))
         self.client.send(
             {
@@ -536,12 +724,12 @@ class AcpTests(unittest.TestCase):
             }
         )
         permission = self.client.permission()
-        self.assertEqual(
-            permission["params"]["toolCall"]["content"][0]["oldText"],
-            "unsaved editor content\n",
+        self.assertIn(
+            "-unsaved editor content\n",
+            permission["params"]["subject"]["toolCall"]["content"][0]["patch"]["text"],
         )
         self.client.decide(permission, "allow-once")
-        self.assertEqual(self.client.response(turn)["result"]["stopReason"], "end_turn")
+        self.assertEqual(self.client.finish(session, turn)["stopReason"], "end_turn")
         self.assertEqual(path.read_text(), "disk\n")
         self.assertTrue(
             any(
@@ -561,9 +749,7 @@ class AcpTests(unittest.TestCase):
         turn = self.prompt(session, document, agent_id="slow")
         time.sleep(0.15)
         self.client.notification("session/cancel", {"sessionId": session})
-        self.assertEqual(
-            self.client.response(turn)["result"]["stopReason"], "cancelled"
-        )
+        self.assertEqual(self.client.finish(session, turn)["stopReason"], "cancelled")
         turn = self.prompt(session, document)
         permission = self.client.permission()
         self.client.notification("session/cancel", {"sessionId": session})
@@ -574,15 +760,13 @@ class AcpTests(unittest.TestCase):
                 "result": {"outcome": {"outcome": "cancelled"}},
             }
         )
-        self.assertEqual(
-            self.client.response(turn)["result"]["stopReason"], "cancelled"
-        )
+        self.assertEqual(self.client.finish(session, turn)["stopReason"], "cancelled")
         current = self.client.request(
             "_teammates/document.read", {"document_id": document["document_id"]}
         )
         self.assertEqual(current["text"], "before\n")
 
-    def test_restart_load_replays_history_without_reexecuting(self) -> None:
+    def test_restart_resume_replays_history_without_reexecuting(self) -> None:
         self.client.initialize()
         document = self.document()
         session = self.client.new_session(self.root)
@@ -592,18 +776,23 @@ class AcpTests(unittest.TestCase):
             turn = self.prompt(session, document)
             self.client.decide(self.client.permission(), "reject-once")
             self.assertEqual(
-                self.client.response(turn)["result"]["stopReason"], "end_turn"
+                self.client.finish(session, turn)["stopReason"], "end_turn"
             )
         short_session = self.client.new_session(self.root)
         self.client.close()
         self.client = self.connect()
         self.client.initialize()
         load = self.client.start(
-            "session/load",
-            {"sessionId": session, "cwd": str(self.root), "mcpServers": []},
+            "session/resume",
+            {
+                "sessionId": session,
+                "cwd": str(self.root),
+                "mcpServers": [],
+                "replayFrom": {"type": "start"},
+            },
         )
         short_load = self.client.start(
-            "session/load",
+            "session/resume",
             {"sessionId": short_session, "cwd": str(self.root), "mcpServers": []},
         )
         self.assertEqual(self.client.response(load)["result"], {})
@@ -623,11 +812,16 @@ class AcpTests(unittest.TestCase):
         calls = {
             u["toolCallId"]
             for u in updates
-            if u["sessionUpdate"] == "tool_call"
-            and u["toolCallId"].startswith("replay:")
+            if u["sessionUpdate"] == "tool_call_update"
+            and u.get("status") == "in_progress"
+            and ":tool:" in u["toolCallId"]
         }
         results = {
-            u["toolCallId"] for u in updates if u["sessionUpdate"] == "tool_call_update"
+            u["toolCallId"]
+            for u in updates
+            if u["sessionUpdate"] == "tool_call_update"
+            and u.get("status") == "completed"
+            and ":tool:" in u["toolCallId"]
         }
         self.assertEqual(len(calls), 30)
         self.assertEqual(calls, results)

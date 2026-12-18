@@ -339,12 +339,12 @@ delegation and direct edits retain their separate grants and limits.
 
 Use `agent.list` to inspect each ACP agent's effective role and grants.
 The [ACP adapter](docs/protocol.md#acp-transport) reports the selected agent's
-access on review requests and prompt results. The owner checks each callback
+access on review requests and terminal session updates. The owner checks each callback
 against the permissions in effect when the run began.
 
 ## Agent tasks
 
-Every request to an agent uses [ACP v1](https://agentclientprotocol.com/).
+Every request to an agent uses [ACP v2](https://agentclientprotocol.com/protocol/v2/overview).
 The owner resolves one profile, initializes a session and sends a prompt.
 The same [ACP client](crates/agent/README.md) handles editor reviews, Thread
 tasks, peer questions, delegated work, handoffs and scheduled runs.
@@ -566,7 +566,7 @@ Direct grants expire after one hour by default. Confirm an inferred attachment
 with a rebind before granting direct edits. Proposals affect one document.
 Teammates opens a fresh ACP session per run and supplies the prompt. With context
 access, the agent also receives session history and pinned context. Authorized
-ACP file reads return the captured document, including
+`_teammates/read_text_file` requests return the captured document, including
 unsaved text. After a read, `_teammates/propose_edit` stages one proposal. Teammates
 declines arbitrary permission requests initiated by an agent.
 Only the owner can issue a tool confirmation. **Only register trusted commands.** The
@@ -585,14 +585,22 @@ to launch the adapter with the shared endpoint and its local project root.
 ```
 
 Teammates uses the [agent-client-protocol Rust SDK](https://crates.io/crates/agent-client-protocol)
-for ACP v1 over stdio. It supports initialization, session creation and loading,
-paginated history replay, prompts, cancellation, tool updates, attachment
-reads and review permissions. A prompt can specify a registered target
-with `"_meta":{"teammates":{"document_id":"<document-id>"}}`. An approved
-document-bound proposal goes through the shared version checks. External
-attachments retain a proposal for explicit application. The adapter does
-not issue an unversioned file write. Terminal execution, nonempty MCP server
-lists and ACP v2 are unsupported.
+for ACP v2 over stdio. The editor and any registered command must support
+version 2. Teammates enables the SDK’s `unstable_protocol_v2` feature while
+the [specification is in preview](https://agentclientprotocol.com/protocol/v2/overview).
+The private owner protocol retains its own version, `"v":1`.
+
+Use `session/list` to find sessions, then `session/resume` with
+`"replayFrom":{"type":"start"}` to replay history. A successful
+`session/prompt` returns the inserted user message’s `messageId`.
+Continue processing `session/update` and permission requests until the
+session returns to `idle`. The final `state_update` carries `stopReason`.
+
+Attach a registered document with `"_meta":{"teammates":{"document_id":"<document-id>"}}`.
+Approval applies the proposal through the shared version checks. An external
+attachment retains a draft for explicit application. See the
+[adapter guide](crates/acp/README.md) for linked files, cancellation and retries.
+Teammates does not offer terminal execution or accept nonempty MCP server lists.
 
 ## Offline recovery
 

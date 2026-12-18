@@ -1,6 +1,6 @@
 # acp
 
-This crate exposes Teammates as an **Agent Client Protocol v1 agent** over
+This crate exposes Teammates as an **Agent Client Protocol v2 agent** over
 stdio. An editor sends ACP JSON-RPC requests. The adapter translates them
 to the owner's [v1 protocol](../../docs/protocol.md) and turns owner
 events into ACP session updates. The owner routes each assigned review through the
@@ -25,20 +25,43 @@ configuration. Keep stdout available for the ACP transport.
 
 ## Session and prompt lifecycle
 
-1. Send `initialize` once. Advertise `fs.readTextFile` if the client will
-   provide linked files. The adapter supports ACP v1.
-2. Send `session/new` or `session/load` with the absolute project `cwd`
-   and an empty `mcpServers` list. Additional directories and client
-   system prompts are unsupported. Loading replays conversation events
-   in pages of up to 100 before the session becomes active.
-3. Send `session/prompt` with nonblank text up to 256 KiB and exactly
-   one document target. A session can have one active turn. An adapter
-   accepts up to 64 active turns across sessions.
-4. Process `session/update` notifications and respond to permission or
-   file-read requests while the prompt is outstanding. Send
-   `session/cancel` to stop the active turn.
+Teammates implements the [v2 session protocol](https://agentclientprotocol.com/protocol/v2/overview).
+The editor and owner can share a process tree, but their protocols have
+independent version numbers. A client offering only ACP 1 receives `-32022`.
 
-For example, replace the two IDs in these prompt parameters with the
+1. Send `initialize` with `protocolVersion: 2`, `info` and `capabilities`.
+   The initialization example below enables reads of unsaved linked files.
+2. Use `session/new` with the absolute project `cwd` and an empty `mcpServers`
+   list. The adapter ignores additional directories and rejects client
+   system prompts. `session/list` returns the owner’s editor sessions.
+3. Send `session/prompt` with nonblank text up to 256 KiB and exactly
+   one document target. The adapter holds subsequent prompts in arrival
+   order while a turn is active. It supports 64 active sessions at once.
+4. Keep handling callbacks during admission and execution. The owner
+   persists the run before the adapter acknowledges insertion with
+   `{"messageId":"<run-id>"}`. A failed admission returns a request error.
+   A failure after insertion appears on the idle update as `stopReason`
+   set to `error` with a JSON-RPC error object.
+5. Observe `state_update` through `running`, any `requires_action`
+   transitions and the final `idle`. An initial idle snapshot only signals
+   readiness. A decision on `session/request_permission` applies to the
+   specific `subject.toolCall`. A review diff includes `changes` and a
+   `git_patch` with absolute paths.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 2,
+    "info": {"name": "example-editor", "version": "1.0"},
+    "capabilities": {"_meta": {"teammates/read_text_file": true}}
+  }
+}
+```
+
+Replace the two IDs in these prompt parameters with the
 session returned by ACP and a document registered on the owner.
 
 ```json
@@ -59,12 +82,32 @@ add `selection` under `_meta.teammates` with the owner's `version` and
 half-open UTF-8 byte offsets `start` and `end`. This requires a canonical
 document and an owner that supports selection runs.
 
+## Retrying, closing and resuming
+
+For retries, supply a fresh `idempotencyKey` per logical prompt and reuse it
+with a new JSON-RPC request ID for that same prompt. The [store](../store/README.md)
+records a digest of the key with the run. A retry in that session returns
+the same `messageId`, including after restarting the adapter and resuming.
+
+Use `$/cancel_request` with `requestId` to withdraw a held prompt.
+`session/cancel` stops foreground work and cancels held prompts. A prompt
+cancelled before insertion receives `-32800`. `session/close` also releases
+the session after outstanding permission requests have been withdrawn and
+active work has reached idle. The owner retains history.
+
+Send `session/resume` with `sessionId` and `cwd`. Include
+`"replayFrom":{"type":"start"}` to replay conversation events in pages
+of up to 100. The adapter sends `replay_complete` after the last page,
+then synchronizes session information and state before replying. Omitting
+`replayFrom` requests only the current snapshot. Replay never runs tools
+or requests permission.
+
 ## Choosing an attachment
 
 | Target | Capture path | Effect of approving a draft |
 | --- | --- | --- |
 | `_meta.teammates.document_id` | `document.read` followed by `document.capture` at the returned version | Request `proposal.commit` against that document and version. |
-| `_meta.teammates.path` or a resource link | Ask the client for text, then issue `buffer.capture` | Retain the draft for explicit application. |
+| `_meta.teammates.path` or a resource link | Read text with `_teammates/read_text_file`, then issue `buffer.capture` | Retain the draft for explicit application. |
 | Embedded text resource | Split the supplied text into lines and capture its newline metadata | Retain the draft for explicit application. |
 
 A prompt containing both a linked resource and a document ID has two

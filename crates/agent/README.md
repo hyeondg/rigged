@@ -1,6 +1,6 @@
 # agent
 
-This crate is the **ACP v1 client** for every Teammates agent run.
+This crate is the **ACP v2 client** for every Teammates agent run.
 It also provides the [embedded Rig endpoint](src/rig_agent.rs). The
 [acp crate](../acp/README.md) faces the other direction, exposing
 Teammates to editors that speak ACP. An incoming editor prompt reaches
@@ -22,7 +22,7 @@ export TEAMMATES_ACP_CONFIG="$PWD/tests/agents.json"
 ```
 
 The following example shows the shape of a single read-only profile.
-Replace the executable path with a trusted ACP v1 program.
+Replace the executable path with a trusted ACP v2 program.
 
 ```json
 {
@@ -63,22 +63,35 @@ and automatic retries. Credentials remain outside ACP frames.
    discarded stderr and `TEAMMATES_TOKEN` removed. Trust the executable
    with the owner's OS privileges. The embedded server uses a bounded
    Tokio duplex stream and has no workspace or store handle.
-3. `initialize` and `session/new` share a 30-second timeout. Each run
+3. `initialize` and `session/new` share a 30-second timeout. The agent
+   must select version 2 and advertise `capabilities.session`. Each run
    starts a new ACP session. Earlier completed messages travel in the
    context when access permits.
 4. The prompt contains instructions, serialized context and the user's
    text. `record` waits for the owner's durable acknowledgement of
    `acp.request_prepared` before sending `session/prompt`.
-5. The connection handles updates and callbacks while awaiting the reply.
-   It records `acp.request_outcome` and requires `EndTurn` for success.
-   `AgentOutput` contains the answer, an optional `Draft` and the user and
-   assistant messages for this turn.
+5. The client waits for both the prompt’s `messageId` and a transition from
+   active work to idle. Either can arrive first. A ready-state notification
+   after `session/new` cannot finish the run.
+6. `agent_message_chunk` appends to the indicated message. A complete
+   `agent_message` replaces its content, an omitted field preserves it
+   and `null` clears it. The client combines root messages in first-seen
+   order. Child messages cannot contribute text or invoke tools.
+7. The client closes the session and records `acp.request_outcome`.
+   An explicit stop reason other than `end_turn` fails the run. The
+   [v2 lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+   permits an idle update with no reported reason. `AgentOutput` carries
+   the answer, an optional `Draft` and the turn’s user and assistant messages.
 
 ## Callback contract
 
+The client advertises granted extensions under `capabilities._meta` at
+initialization. For example, `"teammates/read_text_file":true` permits
+the snapshot callback. The run’s scoped actor remains authoritative.
+
 | Agent request | Conditions and result |
 | --- | --- |
-| `fs/read_text_file` | Read the entire captured path. Omit `limit` and use line 1 or omit `line`. The owner supplies the captured text, including unsaved changes. |
+| `_teammates/read_text_file` | Read the entire captured path. Omit `limit` and use line 1 or omit `line`. The owner supplies the captured text, including unsaved changes. |
 | `_teammates/context` | For editor sessions supply `name` and `arguments` for `query_threads`, `find_symbols`, `read_thread`, `read_context_region` or `expand_symbol`. The service resolves the lookup. |
 | `_teammates/propose_edit` | After a successful read, send the same path and complete replacement `content`. The first valid draft occupies the run's only proposal slot. |
 | `session/request_permission` | The agent's generic permission request receives a cancelled outcome. Teammates handles its own policy confirmations separately. |
@@ -93,7 +106,7 @@ proposal broker determine what happens after the run.
 The client advertises `teammates/tools` in the capabilities metadata
 and supplies `_meta.teammates.task` with the allowed destinations,
 limits and file ID when authorized. The [broker](src/task.rs) maps
-`fs/read_text_file` to a receipted read and `_teammates/propose_edit` to
+`_teammates/read_text_file` to a receipted read and `_teammates/propose_edit` to
 a draft citing that read. Task context uses `memory_for_file`.
 
 For multiple calls in one turn, send [`_teammates/tools`](../../docs/protocol.md#agent-tasks).
@@ -109,7 +122,7 @@ and task metadata. Each iteration reports `model.requested` and
 `model.responded` through `_teammates/model_event`. The server appends
 the current input and assistant message to history, then uses the
 corresponding tool results as the next input. The final answer arrives as
-a `session/update` followed by `end_turn`. Cancellation sends `session/cancel`
+an `agent_message` update followed by idle with `stopReason` set to `end_turn`. Cancellation sends `session/cancel`
 and closes the transport after a bounded wait.
 
 ## Integrating an event consumer

@@ -759,7 +759,7 @@ echo octo-test
         acp = AcpClient(self.root, self.root / "state.sqlite3", socket_path=self.path)
         self.addCleanup(acp.close)
         self.assertTrue(
-            acp.initialize()["agentCapabilities"]["_meta"]["teammates/selectionContext"]
+            acp.initialize()["capabilities"]["_meta"]["teammates/selectionContext"]
         )
         session = acp.new_session(self.root)
         self.assertEqual(acp.request("_teammates/context.selection", seed), page)
@@ -778,7 +778,7 @@ echo octo-test
         )
         permission = acp.permission()
         acp.decide(permission, "reject-once")
-        self.assertIn("result", acp.response(turn))
+        self.assertEqual(acp.finish(session, turn)["stopReason"], "end_turn")
         events = self.a.call("session.events", session_id=session)["events"]
         event = next(event for event in events if event["kind"] == "run.context_pinned")
         self.assertEqual(event["payload"]["selection"], page)

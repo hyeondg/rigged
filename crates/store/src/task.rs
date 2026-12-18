@@ -94,6 +94,7 @@ impl Store {
         let snapshot = capture.into_snapshot(session.id)?;
         Self::capture_in(transaction, root, &snapshot)?;
         let input = StartParams {
+            acp_prompt_key: None,
             agent_id: actor_id,
             session_id: session.id,
             snapshot_id: snapshot.id,

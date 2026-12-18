@@ -1,4 +1,4 @@
-//! Embedded ACP v1 server. Its only route to workspace state is a client callback.
+//! Embedded ACP v2 server. Its only route to workspace state is a client callback.
 use super::*;
 use rig::completion::{CompletionRequest, FinishReason, ToolDefinition};
 use rig::message::{Message, ToolName, ToolResultContent};
@@ -29,44 +29,80 @@ pub(super) async fn serve(stream: DuplexStream, profile: Profile) -> Result<()> 
         next: 0,
     };
     let init = server.request("initialize").await?;
-    ensure!(init["params"]["protocolVersion"] == 1, "expected ACP v1");
-    let capabilities = &init["params"]["clientCapabilities"];
+    let init_params: InitializeRequest = serde_json::from_value(init["params"].clone())?;
+    ensure!(
+        init_params.protocol_version == ProtocolVersion::V2,
+        "expected ACP v2"
+    );
+    let response = InitializeResponse::new(
+        ProtocolVersion::V2,
+        schema::Implementation::new("teammates-rig", env!("CARGO_PKG_VERSION")),
+    )
+    .capabilities(schema::AgentCapabilities::new().session(schema::SessionCapabilities::new()));
     server
-        .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}))
+        .send(json!({"id":init["id"],"result":response}))
         .await?;
     let new = server.request("session/new").await?;
     server
-        .send(json!({"id":new["id"],"result":{"sessionId":"rig"}}))
+        .send(json!({"id":new["id"],"result":schema::NewSessionResponse::new("rig")}))
+        .await?;
+    server
+        .update(SessionUpdate::StateUpdate(StateUpdate::Idle(
+            schema::IdleStateUpdate::new(),
+        )))
         .await?;
     let prompt = server.request("session/prompt").await?;
-    ensure!(prompt["params"]["sessionId"] == "rig", "invalid session");
-    let id = &prompt["id"];
-    let result = server
-        .generate(profile, &prompt["params"], capabilities)
-        .await;
-    match result {
+    let request: PromptRequest = serde_json::from_value(prompt["params"].clone())?;
+    ensure!(request.session_id.0.as_ref() == "rig", "invalid session");
+    server
+        .send(json!({"id":prompt["id"],"result":PromptResponse::new("user")}))
+        .await?;
+    server
+        .update(SessionUpdate::UserMessage(
+            schema::UserMessage::new("user").content(request.prompt),
+        ))
+        .await?;
+    server
+        .update(SessionUpdate::StateUpdate(StateUpdate::Running(
+            schema::RunningStateUpdate::new(),
+        )))
+        .await?;
+    let reason = match server
+        .generate(profile, &prompt["params"], &init["params"]["capabilities"])
+        .await
+    {
         Ok(answer) => {
-            server.send(json!({"method":"session/update","params":{"sessionId":"rig","update":{
-                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}
-            }}})).await?;
             server
-                .send(json!({"id":id,"result":{"stopReason":"end_turn"}}))
-                .await
+                .update(SessionUpdate::AgentMessage(
+                    schema::AgentMessage::new("answer").content(vec![answer.into()]),
+                ))
+                .await?;
+            StopReason::EndTurn
         }
-        Err(error) if error.is::<Cancelled>() => {
-            server
-                .send(json!({"id":id,"result":{"stopReason":"cancelled"}}))
-                .await
-        }
-        Err(error) => {
-            server
-                .send(json!({"id":id,"error":{"code":-32603,"message":error.to_string()}}))
-                .await
-        }
+        Err(error) if error.is::<Cancelled>() => StopReason::Cancelled,
+        Err(error) => StopReason::Error(
+            schema::ErrorStopReason::new().error(schema::Error::new(-32603, error.to_string())),
+        ),
+    };
+    let cancelled = matches!(reason, StopReason::Cancelled);
+    server
+        .update(SessionUpdate::StateUpdate(StateUpdate::Idle(
+            schema::IdleStateUpdate::new().stop_reason(reason),
+        )))
+        .await?;
+    if cancelled {
+        return Ok(());
     }
+    let close = server.request("session/close").await?;
+    ensure!(close["params"]["sessionId"] == "rig", "invalid session");
+    server.send(json!({"id":close["id"],"result":{}})).await
 }
 
 impl Server {
+    async fn update(&mut self, update: SessionUpdate) -> Result<()> {
+        self.send(json!({"method":"session/update","params":schema::UpdateSessionNotification::new("rig", update)})).await
+    }
+
     async fn receive(&mut self) -> Result<Value> {
         let line = self
             .input
@@ -284,7 +320,7 @@ struct Access {
 impl Access {
     fn from_capabilities(capabilities: &Value) -> Self {
         Self {
-            read: capabilities["fs"]["readTextFile"] == true,
+            read: capabilities["_meta"]["teammates/read_text_file"] == true,
             memory: capabilities["_meta"]["teammates/context"] == true,
             propose: capabilities["_meta"]["teammates/propose_edit"] == true,
         }
