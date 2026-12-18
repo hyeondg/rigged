@@ -39,8 +39,8 @@ impl Approval<'_> {
         let id = string(candidate, "candidate_id")?;
         let delta = string(result, "delta_id")?;
         let receipt = json!({"candidate_id":id,"verification_id":self.verification,"approver":self.approver,
-            "source_thread_id":source,"source_version":candidate["source_version"],"thread_id":candidate["thread_id"],
-            "document_id":candidate["file_id"],"version":result["version"],"delta_id":delta,
+            "source_thread_id":source,"source_frontiers":candidate["source_frontiers"],"thread_id":candidate["thread_id"],
+            "document_id":candidate["file_id"],"frontiers":result["frontiers"],"delta_id":delta,
             "path":candidate["path"],"content_hash":candidate["result_hash"],"status":"integrated"});
         transaction.execute(
             "INSERT INTO integrations(source,candidate_id,verification_id,op_id,delta_id,receipt) VALUES (?,?,?,?,?,?)",
@@ -198,8 +198,8 @@ impl Workspace {
             let preview = store
                 .context("permission_denied: execution drafts unavailable")?
                 .reviewable_draft(id, source, file)?;
-            let version = preview.version.as_str();
-            child.validate_text_base(file, version)?;
+            let frontiers = preview.frontiers.as_str();
+            child.validate_text_base(file, frontiers)?;
             ensure!(
                 preview.base.path.as_str() == incoming.path_str()?
                     && coordinates::matches_text(incoming.rope(), preview.base.text()),
@@ -225,7 +225,8 @@ impl Workspace {
         let parent = self.select(target)?;
         let base = parent.view().document_at(&Identifier {
             uuid: incoming.id,
-            version: fork,
+            thread_id: parent.id(),
+            frontiers: fork,
         })?;
         let current = parent.view().live_file(file)?;
         ensure!(
@@ -246,7 +247,7 @@ impl Workspace {
         let current_text = current.text();
         let (text, conflicts) = merge::merge(&base_text, &current_text, &incoming_text)?;
         let candidate = json!({"thread_id":target,"source_thread_id":source,"file_id":file,
-            "base_version":base.version,"source_version":incoming.version,"target_version":current.version,
+            "base_frontiers":protocol::encode_frontiers(&base.frontiers),"source_frontiers":protocol::encode_frontiers(&incoming.frontiers),"target_frontiers":protocol::encode_frontiers(&current.frontiers),
             "base_path":base.path,"target_path":current.path,"source_path":incoming.path,"path":path,
             "base_text":base_text,"target_text":current_text,"source_text":incoming_text,"text":text,
             "source_delta_ids":source_deltas,"draft":draft,"conflicts":conflicts,
@@ -383,7 +384,7 @@ impl WorkspaceSession<'_> {
         );
         let source = string(candidate, "source_thread_id")?;
         let (head, closed): (String, bool) = self.store.connection.query_row(
-            "SELECT h.version,EXISTS(SELECT 1 FROM integrations WHERE source=h.thread_id)
+            "SELECT h.frontiers,EXISTS(SELECT 1 FROM integrations WHERE source=h.thread_id)
             FROM thread_heads h JOIN thread_forks f USING(thread_id) WHERE h.thread_id=? AND f.parent_id=?",
             params![source, self.id().to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -393,8 +394,9 @@ impl WorkspaceSession<'_> {
             "already_integrated: fork again for further changes"
         );
         ensure!(
-            candidate["source_version"] == head
-                && candidate["target_version"] == self.current_version().to_string(),
+            candidate["source_frontiers"] == head
+                && candidate["target_frontiers"]
+                    == protocol::encode_frontiers(&self.current_frontiers()),
             "stale_approval: Thread advanced, prepare another comparison"
         );
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
@@ -545,7 +547,7 @@ impl WorkspaceSession<'_> {
             self.store.local_actor()
         };
         let edit = json!({"thread_id":self.id(),"op_id":input["op_id"],"document_id":candidate["file_id"],
-            "base_version":candidate["target_version"],"text":candidate["text"],"origin":"agent/integration",
+            "base_frontiers":candidate["target_frontiers"],"text":candidate["text"],"origin":"agent/integration",
             "candidate_id":id,"verification_id":verification});
         self.admit(
             Method::DocumentReplace,

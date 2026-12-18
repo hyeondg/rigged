@@ -226,24 +226,24 @@ impl SemanticIndex {
         &self,
         document_id: &str,
         path: &str,
-        version: &str,
+        frontiers: &str,
         text: &str,
     ) -> Result<ParsedDocument> {
-        let mut parsed = self.indexed(document_id, path, version, text)?;
-        Self::retag(&mut parsed, version);
+        let mut parsed = self.indexed(document_id, path, frontiers, text)?;
+        Self::retag(&mut parsed, frontiers);
         Ok(Arc::unwrap_or_clone(parsed))
     }
 
     // A syntax cache hit can come from another checkout with identical bytes.
-    pub(super) fn retag(parsed: &mut Arc<ParsedDocument>, version: &str) {
-        if parsed.version != version {
+    pub(super) fn retag(parsed: &mut Arc<ParsedDocument>, frontiers: &str) {
+        if parsed.frontiers != frontiers {
             let output = Arc::make_mut(parsed);
-            output.version = version.into();
+            output.frontiers = frontiers.into();
             for symbol in &mut output.occurrences {
-                symbol.version = version.into();
+                symbol.frontiers = frontiers.into();
                 symbol.occurrence_id = occurrence_id(
                     &output.document_id,
-                    version,
+                    frontiers,
                     output.parser_fingerprint.as_deref().unwrap_or_default(),
                     &symbol.kind,
                     &symbol.range,
@@ -258,7 +258,7 @@ impl SemanticIndex {
         &self,
         id: &str,
         path: &str,
-        version: &str,
+        frontiers: &str,
         text: &'a text::BufferSnapshot,
         content_hash: &str,
     ) -> Result<BufferSnapshot<'a>> {
@@ -271,15 +271,15 @@ impl SemanticIndex {
                 .cache
                 .lock()
                 .map_err(|_| anyhow::anyhow!("semantic_cache: lock poisoned"))?
-                .hit(id, path, content_hash, version)
+                .hit(id, path, content_hash, frontiers)
         {
             return Ok(BufferSnapshot {
                 text,
                 syntax: parsed,
             });
         }
-        let mut syntax = self.indexed(id, path, version, &text.text())?;
-        Self::retag(&mut syntax, version);
+        let mut syntax = self.indexed(id, path, frontiers, &text.text())?;
+        Self::retag(&mut syntax, frontiers);
         Ok(BufferSnapshot { text, syntax })
     }
 
@@ -287,13 +287,13 @@ impl SemanticIndex {
         &self,
         document_id: &str,
         path: &str,
-        version: &str,
+        frontiers: &str,
         text: &str,
     ) -> Result<Arc<ParsedDocument>> {
         let blank = || ParsedDocument {
             document_id: document_id.into(),
             path: path.into(),
-            version: version.into(),
+            frontiers: frontiers.into(),
             language: None,
             parser_fingerprint: None,
             content_hash: hash(text.as_bytes()),
@@ -831,7 +831,7 @@ fn query_candidates<'tree>(
 }
 fn occurrence_id(
     document_id: &str,
-    version: &str,
+    frontiers: &str,
     fingerprint: &str,
     kind: &str,
     range: &ByteRange,
@@ -839,7 +839,7 @@ fn occurrence_id(
     hash(
         format!(
             "{}\0{}\0{}\0{}\0{}\0{}",
-            document_id, version, fingerprint, kind, range.start, range.end
+            document_id, frontiers, fingerprint, kind, range.start, range.end
         )
         .as_bytes(),
     )
@@ -876,14 +876,14 @@ fn occurrence(
     Some(Occurrence {
         occurrence_id: occurrence_id(
             &output.document_id,
-            &output.version,
+            &output.frontiers,
             output.parser_fingerprint.as_deref().unwrap_or_default(),
             &candidate.kind,
             &range,
         ),
         document_id: output.document_id.clone(),
         path: output.path.clone(),
-        version: output.version.clone(),
+        frontiers: output.frontiers.clone(),
         language: output.language.clone().unwrap_or_default(),
         kind: candidate.kind.clone(),
         syntax_kind: node.kind().into(),

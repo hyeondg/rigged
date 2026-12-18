@@ -134,12 +134,15 @@ test("exclusive journal replays an unknown outcome unchanged and retains a captu
         if (m === "document.open")
           return {
             document_id: "d",
-            version: "v",
+            frontiers: "v",
             text: "one",
             path_candidates: ["a"],
           };
         if (m === "document.edit_local")
-          return { authored_version: "prefix" + p.sequence, version: "merged" };
+          return {
+            authored_frontiers: "prefix" + p.sequence,
+            frontiers: "merged",
+          };
         return { annotation_id: "server-id" };
       },
     },
@@ -148,11 +151,11 @@ test("exclusive journal replays an unknown outcome unchanged and retains a captu
   assert.equal(sent[2].previous_op, sent[1].op_id);
   assert.deepEqual(next.selection(source), {
     document_id: "d",
-    version: "prefix1",
+    frontiers: "prefix1",
     start: 0,
     end: 2,
   });
-  assert.equal(sent[3].version, "prefix1");
+  assert.equal(sent[3].frontiers, "prefix1");
   assert.equal(sent[3].quote, "tw");
   assert.equal(sent[4].annotation_id, "server-id");
   assert.deepEqual(
@@ -172,7 +175,7 @@ test("conflicting seed is retained without publishing dependent edits", async ()
         request: async () => ({
           document_id: "d",
           text: "other",
-          version: "v",
+          frontiers: "v",
         }),
       },
       () => {},

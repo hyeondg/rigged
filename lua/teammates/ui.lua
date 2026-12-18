@@ -86,13 +86,13 @@ function M.error(message)
 end
 
 function M.thread_history(head, ancestry, history)
-  local lines = { 'Thread ' .. head.thread_id, 'Version ' .. head.version, '', 'Fork ancestry · nearest first' }
+  local lines = { 'Thread ' .. head.thread_id, 'Frontiers ' .. head.frontiers, '', 'Fork ancestry · nearest first' }
   if #ancestry.items == 0 then
     table.insert(lines, 'Primary thread')
   end
   for _, edge in ipairs(ancestry.items) do
     table.insert(lines, 'Parent ' .. edge.parent.thread_id)
-    table.insert(lines, '  Fork point ' .. edge.parent.version)
+    table.insert(lines, '  Fork point ' .. edge.parent.frontiers)
     table.insert(lines, '  Inherited changes ' .. edge.inherited_through)
   end
   if not ancestry.done then

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 pub(super) struct AnchoredRange {
     pub(super) document_id: DocumentId,
     path: PathBuf,
-    version: Version,
+    thread_id: ThreadId,
+    #[serde(with = "protocol::frontiers")]
+    frontiers: Frontiers,
     #[serde(flatten)]
     pub(super) bytes: Range<usize>,
     pub(super) quote: String,
@@ -31,7 +33,8 @@ impl ThreadView<'_> {
         Ok(AnchoredRange {
             document_id: view.id,
             path: view.path.clone(),
-            version: Version::current(self.id(), doc),
+            thread_id: self.id(),
+            frontiers: doc.state_frontiers(),
             bytes: range,
             quote,
             anchors,
@@ -49,11 +52,11 @@ pub(super) fn validate_anchored_range(
     if range.bytes.start > range.bytes.end || range.bytes.len() != range.quote.len() {
         bail!("invalid_params: invalid original annotation range");
     }
-    let id = range.version.thread_id().to_string();
-    if range.version.thread_id() != workspace.primary_thread_id()
+    let id = range.thread_id.to_string();
+    if range.thread_id != workspace.primary_thread_id()
         && !read_record(doc, "identity", &id)?.is_some_and(|v| v["thread_id"] == id)
     {
-        bail!("workspace_mismatch: annotation version is outside this thread lineage");
+        bail!("workspace_mismatch: annotation frontiers are outside this thread lineage");
     }
     range.anchors.validate(
         &doc.get_text(text_root(&range.document_id.to_string())),
@@ -95,7 +98,7 @@ impl ThreadView<'_> {
         };
         Ok(
             json!({"status":status,"document_id":range.document_id,"path":view.path,
-        "version":Version::current(self.id(),doc),"start":bytes.start,"end":bytes.end,"quote":quote,
+        "frontiers":protocol::encode_frontiers(&doc.state_frontiers()),"start":bytes.start,"end":bytes.end,"quote":quote,
         "original_characters":projection.original_count,"surviving_original_characters":projection.surviving_count}),
         )
     }

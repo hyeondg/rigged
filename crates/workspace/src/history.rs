@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use protocol::{DeltaId, ThreadId, Version};
+use protocol::{DeltaId, Frontiers, ThreadId};
 use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 
@@ -25,50 +25,72 @@ pub(super) fn append_delta(
 }
 
 impl WorkspaceStore {
-    pub(super) fn load_deltas(&self, origin: &Version, head: &Version) -> Result<Vec<Delta>> {
-        let id = origin.thread_id();
+    pub(super) fn load_deltas(
+        &self,
+        id: ThreadId,
+        origin: &Frontiers,
+        doc: &loro::LoroDoc,
+    ) -> Result<Vec<Delta>> {
         let mut query = self.connection.prepare_cached(
             "SELECT d.position,d.delta_id,d.metadata,d.content_changed,
-                    c.op_id,c.method,c.before_version,c.after_version
+                    c.op_id,c.method,c.before_frontiers,c.after_frontiers,c.branch_id
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE d.thread_id=? ORDER BY d.position",
         )?;
+        let branch = (id != self.workspace_id.primary_thread_id()).then(|| id.to_string());
         let mut rows = query.query([id.to_string()])?;
         let mut deltas: Vec<Delta> = Vec::new();
         while let Some(row) = rows.next()? {
             let metadata: DeltaMetadata = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            let before = deltas.last().map_or(origin, Delta::version);
-            let version = Version::parse_for_thread(row.get_ref(7)?.as_str()?, id)?;
+            let before = deltas.last().map_or(origin, Delta::frontiers);
+            let frontiers = protocol::decode_frontiers(row.get_ref(7)?.as_str()?)?;
             ensure!(
                 row.get::<_, i64>(0)? == i64::try_from(deltas.len())? + 1
                     && row.get_ref(1)?.as_str()? == metadata.delta_id.to_string()
                     && delta_id(id, row.get_ref(4)?.as_str()?) == metadata.delta_id
                     && row.get_ref(5)?.as_str()? == metadata.method.as_str()
-                    && row.get_ref(6)?.as_str()? == before.to_string()
-                    && metadata
-                        .base_version
-                        .as_ref()
-                        .is_some_and(|base| base.thread_id() == id)
-                    && metadata
-                        .authored_version
-                        .as_ref()
-                        .is_some_and(|authored| authored.thread_id() == id),
+                    && row.get_ref(6)?.as_str()? == protocol::encode_frontiers(before)
+                    && row.get_ref(8)?.as_str_or_null()? == branch.as_deref(),
                 "storage: inconsistent Delta history"
+            );
+            // An offline edit can be concurrent with the previous publication.
+            // Both its base and its authored result must lie inside this branch.
+            let base = metadata
+                .base_frontiers
+                .as_ref()
+                .context("storage: missing Delta base")?;
+            let authored = metadata
+                .authored_frontiers
+                .as_ref()
+                .context("storage: missing authored frontiers")?;
+            let covers = |start: &Frontiers, end: &Frontiers| {
+                matches!(
+                    doc.cmp_frontiers(start, end),
+                    Ok(Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
+                )
+            };
+            ensure!(
+                covers(origin, base)
+                    && covers(base, authored)
+                    && covers(authored, &frontiers)
+                    && covers(before, &frontiers)
+                    && before != &frontiers,
+                "storage: invalid Delta frontiers"
             );
             deltas.push(Delta {
                 metadata,
-                version,
+                frontiers,
                 content_changed: row.get(3)?,
             });
         }
         ensure!(
-            deltas.last().map_or(origin, Delta::version) == head,
+            deltas.last().map_or(origin, Delta::frontiers) == &doc.state_frontiers(),
             "storage: Delta history differs from Thread head"
         );
         Ok(deltas)
     }
 
-    pub(super) fn thread_origin(&self, id: ThreadId) -> Result<Version> {
+    pub(super) fn thread_origin(&self, id: ThreadId) -> Result<Frontiers> {
         let token: String = if id == self.workspace_id.primary_thread_id() {
             self.connection.query_row(
                 "SELECT origin FROM workspace_state WHERE singleton=1",
@@ -82,30 +104,33 @@ impl WorkspaceStore {
                 |row| row.get(0),
             )?
         };
-        Version::parse_for_thread(&token, id)
+        protocol::decode_frontiers(&token)
     }
 
-    pub(super) fn parent_checkout(&self, id: ThreadId, delta: Option<DeltaId>) -> Result<Version> {
+    pub(super) fn parent_checkout(
+        &self,
+        id: ThreadId,
+        delta: Option<DeltaId>,
+    ) -> Result<Frontiers> {
         let Some(delta) = delta else {
             return self.thread_origin(id);
         };
         let token: String = self.connection.query_row(
-            "SELECT c.after_version FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
+            "SELECT c.after_frontiers FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE d.thread_id=? AND d.delta_id=?",
             params![id.to_string(),delta.to_string()],|row| row.get(0),
         ).context("storage: unknown parent Delta")?;
-        Version::parse_for_thread(&token, id)
+        protocol::decode_frontiers(&token)
     }
 
-    pub(super) fn history_at(&self, version: &Version) -> Result<History> {
-        let mut id = version.thread_id();
-        let mut length = if *version == self.thread_origin(id)? {
+    pub(super) fn history_at(&self, mut id: ThreadId, frontiers: &Frontiers) -> Result<History> {
+        let mut length = if *frontiers == self.thread_origin(id)? {
             0
         } else {
             self.connection.query_row(
                 "SELECT d.position FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
-                 WHERE d.thread_id=? AND c.after_version=?",
-                params![id.to_string(),version.to_string()], |row|row.get(0),
+                 WHERE d.thread_id=? AND c.after_frontiers=?",
+                params![id.to_string(),protocol::encode_frontiers(frontiers)], |row|row.get(0),
             ).context("storage: unknown Thread checkpoint")?
         };
         let mut segments = Vec::new();
@@ -179,7 +204,7 @@ impl History {
             .context("storage: missing Thread")?
             .thread_id;
         let mut query = connection.prepare_cached(
-            "SELECT d.position,d.metadata,c.before_version,c.after_version,i.candidate_id
+            "SELECT d.position,d.metadata,c.before_frontiers,c.after_frontiers,i.candidate_id
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              LEFT JOIN integrations i USING(delta_id)
              WHERE d.thread_id=? AND d.position>? AND d.position<=? ORDER BY d.position",
@@ -208,8 +233,8 @@ impl History {
                     item["candidate_id"] = candidate.into();
                 }
                 item["sequence"] = next.into();
-                item["before_version"] = row.get::<_, String>(2)?.into();
-                item["after_version"] = row.get::<_, String>(3)?.into();
+                item["before_frontiers"] = row.get::<_, String>(2)?.into();
+                item["after_frontiers"] = row.get::<_, String>(3)?.into();
                 item["inherited"] = (origin != selected).into();
                 item["origin_thread_id"] = origin.to_string().into();
                 items.push(item);

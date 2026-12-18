@@ -85,12 +85,12 @@ impl Service {
         Ok(())
     }
 
-    async fn file_memory(&mut self, thread: &str, file: &str, version: &str) -> Result<Value> {
+    async fn file_memory(&mut self, thread: &str, file: &str, frontiers: &str) -> Result<Value> {
         self.provider
             .query(
                 thread,
                 "_teammates/memory.for_file",
-                json!({"file_id":file,"version":version}),
+                json!({"file_id":file,"frontiers":frontiers}),
             )
             .await
     }
@@ -143,13 +143,17 @@ impl Service {
         fork: Option<&store::StagedFork>,
     ) -> Result<store::WorkspaceCapture> {
         // A staged child shares the parent's text but has its own initial checkpoint.
-        let version = match fork {
-            Some(child) => protocol::Version::parse(string(child.receipt(), "version")?)?,
-            None => document.version.clone(),
+        let (thread_id, frontiers) = match fork {
+            Some(child) => (
+                protocol::ThreadId::parse(string(child.receipt(), "thread_id")?, "thread_id")?,
+                protocol::decode_frontiers(string(child.receipt(), "frontiers")?)?,
+            ),
+            None => (document.thread_id, document.frontiers.clone()),
         };
         Ok(store::WorkspaceCapture {
             document_id: document.id,
-            version,
+            thread_id,
+            frontiers,
             path: protocol::ProjectPath::try_from(document.path_str()?.to_owned())?,
             text: document.text(),
         })
@@ -161,7 +165,7 @@ impl Service {
             let context = self.store.run_context(&proposal.run_id)?;
             value["thread_id"] = context["thread_id"].clone();
             value["document_id"] = context["file_id"].clone();
-            value["base_version"] = context["version"].clone();
+            value["base_frontiers"] = context["frontiers"].clone();
             value["mode"] = "review".into();
         }
         Ok(value)
@@ -286,7 +290,9 @@ impl Service {
                 && head["thread_id"] == self.provider.attachment["thread_id"],
             "workspace_mismatch: provider changed identity"
         );
-        if head["version"] != self.workspace.primary().current_version().to_string() {
+        if head["frontiers"]
+            != protocol::encode_frontiers(&self.workspace.primary().current_frontiers())
+        {
             self.workspace = Workspace::observe(&self.db, &self.root)?;
         }
         self.workspace.clear_observed_branches()?;
@@ -307,12 +313,13 @@ impl Service {
             );
             let (agent_id, _) = self.selected_agent(
                 input,
-                &["annotation_id", "observed_version", "mode", "thread_id"],
+                &["annotation_id", "observed_frontiers", "mode", "thread_id"],
             )?;
             self.workspace.primary().check_thread_scope(input)?;
             let id = string(input, "annotation_id")?;
-            let version = self.workspace.primary().current_version().to_string();
-            let seed = json!({"annotation_id":id,"version":version});
+            let frontiers =
+                protocol::encode_frontiers(&self.workspace.primary().current_frontiers());
+            let seed = json!({"annotation_id":id,"frontiers":frontiers});
             let annotation = self
                 .provider
                 .query(&thread, "_teammates/annotation.read", seed.clone())
@@ -345,7 +352,7 @@ impl Service {
                 .await?;
             let task = json!({
                 "actor_id": agent_id,
-                "version": version,
+                "frontiers": frontiers,
                 "file_id": string(target,"document_id")?,
                 "prompt": string(&annotation,"body")?
             });
@@ -368,11 +375,11 @@ impl Service {
         let (actor, _) =
             self.selected_agent(input, &["thread_id", "selection", "prompt", "source_hash"])?;
         let file = string(seed, "document_id")?;
-        let version = string(seed, "version")?;
+        let frontiers = string(seed, "frontiers")?;
         let document = self
             .workspace
             .thread(thread)?
-            .document(file, Some(version))?;
+            .document(file, Some(frontiers))?;
         ensure!(
             input
                 .get("source_hash")
@@ -385,7 +392,7 @@ impl Service {
             .await?;
         let task = json!({
             "actor_id": actor,
-            "version": version,
+            "frontiers": frontiers,
             "file_id": file,
             "prompt": string(input,"prompt")?
         });

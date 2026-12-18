@@ -110,8 +110,8 @@ A [Thread](../../crates/workspace/src/thread.rs) owns its Loro document,
 local Deltas and undo state. The latest Delta marked `content_changed`
 selects the content frontier. If none exists the Thread uses its origin.
 The [ThreadSnapshot](../../crates/workspace/src/projection.rs) at that
-frontier can be reconstructed from the Loro document. Its immutable `origin` combines the routing UUID and starting
-Loro frontiers. In this example the child’s origin is C0 and its parent
+frontier can be reconstructed from the Loro document. The Thread stores its routing UUID once. Its immutable `origin` contains only Loro frontiers.
+In this example the child’s origin is C0 and its parent
 link identifies P2. Solid arrows show local snapshot order. The dashed link records ancestry. The child origin has
 no local predecessor. Follow the immutable parent pin to continue traversal.
 
@@ -134,14 +134,13 @@ verifying the content and file metadata against the child's own checkout.
 Suppose B forks from A at A4, then C forks from B at B2. A later edit advances
 B to B3. C still integrates into B using B2 as the base. C's first checkout
 includes a new native marker, so it has a different frontier from B2 even if
-all file contents agree. A copy of B2 relabelled with C's UUID would pass a
-scope check alone.
+all file contents agree. Looking up B2 on C must fail the lower-bound check despite the retained parent operations.
 
 | Priority | Invariant and change | Risk |
 | --- | --- | --- |
-| P0 | Derive `Thread::id()` from `origin.thread_id()`. `stage_fork` creates the UUID and `persist` validates the origin before writing the head. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
+| P0 | Store `id: ThreadId` once per Thread. `stage_fork` creates the UUID and `persist` validates the origin before writing the head. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
 | P0 | Keep `parent_id` and `parent_delta_id` together on the fork. Staging writes the parent ID and optional Delta ID into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
-| P0 | Capture `origin: Version` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. A Thread ID check alone admits relabelled frontiers. |
+| P0 | Capture `origin: Frontiers` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. A Thread ID check alone admits relabelled frontiers. |
 | P0 | Derive `inherited_through` from the local log ranges at the pinned ancestor checkouts. A child stores only its direct parent link. | A later parent edit must stay out of a child. A global sequence includes unrelated Threads. |
 | P1 | Consolidate edge decoding in `parent_of`. Parent ordinals decrease toward the primary. On first load, `validate_lineage` checks every native marker against the stored edge and rejects missing or extra markers before caching. | A cold load reads one edge per generation. It opens no ancestor snapshots. Previously tolerated inconsistent snapshots can now fail to open. |
 | P1 | Keep the transaction boundary. `fork_thread` checks the operation fingerprint and replays an existing receipt before resolving an omitted version. `StagedFork::persist` lets a caller publish a dependent run and its fork atomically. | Re-resolving the head on retry can create a second fork at a different base. Separate commits can leave a partial run. |
@@ -153,12 +152,12 @@ scope check alone.
 | --- | --- |
 | Browse | Use [Workspace::request](../../crates/workspace/src/workspace.rs). `thread.list` is workspace-wide and rejects a thread selector. `thread.read` returns the latest revision, including service records. `thread.children` lists direct descendants. For `thread.ancestry`, pass the returned `next` as the next `thread_id`. These queries read SQLite without loading child documents. |
 | Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `WorkspaceSession::cursor` is for workspace change delivery, a separate sequence. |
-| Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally a published `version`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
+| Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally the published `frontiers`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
 | Open state | `Workspace::primary()`, `thread(id)` and `child(id)` return a `ThreadView`. Use `edit_primary()` or `select(id)` for a write session. `WorkspaceSession::request_child` dispatches a supported operation on a bound child. |
 | Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` returns the direct parent ID and optional Delta ID, or `None` for the primary. |
-| Walk snapshots | Start at `Thread::head_version()`. Use `Thread::snapshot()` for an independent reconstruction or `ThreadView::cached_snapshot()` for a shared snapshot. Resolve each `Thread::previous_version(&version)` with `Thread::snapshot_at(&version)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
+| Walk snapshots | Start at `Thread::head_frontiers()`. Use `Thread::snapshot()` for an independent reconstruction or `ThreadView::cached_snapshot()` for a shared snapshot. Resolve each `Thread::previous_frontiers(&frontiers)` with `Thread::snapshot_at(&frontiers)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
 | Inspect a node | `ThreadSnapshot::documents()` includes retired and disputed documents. `unambiguous_documents()` selects active files with unique paths. `annotation_bindings()` yields active file and annotation pairs. |
-| Read an exact revision | Use `Thread::current_version()` for receipts and write preconditions. `ThreadView::document(id, version)` and `documents(version)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. Save `view.identifier()` and reopen it with `thread.document_at(&pin)`. `ThreadView::annotations_in` takes the view's version and a UTF-8 byte range. |
+| Read an exact revision | Use `Thread::current_frontiers()` for receipts and write preconditions. `ThreadView::document(id, frontiers)` and `documents(frontiers)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. Save `view.identifier()` and reopen it with `thread.document_at(&pin)`. `ThreadView::annotations_in` takes the view's version and a UTF-8 byte range. |
 
 ### Authority and authorship
 
@@ -178,8 +177,9 @@ Every admitted text edit, file creation, rename, retirement, message, reply, cor
 struct Delta {
     id: DeltaId,
     author: ActorId,
-    thread_id: ThreadId,
-    base_version: Version,
+    base_frontiers: Frontiers,
+    authored_frontiers: Frontiers,
+    frontiers: Frontiers,
     cause: Option<DeltaId>,
     run: Option<RunId>,
     evidence: Vec<EvidenceRef>,
@@ -194,9 +194,9 @@ enum Change {
     Decision(ReviewDecision),
     Integrate {
         source_thread_id: ThreadId,
-        source_version: Version,
+        source_frontiers: Frontiers,
         base_thread_id: ThreadId,
-        base_version: Version,
+        base_frontiers: Frontiers,
         patch: PatchId,
     },
     Revert { target: DeltaId, inverse: PatchId },
@@ -206,8 +206,8 @@ enum Change {
 
 - Derive one `DeltaId` from the Thread ID and operation key per committed mutation. The durable receipt identifies the Delta and its resulting version.
 - Keep `op_id` for idempotent admission. Qualify it with the authenticated writer, client journal and Thread. Bind it to a canonical fingerprint of public intent. A lost acknowledgement returns the stored receipt. Reuse with different input fails.
-- `base` describes the view the Actor used. It can be older than the server head. Record the native operation ranges, the authored result, and the integrated before/after versions in a receipt outside the change itself. This avoids a version token referring to its own encoded bytes. A frontier may cover several concurrent tips.
-- Use an initial seed record per file with retained bytes or a verified retrievable blob, content hash, encoding and optional Git OID. A root seed has no predecessor and is stored in the genesis record outside the ordinary Delta stream. A fork pins the parent Thread and optional local Delta and issues a child-scoped initial token. Subsequent writes use the child token.
+- The enclosing Thread supplies the ID for all three frontier sets. `base_frontiers` describes the source checkout. `authored_frontiers` records the result before publication, which can exclude concurrent edits. `frontiers` identifies the merged result after the owner commits operation metadata. A history page derives `before_frontiers` from the previous publication or the Thread origin.
+- Use an initial seed record per file with retained bytes or a verified retrievable blob, content hash, encoding and optional Git OID. A root seed has no predecessor and is stored in the genesis record outside the ordinary Delta stream. A fork pins the parent Thread and optional local Delta and commits a new marker. Subsequent writes use the child ID and its own frontiers.
 - A causal predecessor, an explicit reason and a search correlation are different evidence. A message can motivate an edit even if many other changes were visible. Record `cause` for that explicit link. Never infer causation from a timestamp, similarity score or SQLite sequence.
 
 ### Admission and convergence
@@ -299,7 +299,7 @@ Use a hash map for the active view. Keep a secondary multimap for discovery and 
 ```rust
 struct MemoryView {
     thread_id: ThreadId,
-    version: Version,
+    frontiers: Frontiers,
     by_file: HashMap<FileId, ThreadRef>,
     related: HashMap<FileId, BTreeSet<ThreadId>>,
     by_thread: HashMap<ThreadId, BTreeSet<FileId>>,
@@ -308,7 +308,7 @@ struct MemoryView {
 
 `by_file` returns the active branch binding, including an inherited, unchanged file. `related` records meaningful associations such as edits, anchored Discussions, citations and integrations. It need not index every untouched file of every fork. `by_thread` reverses those associations. Enumerate the entire file tree from the Worktree catalog. Keep the reason, version interval and supporting Delta IDs in persistent rows behind the maps.
 
-1. Resolve a path in `(WorkspaceId, ThreadId, Version, RootId)` to a File ID. If identity is ambiguous, return candidates. A query by ID bypasses path resolution. An old path can be searched historically but must never select a newly created file by accident.
+1. Resolve a path in `(WorkspaceId, ThreadId, Frontiers, RootId)` to a File ID. If identity is ambiguous, return candidates. A query by ID bypasses path resolution. An old path can be searched historically but must never select a newly created file by accident.
 2. Return the active Thread, visible Discussion spans, last relevant edits, original evidence, other permitted associations and a continuation token. With no active Thread, return the sole authorized match or ask the client to select among matches. Never pick a branch by latest activity.
 3. Expected hash lookup cost is constant after resolution. Listing `k` related associations costs at least `O(k)`. Construct maps lazily per pinned view, bound them by memory and authorize each dereference, including cached results.
 
@@ -350,7 +350,7 @@ Suppose File `F7` moved from `src/client.rs` to `src/transport.rs`. A later file
   "method": "memory.for_file",
   "params": {
     "thread_id": "T0",
-    "version": "v14",
+    "frontiers": "v14",
     "file_id": "F7"
   }
 }
@@ -361,7 +361,7 @@ Suppose File `F7` moved from `src/client.rs` to `src/transport.rs`. A later file
   "method": "memory.related",
   "params": {
     "thread_id": "T0",
-    "version": "v14",
+    "frontiers": "v14",
     "query": "why did cancellation disable retries?",
     "scope": "active",
     "limit": 5
@@ -373,12 +373,12 @@ Suppose File `F7` moved from `src/client.rs` to `src/transport.rs`. A later file
 {
   "file_id": "F7",
   "thread_id": "T0",
-  "version": "v14",
+  "frontiers": "v14",
   "path": "src/transport.rs",
   "match": ["symbol:retry_request", "discussion:A", "decision:M"],
   "evidence": [
-    { "delta_id": "D", "version": "v8", "path": "src/client.rs", "actor_id": "reviewer" },
-    { "delta_id": "M", "version": "v9", "discussion_id": "A", "actor_id": "mina" }
+    { "delta_id": "D", "frontiers": "v8", "path": "src/client.rs", "actor_id": "reviewer" },
+    { "delta_id": "M", "frontiers": "v9", "discussion_id": "A", "actor_id": "mina" }
   ],
   "decision_status": "accepted"
 }
@@ -557,7 +557,7 @@ Only the owner records execution facts, integrations, grants and approvals. A ne
     "op_id": "journal-42-run-7",
     "task_id": "task-7",
     "thread_id": "T1",
-    "version": "v-child-4",
+    "frontiers": "v-child-4",
     "session_id": "session-9",
     "limits": { "max_model_calls": 8, "max_tool_calls": 16 }
   }
@@ -655,7 +655,7 @@ Treat native Loro history as authoritative for file contents and shared records.
 
 The [store](../../crates/store/README.md#opening-a-database) checks the SQLite
 and workspace versions separately. Back up the stopped database and editor
-journals before upgrading. Workspace schema 10 requires a new database and journals. Opening a database must never dispatch agent requests.
+journals before upgrading. Workspace schema 11 requires a new database and journals. Opening a database must never dispatch agent requests.
 
 
 ### Synchronization and editor experience

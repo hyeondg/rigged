@@ -82,7 +82,7 @@ class TreeSitterTests(unittest.TestCase):
         code = "fn configured(value: i32) -> i32 { value + 1 }\n"
         document = self.open(client, "extensionless", code)
         self.assertEqual(self.parsed(client, document)["index_status"], "unconfigured")
-        version = client.request("workspace.status")["version"]
+        frontiers = client.request("workspace.status")["frontiers"]
         bound = client.request(
             "semantic.bind",
             {"document_id": document["document_id"], "language": "rust"},
@@ -100,13 +100,13 @@ class TreeSitterTests(unittest.TestCase):
             code[function["body_range"]["start"] : function["body_range"]["end"]],
             "{ value + 1 }",
         )
-        self.assertEqual(client.request("workspace.status")["version"], version)
+        self.assertEqual(client.request("workspace.status")["frontiers"], frontiers)
         unknown = client.request(
             "semantic.bind",
             {"document_id": document["document_id"], "language": "not-installed"},
         )
         self.assertEqual(unknown["index_status"], "unconfigured")
-        self.assertEqual(client.request("workspace.status")["version"], version)
+        self.assertEqual(client.request("workspace.status")["frontiers"], frontiers)
         client.close()
         client = self.connect(config)
         self.assertEqual(
@@ -251,7 +251,7 @@ class TreeSitterTests(unittest.TestCase):
         creation = {
             "op_id": str(uuid.uuid4()),
             "document_id": document["document_id"],
-            "version": document["version"],
+            "frontiers": document["frontiers"],
             "start": 0,
             "end": len(code.encode()),
             "body": "Explain this function.",
@@ -260,13 +260,13 @@ class TreeSitterTests(unittest.TestCase):
         }
         annotation = client.request("annotation.create", creation)
         evidence = annotation["semantic"]
-        original_version = annotation["version"]
+        original_frontiers = annotation["frontiers"]
         client.request(
             "document.edit",
             {
                 "op_id": str(uuid.uuid4()),
                 "document_id": document["document_id"],
-                "base_version": document["version"],
+                "base_frontiers": document["frontiers"],
                 "edits": [{"start": 0, "end": 0, "text": "// later\n"}],
             },
         )
@@ -287,7 +287,10 @@ class TreeSitterTests(unittest.TestCase):
         self.assertEqual(current["semantic_resolution"]["status"], "present")
         historical = client.request(
             "annotation.read",
-            {"annotation_id": annotation["annotation_id"], "version": original_version},
+            {
+                "annotation_id": annotation["annotation_id"],
+                "frontiers": original_frontiers,
+            },
         )
         self.assertEqual(historical["semantic_resolution"]["targets"][0]["quote"], code)
         self.assertEqual(historical["semantic_resolution"]["targets"][0]["start"], 0)

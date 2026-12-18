@@ -209,7 +209,7 @@ local function start(target, prompt)
           return ui.error('The file changed. Request another review.')
         end
         local params =
-          { actor_id = actor.actor_id, op_id = operation(), thread_id = scope.thread_id, version = scope.version, file_id = target.file, prompt = prompt }
+          { actor_id = actor.actor_id, op_id = operation(), thread_id = scope.thread_id, frontiers = scope.frontiers, file_id = target.file, prompt = prompt }
         if actor.coordinated then
           params.limits = { max_delegations = 3 }
           params.delegate_drafts_only = true
@@ -220,9 +220,9 @@ local function start(target, prompt)
         end)
       end
       if actor.coordinated then
-        launch({ thread_id = target.thread, version = target.version })
+        launch({ thread_id = target.thread, frontiers = target.frontiers })
       else
-        request(target, 'thread.fork', { op_id = operation(), version = target.version }, launch)
+        request(target, 'thread.fork', { op_id = operation(), frontiers = target.frontiers }, launch)
       end
     end)
   end)
@@ -421,11 +421,11 @@ function M.open(state, buf, prompt, manage)
       return
     end
     request(target, 'thread.read', {}, function(head)
-      target.thread, target.version = head.thread_id, head.version
+      target.thread, target.frontiers = head.thread_id, head.frontiers
       if manage then
         responsibilities(target, { { label = 'New responsibility' } }, 0)
       elseif prompt then
-        request(target, 'document.read', { document_id = target.file, version = head.version }, function(pinned)
+        request(target, 'document.read', { document_id = target.file, frontiers = head.frontiers }, function(pinned)
           if not current(target) then
             return
           end

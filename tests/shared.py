@@ -215,7 +215,7 @@ class DebugServer(unittest.TestCase):
                                 "annotation.create",
                                 op_id=fixture_uuid("note"),
                                 document_id=doc["document_id"],
-                                version=doc["version"],
+                                frontiers=doc["frontiers"],
                                 start=0,
                                 end=1,
                                 body="local",
@@ -314,7 +314,7 @@ class Shared(unittest.TestCase):
             "annotation.create",
             op_id=fixture_uuid("new-note"),
             document_id=self.doc,
-            version=view["version"],
+            frontiers=view["frontiers"],
             start=0,
             end=2,
             body="Suggest an edit",
@@ -406,7 +406,7 @@ class Shared(unittest.TestCase):
             "document.replace",
             op_id=fixture_uuid("edit"),
             document_id=self.doc,
-            base_version=view["version"],
+            base_frontiers=view["frontiers"],
             text="new",
         )
         while True:
@@ -433,14 +433,14 @@ class Shared(unittest.TestCase):
         view = self.open()
         parent = self.b.call("thread.read")
         child = self.a.call(
-            "thread.fork", op_id=fixture_uuid("fork"), version=view["version"]
+            "thread.fork", op_id=fixture_uuid("fork"), frontiers=view["frontiers"]
         )
         self.a.call(
             "document.replace",
             thread_id=child["thread_id"],
             op_id=fixture_uuid("edit"),
             document_id=self.doc,
-            base_version=child["version"],
+            base_frontiers=child["frontiers"],
             text="child\n",
         )
         scope = dict(thread_id=parent["thread_id"])
@@ -474,7 +474,7 @@ class Shared(unittest.TestCase):
         view = self.open()
         original = self.a.call("workspace.subscribe")
         child = self.a.call(
-            "thread.fork", op_id=fixture_uuid("fork"), version=view["version"]
+            "thread.fork", op_id=fixture_uuid("fork"), frontiers=view["frontiers"]
         )
         scope = {"thread_id": child["thread_id"]}
         editor = Client(self.path, "editor", **scope)
@@ -493,7 +493,7 @@ class Shared(unittest.TestCase):
             "sequence": 1,
             "before_hash": sha("abc\n"),
             "after_hash": sha("a!bc\n"),
-            "base_version": child["version"],
+            "base_frontiers": child["frontiers"],
             "edits": [{"start": 1, "end": 1, "text": "!"}],
         }
         result = self.b.call("document.edit_local", **command)
@@ -522,7 +522,7 @@ class Shared(unittest.TestCase):
         self.assertIn("thread_memory", self.a.hello["capabilities"])
         root = self.a.call("thread.read")
         child = self.a.call(
-            "thread.fork", op_id=fixture_uuid("fork"), version=view["version"]
+            "thread.fork", op_id=fixture_uuid("fork"), frontiers=view["frontiers"]
         )
         scope = {"thread_id": child["thread_id"]}
         editor = Client(self.path, "child", **scope)
@@ -533,16 +533,19 @@ class Shared(unittest.TestCase):
             **scope,
             op_id=fixture_uuid("child-note"),
             document_id=self.doc,
-            version=child["version"],
+            frontiers=child["frontiers"],
             start=0,
             end=2,
             body="restricted evidence",
         )
-        private = dict(thread_id=child["thread_id"], version=note["version"])
+        private = dict(thread_id=child["thread_id"], frontiers=note["frontiers"])
         self.assertEqual(self.a.call("memory.related", query="restricted")["items"], [])
         self.assertEqual(
             editor.call(
-                "memory.related", **scope, version=child["version"], query="restricted"
+                "memory.related",
+                **scope,
+                frontiers=child["frontiers"],
+                query="restricted",
             )["items"],
             [],
         )
@@ -560,7 +563,9 @@ class Shared(unittest.TestCase):
                 "memory.for_thread",
                 **scope,
                 scope="selected",
-                threads=[dict(thread_id=root["thread_id"], version=root["version"])],
+                threads=[
+                    dict(thread_id=root["thread_id"], frontiers=root["frontiers"])
+                ],
             )
         both = self.a.call(
             "memory.for_file", file_id=self.doc, scope="selected", threads=[private]
@@ -601,7 +606,7 @@ echo octo-test
         create = dict(
             op_id=fixture_uuid("note"),
             document_id=self.doc,
-            version=view["version"],
+            frontiers=view["frontiers"],
             start=0,
             end=1,
             body="Why?",
@@ -662,7 +667,7 @@ echo octo-test
             return self.a.call(
                 "annotation.create",
                 document_id=self.doc,
-                version=view["version"],
+                frontiers=view["frontiers"],
                 start=start,
                 end=start + 1,
                 body=body,
@@ -672,8 +677,8 @@ echo octo-test
         note = post("included", 0, "why a")
         for index in range(33):
             outside = post(f"outside-{index}", 2, "z" * 64000)
-        version = outside["version"]
-        seed = dict(version=version, document_id=self.doc, start=0, end=1)
+        frontiers = outside["frontiers"]
+        seed = dict(frontiers=frontiers, document_id=self.doc, start=0, end=1)
         page = self.b.call("context.selection", **seed)
         args = dict(
             thread_id=self.a.hello["primary_thread_id"],
@@ -704,7 +709,7 @@ echo octo-test
         self.b.call(
             "document.edit",
             document_id=self.doc,
-            base_version=version,
+            base_frontiers=frontiers,
             edits=[dict(start=0, end=1, text="X")],
             op_id=fixture_uuid("change"),
         )
@@ -744,7 +749,7 @@ echo octo-test
         edit = dict(
             op_id=fixture_uuid("replace"),
             document_id=created["document_id"],
-            base_version=created["version"],
+            base_frontiers=created["frontiers"],
             text="next",
         )
         posted = provider.request("_teammates/document.replace", edit)
@@ -847,7 +852,7 @@ echo octo-test
 
         client = attach()
         query = dict(
-            document_id=source["document_id"], version=target["version"], position=5
+            document_id=source["document_id"], frontiers=target["frontiers"], position=5
         )
         delay = self.root / "delay"
         waiting = self.root / "waiting"
@@ -869,7 +874,7 @@ echo octo-test
             "document.replace",
             op_id=fixture_uuid("update"),
             document_id=target["document_id"],
-            base_version=query["version"],
+            base_frontiers=query["frontiers"],
             text="fn run() {}",
         )
         delay.unlink()
@@ -880,7 +885,7 @@ echo octo-test
             client.request("_teammates/lsp.definition", query)["coverage"]["lsp"],
             "historical",
         )
-        query["version"] = edit["version"]
+        query["frontiers"] = edit["frontiers"]
         request = pause_lookup()
         replacement = attach()
         delay.unlink()
@@ -897,12 +902,12 @@ echo octo-test
         from acp import Client as AcpClient
 
         view = self.open()
-        seed = dict(document_id=self.doc, version=view["version"], start=1, end=3)
+        seed = dict(document_id=self.doc, frontiers=view["frontiers"], start=1, end=3)
         page = self.a.call("context.selection", **seed)
         self.b.call(
             "document.edit",
             document_id=self.doc,
-            base_version=view["version"],
+            base_frontiers=view["frontiers"],
             edits=[dict(start=0, end=3, text="xyz")],
             op_id=fixture_uuid("changed"),
         )
@@ -951,7 +956,7 @@ echo octo-test
         post = self.a.call(
             "annotation.create",
             document_id=self.doc,
-            version=view["version"],
+            frontiers=view["frontiers"],
             start=0,
             end=1,
             op_id=fixture_uuid("post"),
@@ -969,11 +974,11 @@ echo octo-test
         self.assertEqual(page["threads"][0]["id"], key)
         self.assertEqual(page["workspace_id"], self.a.hello["workspace_id"])
         more = context(
-            "--version", page["version"], "--offset", str(page["next_offset"])
+            "--frontiers", page["frontiers"], "--offset", str(page["next_offset"])
         )
         self.assertEqual(more["threads"], [])
         selection = context(
-            "--selection", self.doc, "0", "1", "--version", page["version"]
+            "--selection", self.doc, "0", "1", "--frontiers", page["frontiers"]
         )["selection"]
         self.assertEqual(selection["root"]["text"], "a")
         self.assertEqual(selection["threads"][0]["annotation_id"], key)
@@ -981,7 +986,9 @@ echo octo-test
             context("--focus", key)["selection"]["focus"]["annotation_id"], key
         )
         self.assertEqual(
-            context("--thread", key, "--version", post["version"])["thread"]["replies"],
+            context("--thread", key, "--frontiers", post["frontiers"])["thread"][
+                "replies"
+            ],
             [],
         )
         self.assertEqual(
@@ -992,11 +999,13 @@ echo octo-test
         )
         thread = context("--thread", key)["thread"]
         self.assertEqual(thread["original"]["quote"], "a")
-        self.assertEqual(thread["original"]["version"], view["version"])
+        self.assertEqual(thread["original"]["frontiers"], view["frontiers"])
         self.assertEqual(thread["comment"]["body"], "Keep this prefix?")
         self.assertEqual(thread["replies"][0]["body"], "Yes, for compatibility.")
         self.assertEqual(thread["resolution"]["targets"][0]["quote"], "a")
-        self.assertEqual(self.a.call("workspace.subscribe")["version"], page["version"])
+        self.assertEqual(
+            self.a.call("workspace.subscribe")["frontiers"], page["frontiers"]
+        )
 
     def test_merge(self):
         v = self.open()
@@ -1009,7 +1018,7 @@ echo octo-test
                 document_id=self.doc,
                 before_hash=sha("abc\n"),
                 after_hash=sha("a" + letter + "c\n"),
-                base_version=v["version"],
+                base_frontiers=v["frontiers"],
                 edits=[dict(start=1, end=2, text=letter)],
             )
 
@@ -1019,7 +1028,7 @@ echo octo-test
         self.assertCountEqual(y["text"], "aXYc\n")
         self.assertEqual(
             self.b.call(
-                "document.read", document_id=self.doc, version=y["authored_version"]
+                "document.read", document_id=self.doc, frontiers=y["authored_frontiers"]
             )["text"],
             "aYc\n",
         )
@@ -1068,7 +1077,7 @@ echo octo-test
         self.assertFalse(b["created"])
         p = dict(
             document_id=self.doc,
-            version=v["version"],
+            frontiers=v["frontiers"],
             start=0,
             end=1,
             op_id=fixture_uuid("post"),
@@ -1090,7 +1099,7 @@ echo octo-test
             op_id=fixture_uuid("resolve"),
             annotation_id=key,
             status="resolved",
-            observed_version=post["version"],
+            observed_frontiers=post["frontiers"],
         )
         self.assertEqual(result["status"], "open")
         events = self.a.call(
@@ -1113,7 +1122,7 @@ echo octo-test
             document_id=self.doc,
             before_hash=sha(v["text"]),
             after_hash=sha("!abc\n"),
-            base_version=v["version"],
+            base_frontiers=v["frontiers"],
             edits=[dict(start=0, end=0, text="!")],
         )
         self.assertEqual(
@@ -1127,7 +1136,7 @@ echo octo-test
                 "document.replace",
                 op_id=fixture_uuid("old"),
                 document_id=self.doc,
-                base_version=v["version"],
+                base_frontiers=v["frontiers"],
                 text="stale",
             )
 
@@ -1137,7 +1146,7 @@ echo octo-test
             "annotation.create",
             op_id=fixture_uuid("ann"),
             document_id=self.doc,
-            version=v["version"],
+            frontiers=v["frontiers"],
             body="review",
             start=0,
             end=1,
@@ -1150,8 +1159,8 @@ echo octo-test
                 document_id=self.doc,
                 start=n,
                 end=n + 1,
-                version=v["version"],
-                observed_version=ann["version"],
+                frontiers=v["frontiers"],
+                observed_frontiers=ann["frontiers"],
             )
         self.assertEqual(r["resolution"]["status"], "ambiguous")
         self.assertEqual(len(set(r["resolution"]["claim_ids"])), 2)
@@ -1163,8 +1172,8 @@ echo octo-test
                 document_id=self.doc,
                 start=0,
                 end=1,
-                version=v["version"],
-                observed_version=ann["version"],
+                frontiers=v["frontiers"],
+                observed_frontiers=ann["frontiers"],
                 supersedes=r["resolution"]["claim_ids"],
             )
         for c, name in [(self.a, "left"), (self.b, "right")]:
@@ -1173,7 +1182,7 @@ echo octo-test
                 op_id=fixture_uuid("move"),
                 document_id=self.doc,
                 path=name,
-                observed_version=v["version"],
+                observed_frontiers=v["frontiers"],
             )
         self.assertEqual(moved["path_candidates"], ["left", "right"])
         final = self.a.call(
@@ -1181,22 +1190,22 @@ echo octo-test
             op_id=fixture_uuid("pick"),
             document_id=self.doc,
             path="file",
-            observed_version=moved["version"],
+            observed_frontiers=moved["frontiers"],
         )
         self.a.call(
             "document.retire",
             document_id=self.doc,
             op_id=fixture_uuid("delete"),
-            base_version=final["version"],
+            base_frontiers=final["frontiers"],
         )
         new = self.b.call(
             "document.open", op_id=fixture_uuid("new"), path="file", text=""
         )
         self.assertNotEqual(new["document_id"], self.doc)
         self.assertEqual(
-            self.a.call("document.read", document_id=self.doc, version=v["version"])[
-                "text"
-            ],
+            self.a.call(
+                "document.read", document_id=self.doc, frontiers=v["frontiers"]
+            )["text"],
             "abc\n",
         )
 
@@ -1215,14 +1224,14 @@ echo octo-test
         self.assertEqual(
             adapter.request(
                 "_teammates/document.read",
-                {"document_id": self.doc, "version": v["version"]},
+                {"document_id": self.doc, "frontiers": v["frontiers"]},
             )["text"],
             v["text"],
         )
         anchor = self.a.call(
             "annotation.create",
             document_id=self.doc,
-            version=v["version"],
+            frontiers=v["frontiers"],
             op_id=fixture_uuid("p"),
             start=0,
             end=1,
@@ -1261,23 +1270,27 @@ echo octo-test
         )
         args = dict(
             op_id=fixture_uuid("p"),
-            version=v["version"],
+            frontiers=v["frontiers"],
             document_id=self.doc,
             start=0,
             end=1,
             body="hello",
         )
-        seed = dict(document_id=self.doc, version=v["version"], start=0, end=1)
+        seed = dict(document_id=self.doc, frontiers=v["frontiers"], start=0, end=1)
         before = self.a.call("context.selection", **seed)
         self.assertEqual(before["total"], 0)
         with self.assertRaisesRegex(ValueError, "simulated disk error"):
             self.b.call("annotation.create", **args)
-        self.assertEqual(self.a.call("workspace.subscribe")["version"], v["version"])
+        self.assertEqual(
+            self.a.call("workspace.subscribe")["frontiers"], v["frontiers"]
+        )
         self.assertEqual(self.a.call("context.selection", **seed), before)
         self.assertEqual(self.a.call("annotation.list")["annotations"], [])
         db.execute("DROP TRIGGER fail")
         note = self.b.call("annotation.create", **args)
-        after = self.a.call("context.selection", **{**seed, "version": note["version"]})
+        after = self.a.call(
+            "context.selection", **{**seed, "frontiers": note["frontiers"]}
+        )
         self.assertEqual(
             [item["annotation_id"] for item in after["threads"]],
             [note["annotation_id"]],
@@ -1297,7 +1310,7 @@ echo octo-test
                 self.b.call,
                 "annotation.create",
                 op_id=fixture_uuid("p"),
-                version=v["version"],
+                frontiers=v["frontiers"],
                 document_id=self.doc,
                 start=0,
                 end=1,
@@ -1306,7 +1319,10 @@ echo octo-test
             cursor = snapshot.result()
             key = post.result()["annotation_id"]
         pinned = self.a.call(
-            "workspace.page", version=cursor["version"], kind="annotations", offset=0
+            "workspace.page",
+            frontiers=cursor["frontiers"],
+            kind="annotations",
+            offset=0,
         )
         changes = self.a.call(
             "workspace.changes", stream_id=cursor["stream_id"], after=cursor["sequence"]
@@ -1321,7 +1337,7 @@ echo octo-test
                 "annotation.set_status",
                 op_id=fixture_uuid("s" + str(i)),
                 annotation_id=key,
-                observed_version=post.result()["version"],
+                observed_frontiers=post.result()["frontiers"],
                 status="open",
             )
         self.assertGreater(self.a.call("workspace.subscribe")["sequence"], 110)
@@ -1338,7 +1354,7 @@ echo octo-test
                 "annotation.create",
                 document_id=self.doc,
                 op_id=fixture_uuid("quote"),
-                version=v["version"],
+                frontiers=v["frontiers"],
                 start=0,
                 end=1,
                 quote="wrong",

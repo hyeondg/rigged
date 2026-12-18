@@ -58,7 +58,7 @@ pub struct Manager {
 struct Snapshot {
     operation: Method,
     root: PathBuf,
-    version: String,
+    frontiers: String,
     documents: BTreeMap<String, Arc<Document>>,
     uri: String,
     selection: ByteRange,
@@ -153,8 +153,8 @@ impl Manager {
             page["coverage"]["lsp"] = "unconfigured".into();
             return None;
         };
-        let version = page["version"].as_str()?;
-        if version != workspace.primary().current_version().to_string() {
+        let frontiers = page["frontiers"].as_str()?;
+        if frontiers != protocol::encode_frontiers(&workspace.primary().current_frontiers()) {
             page["coverage"]["lsp"] = "historical".into();
             return None;
         }
@@ -250,7 +250,7 @@ impl Manager {
         let snapshot = Snapshot {
             operation,
             root: workspace.root().to_path_buf(),
-            version: version.into(),
+            frontiers: frontiers.into(),
             documents,
             uri,
             selection,
@@ -296,7 +296,8 @@ impl Job {
 impl Completion {
     pub fn finish(mut self, workspace: &mut Workspace, semantics: &SemanticIndex) -> Value {
         let snapshot = &self.snapshot;
-        let status = if snapshot.version != workspace.primary().current_version().to_string()
+        let status = if snapshot.frontiers
+            != protocol::encode_frontiers(&workspace.primary().current_frontiers())
             || snapshot.documents.values().any(|doc| {
                 doc.path_str()
                     .and_then(|path| validate_source_path(workspace.root(), path))

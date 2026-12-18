@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::{DocumentId, Identifier, MAX_BUFFER_BYTES, Version};
+use protocol::{DocumentId, Frontiers, Identifier, MAX_BUFFER_BYTES, ThreadId};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,7 @@ pub(super) struct DocumentRecord {
 
 pub use coordinates::Edit;
 
-/// A shared [`Document`] paired with the thread version at which it was read.
+/// A shared [`Document`] paired with the thread frontiers at which it was read.
 ///
 /// Dereferences to the document. Cloning the view shares its buffer.
 /// A document can be shared by multiple workspace versions.
@@ -30,7 +30,8 @@ pub struct DocumentView {
     /// Snapshot shared with other readers.
     pub document: Arc<Document>,
     /// Checkout at which selections refer to this document. Serde emits its opaque token.
-    pub version: Version,
+    pub thread_id: ThreadId,
+    pub frontiers: Frontiers,
 }
 
 impl DocumentView {
@@ -38,7 +39,8 @@ impl DocumentView {
     pub fn identifier(&self) -> Identifier<DocumentId> {
         Identifier {
             uuid: self.id,
-            version: self.version.clone(),
+            thread_id: self.thread_id,
+            frontiers: self.frontiers.clone(),
         }
     }
 }
@@ -56,18 +58,20 @@ impl fmt::Debug for DocumentView {
         formatter
             .debug_struct("DocumentView")
             .field("id", &self.id)
-            .field("version", &self.version)
+            .field("thread_id", &self.thread_id)
+            .field("frontiers", &self.frontiers)
             .finish()
     }
 }
 
 impl Serialize for DocumentView {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut view = serializer.serialize_struct("DocumentView", 9)?;
+        let mut view = serializer.serialize_struct("DocumentView", 10)?;
         view.serialize_field("document_id", &self.id)?;
         view.serialize_field("path", &self.path)?;
         view.serialize_field("text", &format_args!("{}", self.rope()))?;
-        view.serialize_field("version", &self.version)?;
+        view.serialize_field("thread_id", &self.thread_id)?;
+        view.serialize_field("frontiers", &protocol::encode_frontiers(&self.frontiers))?;
         view.serialize_field("content_hash", &self.content_hash)?;
         view.serialize_field("byte_length", &self.byte_length())?;
         view.serialize_field("line_count", &self.line_count())?;
@@ -80,7 +84,7 @@ impl Serialize for DocumentView {
 /// An immutable text snapshot keyed by document ID across renames.
 ///
 /// Use [`Self::rope`] to avoid copying the entire buffer and [`Self::text_in`]
-/// for a validated selection. Use [`DocumentView`] to retain the thread version.
+/// for a validated selection. Use [`DocumentView`] to retain the thread frontiers.
 #[derive(Clone)]
 pub struct Document {
     /// Stable document identity, independent of the path and text.
@@ -132,12 +136,12 @@ impl Document {
     pub fn language_snapshot(
         &self,
         index: &semantic::SemanticIndex,
-        version: &str,
+        frontiers: &str,
     ) -> Result<semantic::BufferSnapshot<'_>> {
         index.snapshot(
             &self.id.to_string(),
             self.path_str()?,
-            version,
+            frontiers,
             self.snapshot(),
             &self.content_hash,
         )
@@ -206,10 +210,15 @@ impl Document {
         }))
     }
 
-    pub(super) fn view(self: &Arc<Self>, version: Version) -> DocumentView {
+    pub(super) fn view(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        frontiers: Frontiers,
+    ) -> DocumentView {
         DocumentView {
             document: Arc::clone(self),
-            version,
+            thread_id,
+            frontiers,
         }
     }
 }
@@ -240,7 +249,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&view.document, &head.document));
         let pin = view.identifier();
         assert_eq!(pin.uuid, head.id);
-        assert_ne!(pin.version, head.version);
+        assert_ne!(pin.frontiers, head.frontiers);
         assert_eq!(
             replica.workspace.primary().document_at(&pin)?.text(),
             view.text()
@@ -252,7 +261,7 @@ mod tests {
             serde_json::to_value(&view)?,
             json!({
                 "document_id":id, "path":"demo.txt", "path_candidates":["demo.txt"], "retired":false,
-                "text":"a한🙂\n", "version":file["version"], "content_hash":file["content_hash"],
+                "text":"a한🙂\n", "thread_id":view.thread_id,"frontiers":file["frontiers"], "content_hash":file["content_hash"],
                 "byte_length":9, "line_count":2
             })
         );
@@ -280,7 +289,7 @@ mod tests {
         let result = replica.workspace.request(
             Method::DocumentEdit,
             json!({
-                "op_id":Uuid::new_v4(),"document_id":id,"base_version":file["version"],
+                "op_id":Uuid::new_v4(),"document_id":id,"base_frontiers":file["frontiers"],
                 "edits":[{"start":8001,"end":8005,"text":"마지막"},{"start":1,"end":8,"text":"🙂\n"}]
             }),
         )?;
@@ -310,12 +319,12 @@ mod tests {
         let result = replica.workspace.request(
             Method::DocumentEdit,
             json!({
-                "op_id":Uuid::new_v4(), "document_id":id,"base_version":before.version,
+                "op_id":Uuid::new_v4(), "document_id":id,"base_frontiers":protocol::encode_frontiers(&before.frontiers),
                 "edits":[{"start":6,"end":6,"text":"\n"}]
             }),
         );
         assert!(result.is_err());
-        assert_eq!(replica.read(id).version, before.version);
+        assert_eq!(replica.read(id).frontiers, before.frontiers);
         assert_eq!(replica.read(id).text(), before.text());
         Ok(())
     }

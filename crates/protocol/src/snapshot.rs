@@ -1,4 +1,4 @@
-use super::{DocumentId, MAX_BUFFER_BYTES, SessionId, SnapshotId, Version};
+use super::{DocumentId, Frontiers, MAX_BUFFER_BYTES, SessionId, SnapshotId, ThreadId};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -45,7 +45,8 @@ pub struct Snapshot {
     pub session_id: SessionId,
     pub path: ProjectPath,
     pub document_id: DocumentId,
-    pub version: Version,
+    pub thread_id: ThreadId,
+    pub frontiers: Frontiers,
     text: Box<str>,
     blob_hash: BlobHash,
 }
@@ -58,7 +59,8 @@ impl Snapshot {
         path: ProjectPath,
         body: String,
         document_id: DocumentId,
-        version: Version,
+        thread_id: ThreadId,
+        frontiers: Frontiers,
     ) -> Result<Self> {
         ensure!(
             body.len() <= MAX_BUFFER_BYTES && !body.contains('\0'),
@@ -70,7 +72,8 @@ impl Snapshot {
             session_id,
             path,
             document_id,
-            version,
+            thread_id,
+            frontiers,
             text: body.into_boxed_str(),
             blob_hash,
         })
@@ -90,14 +93,15 @@ impl Snapshot {
 impl Serialize for Snapshot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut wire = serializer.serialize_struct("Snapshot", 7)?;
+        let mut wire = serializer.serialize_struct("Snapshot", 8)?;
         wire.serialize_field("id", &self.id)?;
         wire.serialize_field("session_id", &self.session_id)?;
         wire.serialize_field("path", &self.path)?;
         wire.serialize_field("lines", &self.text().split('\n').collect::<Vec<_>>())?;
         wire.serialize_field("content_hash", self.blob_hash())?;
         wire.serialize_field("document_id", &self.document_id)?;
-        wire.serialize_field("version", &self.version)?;
+        wire.serialize_field("thread_id", &self.thread_id)?;
+        wire.serialize_field("frontiers", &super::encode_frontiers(&self.frontiers))?;
         wire.end()
     }
 }

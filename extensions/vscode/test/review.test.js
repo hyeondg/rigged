@@ -50,11 +50,11 @@ test("coordination requires a separate choice and keeps draft branches directly 
               ],
             };
           case "thread.read":
-            return { thread_id: "parent", version: "base" };
+            return { thread_id: "parent", frontiers: "base" };
           case "document.read":
             return { text: "pinned\n", path: "file.rs" };
           case "thread.fork":
-            return { thread_id: "child", version: "initial" };
+            return { thread_id: "child", frontiers: "initial" };
           case "jobs.submit":
             return { run_id: "run" };
           case "jobs.get":
@@ -81,7 +81,7 @@ test("coordination requires a separate choice and keeps draft branches directly 
     const start = requests.find(([name]) => name === "jobs.submit")[1];
     assert.equal(start.actor_id, "review");
     assert.equal(start.thread_id, coordinated ? "parent" : "child");
-    assert.equal(start.version, coordinated ? "base" : "initial");
+    assert.equal(start.frontiers, coordinated ? "base" : "initial");
     assert.equal(start.delegate_drafts_only, coordinated ? true : undefined);
     assert.equal(start.limits?.max_delegations, coordinated ? 3 : undefined);
   }
@@ -169,7 +169,7 @@ test("thread history pins the tail and shows the original fork point without swi
           assert.equal(params.thread_id, "child");
           return {
             thread_id: "child",
-            version: "tip",
+            frontiers: "tip",
             stream_id: "stream",
             through: 90,
           };
@@ -178,7 +178,7 @@ test("thread history pins the tail and shows the original fork point without swi
             done: true,
             items: [
               {
-                parent: { thread_id: "parent", version: "base" },
+                parent: { thread_id: "parent", frontiers: "base" },
                 inherited_through: 89,
               },
             ],

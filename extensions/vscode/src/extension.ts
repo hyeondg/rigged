@@ -474,7 +474,7 @@ class Root {
       const d = this.j.state.docs[b.key];
       d.text = expected.text;
       d.base = expected.view;
-      d.source = { version: expected.view.version };
+      d.source = { frontiers: expected.view.frontiers };
     }
     if (expected && !expected.seen && text === expected.text) {
       const d = this.j.state.docs[b.key];
@@ -562,7 +562,7 @@ class Root {
       if (!d.id || d.blocked || s.queue.length) continue;
       const view = await w.request("document.read", {
         document_id: d.id,
-        version: head.version,
+        frontiers: head.frontiers,
       });
       if (!this.valid(b) || s.queue.length) continue;
       if (
@@ -578,13 +578,13 @@ class Root {
     }
     if (this.stopped || this.fenced || s.queue.length) return;
     const list = await w
-      .request("annotation.list", { version: head.version })
+      .request("annotation.list", { frontiers: head.frontiers })
       .catch(async (err) => {
         if (!/frame|result_too_large/i.test(err.message)) throw err;
         const annotations = [];
         for (let offset = 0; ; offset += 128) {
           const { ids } = await w.request("workspace.page", {
-            version: head.version,
+            frontiers: head.frontiers,
             kind: "annotations",
             offset,
           });
@@ -592,7 +592,7 @@ class Root {
             annotations.push(
               await w.request("annotation.read", {
                 annotation_id,
-                version: head.version,
+                frontiers: head.frontiers,
               }),
             );
           if (ids.length < 128) break;
@@ -668,7 +668,7 @@ class Root {
         return;
     }
     d.text = view.text;
-    d.source = { version: view.version };
+    d.source = { frontiers: view.frontiers };
     d.base = view;
     this.j.save();
   }
@@ -833,7 +833,7 @@ export async function activate(context: v.ExtensionContext) {
     const head = await wire.request("thread.read");
     const child = await wire.request("thread.fork", {
       op_id: randomUUID(),
-      version: head.version,
+      frontiers: head.frontiers,
     });
     const action = await v.window.showInformationMessage(
       "Forked the last synchronized version. Child Thread " + child.thread_id,
@@ -1030,7 +1030,10 @@ export async function activate(context: v.ExtensionContext) {
       const m = threads.get(t)!,
         a = m.annotation;
       if (!a || m.root.fenced) throw Error("Wait for synchronization");
-      const params: any = { annotation_id: m.id, observed_version: a.version };
+      const params: any = {
+        annotation_id: m.id,
+        observed_frontiers: a.frontiers,
+      };
       let key = m.key,
         source: Capture | undefined;
       if (action === "rebind") {

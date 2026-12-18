@@ -30,13 +30,13 @@ impl SyntaxCache {
         id: &str,
         path: &str,
         content_hash: &str,
-        version: &str,
+        frontiers: &str,
     ) -> Option<Arc<ParsedDocument>> {
         let position = self.entries.iter().position(|(doc, _)| {
             doc.document_id == id && doc.path == path && doc.content_hash == content_hash
         })?;
         let mut entry = self.entries.remove(position)?;
-        SemanticIndex::retag(&mut entry.0, version);
+        SemanticIndex::retag(&mut entry.0, frontiers);
         let parsed = Arc::clone(&entry.0);
         self.entries.push_front(entry);
         Some(parsed)

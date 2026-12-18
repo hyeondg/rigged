@@ -122,7 +122,7 @@ This is one possible ordering. ACP permits the acknowledgment and updates to arr
 | `sessionId` | Endpoint and authenticated account | Opaque, scoped to the issuing agent. Key the client view by endpoint identity, account and session. A Thread can have zero or many conversations. |
 | `idempotencyKey` and `messageId` | Agent session | Persist a random prompt key before sending. A retry uses that key with a fresh request ID. An inserted prompt retains its ID for the life of the retained message. Never translate a prompt key to a workspace operation ID. |
 | `toolCallId` and invocation receipt | Agent session and tool executor | Correlate chunks and patches by entity type and ID. Record effect identity before retryable calls. A tool call ID alone cannot authorize a write. |
-| `workspace_id`, `thread_id`, `document_id`, `version` | Provider | UUIDs route, the version selects a causal checkout. Preserve exact scope and ancestry through relays. A path, line number or chat session is insufficient. |
+| `workspace_id`, `thread_id`, `document_id`, `frontiers` | Provider | UUIDs route, the version selects a causal checkout. Preserve exact scope and ancestry through relays. A path, line number or chat session is insufficient. |
 | `client_instance_id`, `op_id` | Authenticated actor and stable editor journal | Reproduce existing issuer qualification and request fingerprint. Retry the same operation with the same external UUID. A new ACP connection must not generate a new editor identity. |
 | `stream_id`, `sequence` | Provider publication stream | Advance only through contiguous publications. Recover missing pages or resnapshot. A mutation receipt never advances this cursor. |
 | Candidate, approval, grant and revocation epoch | Workspace effect authority | Bind the precise source, actor, operation and requested effect. Check expiry, revocation and prior receipts at commit. Retain provenance without a foreign key to a live ACP session. |
@@ -168,7 +168,7 @@ The method list is illustrative for one restricted client. Match exact revisions
   "params": {
     "thread_id": "77c336b7-4961-47bc-9118-54a8c26c1031",
     "document_id": "7bb89cd4-1675-41c9-9e18-10a8524f2c33",
-    "version": "<opaque version returned by the provider>"
+    "frontiers": "<opaque version returned by the provider>"
   }
 }
 ```
@@ -236,7 +236,7 @@ The highest-risk change is removing the authority currently derived from `runs.s
 4. **Serialize revocation and commit.** On cancellation or transfer, stop new callback admission immediately, revoke affected workspace scopes and descendants, and send ACP cancellation without waiting for a stalled peer. Until provider revocation is acknowledged, display cancellation as pending for effects. The provider orders revocation and mutation at the same writer. If revocation wins, reject the write. If commit wins, return the existing receipt. Cancellation never rolls back someone else's edit.
 5. **Commit exactly the reviewed bytes.** Recheck identity, observed version, preimage, path, candidate digest, approval or direct grant and live scope as appropriate. A human approving a sealed draft acts with independent human authority. Persist the intent and unique operation, apply through the existing CRDT path and finish the receipt. Reconcile an interrupted intent by the original operation ID before considering another write. Never blindly retry a filesystem effect.
 
-**Authorization interface.** Keep grant creation and revocation in a trusted local control path. Provider requests on a delegated connection may read or stage within that grant. The trusted controller can attest eligibility against the exact staged digest through a separate authenticated provider operation, proposed as `_teammates/candidate.seal`. The provider verifies the original grant, expected epoch and evidence before accepting the attestation. It does not poll a run table. Editor approval calls `_teammates/candidate.commit` with `candidate_id`, `expected_version`, `digest` and `op_id`. Deny both seal and commit on the agent callback route. Return the existing receipt on an authorized exact retry, or a conflict for altered input. This avoids depending on the model's self-reported success.
+**Authorization interface.** Keep grant creation and revocation in a trusted local control path. Provider requests on a delegated connection may read or stage within that grant. The trusted controller can attest eligibility against the exact staged digest through a separate authenticated provider operation, proposed as `_teammates/candidate.seal`. The provider verifies the original grant, expected epoch and evidence before accepting the attestation. It does not poll a run table. Editor approval calls `_teammates/candidate.commit` with `candidate_id`, `expected_frontiers`, `digest` and `op_id`. Deny both seal and commit on the agent callback route. Return the existing receipt on an authorized exact retry, or a conflict for altered input. This avoids depending on the model's self-reported success.
 
 Use the existing owner journal until this replacement passes fault injection. Workspace grants may authorize reading, staging or applying a specific effect. They must have no start, stop, stream, model, schedule or conversation fields.
 

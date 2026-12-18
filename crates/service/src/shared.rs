@@ -280,7 +280,7 @@ fn normalize(
         method,
         Method::AnnotationSetStatus | Method::DocumentRename | Method::AnnotationRebind
     ) {
-        string(p, "observed_version")?;
+        string(p, "observed_frontiers")?;
     }
     scope_operation(
         workspace,

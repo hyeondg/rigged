@@ -198,7 +198,9 @@ impl Worker {
 #[derive(Deserialize)]
 struct Checkout {
     document_id: protocol::DocumentId,
-    version: protocol::Version,
+    thread_id: protocol::ThreadId,
+    #[serde(with = "protocol::frontiers")]
+    frontiers: protocol::Frontiers,
     path: String,
 }
 
@@ -271,12 +273,14 @@ impl ScopedTools {
                         let mut result = worker
                             .callback(
                                 "_teammates/document.read",
-                                json!({"document_id":source.document_id,"version":source.version}),
+                                json!({"document_id":source.document_id,"frontiers":protocol::encode_frontiers(&source.frontiers)}),
                             )
                             .await?;
                         ensure!(
                             result["source"]["document_id"] == source.document_id.to_string()
-                                && result["source"]["version"] == source.version.to_string()
+                                && result["source"]["thread_id"] == source.thread_id.to_string()
+                                && result["source"]["frontiers"]
+                                    == protocol::encode_frontiers(&source.frontiers)
                                 && result["source"]["path"] == source.path
                                 && result["text"].is_string(),
                             "source_mismatch"
@@ -415,7 +419,7 @@ impl Access {
             if self.read {
                 define(
                     "read_file",
-                    "Read the assigned file at its pinned version. Keep receipt_id for drafting.",
+                    "Read the assigned file at its pinned frontiers. Keep receipt_id for drafting.",
                     file.clone(),
                 )?;
             }

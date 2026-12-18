@@ -296,7 +296,7 @@ class AgentFixture(unittest.TestCase):
             op_id=fixture_uuid("start"),
             actor_id="review",
             thread_id=self.workspace.request("thread.read")["thread_id"],
-            version=self.document["version"],
+            frontiers=self.document["frontiers"],
             file_id=self.file,
             prompt="Review the latest edit.",
         )
@@ -723,7 +723,7 @@ class AgentTaskTests(AgentFixture):
             dict(
                 document_id=self.file,
                 op_id=fixture_uuid("rename"),
-                observed_version=self.start["version"],
+                observed_frontiers=self.start["frontiers"],
                 path="moved.rs",
             ),
         )
@@ -771,7 +771,7 @@ class AgentTaskTests(AgentFixture):
         self.respond(self.read)
         pinned = self.results()["r"]
         self.assertEqual(
-            (pinned["version"], pinned["path"]), (child["version"], "demo.rs")
+            (pinned["frontiers"], pinned["path"]), (child["frontiers"], "demo.rs")
         )
         self.respond(self.draft(pinned["receipt_id"]))
         proposal = self.results()["d"]["proposal_id"]
@@ -1183,7 +1183,7 @@ class AgentTaskTests(AgentFixture):
         self.disconnect()
         self.connect()
         self.assertEqual(
-            self.workspace.request("thread.read")["version"], self.start["version"]
+            self.workspace.request("thread.read")["frontiers"], self.start["frontiers"]
         )
         target = dict(self.parent, file_id=self.file)
         (item,) = self.workspace.request("integration.list", target)["items"]
@@ -1211,21 +1211,22 @@ class AgentTaskTests(AgentFixture):
             "document.rename",
             dict(
                 document_id=self.file,
-                observed_version=self.start["version"],
+                observed_frontiers=self.start["frontiers"],
                 op_id=fixture_uuid("rename-before"),
                 path="before.rs",
             ),
         )
         self.control("activate", plan)
         child = self.workspace.request(
-            "thread.fork", dict(op_id=fixture_uuid("fork"), version=renamed["version"])
+            "thread.fork",
+            dict(op_id=fixture_uuid("fork"), frontiers=renamed["frontiers"]),
         )
         self.workspace.request(
             "document.replace",
             dict(
                 thread_id=child["thread_id"],
                 document_id=self.file,
-                base_version=child["version"],
+                base_frontiers=child["frontiers"],
                 op_id=fixture_uuid("sibling"),
                 text="private",
             ),
@@ -1238,14 +1239,14 @@ class AgentTaskTests(AgentFixture):
             "document.replace",
             dict(
                 document_id=other["document_id"],
-                base_version=other["version"],
+                base_frontiers=other["frontiers"],
                 op_id=fixture_uuid("other-edit"),
                 text="other",
             ),
         )
         rename = dict(
             document_id=self.file,
-            observed_version=changed["version"],
+            observed_frontiers=changed["frontiers"],
             op_id=fixture_uuid("rename"),
             path="after.rs",
         )
@@ -1254,7 +1255,7 @@ class AgentTaskTests(AgentFixture):
         self.receive()
         (event,) = self.schedule_events()
         self.assertEqual(
-            (event["source_version"], event["coalesced"]), (pinned["version"], 0)
+            (event["source_frontiers"], event["coalesced"]), (pinned["frontiers"], 0)
         )
         self.assertTrue(event["delta_id"])
         self.scope = dict(self.parent, run_id=event["run_id"])
@@ -1263,7 +1264,7 @@ class AgentTaskTests(AgentFixture):
                 "document.replace",
                 dict(
                     document_id=self.file,
-                    base_version=pinned["version"],
+                    base_frontiers=pinned["frontiers"],
                     op_id=fixture_uuid(content),
                     text=content,
                 ),
@@ -1275,7 +1276,7 @@ class AgentTaskTests(AgentFixture):
         self.receive()
         latest = self.schedule_events()[-1]
         self.assertEqual(
-            (latest["source_version"], latest["coalesced"]), (pinned["version"], 1)
+            (latest["source_frontiers"], latest["coalesced"]), (pinned["frontiers"], 1)
         )
         self.scope = dict(self.parent, run_id=latest["run_id"])
         self.respond(self.read)
@@ -1295,7 +1296,7 @@ class AgentTaskTests(AgentFixture):
             "thread.fork",
             dict(
                 op_id=fixture_uuid("child"),
-                version=self.workspace.request("thread.read")["version"],
+                frontiers=self.workspace.request("thread.read")["frontiers"],
             ),
         )
         self.workspace.request(
@@ -1304,7 +1305,7 @@ class AgentTaskTests(AgentFixture):
                 op_id=fixture_uuid("child-edit"),
                 thread_id=child["thread_id"],
                 document_id=self.file,
-                base_version=child["version"],
+                base_frontiers=child["frontiers"],
                 text="child only",
             ),
         )
@@ -1313,7 +1314,7 @@ class AgentTaskTests(AgentFixture):
             dict(
                 op_id=fixture_uuid("retire"),
                 document_id=self.file,
-                base_version=self.workspace.request("thread.read")["version"],
+                base_frontiers=self.workspace.request("thread.read")["frontiers"],
             ),
         )
         replacement = self.workspace.request(
@@ -1410,7 +1411,7 @@ class AgentTaskTests(AgentFixture):
                 template_id=template["template_id"],
                 trigger=dict(kind="manual"),
             )
-            del params["version"], params["prompt"]
+            del params["frontiers"], params["prompt"]
             params.update(override)
             self.assertIn(
                 "error",
@@ -1561,9 +1562,9 @@ class AgentTaskTests(AgentFixture):
         parent = self.start["thread_id"]
         child = self.workspace.request(
             "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+            dict(op_id=fixture_uuid("fork"), frontiers=self.start["frontiers"]),
         )
-        self.start.update(thread_id=child["thread_id"], version=child["version"])
+        self.start.update(thread_id=child["thread_id"], frontiers=child["frontiers"])
         self.begin()
         self.assertEqual(self.handle["actor"]["name"], reviewer["name"])
         self.assertEqual(self.handle["actor"]["id"], reviewer["id"])
@@ -1687,9 +1688,9 @@ class AgentTaskTests(AgentFixture):
     def prepare_draft(self):
         child = self.workspace.request(
             "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+            dict(op_id=fixture_uuid("fork"), frontiers=self.start["frontiers"]),
         )
-        self.begin(thread_id=child["thread_id"], version=child["version"])
+        self.begin(thread_id=child["thread_id"], frontiers=child["frontiers"])
         self.receive()
         self.respond(self.read, self.memory)
         reads = self.results()
@@ -1726,7 +1727,7 @@ class AgentTaskTests(AgentFixture):
             dict(
                 op_id=fixture_uuid("rename"),
                 document_id=self.file,
-                observed_version=self.start["version"],
+                observed_frontiers=self.start["frontiers"],
                 path="renamed.rs",
             ),
         )
@@ -1828,7 +1829,7 @@ class AgentTaskTests(AgentFixture):
             dict(
                 op_id=fixture_uuid("after"),
                 document_id=self.file,
-                base_version=receipt["version"],
+                base_frontiers=receipt["frontiers"],
                 text="follow-up\n",
             ),
         )
@@ -1846,7 +1847,7 @@ class AgentTaskTests(AgentFixture):
             dict(
                 op_id=fixture_uuid("concurrent"),
                 document_id=self.file,
-                base_version=self.start["version"],
+                base_frontiers=self.start["frontiers"],
                 text="local\n",
             ),
         )
@@ -1920,9 +1921,9 @@ class AgentTaskTests(AgentFixture):
     def test_child_draft_cannot_enter_default_thread(self):
         child = self.workspace.request(
             "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+            dict(op_id=fixture_uuid("fork"), frontiers=self.start["frontiers"]),
         )
-        self.begin(thread_id=child["thread_id"], version=child["version"])
+        self.begin(thread_id=child["thread_id"], frontiers=child["frontiers"])
         self.receive()
         self.respond(self.read)
         self.respond(self.draft(self.results()["r"]["receipt_id"]))
@@ -1933,7 +1934,7 @@ class AgentTaskTests(AgentFixture):
             op_id=fixture_uuid("wrong-target"),
             proposal_id=proposal,
             document_id=self.file,
-            expected_version=self.start["version"],
+            expected_frontiers=self.start["frontiers"],
         )
         self.assertEqual(
             self.client.request_raw("proposal.commit", args)["error"]["code"],
@@ -1998,7 +1999,7 @@ class AgentTaskTests(AgentFixture):
             dict(
                 op_id=fixture_uuid("edit"),
                 document_id=self.file,
-                base_version=self.start["version"],
+                base_frontiers=self.start["frontiers"],
                 text="newer",
             ),
         )
@@ -2021,17 +2022,17 @@ class AgentTaskTests(AgentFixture):
     def test_child_scope_and_read_only_profile(self):
         child = self.workspace.request(
             "thread.fork",
-            dict(op_id=fixture_uuid("fork"), version=self.start["version"]),
+            dict(op_id=fixture_uuid("fork"), frontiers=self.start["frontiers"]),
         )
         self.begin(
             thread_id=child["thread_id"],
-            version=child["version"],
+            frontiers=child["frontiers"],
             actor_id="reader",
         )
         self.assertNotIn("propose_patch", json.dumps(self.receive()["tools"]))
         self.respond(self.read, self.memory)
         reads = self.results()
-        self.assertEqual(reads["r"]["version"], child["version"])
+        self.assertEqual(reads["r"]["frontiers"], child["frontiers"])
         self.assertEqual(reads["m"]["thread_id"], child["thread_id"])
         self.respond(self.draft(reads["r"]["receipt_id"]))
         self.assertEqual(self.results()["d"]["error"], "permission_denied")
@@ -2153,7 +2154,7 @@ class AutomationTests(AgentFixture):
         self.assertFalse(wrong_root.stdout)
         with sqlite3.connect(self.database) as connection:
             sequence = connection.execute(
-                "INSERT INTO publications(method,after_version,subject) SELECT 'task.created',version,? FROM workspace_state",
+                "INSERT INTO publications(method,after_frontiers,subject) SELECT 'task.created',frontiers,? FROM workspace_state",
                 (run,),
             ).lastrowid
         client = Client(
@@ -2194,7 +2195,7 @@ class AutomationTests(AgentFixture):
                 {
                     "method": "workspace.checkpoint",
                     "sequence": sequence,
-                    "version": head["version"],
+                    "frontiers": head["frontiers"],
                 }
             ],
         )
@@ -2279,7 +2280,9 @@ class AutomationTests(AgentFixture):
         )
         self.automate()
         command = dict(
-            self.start, file_id=oversized["document_id"], version=oversized["version"]
+            self.start,
+            file_id=oversized["document_id"],
+            frontiers=oversized["frontiers"],
         )
         denied = self.client.request_raw("_teammates/jobs.submit", command)
         self.assertEqual(denied["error"]["code"], "budget_exceeded")
@@ -2389,7 +2392,7 @@ class AutomationTests(AgentFixture):
             dict(
                 op_id=fixture_uuid("note"),
                 document_id=self.file,
-                version=self.document["version"],
+                frontiers=self.document["frontiers"],
                 start=0,
                 end=4,
                 body="Check this code",
@@ -2508,7 +2511,7 @@ class AutomationTests(AgentFixture):
         self.assertTrue(self.client.plan.with_suffix(".cancelled").exists())
         self.client.plan.unlink()
         selection = dict(
-            document_id=self.file, version=self.start["version"], start=0, end=3
+            document_id=self.file, frontiers=self.start["frontiers"], start=0, end=3
         )
         task = self.client.request(
             "_teammates/jobs.submit",
@@ -2538,7 +2541,7 @@ class AutomationTests(AgentFixture):
         self.scope = dict(run_id=event["run_id"], thread_id=event["run_thread_id"])
         self.finish()
         selection = dict(
-            document_id=self.file, version=self.start["version"], start=0, end=3
+            document_id=self.file, frontiers=self.start["frontiers"], start=0, end=3
         )
         query = dict(
             op_id=fixture_uuid("selection"),

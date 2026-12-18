@@ -41,11 +41,19 @@ def discussion(note):
     original = note["original"]
     return {
         "id": note["annotation_id"],
-        "version": note["version"],
+        "frontiers": note["frontiers"],
         "status": note["status"],
         "original": {
             key: original[key]
-            for key in ("document_id", "path", "version", "start", "end", "quote")
+            for key in (
+                "document_id",
+                "thread_id",
+                "path",
+                "frontiers",
+                "start",
+                "end",
+                "quote",
+            )
         },
         "resolution": note["resolution"],
         "semantic_resolution": note.get("semantic_resolution"),
@@ -88,8 +96,8 @@ def context(stream, args):
         )
     if args.thread:
         params = {"annotation_id": args.thread}
-        if args.version:
-            params["version"] = args.version
+        if args.frontiers:
+            params["frontiers"] = args.frontiers
         if args.handle:
             note = request(
                 stream,
@@ -101,9 +109,9 @@ def context(stream, args):
             note = request(stream, "annotation.read", **params)
         return dict(result, thread=discussion(note))
 
-    version = args.version or request(stream, "workspace.subscribe")["version"]
+    frontiers = args.frontiers or request(stream, "workspace.subscribe")["frontiers"]
     if args.selection or args.focus:
-        seed = {"version": version, "max_depth": args.depth}
+        seed = {"frontiers": frontiers, "max_depth": args.depth}
         if args.selection:
             document, start, end = args.selection
             seed.update(document_id=document, start=int(start), end=int(end))
@@ -114,14 +122,18 @@ def context(stream, args):
     offset = args.offset
     while len(threads) < args.limit:
         ids = request(
-            stream, "workspace.page", version=version, kind="annotations", offset=offset
+            stream,
+            "workspace.page",
+            frontiers=frontiers,
+            kind="annotations",
+            offset=offset,
         )["ids"]
         if not ids:
-            return dict(result, version=version, threads=threads, next_offset=None)
+            return dict(result, frontiers=frontiers, threads=threads, next_offset=None)
         for key in ids:
             offset += 1
             note = request(
-                stream, "annotation.read", annotation_id=key, version=version
+                stream, "annotation.read", annotation_id=key, frontiers=frontiers
             )
             original = note["original"]
             paths = [target.get("path") for target in note["resolution"]["targets"]]
@@ -142,7 +154,7 @@ def context(stream, args):
             )
             if len(threads) == args.limit:
                 break
-    return dict(result, version=version, threads=threads, next_offset=offset)
+    return dict(result, frontiers=frontiers, threads=threads, next_offset=offset)
 
 
 def main():
@@ -173,7 +185,8 @@ def main():
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument(
-        "--version", help="workspace version for a selection, thread or continued list"
+        "--frontiers",
+        help="retained frontiers for a selection, thread or continued list",
     )
     args = parser.parse_args()
     if args.run and not (args.db and args.root):
@@ -182,12 +195,12 @@ def main():
         parser.error("set TEAMMATES_SOCKET or pass --socket")
     if not 1 <= args.limit <= 100 or args.offset < 0:
         parser.error("limit must be 1–100 and offset must be nonnegative")
-    if args.offset and not args.version:
-        parser.error("continuing a list requires --version")
+    if args.offset and not args.frontiers:
+        parser.error("continuing a list requires --frontiers")
     if args.handle and not args.thread:
         parser.error("--handle requires --thread")
-    if args.version and (args.handle or args.seed or args.page or args.run):
-        parser.error("this handle, seed, page or run already pins its version")
+    if args.frontiers and (args.handle or args.seed or args.page or args.run):
+        parser.error("this handle, seed, page or run already pins its checkout")
     if args.offset and (args.selection or args.focus or args.thread):
         parser.error("use --page with a selection continuation")
     try:

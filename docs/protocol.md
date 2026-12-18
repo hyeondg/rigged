@@ -67,27 +67,28 @@ Use canonical lowercase, hyphenated, non-nil UUIDs for routing, storage
 and retries. A document keeps its UUID across edits and renames. A retry
 reuses the exact operation UUID. Requests and stored records must use the same UUID format.
 
-A pinned entity pairs its UUID with the observed `Version`. The version
-contains the owning Thread UUID and Loro state frontiers. It selects a causal checkout.
+Use `thread_id` to select a history and `frontiers` to select a causal
+checkout within it. Keep them together when saving a pin outside the
+request. A connection bound to one Thread already supplies its identity.
 SQLite publication sequences order the local history. Configuration and
-scheduling revisions remain numeric where their own contracts require it.
+scheduling revisions retain their numeric types.
 
 | Purpose | Rust representation | Protocol fields |
 | --- | --- | --- |
 | Route to a Thread | `ThreadId` | `thread_id` |
-| Select a parent checkout | `Identifier<ThreadId>` | `parent.thread_id`, `parent.version` |
-| Reopen a document | `Identifier<DocumentId>` | `document_id`, `version` on the selected Thread |
-| Read the content node | `Thread::head_version()` and `ThreadSnapshot` | A service-only Delta can advance `thread.read.version` while files and annotations retain their previous content version. |
+| Select a parent checkout | `ThreadId` and `Frontiers` | `parent.thread_id`, `parent.frontiers` |
+| Reopen a document | `Identifier<DocumentId>` | `document_id`, `thread_id` and `frontiers` |
+| Read the content node | `Thread::head_frontiers()` and `ThreadSnapshot` | A service-only Delta can advance the `frontiers` returned by `thread.read` while files and annotations retain their previous content version. |
 
-A standalone `Identifier` serializes as `{"uuid":"…","version":"…"}`.
-Existing endpoints keep their field names. The owner verifies the version
-against the selected Thread and its fork boundary. A document UUID can
-appear in several Threads, each with its own version history.
+A standalone `Identifier<DocumentId>` serializes as
+`{"uuid":"…","thread_id":"…","frontiers":"…"}`. The same document UUID
+may appear in several Threads. Reopening a pin checks the owner before
+resolving the checkout.
 
 The owner uses UUIDv4 for new entities and derives reproducible UUIDv8
 values from domain-separated SHA-256 inputs for deterministic identities.
 The JSONL envelope still uses `v: 1` and per-connection request IDs.
-Version tokens, content hashes, native Loro cursors, actor principal names
+Encoded frontiers, content hashes, native Loro cursors, actor principal names
 and provider aliases retain their own formats. See [supported database versions](../crates/store/README.md#opening-a-database).
 
 ## Shared owner
@@ -162,8 +163,8 @@ The owner checks item IDs before saving. A new login has no grants.
 
 The connection subscribes to bounded invalidation notices before hello.
 `workspace.subscribe {}` returns a pinned snapshot token
-`{workspace_id,stream_id,sequence,version}`. Read its contents with
-`workspace.page {version,kind,offset}` where kind is `documents` or
+`{workspace_id,stream_id,sequence,frontiers}`. Read its contents with
+`workspace.page {frontiers,kind,offset}` where kind is `documents` or
 `annotations`. Start at zero and advance by the number of IDs returned
 until a page has fewer than 128. Read each ID with the same version.
 `annotation.list` optionally accepts a pinned version for smaller views.
@@ -196,7 +197,7 @@ returns `thread_mismatch`. Restricted guests retain their existing
 discussion grants and cannot enumerate the owner's history.
 
 1. Call `thread.read {}` for a pinned snapshot. It returns `workspace_id`,
-   `root_id`, `thread_id`, `parent`, `version`, `stream_id`, `inherited_through` and `through`.
+   `root_id`, `thread_id`, `parent`, `frontiers`, `stream_id`, `inherited_through` and `through`.
    The default Thread has a null parent. Each owner and Thread has its own stream.
 2. Pass that snapshot as the parameters to `thread.history`. The required
    keys are `thread_id` and `stream_id`. The inclusive upper bound `through`
@@ -213,12 +214,12 @@ discussion grants and cannot enumerate the owner's history.
 | Item field | Meaning |
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and restarts, and the originating Workspace method. New local mutation receipts include the ID. |
-| `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use the origin for historical version tokens. |
+| `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use this ID for all frontier fields on the item. |
 | `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
 | `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
-| `base_version` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
-| `authored_version` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
-| `before_version`, `after_version` | The owner's versions immediately before and after admitting this Delta. |
+| `base_frontiers` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
+| `authored_frontiers` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
+| `before_frontiers`, `after_frontiers` | The owner's versions immediately before and after admitting this Delta. |
 | `sequence` | Position in the selected history, including the inherited prefix. Use the native versions for causal relationships. |
 
 The `kind` field carries one of two roles, `human` or `agent`. Only an agent
@@ -259,17 +260,22 @@ A child's immutable `parent` contains `thread_id` and a nullable `delta_id`.
 A null Delta selects the parent's initial checkout, even if that checkout
 already inherits history. A non-null Delta selects the parent immediately
 after that local mutation. The response includes the corresponding
-`parent.version` for document reads. The owner
-issues a new version token for the child, even when both views contain
-identical text. Versions from another Thread are invalid.
+`parent.frontiers` for document reads. The child commits a fork marker
+before exposing its own origin. Its frontiers therefore differ from
+the parent's even when the text is identical.
 
-Keep the `thread_id` and `version` returned by `thread.read` together. The
-ID selects a history. The token identifies a checkout in that history.
-The version encoding is `<thread UUID>:<base64 Loro frontiers>`. Every
-Thread uses its routing UUID as the prefix. The primary Thread ID comes
-from `stable_uuid("thread", workspace_id.to_string())`. Clients should
-use the returned ID and pass the entire version through unchanged.
-Changing a prefix cannot supply a missing fork marker.
+Keep the `thread_id` and `frontiers` returned by `thread.read` together.
+The primary ID derives from `stable_uuid("thread", workspace_id.to_string())`.
+The `frontiers` string contains standard base64 of `loro::Frontiers::encode()`.
+Clients pass it through unchanged. The owner rejects UUID-prefixed tokens,
+noncanonical encodings, unavailable history and checkouts predating the
+selected Thread's origin. A historical read can select a retained authored
+checkout. A fork requires a published checkout.
+
+For example, if B forks at A's second Delta, `thread.history` for B
+can contain an entry with `origin_thread_id` equal to A. Use A with
+that entry's `after_frontiers` to inspect its published content. Use B
+with B's `origin` to inspect the inherited content in the child.
 
 An operation record contains `thread_id`. The owner derives its Delta ID
 with `stable_uuid("delta", format!("{thread_id}/{operation}"))` using the
@@ -280,7 +286,7 @@ following inputs reproduce the primary Thread test in
 | Field | Value |
 | --- | --- |
 | Workspace ID | `10000000-0000-4000-8000-000000000001` |
-| Primary Thread ID and version prefix | `637e13af-85ee-8bda-a3c5-5eb1ada6f1b6` |
+| Primary Thread ID | `637e13af-85ee-8bda-a3c5-5eb1ada6f1b6` |
 | Operation ID | `815b6a67-9450-55f4-b152-99850cdf8f00` |
 | Delta ID | `cfa0b971-39b9-8242-9c6d-d2845ab9c4ba` |
 
@@ -295,12 +301,12 @@ text and still occupies exactly one local position.
 | `thread.list` | Optional `include_subagents`, `limit`, `revision`, `offset` | Workspace-wide recent Threads, most recently updated first. Requires an unbound owner connection. |
 | `thread.read` | Optional `thread_id` | Current Thread metadata and an inclusive history bound. |
 | `thread.ancestry` | Optional `thread_id`, `limit` | Immutable fork edges from the selected Thread toward the primary Thread. The primary has an empty chain. |
-| `thread.fork` | Parent `thread_id` (defaults to the root), optional published `version` (defaults to the head on first execution), stable `op_id` | Child ID, parent link, initial child version, Workspace ID, Root ID and initiating Actor. Repeating the request returns the original receipt after the child advances. |
+| `thread.fork` | Parent `thread_id` (defaults to the root), optional published `frontiers` (defaults to the head on first execution), stable `op_id` | Child ID, parent link, initial child version, Workspace ID, Root ID and initiating Actor. Repeating the request returns the original receipt after the child advances. |
 | `thread.children` | Optional parent `thread_id`, `after`, `through`, `limit` | Direct children in creation order, with their original fork receipts. Use the returned `next` as `after` and keep `through` fixed. |
-| `worktree.list` | Optional `thread_id`, `root_id`, `version`, `offset`, `limit` | A logical directory manifest. Each file carries its ID, path candidates, content hash, byte length and retirement state. Reuse the returned version and pass `next` as the offset until `done`. |
+| `worktree.list` | Optional `thread_id`, `root_id`, `frontiers`, `offset`, `limit` | A logical directory manifest. Each file carries its ID, path candidates, content hash, byte length and retirement state. Reuse the returned version and pass `next` as the offset until `done`. |
 
 The owner advertises `thread_list` and `thread_ancestry`. Each listing entry
-includes `thread_id`, nullable `parent_id`, `kind`, `version`,
+includes `thread_id`, nullable `parent_id`, `kind`, `frontiers`,
 and creation and update times (`created_at`, `updated_at`) in Unix milliseconds.
 The default list includes `primary`, `fork` and `scheduled` entries. Set
 `include_subagents` to true to include `subagent` entries. Preserve this filter
@@ -308,11 +314,11 @@ and `revision` and pass `next` as `offset` until `done`. A fork or publication
 changes the revision. On `resnapshot`, restart at offset zero.
 
 Each `thread.ancestry` item contains the child's `thread_id`, `origin`,
-`parent` link (`thread_id`, `delta_id`, `version`) and `inherited_through`.
-`origin` is the child-scoped version returned by `thread.fork` immediately
+`parent` link (`thread_id`, `delta_id`, `frontiers`) and `inherited_through`.
+`origin` contains the frontiers returned by `thread.fork` immediately
 after the marker commit. It stays fixed as the child advances. Use the
 child ID and `origin` to reopen its files before the first local Delta.
-Use `parent.thread_id` and `parent.version` for the source checkout.
+Use `parent.thread_id` and `parent.frontiers` for the source checkout.
 
 When `done` is false, pass `next` as the next `thread_id` on an
 unbound owner connection. Both methods default to 64 items and clamp
@@ -328,13 +334,13 @@ after Delta 5. Reading C's ancestry yields C → B at 5, followed by B → A
 at 3. Neither edge follows later edits. `thread.read` and `thread.history`
 on C return the direct parent and `inherited_through: 5`. Set `after` to 5
 to read only changes made in C. To access an inherited Delta at its own
-checkpoint, use its `origin_thread_id` and `after_version`. Each Delta identifies one publication. A history
+checkpoint, use its `origin_thread_id` and `after_frontiers`. Each Delta identifies one publication. A history
 sequence is relative to the selected view and cannot serve as a version.
 
 For example, to compare a proposed edit with its source, read the parent
 with `thread.read`, then call `thread.fork` with that version. Historical
-forks can also use the originating Thread's `after_version` from a history
-entry. Detached `authored_version` values alone may lack the corresponding
+forks can also use the originating Thread's `after_frontiers` from a history
+entry. Detached `authored_frontiers` values alone may lack the corresponding
 operation record. Only published checkpoints can serve as fork points.
 
 Use the returned child ID on every child document, annotation and
@@ -349,9 +355,9 @@ A new child owns an empty Delta log. History pages concatenate each
 ancestor's visible log range with the selected Thread's local log. The
 one-based `sequence` is a position in that combined view. For example, a
 child's first local Delta has sequence 6 if it inherited five Deltas.
-Inherited items retain their original Delta IDs and version tokens.
+Inherited items retain their original Delta IDs and frontiers.
 To read historical evidence, send the item's
-`origin_thread_id` and original version on an unbound owner connection.
+`origin_thread_id` and `after_frontiers` on an unbound owner connection.
 To read current child text use the child's ID and version instead. A reply
 on the child creates a new local Delta. It leaves inherited records intact.
 
@@ -395,26 +401,26 @@ about cancellation.
 ```
 
 **Select a view.** Omit `thread_id` for the default Thread. Supply a
-published `version` from `thread.read` to pin the view, or omit it to
+published `frontiers` from `thread.read` to pin the view, or omit it to
 use that Thread's head. The owner checks optional `workspace_id` and
 `root_id`. A detached authored version alone cannot prove which history
 entries were visible. An unpublished version returns `unavailable_history`.
 
 The default `scope` is `active`. An unbound owner can request
 `"scope":"selected"` and supply `threads` as an array of one to three
-additional, distinct `{"thread_id":"693d64aa-645c-5128-a17b-bc608b9546e2","version":"…"}` pairs. Each
+additional, distinct `{"thread_id":"693d64aa-645c-5128-a17b-bc608b9546e2","frontiers":"…"}` pairs. Each
 pair needs its own published version. A socket bound to a child must
 include that child's ID on each request and omit `threads`. An inherited
 citation can identify a parent checkpoint without searching its later work.
 
 **Read a result.** Each entry in `items` identifies a File–Thread pair
-at a specific `version`. Inspect `match`, `path_candidates` and `retired`.
+at a specific `frontiers`. Inspect `match`, `path_candidates` and `retired`.
 A reused path can yield multiple IDs. When `memory.for_file` returns
 `ambiguous: true`, inspect all pages and select by ID. A query by ID also
 preserves concurrent path candidates. Never use the first path as proof
 of identity.
 
-- Open a hit with `document.read` using its `thread_id`, `version` and
+- Open a hit with `document.read` using its `thread_id`, `frontiers` and
   `file_id` as `document_id`. Spans use UTF-8 byte offsets. The first 16
   Discussion IDs and spans are included with independent overflow flags.
   Use `annotation.list` at that version for the complete association list.
@@ -436,7 +442,7 @@ of identity.
 
 **Page and replay.** The default `limit` is 10, clamped to 1–30. While
 `done` is false, resubmit the same query and scope with the returned
-`version`, `index_revision` and `next` as `offset`. A nonzero offset
+`frontiers`, `index_revision` and `next` as `offset`. A nonzero offset
 requires a version. A changed parser revision returns `resnapshot` when
 the caller supplies the old revision.
 
@@ -466,14 +472,14 @@ The automation socket advertises `agent_tasks`. Each [configured profile](../REA
 selects an ACP endpoint. Requests cannot override credentials, command,
 provider, instructions or policy. A selection request uses `_teammates/jobs.submit`
 with `op_id`, `thread_id`, `selection`, `prompt` and optional `agent_id`
-and `source_hash`. The selection contains `document_id`, `version`, `start` and
+and `source_hash`. The selection contains `document_id`, `frontiers`, `start` and
 `end` in UTF-8 bytes. `_teammates/jobs.assign` accepts review mode only.
 Both return the actual execution Thread, which may be a new child.
 Use the following steps for a file task.
 
 1. Call `_teammates/jobs.actors` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
    `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
-2. Use `thread.read` to get `thread_id` and `version`. Take the `file_id`
+2. Use `thread.read` to get `thread_id` and `frontiers`. Take the `file_id`
    from `memory.for_thread` or the `document_id` of a known document.
 3. Send one task as a prompt. Replace the example IDs with the returned values.
 
@@ -486,7 +492,7 @@ Use the following steps for a file task.
     "op_id": "bb4787c6-a6fb-5c57-8ed0-a24942da81ac",
     "actor_id": "review",
     "thread_id": "2462e2e0-5c56-5c0b-a964-418de3e52c31",
-    "version": "retained-version",
+    "frontiers": "retained-frontiers",
     "file_id": "d2fef2e1-7d4f-58e6-89da-5319ce0ce6ee",
     "prompt": "Check whether the latest change preserves retry behavior.",
     "limits": { "max_model_calls": 4, "max_tool_calls": 6 }
@@ -604,7 +610,7 @@ enable additional runs in the start request.
     "actor_id": "review",
     "thread_id": "c1635e96-bbef-54ad-849c-68f79d6c4dc6",
     "file_id": "fd8f0076-6fa3-5ab5-9056-044b52ad98cd",
-    "version": "retained-version",
+    "frontiers": "retained-frontiers",
     "prompt": "Ask two peers about the retry condition. Delegate a minimal correction to a writer.",
     "limits": { "max_delegations": 3 },
     "delegate_drafts_only": true
@@ -740,7 +746,7 @@ For either list, start with `after: 0` and pass `next` as `after` until `done`.
 Retain the event cursor for the same filter after reconnecting. Use
 `_teammates/jobs.schedule_progress` as a live hint on the source Thread. A notification
 identifies the occurrence, Task, revision, slot, scheduled and admission
-times, pinned `source_version`, optional `delta_id` and `coalesced` count.
+times, pinned `source_frontiers`, optional `delta_id` and `coalesced` count.
 It also includes `sequence`, `status`, and either `denial` or a Run handle.
 For the answer, use `_teammates/jobs.get` with `run_id` and `run_thread_id` as its
 `thread_id`. Its `responsibility` field links back to the source Thread.
@@ -846,19 +852,19 @@ to the source or its approval.
 | Request | Shared behavior |
 | --- | --- |
 | `document.open {op_id,path,text}` | Explicit logical path and UTF-8 seed. Serial registration returns a document, `created`, `path_incarnation` and `seed_conflict`. The ID also identifies this incarnation. |
-| `document.retire {op_id,document_id,base_version}` | Requires an unambiguous current head. Retains old reads and releases the path for a fresh registration. |
-| `document.edit_local` | Requires `op_id,document_id,sequence,before_hash,after_hash,edits` and exactly one of `base_version` or `previous_op`. Sequence starts at one per client and document. The preceding external operation must have been admitted for that chain. |
+| `document.retire {op_id,document_id,base_frontiers}` | Requires an unambiguous current head. Retains old reads and releases the path for a fresh registration. |
+| `document.edit_local` | Requires `op_id,document_id,sequence,before_hash,after_hash,edits` and exactly one of `base_frontiers` or `previous_op`. Sequence starts at one per client and document. The preceding external operation must have been admitted for that chain. |
 | `document.undo`, `document.redo` | Transform the inverse of this client's recorded text interval over intervening operations. The ledger is bounded and session-local. |
 | `annotation.create`, `annotation.rebind` | Pin the authored document version. Optional `source_hash` and `quote` are checked. Creation can include client-observed `index` and `git_head` as provenance. |
-| `annotation.set_status`, `annotation.rebind`, `document.rename` | Require `observed_version`. Predecessors and observed replies come from that retained view. Rebinding uses a separate `version` for the selected target. |
+| `annotation.set_status`, `annotation.rebind`, `document.rename` | Require `observed_frontiers`. Predecessors and observed replies come from that retained view. Rebinding uses a separate `frontiers` for the selected target. |
 | `semantic.bind` | A language hint returns the effective server profile, `binding_revision` and `hint_accepted`. Server manifest path and filename rules determine the interpretation. |
-| `document.capture {session_id,document_id,version}` | Capture a retained canonical source and persist the explicit association with the resulting snapshot. |
+| `document.capture {session_id,document_id,frontiers}` | Capture a retained canonical source and persist the explicit association with the resulting snapshot. |
 
 New canonical text uses LF, preserves the final newline and applies no Unicode
 normalization. Hash the exact canonical UTF-8 bytes with SHA-256, lowercase
 hex. Edits use disjoint half-open byte ranges at scalar boundaries and address
-one captured preimage. A local edit returns the merged document at `version`
-and a separate `authored_version` for reading the exact authored prefix.
+one captured preimage. A local edit returns the merged document at `frontiers`
+and a separate `authored_frontiers` for reading the exact authored prefix.
 The owner uses Loro detached editing with a fresh peer on historical checkout
 and rejoins the latest frontier before writing operation metadata. Strict
 edits and proposal application still check intervening operations, including
@@ -944,13 +950,15 @@ and receipt checks. Direct file writes are disabled.
 
 ## Shared workspace values
 
-`DocumentView = {document_id,path,text,version,content_hash,byte_length,line_count,
+`DocumentView = {document_id,thread_id,path,text,frontiers,content_hash,byte_length,line_count,
 path_candidates,retired}`. Text is UTF-8, ranges are half-open byte ranges, and hashes
 cover the entire canonical text, including any final LF. Neovim's adapter
 uses normalized LF coordinates and retains local fileformat for disk saves.
 
-Clients treat `version` as an opaque token for one Thread checkout.
-Workspace schema 10 requires a fresh database and editor journals. Earlier
+Clients treat `frontiers` as opaque within the selected Thread.
+The former `version` field and compound tokens are rejected. Update the
+owner, agents and editor clients together.
+Workspace schema 11 requires a fresh database and editor journals. Earlier
 schemas are rejected. Native Loro checkpoints remain private to the owner.
 Do not compare versions as timestamps or ordered counters. A frontier covers
 the local project's text and immutable discussion records at one view.
@@ -967,9 +975,9 @@ and its ID to the same owner and Thread.
 | `workspace.status` | `{}` | Identity, frontier, engine/index, retention, undo scope and `sync: "editor-journal"` |
 | `document.open` | `{op_id,path,text?}` | Create an unseen path or join its existing document; supplied text never overwrites an existing document |
 | `document.list` | `{}` | Document metadata and current frontier |
-| `document.read` | `{document_id,version?}` | Current or historical `DocumentView` |
-| `document.edit` | `{op_id,document_id,base_version,edits:[{start,end,text}]}` | Validated nonoverlapping splices against the observed text base |
-| `document.replace` | `{op_id,document_id,base_version,text,origin?:"agent"}` | Refined native diff; agent origin uses a distinct peer and is excluded from local user undo |
+| `document.read` | `{document_id,frontiers?}` | Current or historical `DocumentView` |
+| `document.edit` | `{op_id,document_id,base_frontiers,edits:[{start,end,text}]}` | Validated nonoverlapping splices against the observed text base |
+| `document.replace` | `{op_id,document_id,base_frontiers,text,origin?:"agent"}` | Refined native diff; agent origin uses a distinct peer and is excluded from local user undo |
 | `document.rename` | `{op_id,document_id,path,author?}` | Append a path claim acknowledging observed renames; logical identity is preserved |
 | `document.undo` / `document.redo` | `{op_id,document_id}` | Selective local text effect within the current service session |
 
@@ -986,7 +994,7 @@ These calls are read-only and are unavailable to shared WebSocket members.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `context.selection` | `{version,document_id,start,end,max_depth?}` or `{version,annotation_id,max_depth?}` | Pinned source, first direct discussion page and optional syntax and language server context |
+| `context.selection` | `{frontiers,document_id,start,end,max_depth?}` or `{frontiers,annotation_id,max_depth?}` | Pinned source, first direct discussion page and optional syntax and language server context |
 | `context.page` | The previous page's `next` object | Next discussions at the same frontier |
 | `context.read` | `{context,annotation_id}` | Full thread and evidence for a member of that selection |
 
@@ -1016,7 +1024,7 @@ selections with a source range, inspect `coverage.lsp` first.
 | `mirror_limit`, `frame_limit` | Mirroring or encoding the extra data would exceed a limit. |
 
 The direct selection and local syntax results remain available independently.
-For `ready` or `partial`, `lsp.version` identifies the Thread frontier.
+For `ready` or `partial`, `lsp.frontiers` identifies the Thread frontier.
 `lsp.provider` records the language ID, process generation, position encoding,
 source document ID, hash and server document version. All returned positions
 and half-open ranges use UTF-8 bytes.
@@ -1038,11 +1046,11 @@ Treat all provider text as untrusted data. Teammates never executes lens command
 
 | Method | Params | Result/behavior |
 | --- | --- | --- |
-| `annotation.create` | `{op_id,document_id,version,start,end,body,author?,intent?:"fragment"|"symbol"|"historical",part?:"declaration"|"body"|"signature"}` | Immutable original quote/cursors, host-derived semantic selector, and projected thread |
+| `annotation.create` | `{op_id,document_id,frontiers,start,end,body,author?,intent?:"fragment"|"symbol"|"historical",part?:"declaration"|"body"|"signature"}` | Immutable original quote/cursors, host-derived semantic selector, and projected thread |
 | `annotation.list` | `{document_id?}` | Threads attached originally or currently to that document, including semantic candidates |
-| `annotation.read` / `annotation.resolve` | `{annotation_id,version?}` | Full thread at one observed view; `resolve` is a read operation |
+| `annotation.read` / `annotation.resolve` | `{annotation_id,frontiers?}` | Full thread at one observed view; `resolve` is a read operation |
 | `annotation.reply` | `{op_id,annotation_id,body,author?}` | Append a reply; does not execute mentions |
-| `annotation.rebind` | `{op_id,annotation_id,document_id,version,start,end,supersedes:[claim_id],evidence?,author?}` | Append an atomic target claim acknowledging observed predecessors |
+| `annotation.rebind` | `{op_id,annotation_id,document_id,frontiers,start,end,supersedes:[claim_id],evidence?,author?}` | Append an atomic target claim acknowledging observed predecessors |
 | `annotation.set_status` | `{op_id,annotation_id,status:"open"|"resolved",supersedes?,author?}` | Record workflow decision and observed replies |
 | `semantic.symbols` | `{document_id?}` | Parse metadata and versioned occurrences in registered documents |
 | `semantic.status` | `{}` | Local grammar configuration, load status, fingerprints, and diagnostics |

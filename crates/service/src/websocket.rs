@@ -106,9 +106,9 @@ impl Member {
                 let mut text = format!(
                     "{} @ {}\n\n{}\n",
                     original["path"].as_str().context("invalid shared path")?,
-                    original["version"]
+                    original["frontiers"]
                         .as_str()
-                        .context("invalid shared version")?,
+                        .context("invalid shared frontiers")?,
                     original["quote"].as_str().context("invalid shared quote")?
                 );
                 let mut replies = note["replies"]

@@ -97,7 +97,7 @@ In shared mode, reconnect to the same owner and Thread with the same outbox.
 The client resubmits queued edits with their original operation IDs.
 
 Neovim extmarks display current attachment. Durable comments retain their
-original quotation, causal version, and CRDT insertion identities. Tree-sitter
+original quotation, Thread ID, Loro frontiers and CRDT insertion identities. Tree-sitter
 uses installed parsers and configurable declaration queries. Inferred moves are
 labelled; ambiguous, pending, and deleted targets do not render as precise marks.
 Use TeammatesRebind to confirm a candidate before assigning a review.

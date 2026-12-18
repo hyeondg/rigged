@@ -40,7 +40,7 @@ export async function threadHistory(
   const history = await wire.request("thread.history", { ...head, after });
   const lines = [
     "Thread " + id,
-    "Version " + head.version,
+    "Frontiers " + head.frontiers,
     "",
     "Fork ancestry · nearest first",
   ];
@@ -48,7 +48,7 @@ export async function threadHistory(
   for (const edge of ancestry.items) {
     lines.push(
       "Parent " + edge.parent.thread_id,
-      "  Fork point " + edge.parent.version,
+      "  Fork point " + edge.parent.frontiers,
       "  Inherited changes " + edge.inherited_through,
     );
   }

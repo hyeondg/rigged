@@ -408,7 +408,7 @@ impl Report {
                 }) {
                     range = symbol.range.clone();
                 } else if let Some(declaration) = document
-                    .language_snapshot(semantics, &snapshot.version)?
+                    .language_snapshot(semantics, &snapshot.frontiers)?
                     .declaration_at(&link.selection)
                 {
                     range = declaration;
@@ -422,7 +422,7 @@ impl Report {
                     self.partial = true;
                     break;
                 }
-                let seed = json!({"document_id":document.id,"version":snapshot.version,"start":range.start,"end":range.end,"max_depth":0});
+                let seed = json!({"document_id":document.id,"frontiers":snapshot.frontiers,"start":range.start,"end":range.end,"max_depth":0});
                 let mut region = json!({"document_id":document.id,"path":document.path,"document_hash":document.content_hash,
                     "document_version":link.version,"range":range,"seed":seed});
                 if range.end - range.start <= remaining {
@@ -468,7 +468,7 @@ impl Report {
             .take(MAX_POSITIONS)
             .collect::<Vec<_>>();
         Ok(
-            json!({"positions":positions,"provider":self.provider,"version":snapshot.version,"partial":self.partial,"links":links,
+            json!({"positions":positions,"provider":self.provider,"frontiers":snapshot.frontiers,"partial":self.partial,"links":links,
             "regions":regions,"symbols":symbols,"hover":self.hover,"code_lenses":self.lenses}),
         )
     }

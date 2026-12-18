@@ -23,7 +23,7 @@ pub(super) enum MutationOrigin<'a> {
 
 pub(super) struct Capture<'a> {
     document: DocumentId,
-    version: Version,
+    frontiers: Frontiers,
     range: Range<usize>,
     client: bool,
     hash: Option<&'a str>,
@@ -34,7 +34,7 @@ impl<'a> Capture<'a> {
     fn parse(input: &'a Value) -> Result<Self> {
         Ok(Self {
             document: DocumentId::parse(string(input, "document_id")?, "document_id")?,
-            version: Version::parse(string(input, "version")?)?,
+            frontiers: protocol::decode_frontiers(string(input, "frontiers")?)?,
             range: coordinates::selection(input)?,
             client: input.get("_client").is_some(),
             hash: optional_string(input, "source_hash")?,
@@ -43,7 +43,7 @@ impl<'a> Capture<'a> {
     }
 
     pub(super) fn resolve(self, thread: &ThreadView<'_>) -> Result<AnchoredRange> {
-        let historical = thread.checkout(&self.version)?;
+        let historical = thread.checkout(&self.frontiers)?;
         let id = self.document.to_string();
         let original = thread.original_range(&historical, &id, self.range)?;
         if self.client && original.bytes.is_empty() {
@@ -64,13 +64,13 @@ impl<'a> Capture<'a> {
 pub(super) struct Rename<'a> {
     pub document: DocumentId,
     pub path: &'a Path,
-    pub observed: Version,
+    pub observed: Frontiers,
     pub operation: &'a str,
     pub author: String,
 }
 
 pub(super) enum EditBase<'a> {
-    Version(&'a str),
+    Frontiers(&'a str),
     Previous(&'a str),
 }
 
@@ -86,16 +86,16 @@ pub(super) struct LocalEdit<'a> {
 
 pub(super) enum TextChange<'a> {
     Retire {
-        base: Version,
+        base: Frontiers,
         operation: &'a str,
     },
     Edit {
-        base: Version,
+        base: Frontiers,
         edits: Vec<Edit<'a>>,
         agent: bool,
     },
     Replace {
-        base: Version,
+        base: Frontiers,
         text: &'a str,
         agent: bool,
     },
@@ -110,7 +110,7 @@ pub(super) struct Claim<'a> {
     pub annotation: AnnotationId,
     pub operation: &'a str,
     pub author: String,
-    pub observed: Version,
+    pub observed: Frontiers,
 }
 
 pub(super) enum Mutation<'a> {
@@ -172,7 +172,7 @@ fn edits(input: &Value) -> Result<Vec<Edit<'_>>> {
 }
 
 impl<'a> Mutation<'a> {
-    pub(super) fn base(&self) -> Option<&Version> {
+    pub(super) fn base(&self) -> Option<&Frontiers> {
         match self {
             Self::Document {
                 change:
@@ -181,7 +181,7 @@ impl<'a> Mutation<'a> {
                     | TextChange::Replace { base, .. },
                 ..
             } => Some(base),
-            Self::Create { capture, .. } => Some(&capture.version),
+            Self::Create { capture, .. } => Some(&capture.frontiers),
             Self::Rename(rename) => Some(&rename.observed),
             Self::Rebind { claim, .. } | Self::Status { claim, .. } => Some(&claim.observed),
             // Local edits resolve their predecessor in the client's private chain.
@@ -189,12 +189,12 @@ impl<'a> Mutation<'a> {
         }
     }
 
-    pub(super) fn parse(method: Method, input: &'a Value, head: &Version) -> Result<Self> {
+    pub(super) fn parse(method: Method, input: &'a Value, head: &Frontiers) -> Result<Self> {
         let operation = string(input, "op_id")?;
         let document = || DocumentId::parse(string(input, "document_id")?, "document_id");
         let annotation = || AnnotationId::parse(string(input, "annotation_id")?, "annotation_id");
-        let observed = || match optional_string(input, "observed_version")? {
-            Some(token) => Version::parse(token),
+        let observed = || match optional_string(input, "observed_frontiers")? {
+            Some(token) => protocol::decode_frontiers(token),
             None => Ok(head.clone()),
         };
         let claim = || -> Result<_> {
@@ -205,7 +205,7 @@ impl<'a> Mutation<'a> {
                 observed: observed()?,
             })
         };
-        let base = || Version::parse(string(input, "base_version")?);
+        let base = || protocol::decode_frontiers(string(input, "base_frontiers")?);
         let agent = || {
             optional_string(input, "origin")
                 .map(|origin| origin.is_some_and(|s| s.starts_with("agent")))
@@ -279,10 +279,10 @@ impl<'a> Mutation<'a> {
                         sequence: integer(input, "sequence")?,
                         base: match (
                             optional_string(input, "previous_op")?,
-                            optional_string(input, "base_version")?,
+                            optional_string(input, "base_frontiers")?,
                         ) {
                             (Some(previous), None) => EditBase::Previous(previous),
-                            (None, Some(version)) => EditBase::Version(version),
+                            (None, Some(frontiers)) => EditBase::Frontiers(frontiers),
                             _ => bail!("dependency: supply exactly one source"),
                         },
                         before: string(input, "before_hash")?,

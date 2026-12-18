@@ -19,13 +19,13 @@ Start with the most specific evidence available.
   source. For a focal thread, use its ID. Supply the observed workspace
   version if known. Omit it to pin the current view.
   ```sh
-  python3 scripts/context.py --selection "$DOCUMENT_ID" 12 24 --version "$VERSION"
+  python3 scripts/context.py --selection "$DOCUMENT_ID" 12 24 --frontiers "$FRONTIERS"
   python3 scripts/context.py --focus "$THREAD_ID"
   ```
 - With only a file path, list summaries with
   `python3 scripts/context.py --path crates/workspace/src/workspace.rs --limit 5`.
-  Repeat the filter with `--version` and `--offset` from the result to continue.
-  For an individual discussion use `--thread "$THREAD_ID" --version "$VERSION"`.
+  Repeat the filter with `--frontiers` and `--offset` from the result to continue.
+  For an individual discussion use `--thread "$THREAD_ID" --frontiers "$FRONTIERS"`.
 
 Read the selection's `root`, `threads` and `coverage` together. Follow
 `semantic.references[].targets` into `semantic.regions` and `lsp.links[].target`

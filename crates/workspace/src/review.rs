@@ -10,7 +10,8 @@ struct Source {
     workspace_id: WorkspaceId,
     thread_id: ThreadId,
     document_id: DocumentId,
-    version: Version,
+    #[serde(with = "protocol::frontiers")]
+    frontiers: Frontiers,
     path: PathBuf,
     content_hash: String,
     actor: Actor,
@@ -103,7 +104,7 @@ impl WorkspaceSession<'_> {
 
     fn issue_source(&self, input: &Value, principal: &str) -> Result<Value> {
         let file = string(input, "document_id")?;
-        let version = string(input, "version")?;
+        let frontiers = string(input, "frontiers")?;
         let agent = string(input, "agent_id")?;
         let name = string(input, "name")?;
         ensure!(
@@ -117,7 +118,7 @@ impl WorkspaceSession<'_> {
                 .filter(|value| (1..=3600).contains(value))
                 .context("invalid_params: ttl_seconds must be 1..3600")?,
         };
-        let document = self.view().document(file, Some(version))?;
+        let document = self.view().document(file, Some(frontiers))?;
         ensure!(
             !document.retired && document.path_candidates.len() == 1,
             "path_conflict: ambiguous or retired source"
@@ -127,7 +128,7 @@ impl WorkspaceSession<'_> {
             workspace_id: self.store.workspace_id,
             thread_id: self.id(),
             document_id: document.id,
-            version: document.version.clone(),
+            frontiers: document.frontiers.clone(),
             path: document.path.clone(),
             content_hash: document.content_hash.clone(),
             actor: self.store.agent_actor(agent, Some(name)),
@@ -174,12 +175,12 @@ impl WorkspaceSession<'_> {
         let (source, receipt) = self.delegation(principal, connection)?;
         ensure!(
             string(input, "document_id")? == source.document_id.to_string()
-                && string(input, "version")? == source.version.to_string(),
+                && string(input, "frontiers")? == protocol::encode_frontiers(&source.frontiers),
             "permission_denied: wrong source"
         );
         let document = self.view().document(
             &source.document_id.to_string(),
-            Some(&source.version.to_string()),
+            Some(&protocol::encode_frontiers(&source.frontiers)),
         )?;
         ensure!(
             document.path == source.path && document.content_hash == source.content_hash,
@@ -321,10 +322,10 @@ impl WorkspaceSession<'_> {
         );
         let source = candidate.source;
         let file = source.document_id.to_string();
-        let version = source.version.to_string();
+        let frontiers = protocol::encode_frontiers(&source.frontiers);
         ensure!(
-            string(input, "expected_version")? == version
-                && self.current_version() == source.version,
+            string(input, "expected_frontiers")? == frontiers
+                && self.current_frontiers() == source.frontiers,
             "stale_version: checkout changed"
         );
         let current = self.view().document(&file, None)?;
@@ -336,11 +337,11 @@ impl WorkspaceSession<'_> {
             "source_mismatch: changed document"
         );
         self.view().check_destination(&file, &source.path)?;
-        self.view().validate_text_base(&file, &version)?;
+        self.view().validate_text_base(&file, &frontiers)?;
         let edit = json!({
             "op_id":string(input,"op_id")?,
             "document_id":file,
-            "base_version":version,
+            "base_frontiers":frontiers,
             "text":candidate.text,
             "origin":"agent",
             "candidate_id":id,

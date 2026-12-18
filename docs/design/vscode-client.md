@@ -543,7 +543,7 @@ document.edit_local {
 }
 
 result {
-  authored_version,
+  authored_frontiers,
   authored_content_hash,
   document: DocumentView
 }
@@ -551,8 +551,8 @@ result {
 
 Apply the user's observed edits against retained native identities, then merge
 their operations into current canonical state inside the server.
-`authored_version` must reproduce the submitted local snapshot.
-`document.version` describes the merged result; it may contain concurrent effects.
+`authored_frontiers` must reproduce the submitted local snapshot.
+`document.frontiers` describes the merged result; it may contain concurrent effects.
 Selection capture pins the former.
 
 This method requires a feasibility milestone. Reusing a native peer on a fork

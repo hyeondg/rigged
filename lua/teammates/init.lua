@@ -556,7 +556,7 @@ local function with_selection(buf, range, callback)
   if state.opts.socket and entry and not frozen then
     return
   end
-  local observed = entry and entry.ack and entry.ack.text == text and entry.ack.version
+  local observed = entry and entry.ack and entry.ack.text == text and entry.ack.frontiers
   workspace:flush(buf, function(err, current)
     if err then
       ui.error(error_text(err))
@@ -567,15 +567,15 @@ local function with_selection(buf, range, callback)
       return
     end
     local receipt = frozen and frozen.dependency and workspace.shared.receipts[frozen.dependency]
-    local version = receipt and (receipt.authored_version or receipt.version) or (frozen and frozen.version) or observed
-    if not version and current.ack.text == text then
-      version = current.ack.version
+    local frontiers = receipt and (receipt.authored_frontiers or receipt.frontiers) or (frozen and frozen.frontiers) or observed
+    if not frontiers and current.ack.text == text then
+      frontiers = current.ack.frontiers
     end
-    if not version then
+    if not frontiers then
       ui.error('Selection changed before synchronization. Select again.')
       return
     end
-    callback({ document_id = current.document_id, version = version, start = first, ['end'] = last }, text)
+    callback({ document_id = current.document_id, frontiers = frontiers, start = first, ['end'] = last }, text)
   end)
 end
 
@@ -831,7 +831,7 @@ function M.fork_thread()
       ui.error(error_text(err))
       return
     end
-    client:request('thread.fork', { op_id = Workspace.operation_id(), version = head.version }, function(failure, child)
+    client:request('thread.fork', { op_id = Workspace.operation_id(), frontiers = head.frontiers }, function(failure, child)
       if failure then
         ui.error(error_text(failure))
         return

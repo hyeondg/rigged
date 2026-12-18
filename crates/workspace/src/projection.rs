@@ -6,10 +6,11 @@ use loro::ContainerID;
 use super::*;
 
 /// A published file and annotation state on one thread. Clones share
-/// immutable documents. Use [`Thread::previous_version`] to walk publications.
+/// immutable documents. Use [`Thread::previous_frontiers`] to walk publications.
 #[derive(Clone)]
 pub struct ThreadSnapshot {
-    version: Version,
+    thread_id: ThreadId,
+    frontiers: Frontiers,
     pub(super) attachments: super::annotation::AnnotationDirectory,
     pub(super) documents: BTreeMap<DocumentId, Arc<Document>>,
 }
@@ -18,7 +19,8 @@ impl ThreadSnapshot {
     pub(super) fn project(
         doc: &LoroDoc,
         workspace_id: WorkspaceId,
-        version: Version,
+        thread_id: ThreadId,
+        frontiers: Frontiers,
         previous: Option<&Self>,
         staged: Option<&Arc<Document>>,
         refresh: impl Fn(&str) -> bool,
@@ -87,22 +89,27 @@ impl ThreadSnapshot {
             }
         }
         Ok(Self {
-            version,
+            thread_id,
+            frontiers,
             attachments,
             documents,
         })
     }
 
+    pub fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
+
     /// The exact checkout for reading this node's files and annotations.
-    pub fn version(&self) -> &Version {
-        &self.version
+    pub fn frontiers(&self) -> &Frontiers {
+        &self.frontiers
     }
 
     /// All files at this node, including disputed and retired documents.
     pub fn documents(&self) -> impl ExactSizeIterator<Item = DocumentView> + '_ {
         self.documents
             .values()
-            .map(|document| document.view(self.version.clone()))
+            .map(|document| document.view(self.thread_id, self.frontiers.clone()))
     }
 
     /// Borrows the shared snapshots of active documents with a unique path.
@@ -151,14 +158,15 @@ impl ProjectionCache {
 
     pub(super) fn snapshot(&self, thread: &Thread) -> Result<Arc<ThreadSnapshot>> {
         if let Some(snapshot) = self.get(thread.id())
-            && snapshot.version() == thread.head_version()
+            && snapshot.frontiers() == thread.head_frontiers()
         {
             return Ok(snapshot);
         }
         // A resident parent may have advanced since the fork. Use it only as
         // a sharing hint. Document::project checks each file against the child.
         let parent = thread.parent().and_then(|(id, _)| self.get(id));
-        let snapshot = Arc::new(thread.project_version(thread.head_version(), parent.as_deref())?);
+        let snapshot =
+            Arc::new(thread.project_frontiers(thread.head_frontiers(), parent.as_deref())?);
         self.entries.borrow_mut().insert(
             thread.id(),
             CachedProjection {
@@ -176,7 +184,7 @@ impl ProjectionCache {
         document_id: Option<DocumentId>,
     ) {
         let entries = self.entries.get_mut();
-        let id = next.version.thread_id();
+        let id = next.thread_id;
         let mut indexes = entries
             .remove(&id)
             .map(|entry| entry.indexes)
@@ -203,12 +211,13 @@ impl ProjectionCache {
 
     pub(super) fn index(
         &self,
-        version: &Version,
+        thread_id: ThreadId,
+        frontiers: &Frontiers,
         document: DocumentId,
     ) -> Option<annotation::AnnotationIndex> {
         let entries = self.entries.borrow();
-        let entry = entries.get(&version.thread_id())?;
-        if entry.snapshot.version() != version {
+        let entry = entries.get(&thread_id)?;
+        if entry.snapshot.frontiers() != frontiers {
             return None;
         }
         entry.indexes.get(&document).cloned()
@@ -216,21 +225,21 @@ impl ProjectionCache {
 
     pub(super) fn insert_index(
         &self,
-        version: &Version,
+        thread_id: ThreadId,
+        frontiers: &Frontiers,
         document: DocumentId,
         index: annotation::AnnotationIndex,
     ) {
-        if let Some(entry) = self.entries.borrow_mut().get_mut(&version.thread_id())
-            && entry.snapshot.version() == version
+        if let Some(entry) = self.entries.borrow_mut().get_mut(&thread_id)
+            && entry.snapshot.frontiers() == frontiers
         {
             entry.indexes.insert(document, index);
         }
     }
 }
 
-pub(super) fn advances(doc: &LoroDoc, before: &Version, after: &Version) -> Result<bool> {
-    after.checked_frontiers(before.thread_id())?;
-    let changes = doc.try_find_id_spans_between(before.frontiers(), after.frontiers())?;
+pub(super) fn advances(doc: &LoroDoc, before: &Frontiers, after: &Frontiers) -> Result<bool> {
+    let changes = doc.try_find_id_spans_between(before, after)?;
     ensure!(
         changes.retreat.is_empty(),
         "storage: thread publication moved backwards"
@@ -268,14 +277,15 @@ impl ThreadView<'_> {
     }
 
     pub(super) fn snapshot_for_checkout(&self, doc: &LoroDoc) -> Result<Arc<ThreadSnapshot>> {
-        let revision = Version::current(self.id(), doc);
+        let revision = doc.state_frontiers();
         if self.is_head_checkout(&revision) {
             return self.cached_snapshot();
         }
         Ok(Arc::new(ThreadSnapshot::project(
             doc,
             self.workspace_id,
-            self.content_version(&revision)?.clone(),
+            self.id(),
+            self.content_frontiers(&revision)?.clone(),
             None,
             None,
             |_| true,
@@ -285,34 +295,35 @@ impl ThreadView<'_> {
 
 impl Thread {
     /// Metadata-only publications leave the last content checkout unchanged.
-    pub fn head_version(&self) -> &Version {
+    pub fn head_frontiers(&self) -> &Frontiers {
         self.content_through(self.deltas())
     }
 
-    fn content_through<'a>(&'a self, prefix: &'a [Delta]) -> &'a Version {
+    fn content_through<'a>(&'a self, prefix: &'a [Delta]) -> &'a Frontiers {
         prefix
             .iter()
             .rev()
             .find(|delta| delta.content_changed)
-            .map_or(self.origin(), Delta::version)
+            .map_or(self.origin(), Delta::frontiers)
     }
 
     /// A detached or staged Loro checkout must never read the committed cache.
-    pub(super) fn is_head_checkout(&self, revision: &Version) -> bool {
-        revision == self.deltas().last().map_or(self.origin(), Delta::version)
-            || revision == self.head_version()
+    pub(super) fn is_head_checkout(&self, revision: &Frontiers) -> bool {
+        revision == self.deltas().last().map_or(self.origin(), Delta::frontiers)
+            || revision == self.head_frontiers()
     }
 
-    fn project_version(
+    fn project_frontiers(
         &self,
-        version: &Version,
+        frontiers: &Frontiers,
         previous: Option<&ThreadSnapshot>,
     ) -> Result<ThreadSnapshot> {
-        let doc = self.checkout(version)?;
+        let doc = self.checkout(frontiers)?;
         ThreadSnapshot::project(
             &doc,
             self.workspace_id,
-            version.clone(),
+            self.id(),
+            frontiers.clone(),
             previous,
             None,
             |_| true,
@@ -321,13 +332,13 @@ impl Thread {
 
     /// Reconstruct the last published content using only this Thread's history.
     pub fn snapshot(&self) -> Result<ThreadSnapshot> {
-        self.project_version(self.head_version(), None)
+        self.project_frontiers(self.head_frontiers(), None)
     }
 
     /// Only published versions can select content. A service-only revision
     /// resolves to the preceding content publication or the Thread origin.
-    pub fn snapshot_at(&self, revision: &Version) -> Result<ThreadSnapshot> {
-        self.project_version(self.content_version(revision)?, None)
+    pub fn snapshot_at(&self, revision: &Frontiers) -> Result<ThreadSnapshot> {
+        self.project_frontiers(self.content_frontiers(revision)?, None)
     }
 
     /// Returns the previous content publication on this Thread. At the
@@ -336,7 +347,7 @@ impl Thread {
     /// # Errors
     ///
     /// Rejects a foreign or unpublished revision or inconsistent stored history.
-    pub fn previous_version(&self, revision: &Version) -> Result<Option<Version>> {
+    pub fn previous_frontiers(&self, revision: &Frontiers) -> Result<Option<Frontiers>> {
         let count = self.published_len(revision)?;
         let mut content = self.deltas()[..count]
             .iter()
@@ -346,11 +357,14 @@ impl Thread {
             return Ok(None);
         }
         Ok(Some(
-            content.next().map_or(self.origin(), Delta::version).clone(),
+            content
+                .next()
+                .map_or(self.origin(), Delta::frontiers)
+                .clone(),
         ))
     }
 
-    fn content_version(&self, revision: &Version) -> Result<&Version> {
+    fn content_frontiers(&self, revision: &Frontiers) -> Result<&Frontiers> {
         let count = self.published_len(revision)?;
         Ok(self.content_through(&self.deltas()[..count]))
     }
@@ -429,7 +443,7 @@ mod tests {
         let note = owner.request(
             Method::AnnotationCreate,
             json!({
-                "document_id":id, "version":file["version"], "start":1, "end":2, "body":"question"
+                "document_id":id, "frontiers":file["frontiers"], "start":1, "end":2, "body":"question"
             }),
         );
         let annotation = string(&note, "annotation_id")?;
@@ -440,35 +454,38 @@ mod tests {
             json!({"assignment_id":record}),
         )?;
         let thread = owner.workspace.primary();
-        let revision = thread.current_version();
+        let revision = thread.current_frontiers();
         let pinned = thread.cached_snapshot()?;
         let spans = thread.annotations_in(id, &revision, 0..3)?;
         let discussion = thread.annotation(annotation, None)?;
         assert_eq!(spans.len(), 1);
-        assert_ne!(pinned.version(), &revision);
+        assert_ne!(pinned.frontiers(), &revision);
         let document = owner.read(id);
         assert!(
             thread
                 .projections
-                .index(pinned.version(), document.id)
+                .index(thread.id(), pinned.frontiers(), document.id)
                 .is_some()
         );
 
         owner.workspace.evict_projections();
         let thread = owner.workspace.primary();
-        assert_eq!(thread.snapshot()?.version(), pinned.version());
-        assert_eq!(thread.snapshot_at(&revision)?.version(), pinned.version());
+        assert_eq!(thread.snapshot()?.frontiers(), pinned.frontiers());
+        assert_eq!(
+            thread.snapshot_at(&revision)?.frontiers(),
+            pinned.frontiers()
+        );
         assert!(thread.projections.entries.borrow().is_empty());
         let rebuilt = thread.cached_snapshot()?;
         assert!(!Arc::ptr_eq(&pinned, &rebuilt));
-        assert_eq!(rebuilt.version(), pinned.version());
-        assert_eq!(owner.read(id).version, revision);
+        assert_eq!(rebuilt.frontiers(), pinned.frontiers());
+        assert_eq!(owner.read(id).frontiers, revision);
         assert_eq!(thread.annotation(annotation, None)?, discussion);
         assert_eq!(thread.annotations_in(id, &revision, 0..3)?, spans);
         assert!(
             thread
                 .projections
-                .index(pinned.version(), document.id)
+                .index(thread.id(), pinned.frontiers(), document.id)
                 .is_some()
         );
 
@@ -476,7 +493,7 @@ mod tests {
         owner.request(
             Method::DocumentEdit,
             json!({
-                "document_id":id, "base_version":revision,
+                "document_id":id, "base_frontiers":protocol::encode_frontiers(&revision),
                 "edits":[{"start":0,"end":1,"text":"X"}]
             }),
         );
@@ -498,15 +515,15 @@ mod tests {
         let child_id = string(&fork, "thread_id")?;
         let child = owner.workspace.child(child_id)?;
         assert!(child.deltas().is_empty());
-        assert_eq!(child.cached_snapshot()?.version(), child.origin());
+        assert_eq!(child.cached_snapshot()?.frontiers(), child.origin());
         let inherited = child.document(id, None)?;
-        assert_ne!(inherited.version, base.version);
+        assert_ne!(inherited.frontiers, base.frontiers);
         assert!(Arc::ptr_eq(&inherited.document, &base.document));
 
         owner.request(
             Method::DocumentEdit,
             json!({
-                "thread_id":child_id, "document_id":id, "base_version":fork["version"],
+                "thread_id":child_id, "document_id":id, "base_frontiers":fork["frontiers"],
                 "edits":[{"start":0,"end":4,"text":"child"}]
             }),
         );
@@ -528,7 +545,7 @@ mod tests {
         assert_eq!(child.document(other_id, None)?.text(), "unchanged");
         assert_eq!(
             child
-                .document(id, Some(&inherited.version.to_string()))?
+                .document(id, Some(&protocol::encode_frontiers(&inherited.frontiers)))?
                 .text(),
             "base"
         );
@@ -539,7 +556,7 @@ mod tests {
     #[test]
     fn only_file_and_annotation_publications_advance_the_edge() -> Result<()> {
         let mut owner = TestWorkspace::new();
-        let root = owner.workspace.primary().head_version().clone();
+        let root = owner.workspace.primary().head_frontiers().clone();
         let file = owner.create("file.rs", "abc");
         let id = string(&file, "document_id")?;
         let opened = owner.workspace.primary().cached_snapshot()?;
@@ -547,7 +564,7 @@ mod tests {
             owner
                 .workspace
                 .primary()
-                .previous_version(opened.version())?,
+                .previous_frontiers(opened.frontiers())?,
             Some(root.clone())
         );
         owner.create("file.rs", "abc");
@@ -557,18 +574,24 @@ mod tests {
             &record,
             json!({"assignment_id":record}),
         )?;
-        let revision = owner.workspace.primary().current_version();
-        assert_ne!(&revision, opened.version());
-        assert_eq!(owner.workspace.primary().head_version(), opened.version());
+        let revision = owner.workspace.primary().current_frontiers();
+        assert_ne!(&revision, opened.frontiers());
+        assert_eq!(
+            owner.workspace.primary().head_frontiers(),
+            opened.frontiers()
+        );
         owner.restart();
-        assert_eq!(owner.workspace.primary().head_version(), opened.version());
+        assert_eq!(
+            owner.workspace.primary().head_frontiers(),
+            opened.frontiers()
+        );
         let note = owner.request(
             Method::AnnotationCreate,
             json!({
-                "document_id":id, "version":revision, "start":0, "end":1, "body":"question"
+                "document_id":id, "frontiers":protocol::encode_frontiers(&revision), "start":0, "end":1, "body":"question"
             }),
         );
-        let annotated = owner.workspace.primary().head_version().clone();
+        let annotated = owner.workspace.primary().head_frontiers().clone();
         let agent = owner.workspace.store().agent_actor("reviewer", None);
         let reply = owner.workspace.edit_primary().request_with_receipt(
             Method::AnnotationReply,
@@ -577,23 +600,26 @@ mod tests {
             agent,
             |_| Ok(()),
         )?;
-        let replied = Version::parse(string(&reply, "version")?)?;
+        let replied = protocol::decode_frontiers(string(&reply, "frontiers")?)?;
         owner.edit(id, 0..1, "a");
-        let replaced = owner.workspace.primary().head_version().clone();
+        let replaced = owner.workspace.primary().head_frontiers().clone();
         assert_ne!(replaced, replied);
         owner.restart();
         let thread = owner.workspace.primary();
-        assert_eq!(thread.snapshot_at(&revision)?.version(), opened.version());
-        let mut cursor = Some(thread.head_version().clone());
-        for expected in [&replaced, &replied, &annotated, opened.version(), &root] {
+        assert_eq!(
+            thread.snapshot_at(&revision)?.frontiers(),
+            opened.frontiers()
+        );
+        let mut cursor = Some(thread.head_frontiers().clone());
+        for expected in [&replaced, &replied, &annotated, opened.frontiers(), &root] {
             let node = thread.snapshot_at(&cursor.context("missing predecessor")?)?;
-            assert_eq!(node.version(), expected);
-            cursor = thread.previous_version(node.version())?;
+            assert_eq!(node.frontiers(), expected);
+            cursor = thread.previous_frontiers(node.frontiers())?;
         }
         assert!(cursor.is_none());
         let original = thread.annotation(
             string(&note, "annotation_id")?,
-            Some(&annotated.to_string()),
+            Some(&protocol::encode_frontiers(&annotated)),
         )?;
         assert_eq!(original["replies"], json!([]));
         assert_eq!(opened.documents().next().context("file")?.text(), "abc");
@@ -604,16 +630,19 @@ mod tests {
     fn child_chain_stops_at_its_initial_snapshot() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let file = owner.create("file.rs", "abc");
-        let base = owner.workspace.primary().head_version().clone();
-        let child = owner.request(Method::ThreadFork, json!({"version":base}));
+        let base = owner.workspace.primary().head_frontiers().clone();
+        let child = owner.request(
+            Method::ThreadFork,
+            json!({"frontiers":protocol::encode_frontiers(&base)}),
+        );
         let child_id = string(&child, "thread_id")?;
-        let initial = Version::parse(string(&child, "version")?)?;
+        let initial = protocol::decode_frontiers(string(&child, "frontiers")?)?;
         owner.edit(string(&file, "document_id")?, 0..1, "X");
         owner.request(
             Method::AnnotationCreate,
             json!({
                 "thread_id":child_id, "document_id": file["document_id"],
-                "version":initial, "start":0, "end":1, "body":"child"
+                "frontiers":protocol::encode_frontiers(&initial), "start":0, "end":1, "body":"child"
             }),
         );
         owner.restart();
@@ -623,11 +652,11 @@ mod tests {
         assert_eq!(pin.0, parent);
         assert_eq!(pin.1.context("parent Delta")?.to_string(), file["delta_id"]);
         assert_eq!(
-            thread.previous_version(thread.head_version())?,
+            thread.previous_frontiers(thread.head_frontiers())?,
             Some(initial.clone())
         );
         let first = thread.snapshot_at(&initial)?;
-        assert!(thread.previous_version(first.version())?.is_none());
+        assert!(thread.previous_frontiers(first.frontiers())?.is_none());
         assert_eq!(first.documents().next().context("file")?.text(), "abc");
         assert!(thread.snapshot_at(&base).is_err());
         Ok(())
@@ -637,7 +666,7 @@ mod tests {
     fn stale_primary_cannot_publish_a_second_successor() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let mut stale = Workspace::open(&owner.db, &owner.root)?;
-        let before = stale.primary().current_version();
+        let before = stale.primary().current_frontiers();
         owner.create("winner.rs", "first");
         let error = stale
             .request(
@@ -648,11 +677,14 @@ mod tests {
             )
             .expect_err("stale primary advanced");
         assert!(error.to_string().contains("stale_version"));
-        assert_eq!(stale.primary().head_version(), &before);
+        assert_eq!(stale.primary().head_frontiers(), &before);
         owner.restart();
         let head = owner.workspace.primary().cached_snapshot()?;
         assert_eq!(
-            owner.workspace.primary().previous_version(head.version())?,
+            owner
+                .workspace
+                .primary()
+                .previous_frontiers(head.frontiers())?,
             Some(before)
         );
         assert_eq!(head.documents().len(), 1);
@@ -667,7 +699,7 @@ mod tests {
         let second = instance.create("second.rs", "b");
         let id = string(&first, "document_id")?;
         let other = string(&second, "document_id")?;
-        let version = instance.workspace.primary.current_version().to_string();
+        let frontiers = protocol::encode_frontiers(&instance.workspace.primary.current_frontiers());
         let original = instance
             .workspace
             .primary()
@@ -684,7 +716,7 @@ mod tests {
         let thread = instance.request(
             Method::AnnotationCreate,
             json!({
-                "document_id":id,"version":version,"start":1,"end":8,"body":"unicode"
+                "document_id":id,"frontiers":frontiers,"start":1,"end":8,"body":"unicode"
             }),
         );
         instance.request(
@@ -709,14 +741,14 @@ mod tests {
         assert_eq!(instance.read(id).text(), "ac\n");
         assert_eq!(original.text_in(1..8)?, "한🙂");
         let thread = instance.workspace.primary();
-        let historical = thread.at_version(&version)?;
+        let historical = thread.at_frontiers(&frontiers)?;
         assert_eq!(thread.original_range(&historical, id, 1..8)?.quote, "한🙂");
         instance.restart();
         assert_eq!(
             instance
                 .workspace
                 .primary()
-                .document(id, Some(&version))?
+                .document(id, Some(&frontiers))?
                 .text(),
             "a한🙂\n"
         );
@@ -742,19 +774,19 @@ mod tests {
             .request(
                 Method::DocumentEdit,
                 json!({
-                    "op_id":protocol::stable_uuid("test","failed-edit"), "document_id":id, "base_version":document["version"],
+                    "op_id":protocol::stable_uuid("test","failed-edit"), "document_id":id, "base_frontiers":document["frontiers"],
                     "edits":[{"start":0,"end":6,"text":"after"}]
                 }),
             )
             .expect_err("receipt should fail");
         assert!(error.to_string().contains("injected receipt failure"));
         assert_eq!(
-            instance.workspace.primary.current_version().to_string(),
-            document["version"]
+            protocol::encode_frontiers(&instance.workspace.primary.current_frontiers()),
+            document["frontiers"]
         );
         assert_eq!(
-            &instance.workspace.primary.current_version(),
-            instance.workspace.primary.head_version()
+            &instance.workspace.primary.current_frontiers(),
+            instance.workspace.primary.head_frontiers()
         );
         assert!(Arc::ptr_eq(
             &before,

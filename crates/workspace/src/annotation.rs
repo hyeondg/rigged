@@ -198,7 +198,7 @@ impl ThreadView<'_> {
         value["reopened_by_reply_ids"] = serde_json::to_value(reopened_by_reply_ids)?;
         value["status_claims"] =
             serde_json::to_value(statuses.iter().map(|(_, v)| v).collect::<Vec<_>>())?;
-        value["version"] = json!(Version::current(self.id(), doc));
+        value["frontiers"] = json!(protocol::encode_frontiers(&doc.state_frontiers()));
         value["resolution"] = json!({"status":status,"targets":targets,
         "claim_ids":active.iter().map(|(id,_)|id).collect::<Vec<_>>()});
         Ok(value)
@@ -210,7 +210,7 @@ impl ThreadView<'_> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnnotationSpan {
     #[serde(flatten)]
-    /// Half-open UTF-8 byte range at the queried version. Empty ranges represent points.
+    /// Half-open UTF-8 byte range at the queried frontiers. Empty ranges represent points.
     pub range: Range<usize>,
     #[serde(flatten)]
     /// Discussion and binding that produced this span.
@@ -406,21 +406,21 @@ impl ThreadView<'_> {
     /// Return all native and explicitly bound spans in deterministic range order.
     /// Resolve inferred semantic attachments separately from these native facts.
     ///
-    /// Pass `&view.version` from the corresponding [document view](crate::DocumentView).
-    /// The query uses UTF-8 byte offsets at `version`. Empty ranges select points,
+    /// Pass `&view.frontiers` from the corresponding [document view](crate::DocumentView).
+    /// The query uses UTF-8 byte offsets at `frontiers`. Empty ranges select points,
     /// including the end of the file. Retired documents yield no spans.
     ///
     /// # Errors
     ///
-    /// Fails for an unavailable document or version, invalid byte boundaries,
+    /// Fails for an unavailable document or frontiers, invalid byte boundaries,
     /// or an attachment that cannot be projected.
     pub fn annotations_in(
         &self,
         document_id: &str,
-        version: &Version,
+        frontiers: &Frontiers,
         range: Range<usize>,
     ) -> Result<Vec<AnnotationSpan>> {
-        let doc = self.checkout(version)?;
+        let doc = self.checkout(frontiers)?;
         let document = self.projected(&doc, document_id)?;
         document.validate_range(&range)?;
         if document.retired {
@@ -434,7 +434,7 @@ impl ThreadView<'_> {
         doc: &LoroDoc,
         document: &Document,
     ) -> Result<AnnotationIndex> {
-        if !self.is_head_checkout(&Version::current(self.id(), doc)) {
+        if !self.is_head_checkout(&doc.state_frontiers()) {
             return self.build_annotation_index(
                 doc,
                 document,
@@ -442,12 +442,15 @@ impl ThreadView<'_> {
             );
         }
         let snapshot = self.cached_snapshot()?;
-        if let Some(index) = self.projections.index(snapshot.version(), document.id) {
+        if let Some(index) = self
+            .projections
+            .index(self.id(), snapshot.frontiers(), document.id)
+        {
             return Ok(index);
         }
         let index = self.build_annotation_index(doc, document, &snapshot.attachments)?;
         self.projections
-            .insert_index(snapshot.version(), document.id, index.clone());
+            .insert_index(self.id(), snapshot.frontiers(), document.id, index.clone());
         Ok(index)
     }
 }

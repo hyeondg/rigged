@@ -121,7 +121,7 @@ pub enum Outcome {
 
 pub fn handle(run: &Run, context: &Value) -> Value {
     json!({"task_id":context["task_id"],"revision":context["revision"],"run_id":run.id,"session_id":run.session_id,"generation":run.generation,"status":run.status,
-           "thread_id":context["thread_id"],"version":context["version"],"file_id":context["file_id"],
+           "thread_id":context["thread_id"],"frontiers":context["frontiers"],"file_id":context["file_id"],
            "actor_id":run.agent_id,"actor":context["actor"],"profile_revision":context["profile_revision"]})
 }
 
@@ -190,7 +190,8 @@ impl Store {
         let session = Self::create_session_in(transaction, root, &actor_id)?;
         ensure!(
             context["file_id"] == json!(capture.document_id)
-                && context["version"] == json!(capture.version),
+                && context["thread_id"] == capture.thread_id.to_string()
+                && context["frontiers"] == protocol::encode_frontiers(&capture.frontiers),
             "source_mismatch: task capture differs from run context"
         );
         let snapshot = capture.into_snapshot(session.id)?;
@@ -227,10 +228,11 @@ impl Store {
         if input.context.get("annotation_id").is_some() {
             // The workspace can advance while the provider resolves LSP evidence.
             let head: String =
-                transaction
-                    .query_row("SELECT version FROM workspace_state", [], |row| row.get(0))?;
+                transaction.query_row("SELECT frontiers FROM workspace_state", [], |row| {
+                    row.get(0)
+                })?;
             ensure!(
-                input.context["selection"]["version"] == head,
+                input.context["selection"]["frontiers"] == head,
                 "unresolved_target: annotation changed during context lookup"
             );
         }
@@ -611,7 +613,7 @@ impl Store {
 
 pub struct ReviewableDraft {
     pub base: Snapshot,
-    pub version: String,
+    pub frontiers: String,
     pub provenance: Value,
     pub replacement: String,
 }
@@ -640,16 +642,17 @@ impl Store {
             context["thread_id"] == source && context["file_id"] == file,
             "thread_mismatch: draft scope differs"
         );
-        let version = context["version"]
+        let frontiers = context["frontiers"]
             .as_str()
-            .context("missing source version")?;
+            .context("missing source frontiers")?;
         ensure!(
             proposal.base.document_id.to_string() == file
-                && proposal.base.version.to_string() == version,
+                && proposal.base.thread_id.to_string() == source
+                && protocol::encode_frontiers(&proposal.base.frontiers) == frontiers,
             "source_mismatch: draft does not match the captured child document"
         );
         let mut draft = json!({"proposal_id":id,"run_id":run.id,"actor_id":run.agent_id,
-                "version":context["version"],"reason":proposal.reason,"generation":run.generation});
+                "frontiers":context["frontiers"],"reason":proposal.reason,"generation":run.generation});
         if let Some(actor) = context.get("actor") {
             draft["actor"] = actor.clone();
         }
@@ -664,7 +667,7 @@ impl Store {
         Ok(ReviewableDraft {
             replacement: proposal.replacement_text(),
             base: proposal.base,
-            version: version.to_owned(),
+            frontiers: frontiers.to_owned(),
             provenance: draft,
         })
     }

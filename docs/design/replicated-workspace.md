@@ -34,7 +34,7 @@ workspace operations to authorized callers.
 
 [Entity IDs](../protocol.md#workspace-identifiers) are stable UUIDs. A
 typed `Identifier` couples one entity with its observed checkout. The
-`Version` carries the owning Thread ID and Loro state frontiers. A file edit
+A checkout uses the owning `ThreadId` and separate Loro `Frontiers`. A file edit
 advances the frontier and preserves the document ID. A metadata write may
 advance the Thread version while the latest content node stays fixed.
 
@@ -48,7 +48,7 @@ The original document can be shared by several views.
 | Document ID | Logical file identity, independent of path | Document ID in the document catalog |
 | Replica ID | Durable identity of one local executor/database | Replica ID in `workspace_meta` |
 | Loro peer ID | Native operation-producing identity | Fresh native peer on startup and on canonical agent forks |
-| Version | A causal checkout on one Thread | Thread ID plus encoded Loro frontiers |
+| Checkout | A causal position on one Thread | Separate Thread ID and base64 frontiers |
 | Annotation ID | Immutable discussion root | Annotation ID in the annotation map |
 | Claim ID | One immutable rebinding or status decision | Operation ID |
 | Operation ID | Idempotency identity for one mutation | Operation ID bound to the request fingerprint and result receipt |
@@ -75,7 +75,8 @@ therefore pin a single retained project frontier.
 ```rust
 struct DocumentView {
     document: Arc<Document>,
-    version: Version,
+    thread_id: ThreadId,
+    frontiers: Frontiers,
 }
 ```
 
@@ -116,7 +117,7 @@ to preserve the original bytes. The [editing layer](../../crates/workspace/src/c
 the same ranges in descending order to Loro and verifies the postimage.
 Whole-file replacements use Loro’s refined diff to retain insertion IDs.
 After a detached edit rejoins the head, the merged text determines the
-published snapshot. Loro frontiers remain the version tokens.
+published snapshot. The owner encodes the resulting Loro frontiers as base64.
 
 `document.edit` requires a retained base version. Metadata-only operations do
 not invalidate its text base. Intervening text operations do invalidate it,
@@ -157,7 +158,8 @@ An annotation separates original evidence, live attachment, and discussion state
 struct OriginalRange {
     document_id: Uuid,
     path: PathBuf,
-    version: Version,
+    thread_id: ThreadId,
+    frontiers: Frontiers,
     start: usize,
     end: usize,
     quote: String,

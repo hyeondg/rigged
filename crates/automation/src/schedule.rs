@@ -296,18 +296,16 @@ impl Service {
         now: i64,
         command: Option<&Command<'_>>,
     ) -> Result<Value> {
-        let source_version = match &slot.version {
-            Some(version) => version.clone(),
-            None => self
-                .workspace
-                .thread(&plan.thread_id)?
-                .current_version()
-                .to_string(),
+        let source_frontiers = match &slot.frontiers {
+            Some(frontiers) => frontiers.clone(),
+            None => protocol::encode_frontiers(
+                &self.workspace.thread(&plan.thread_id)?.current_frontiers(),
+            ),
         };
         let occurrence = Occurrence {
             id: Uuid::new_v4().to_string(),
             task: Uuid::new_v4().to_string(),
-            source_version,
+            source_frontiers,
             plan,
             slot,
             now,
@@ -362,7 +360,7 @@ impl Service {
             .agent_actor(&plan.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
         let branch = self.workspace.thread(&plan.thread_id)?;
-        let document = branch.document(&plan.file_id, Some(&occurrence.source_version))?;
+        let document = branch.document(&plan.file_id, Some(&occurrence.source_frontiers))?;
         if document.retired
             || document.path_candidates.len() != 1
             || document.byte_length() > 256 * 1024
@@ -374,24 +372,27 @@ impl Service {
         }
         profile.grants.scope_to_path(document.path_str()?);
         let fork = if actor.grants.enabled(Permission::ProposeEdit) {
-            Some(branch.stage_fork(&document.version, actor.clone())?)
+            Some(branch.stage_fork(&document.frontiers, actor.clone())?)
         } else {
             None
         };
-        let (thread, version) = match &fork {
+        let (thread, frontiers) = match &fork {
             Some(child) => (
                 string(child.receipt(), "thread_id")?,
-                child.receipt()["version"]
+                child.receipt()["frontiers"]
                     .as_str()
-                    .context("missing child version")?,
+                    .context("missing child frontiers")?,
             ),
-            None => (plan.thread_id.as_str(), occurrence.source_version.as_str()),
+            None => (
+                plan.thread_id.as_str(),
+                occurrence.source_frontiers.as_str(),
+            ),
         };
-        let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"version":version,
+        let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"frontiers":frontiers,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":plan.profile_revision,
             "model":profile.model,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
-                "occurrence_id":occurrence.id,"source_version":occurrence.source_version,"thread_id":plan.thread_id,
+                "occurrence_id":occurrence.id,"source_frontiers":occurrence.source_frontiers,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});
         Ok(Admission::Approved(Prepared {
             profile,

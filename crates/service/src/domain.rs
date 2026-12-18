@@ -118,7 +118,7 @@ impl Domain<'_> {
         {
             object.remove("document_id");
         }
-        let pinned = input["version"].as_str().map(str::to_owned);
+        let pinned = input["frontiers"].as_str().map(str::to_owned);
         let local = match self.local_root {
             Some(_) => input["author"].is_null(),
             None => input["author"]
@@ -141,7 +141,7 @@ impl Domain<'_> {
                 actor,
                 |value| {
                     for d in &mut documents {
-                        d.version = string(value, "version")?.to_owned();
+                        d.frontiers = string(value, "frontiers")?.to_owned();
                     }
                     Projection::enrich_with_documents(value, &documents)
                 },
@@ -193,15 +193,15 @@ impl Projection<'_> {
         self.semantics.extract(
             &document.id.to_string(),
             document.path_str()?,
-            &document.version.to_string(),
+            &protocol::encode_frontiers(&document.frontiers),
             &document.text(),
         )
     }
 
-    pub fn parsed_documents(&self, version: Option<&str>) -> Result<Vec<ParsedDocument>> {
+    pub fn parsed_documents(&self, frontiers: Option<&str>) -> Result<Vec<ParsedDocument>> {
         self.workspace
             .primary()
-            .documents(version)?
+            .documents(frontiers)?
             .into_iter()
             .map(|d| self.parse_document(&d))
             .collect()
@@ -210,7 +210,7 @@ impl Projection<'_> {
     pub fn attach_semantic_selector(&self, input: &mut Value) -> Result<()> {
         let document = self.workspace.primary().document(
             string(input, "document_id")?,
-            Some(string(input, "version")?),
+            Some(string(input, "frontiers")?),
         )?;
         let parsed = self.parse_document(&document)?;
         let selector = semantic::selector(
@@ -230,7 +230,7 @@ impl Projection<'_> {
         if annotation["semantic"].is_null() {
             return Ok(());
         }
-        let documents = self.parsed_documents(Some(string(annotation, "version")?))?;
+        let documents = self.parsed_documents(Some(string(annotation, "frontiers")?))?;
         Self::enrich_with_documents(annotation, &documents)
     }
 

@@ -101,7 +101,7 @@ function Workspace:_persist(entry)
     return true
   end
   local payload = {
-    format = 'teammates-editor-pending-v1',
+    format = 'teammates-editor-pending-v2',
     root = self.opts.root,
     path = entry.path,
     document_id = entry.document_id,
@@ -258,7 +258,7 @@ function Workspace:_accept(entry, snapshot, local_base)
   if not active(self, entry) then
     return
   end
-  if type(snapshot) ~= 'table' or type(snapshot.text) ~= 'string' or type(snapshot.version) ~= 'string' or snapshot.document_id ~= entry.document_id then
+  if type(snapshot) ~= 'table' or type(snapshot.text) ~= 'string' or type(snapshot.frontiers) ~= 'string' or snapshot.document_id ~= entry.document_id then
     self:_block(entry, 'The sidecar returned an invalid document snapshot')
     return
   end
@@ -383,7 +383,7 @@ function Workspace:_flush(entry)
     params = {
       op_id = operation_id(),
       document_id = entry.document_id,
-      base_version = entry.ack.version,
+      base_frontiers = entry.ack.frontiers,
       edits = text.edits(entry.ack.text, entry.latest),
       origin = 'editor:' .. buffers.editor_id,
     },
@@ -526,7 +526,7 @@ function Workspace:_annotations(entry, bound)
     end)
     return
   end
-  local epoch, seq, version = entry.epoch, entry.seq, entry.ack.version
+  local epoch, seq, frontiers = entry.epoch, entry.seq, entry.ack.frontiers
   self.opts.request('annotation.list', { document_id = entry.document_id }, function(err, result)
     if
       not active(self, entry)
@@ -535,7 +535,7 @@ function Workspace:_annotations(entry, bound)
       or entry.blocked
       or entry.inflight
       or entry.latest ~= entry.ack.text
-      or entry.ack.version ~= version
+      or entry.ack.frontiers ~= frontiers
     then
       return
     end
@@ -543,7 +543,7 @@ function Workspace:_annotations(entry, bound)
       self:_message('Comment display unavailable', error_text(err))
       return
     end
-    if result.version ~= version then
+    if result.frontiers ~= frontiers then
       entry.refresh = true
       self:_schedule(entry)
       return
@@ -643,7 +643,7 @@ function Workspace:comment(buf, body, range, callback)
       self.opts.request('annotation.create', {
         op_id = operation_id(),
         document_id = entry.document_id,
-        version = entry.ack.version,
+        frontiers = entry.ack.frontiers,
         start = start,
         ['end'] = finish,
         body = body,
@@ -732,7 +732,7 @@ function Workspace:rebind(buf, id, range)
         op_id = operation_id(),
         annotation_id = id,
         document_id = entry.document_id,
-        version = entry.ack.version,
+        frontiers = entry.ack.frontiers,
         start = start,
         ['end'] = finish,
         supersedes = (annotation.resolution or {}).claim_ids or {},
@@ -879,7 +879,7 @@ function Workspace:recover(buf)
     local ok, saved = pcall(function()
       return vim.json.decode(table.concat(vim.fn.readfile(path, 'b'), '\n'))
     end)
-    if not ok or saved.format ~= 'teammates-editor-pending-v1' then
+    if not ok or saved.format ~= 'teammates-editor-pending-v2' then
       self:_error('Invalid pending-edit journal')
       return
     end
@@ -906,7 +906,7 @@ function Workspace:status()
       document_id = entry.document_id,
       path = entry.path,
       seq = entry.seq,
-      version = entry.ack and entry.ack.version,
+      frontiers = entry.ack and entry.ack.frontiers,
       pending = entry.inflight ~= nil or (entry.ack and entry.latest ~= entry.ack.text),
       blocked = entry.blocked,
       active = active(self, entry),

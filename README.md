@@ -278,7 +278,7 @@ python3 .agents/skills/teammates-context/scripts/context.py --selection '<docume
 python3 .agents/skills/teammates-context/scripts/context.py --run '<run-id>' --db "$HOME/.local/state/teammates/demo/state.sqlite3" --root "$PWD"
 ```
 
-Selections use UTF-8 byte offsets with an exclusive end. Pass `--version` to
+Selections use UTF-8 byte offsets with an exclusive end. Pass `--frontiers` to
 inspect the same version as an earlier result. Follow `selection.next` with
 `--page` and read a thread with `--thread ID --handle` followed by its page's
 JSON `context`. Use `--run` to retrieve the evidence saved when a run started.
@@ -664,10 +664,11 @@ changes. Later parent edits stay outside the child's history.
 
 The child's **origin** is its first checkout, recorded immediately after
 the fork marker. `thread.ancestry` returns this fixed `origin` even after
-edits advance the current `version` returned by `thread.read`.
-Every [version token](docs/protocol.md#thread-trees-and-worktrees)
-starts with the owning Thread ID, including on the primary Thread. Keep
-inherited versions paired with their originating Thread.
+edits advance the current `frontiers` returned by `thread.read`.
+The [protocol](docs/protocol.md#thread-trees-and-worktrees) carries
+`thread_id` and `frontiers` separately. Keep the ID with the opaque
+base64 frontiers when storing a checkout. For an inherited Delta, use
+`origin_thread_id` to reopen its original history.
 
 1. Connect to the private owner and let pending edits synchronize.
 2. Run **Teammates: Fork Synchronized Thread** in VS Code or
@@ -737,11 +738,11 @@ check in the Rust test suite.
 - The owner stores full Loro history, annotations, captured source, prompts,
   task records, proposal receipts and search data in SQLite. Protect the
   database and editor journals as you would the source repository.
-- VS Code stores journals by root, endpoint and Thread. Neovim preserves
-  `shared-v2.journal` for the default Thread and adds a separate file per
+- VS Code stores journals by root, endpoint and Thread. Neovim uses
+  `shared-v3.journal` for the default Thread and adds a separate file per
   child. Finish queued work before updating the editors and owner together.
 - Stop the owner and back up the database, WAL files and journals together.
-  **Workspace schema 10 requires a fresh database and editor journals.**
+  **Store schema 9 and workspace schema 11 require a new database and fresh journals.**
   There is no upgrade from earlier workspace schemas. Keep the original
   installation with its data to access earlier history. Editors reconnect to
   the same owner and submit queued edits from their journals. Native checkpoints

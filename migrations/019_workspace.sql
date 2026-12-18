@@ -8,7 +8,7 @@ CREATE TABLE workspace_state (
     workspace_id TEXT NOT NULL,
     origin TEXT NOT NULL,
     snapshot BLOB NOT NULL,
-    version TEXT NOT NULL
+    frontiers TEXT NOT NULL
 );
 
 CREATE TABLE workspace_receipts (
@@ -19,16 +19,18 @@ CREATE TABLE workspace_receipts (
 );
 
 CREATE TABLE workspace_views (
-    version TEXT PRIMARY KEY NOT NULL,
-    created_at TEXT NOT NULL
+    thread_id TEXT NOT NULL,
+    frontiers TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(thread_id, frontiers)
 );
 
 CREATE TABLE workspace_changes (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     op_id TEXT NOT NULL UNIQUE,
     method TEXT NOT NULL,
-    before_version TEXT NOT NULL,
-    after_version TEXT NOT NULL UNIQUE,
+    before_frontiers TEXT NOT NULL,
+    after_frontiers TEXT NOT NULL,
     update_bytes BLOB NOT NULL,
     created_at TEXT NOT NULL
 , branch_id TEXT REFERENCES thread_forks(thread_id));
@@ -58,7 +60,7 @@ CREATE TABLE rejected_integrations (
 CREATE TABLE shared_operations (
  op_id TEXT PRIMARY KEY REFERENCES workspace_receipts(op_id),
  client TEXT NOT NULL, external_id TEXT NOT NULL, document_id TEXT, annotation_id TEXT,
- authored_version TEXT, chain_sequence INTEGER, thread_id TEXT NOT NULL,
+ authored_frontiers TEXT, chain_sequence INTEGER, thread_id TEXT NOT NULL,
  UNIQUE(thread_id, client, external_id)
 );
 
@@ -69,7 +71,7 @@ CREATE TABLE annotation_inputs (
 
 CREATE TABLE publications (
  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
- method TEXT NOT NULL, after_version TEXT NOT NULL,
+ method TEXT NOT NULL, after_frontiers TEXT NOT NULL,
  op_id TEXT, subject TEXT,
  UNIQUE(op_id)
 );
@@ -91,7 +93,7 @@ CREATE TABLE thread_forks (
     workspace_id TEXT NOT NULL,
     parent_id TEXT NOT NULL,
     parent_delta_id TEXT,
-    origin TEXT NOT NULL UNIQUE,
+    origin TEXT NOT NULL,
     op_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     receipt TEXT NOT NULL CHECK (json_valid(receipt)),
@@ -101,7 +103,7 @@ CREATE TABLE thread_forks (
 
 CREATE TABLE thread_heads (
     thread_id TEXT PRIMARY KEY REFERENCES thread_forks(thread_id),
-    version TEXT NOT NULL,
+    frontiers TEXT NOT NULL,
     snapshot BLOB NOT NULL
 );
 
@@ -116,7 +118,7 @@ CREATE TABLE thread_metadata (
     revision INTEGER PRIMARY KEY,
     branch_id TEXT UNIQUE REFERENCES thread_forks(thread_id),
     kind TEXT NOT NULL CHECK (kind IN ('primary','fork','subagent','scheduled')),
-    version TEXT NOT NULL,
+    frontiers TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -127,12 +129,13 @@ CREATE UNIQUE INDEX thread_history ON thread_deltas(thread_id, position);
 
 CREATE INDEX thread_children ON thread_forks(parent_id, ordinal);
 
-CREATE INDEX thread_change_versions ON workspace_changes(branch_id, after_version);
+CREATE UNIQUE INDEX thread_change_frontiers ON workspace_changes(branch_id, after_frontiers) WHERE branch_id IS NOT NULL;
+CREATE UNIQUE INDEX primary_change_frontiers ON workspace_changes(after_frontiers) WHERE branch_id IS NULL;
 
 CREATE UNIQUE INDEX thread_metadata_primary ON thread_metadata((1)) WHERE branch_id IS NULL;
 
 CREATE INDEX threads_list_metadata ON thread_metadata(
-    updated_at DESC, revision DESC, created_at, branch_id, kind, version
+    updated_at DESC, revision DESC, created_at, branch_id, kind, frontiers
 );
 
 CREATE INDEX monitored_file_deltas
@@ -160,8 +163,8 @@ END;
 
 CREATE TRIGGER publish_session AFTER INSERT ON events
 BEGIN
- INSERT INTO publications(method,after_version,subject)
- SELECT 'session.' || NEW.kind,version,NEW.session_id FROM workspace_state;
+ INSERT INTO publications(method,after_frontiers,subject)
+ SELECT 'session.' || NEW.kind,frontiers,NEW.session_id FROM workspace_state;
 END;
 
 CREATE TRIGGER thread_deltas_no_update BEFORE UPDATE ON thread_deltas BEGIN
@@ -182,8 +185,8 @@ END;
 
 CREATE TRIGGER publish_workspace AFTER INSERT ON workspace_changes
 WHEN NEW.branch_id IS NULL BEGIN
-    INSERT INTO publications(method,after_version,op_id)
-    VALUES(NEW.method,NEW.after_version,NEW.op_id);
+    INSERT INTO publications(method,after_frontiers,op_id)
+    VALUES(NEW.method,NEW.after_frontiers,NEW.op_id);
 END;
 
 CREATE TRIGGER publish_branch AFTER INSERT ON workspace_changes
@@ -196,9 +199,9 @@ END;
 CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     UPDATE thread_metadata
     SET revision=(SELECT max(revision)+1 FROM thread_metadata),
-        updated_at=NEW.created_at, version=NEW.after_version
+        updated_at=NEW.created_at, frontiers=NEW.after_frontiers
     WHERE branch_id IS NEW.branch_id;
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
 
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','10');
+INSERT INTO workspace_meta(key,value) VALUES ('schema_version','11');

@@ -94,7 +94,7 @@ exports.run = async () => {
     const parent = await r.wire.request("workspace.subscribe");
     const child = await r.wire.request("thread.fork", {
       op_id: require("node:crypto").randomUUID(),
-      version: parent.version,
+      frontiers: parent.frontiers,
     });
     fs.writeFileSync(path.join(home, "child.tmp"), child.thread_id);
     fs.renameSync(path.join(home, "child.tmp"), path.join(home, "child"));

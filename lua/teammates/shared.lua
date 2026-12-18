@@ -205,15 +205,15 @@ function Shared:record(entry)
   if not d or d.blocked or d.text == entry.latest then
     return
   end
-  local before, dependency, version = d.text, d.dependency, d.version
-  d.seq, d.text, d.dependency, d.version = d.seq + 1, entry.latest, uuid(), nil
+  local before, dependency, frontiers = d.text, d.dependency, d.frontiers
+  d.seq, d.text, d.dependency, d.frontiers = d.seq + 1, entry.latest, uuid(), nil
   self:queue('document.edit_local', {
     op_id = d.dependency,
     sequence = d.seq,
     before_hash = vim.fn.sha256(before),
     after_hash = vim.fn.sha256(d.text),
     edits = text.edits(before, d.text),
-    base_version = version,
+    base_frontiers = frontiers,
   }, entry.path, nil, nil, dependency)
 end
 
@@ -244,16 +244,16 @@ function Shared:pump()
       local prev = s.receipts[item.dependency]
       if item.method == 'jobs.assign' then
         p.annotation_id = prev.annotation_id
-      elseif prev.authored_version then
+      elseif prev.authored_frontiers then
         p.previous_op = item.dependency
       else
-        p.base_version = prev.version
+        p.base_frontiers = prev.frontiers
       end
     end
     local src = item.source
     if src then
       local r = src.dependency and s.receipts[src.dependency]
-      p.version = r and (r.authored_version or r.version) or src.version
+      p.frontiers = r and (r.authored_frontiers or r.frontiers) or src.frontiers
       p.start, p['end'], p.quote, p.source_hash = src.start, src['end'], src.quote, src.hash
     end
     item.request = p
@@ -314,9 +314,9 @@ function Shared:pump()
         return
       end
     end
-    s.receipts[id] = { version = result.version, authored_version = result.authored_version, annotation_id = result.annotation_id, task_id = result.id }
+    s.receipts[id] = { frontiers = result.frontiers, authored_frontiers = result.authored_frontiers, annotation_id = result.annotation_id, task_id = result.id }
     if d and d.dependency == id then
-      d.version, d.dependency = result.authored_version or result.version, nil
+      d.frontiers, d.dependency = result.authored_frontiers or result.frontiers, nil
     end
     table.remove(s.queue, 1)
     if not persist(self) then
@@ -383,7 +383,7 @@ function Shared:_flush(e)
       return
     end
     local d = self.shared.docs[e.path]
-    d.base, d.version, d.text, d.dependency, d.projected = view, view.version, view.text, nil, cursor
+    d.base, d.frontiers, d.text, d.dependency, d.projected = view, view.frontiers, view.text, nil, cursor
     e.ack, e.remote = view, view
     if not persist(self) then
       return
@@ -417,7 +417,7 @@ function Shared:freeze(buf, range)
   return {
     path = e.path,
     dependency = d.dependency,
-    version = d.version,
+    frontiers = d.frontiers,
     seq = d.seq,
     text = d.text,
     hash = vim.fn.sha256(d.text),
@@ -454,14 +454,14 @@ end
 function Shared:resolve(id, status)
   local a = observed(self, id)
   if a then
-    self:queue('annotation.set_status', { annotation_id = id, status = status or 'resolved', observed_version = a.version })
+    self:queue('annotation.set_status', { annotation_id = id, status = status or 'resolved', observed_frontiers = a.frontiers })
   end
 end
 
 function Shared:rebind(buf, id, range)
   local a, src = observed(self, id), self:freeze(buf, range)
   if a and src then
-    self:queue('annotation.rebind', { annotation_id = id, observed_version = a.version, supersedes = a.resolution.claim_ids }, src.path, nil, src)
+    self:queue('annotation.rebind', { annotation_id = id, observed_frontiers = a.frontiers, supersedes = a.resolution.claim_ids }, src.path, nil, src)
   end
 end
 
@@ -503,7 +503,7 @@ function Shared:reconcile(buf)
     if item then
       table.remove(s.queue, 1)
     end
-    d.base, d.version, d.dependency, d.blocked, d.text = view, view.version, nil, nil, view.text
+    d.base, d.frontiers, d.dependency, d.blocked, d.text = view, view.frontiers, nil, nil, view.text
     entry.ack, entry.remote, entry.blocked, entry.reviewed_text = view, view, nil, nil
     entry.latest = text.from_buffer(buf)
     self:record(entry)
@@ -518,7 +518,7 @@ local function install(ws, opts)
   for k, v in pairs(Shared) do
     ws[k] = v
   end
-  ws.file = ws.opts.outbox_dir .. (opts.thread_id and '/shared-v2-' .. opts.thread_id .. '.journal' or '/shared-v2.journal')
+  ws.file = ws.opts.outbox_dir .. (opts.thread_id and '/shared-v3-' .. opts.thread_id .. '.journal' or '/shared-v3.journal')
   ws.callbacks = {}
   local ffi = require('ffi')
   ffi.cdef('int flock(int fd, int operation);')
@@ -531,12 +531,12 @@ local function install(ws, opts)
     if uv.fs_stat(ws.file) then
       ws.shared = vim.json.decode(table.concat(vim.fn.readfile(ws.file, 'b'), '\n'))
       assert(
-        ws.shared.format == 2 and ws.shared.root == ws.opts.root and ws.shared.endpoint == opts.socket and ws.shared.thread_id == opts.thread_id,
+        ws.shared.format == 3 and ws.shared.root == ws.opts.root and ws.shared.endpoint == opts.socket and ws.shared.thread_id == opts.thread_id,
         'Wrong Teammates journal'
       )
     else
       ws.shared = {
-        format = 2,
+        format = 3,
         root = ws.opts.root,
         endpoint = opts.socket,
         thread_id = opts.thread_id,

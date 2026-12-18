@@ -48,10 +48,10 @@ fn read_selection(project: &mut Workspace) -> anyhow::Result<()> {
 }
 ```
 
-[DocumentView](src/document.rs) holds an `Arc<Document>` and a `Version`.
+[DocumentView](src/document.rs) holds an `Arc<Document>`, a `ThreadId` and Loro `Frontiers`.
 Cloning a view shares the buffer. Keeping only `Identifier<DocumentId>`
 lets the buffer go and retains a way to reopen it while history is available.
-Keep the owning Thread ID alongside the pin for routing. A path can be
+Use `pin.thread_id` for routing. A path can be
 renamed, disputed or reused after retirement.
 
 ## Choosing a view of history
@@ -59,17 +59,18 @@ renamed, disputed or reused after retirement.
 | Question | API | Detail |
 | --- | --- | --- |
 | Which branch? | `Workspace::primary`, `thread` or `child` | Each returns a `ThreadView`. Only `child` requires a nonprimary Thread. |
-| Which version identifies the latest content? | `Thread::head_version()` | The last local Delta with `content_changed`, or the origin. |
-| How do I reconstruct content? | `Thread::snapshot()` or `snapshot_at(&version)` | Build an owned `ThreadSnapshot` from retained Loro history. |
+| Which version identifies the latest content? | `Thread::head_frontiers()` | Frontiers of the last local Delta with `content_changed`, or the origin. |
+| How do I reconstruct content? | `Thread::snapshot()` or `snapshot_at(&frontiers)` | Build an owned `ThreadSnapshot` from retained Loro history. |
 | How do I share current content? | `ThreadView::cached_snapshot()` | Get an `Arc<ThreadSnapshot>` from the workspace, rebuilding on a miss. |
-| What is the current Loro checkout? | `current_version` | Includes service records that may leave the content head unchanged. |
-| How do I walk back? | `Thread::previous_version(&version)` and `Thread::snapshot_at(&version)` | The local chain ends at the branch origin. Continue through `parent` at its pinned version. |
+| What is the current Loro checkout? | `current_frontiers` | Includes service records that may leave the content head unchanged. |
+| How do I walk back? | `Thread::previous_frontiers(&frontiers)` and `Thread::snapshot_at(&frontiers)` | The local chain ends at the branch origin. Continue through `parent` at its pinned version. |
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
 
 [WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
-primary Thread UUID. Each [Thread](src/thread.rs) stores one immutable
-`origin: Version`. `Thread::id()` returns `self.origin.thread_id()`. This UUID
-routes requests, scopes version tokens and determines Delta IDs.
+primary Thread UUID. A [Thread](src/thread.rs) stores `id: ThreadId` once.
+Its `origin: Frontiers` and the base, authored and resulting frontiers of
+each local Delta all belong to this Thread. This removes up to three copies
+of the same UUID per Delta. Deterministic Delta IDs still use the Thread ID.
 
 `Thread::origin()` identifies the checkout immediately after the workspace
 identity or child fork marker commits. The live `LoroDoc` retains the
@@ -79,9 +80,9 @@ checkout after publication.
 | Observation | Empty child | After an edit | After a service record |
 | --- | --- | --- | --- |
 | `origin()` | B0 | B0 | B0 |
-| `deltas().last().map(Delta::version)` | `None` | B1 | B2 |
-| `current_version()` at rest | B0 | B1 | B2 |
-| `head_version()` for files and annotations | B0 | B1 | B1 |
+| `deltas().last().map(Delta::frontiers)` | `None` | B1 | B2 |
+| `current_frontiers()` at rest | B0 | B1 | B2 |
+| `head_frontiers()` for files and annotations | B0 | B1 | B1 |
 
 B0, B1 and B2 stand for opaque versions on the same child. The parent
 checkout lives on a different Thread. Forking from B0 therefore links
@@ -123,7 +124,7 @@ history for document checkout.
 inherits three Deltas and publishes two, its local positions 1 and 2 appear
 at sequences 4 and 5 in `thread.history`. `thread.read` reports
 `inherited_through = 3` and `through = 5`. Pass `after = 3` to read just
-the two child Deltas. Each item retains its original ID and version tokens.
+the two child Deltas. Each item carries `origin_thread_id` and its own frontiers.
 
 ## Rebuilding and sharing snapshots
 
@@ -131,11 +132,11 @@ The [Delta log](src/thread.rs) identifies published checkouts. The Loro
 history supplies the text, insertion identities, path claims and discussions
 at those frontiers. Replaying Delta metadata alone cannot reproduce them.
 An offline edit can have an older authored base than the previous publication.
-Use the resulting published version to reconstruct its merged content.
+Use the published frontiers to reconstruct its merged content.
 
 The workspace [projection cache](src/projection.rs) keeps at most one
 content snapshot per loaded Thread and builds annotation range indexes
-on demand. The snapshot contains its content version, shared documents
+on demand. The snapshot contains the Thread ID, content frontiers, shared documents
 and a directory of annotation bindings. Historical reads leave the current
 cache intact. A child may share an unchanged document with a resident
 parent after checking the child's own text, path claims and retirement
@@ -173,8 +174,8 @@ edit followed by undo can invalidate the base even when the bytes match.
 For an offline editor chain, `document.edit_local` instead supplies the
 next sequence, before and after hashes, and either a retained base or the
 preceding operation. Loro can author the edit at that historical checkout
-and rejoin the latest state. `authored_version` identifies the client's
-own result. `version` identifies the merged result including metadata.
+and rejoin the latest state. `authored_frontiers` identifies the client's
+own result. `frontiers` identifies the merged result including metadata.
 
 Use [coordinates](../coordinates/README.md) for all byte ranges. Selective
 undo is scoped to client and document. The resulting edits persist across

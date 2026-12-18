@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use protocol::{
-    DocumentId, Event, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, ProjectPath, Proposal, Run, Session,
-    SessionId, Snapshot, SnapshotId, Version,
+    DocumentId, Event, Frontiers, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, ProjectPath, Proposal, Run,
+    Session, SessionId, Snapshot, SnapshotId, ThreadId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -42,12 +42,13 @@ pub struct Store {
     root: PathBuf,
 }
 
-/// Canonical LF text at a retained workspace or fork version.
+/// Canonical LF text at a retained workspace or fork frontiers.
 pub struct WorkspaceCapture {
     pub path: ProjectPath,
     pub text: String,
     pub document_id: DocumentId,
-    pub version: Version,
+    pub thread_id: ThreadId,
+    pub frontiers: Frontiers,
 }
 
 impl WorkspaceCapture {
@@ -58,7 +59,8 @@ impl WorkspaceCapture {
             self.path,
             self.text,
             self.document_id,
-            self.version,
+            self.thread_id,
+            self.frontiers,
         )
     }
 }
@@ -159,7 +161,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../../../migrations/018_store.sql"))?;
             }
-            7 | 8 => {}
+            9 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {
@@ -182,24 +184,6 @@ impl Store {
                         [&root_text],
                     )?;
                 }
-            }
-            if version == 7 {
-                let unbound: bool = tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM snapshots s LEFT JOIN snapshot_sources w ON w.snapshot_id=s.id
-                        WHERE w.snapshot_id IS NULL OR s.endofline<>0
-                           OR s.fileformat<>'unix' OR s.lease_json<>'null'
-                    )",
-                    [],
-                    |row| row.get(0),
-                )?;
-                ensure!(
-                    !unbound,
-                    "unsupported_format: database contains unbound editor snapshots"
-                );
-                tx.execute_batch(include_str!(
-                    "../../../migrations/020_document_snapshots.sql"
-                ))?;
             }
             tx.commit()?;
         }
@@ -348,7 +332,7 @@ impl Store {
         Ok(json!({"events":events,"next_sequence":next,"done":done}))
     }
 
-    /// Atomically records the document and version with its complete text.
+    /// Atomically records the document and frontiers with its complete text.
     #[cfg(test)]
     fn capture_workspace(
         &mut self,
@@ -401,11 +385,12 @@ impl Store {
             ],
         )?;
         tx.execute(
-            "INSERT INTO snapshot_sources VALUES (?,?,?)",
+            "INSERT INTO snapshot_sources VALUES (?,?,?,?)",
             params![
                 snapshot.id.to_string(),
                 snapshot.document_id.to_string(),
-                snapshot.version.to_string()
+                snapshot.thread_id.to_string(),
+                protocol::encode_frontiers(&snapshot.frontiers)
             ],
         )?;
         Ok(())
@@ -477,7 +462,7 @@ impl Store {
                 "prompt": input.prompt, "history_hash": history_hash,
                 "agent_id": input.agent_id, "actor":context["actor"],
                 "scope": "logical input before ACP dispatch",
-                "context_hash":context_hash,"context_version":context["version"],"selection":context["selection"]["context"]
+                "context_hash":context_hash,"context_frontiers":context["frontiers"],"selection":context["selection"]["context"]
             }),
         );
         let manifest_hash = put_blob(tx, &serde_json::to_vec(&manifest)?)?;
@@ -1022,13 +1007,14 @@ fn snapshot_metadata(snapshot: &Snapshot, mut metadata: Value) -> Value {
     metadata["content_hash"] = json!(snapshot.blob_hash());
     metadata["representation"] = "workspace-lf".into();
     metadata["document_id"] = json!(snapshot.document_id);
-    metadata["version"] = json!(snapshot.version);
+    metadata["thread_id"] = json!(snapshot.thread_id);
+    metadata["frontiers"] = json!(protocol::encode_frontiers(&snapshot.frontiers));
     metadata
 }
 
 fn load_snapshot(db: &Connection, id: &SnapshotId) -> Result<Snapshot> {
     let mut query = db.prepare_cached(
-        "SELECT s.session_id,s.path,s.content_hash,b.bytes,w.document_id,w.version
+        "SELECT s.session_id,s.path,s.content_hash,b.bytes,w.document_id,w.thread_id,w.frontiers
         FROM snapshots s JOIN blobs b ON b.hash=s.content_hash
         JOIN snapshot_sources w ON w.snapshot_id=s.id WHERE s.id=?",
     )?;
@@ -1044,7 +1030,8 @@ fn load_snapshot(db: &Connection, id: &SnapshotId) -> Result<Snapshot> {
         path,
         String::from_utf8(row.get(3)?)?,
         DocumentId::parse(row.get_ref(4)?.as_str()?, "document_id")?,
-        Version::parse(row.get_ref(5)?.as_str()?)?,
+        ThreadId::parse(row.get_ref(5)?.as_str()?, "thread_id")?,
+        protocol::decode_frontiers(row.get_ref(6)?.as_str()?)?,
     )?;
     ensure!(
         snapshot.blob_hash().as_str() == row.get_ref(2)?.as_str()?,
@@ -1384,7 +1371,8 @@ mod tests {
         Ok(WorkspaceCapture {
             path: ProjectPath::try_from("src/main.rs".to_owned())?,
             document_id: Uuid::new_v4().into(),
-            version: Version::parse(&format!("{}:AA==", Uuid::new_v4()))?,
+            thread_id: ThreadId::from(Uuid::new_v4()),
+            frontiers: Frontiers::new(),
             text: "fn main() { println!(\"unsaved\"); }\n".to_owned(),
         })
     }
@@ -1434,9 +1422,9 @@ mod tests {
         };
         let actor = protocol::Actor::agent("owner", "review", Some("Reviewer"));
         let document_id = DocumentId::from(Uuid::new_v4());
-        let version = Version::parse(&format!("{}:AA==", Uuid::new_v4()))?;
-        let context =
-            json!({"file_id":document_id,"thread_id":"thread","version":version,"actor":actor});
+        let thread_id = ThreadId::from(Uuid::new_v4());
+        let frontiers = Frontiers::new();
+        let context = json!({"file_id":document_id,"thread_id":thread_id,"frontiers":protocol::encode_frontiers(&frontiers),"actor":actor});
         let (run, _) = store.start_task(
             &command,
             TaskInput {
@@ -1444,7 +1432,8 @@ mod tests {
                     path: ProjectPath::try_from("src/main.rs".to_owned())?,
                     text: "original".into(),
                     document_id,
-                    version,
+                    thread_id,
+                    frontiers,
                 },
                 actor_id: "review".into(),
                 prompt: "review".into(),
@@ -1541,7 +1530,7 @@ mod tests {
              WHEN NEW.kind='run.context_pinned'
              BEGIN SELECT RAISE(ABORT,'injected context failure'); END;",
         )?;
-        let context = json!({"version":"view","selection":{"threads":[]}});
+        let context = json!({"frontiers":"view","selection":{"threads":[]}});
         let error = store
             .start_with_context(&input, &context)
             .expect_err("context trigger must abort");
@@ -1569,7 +1558,7 @@ mod tests {
         let input: TaskStart = serde_json::from_value(
             json!({"session_id":session.id,"snapshot_id":snapshot.id,"agent_id":"fixture","prompt":"explain"}),
         )?;
-        let run = store.start_with_context(&input, &json!({"version":"view"}))?;
+        let run = store.start_with_context(&input, &json!({"frontiers":"view"}))?;
         store
             .connection
             .execute_batch("DROP TRIGGER events_no_update")?;
@@ -1622,7 +1611,7 @@ mod tests {
         for snapshot in [first, second] {
             let restored = store.snapshot(&snapshot.id)?;
             assert_eq!(restored.document_id, snapshot.document_id);
-            assert_eq!(restored.version, snapshot.version);
+            assert_eq!(restored.frontiers, snapshot.frontiers);
             assert_eq!(restored.text(), snapshot.text());
             assert_eq!(json!(restored), json!(snapshot));
             assert_eq!(
@@ -1650,58 +1639,19 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_requires_bound_snapshots_and_preserves_canonical_text() -> Result<()> {
+    fn rejects_combined_token_schema_without_modifying_snapshots() -> Result<()> {
         let project = Project::new();
         let mut store = project.open();
         let (_, snapshot) = setup(&mut store);
-        store.connection.execute_batch(
-            "ALTER TABLE snapshots ADD COLUMN endofline INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE snapshots ADD COLUMN fileformat TEXT NOT NULL DEFAULT 'unix';
-             ALTER TABLE snapshots ADD COLUMN lease_json TEXT NOT NULL DEFAULT 'null';
-             PRAGMA user_version=7;",
-        )?;
-        drop(store);
-        let store = Store::open_workspace(&project.db, &project.root)?;
-        assert_eq!(json!(store.snapshot(&snapshot.id)?), json!(snapshot));
-        assert_eq!(
-            store
-                .connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            8
-        );
-        assert!(
-            !store
-                .connection
-                .prepare("PRAGMA foreign_key_check")?
-                .exists([])?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_unbound_snapshot_without_changing_the_database() -> Result<()> {
-        let project = Project::new();
-        let mut store = project.open();
-        setup(&mut store);
-        store.connection.execute_batch(
-            "ALTER TABLE snapshots ADD COLUMN endofline INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE snapshots ADD COLUMN fileformat TEXT NOT NULL DEFAULT 'unix';
-             ALTER TABLE snapshots ADD COLUMN lease_json TEXT NOT NULL DEFAULT 'null';
-             DELETE FROM snapshot_sources;
-             PRAGMA user_version=7;",
-        )?;
+        store.connection.execute_batch("PRAGMA user_version=8;")?;
         drop(store);
         assert!(Store::open_workspace(&project.db, &project.root).is_err());
         let db = Connection::open(&project.db)?;
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            7
+            8
         );
-        assert_eq!(
-            db.query_row("SELECT lease_json FROM snapshots", [], |row| row
-                .get::<_, String>(0))?,
-            "null"
-        );
+        assert_eq!(json!(load_snapshot(&db, &snapshot.id)?), json!(snapshot));
         Ok(())
     }
 

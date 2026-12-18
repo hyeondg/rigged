@@ -186,7 +186,8 @@ struct ProposedFileEdit {
     document: DocumentId,
     expected_before: BlobHash,
     proposed_after: BlobHash,
-    version: Version,
+    thread_id: ThreadId,
+    frontiers: Frontiers,
     edits: Vec<ByteRangeEdit>,
 }
 

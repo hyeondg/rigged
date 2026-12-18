@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::{
-    ActorId, AnnotationId, ClaimId, DeltaId, DocumentId, Identifier, Method, ReplyId, RootId,
-    ThreadId, Version, WorkspaceId,
+    ActorId, AnnotationId, ClaimId, DeltaId, DocumentId, Frontiers, Method, ReplyId, RootId,
+    ThreadId, WorkspaceId,
 };
 use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex, Symbol, SymbolKind};
@@ -42,7 +42,8 @@ struct WireRequest<'a> {
     workspace_id: Option<WorkspaceId>,
     root_id: Option<RootId>,
     thread_id: Option<ThreadId>,
-    version: Option<Version>,
+    #[serde(default, with = "protocol::frontiers::optional")]
+    frontiers: Option<Frontiers>,
     #[serde(default = "active_scope")]
     scope: &'a str,
     #[serde(default)]
@@ -62,7 +63,7 @@ pub(super) struct Memory {
 }
 
 struct View {
-    version: Version,
+    frontiers: Frontiers,
     history: Arc<History>,
     files: HashMap<DocumentId, File>,
     discussions: HashMap<AnnotationId, Discussion>,
@@ -192,13 +193,13 @@ impl Workspace {
             ),
         };
         ensure!(
-            request.offset == 0 || request.version.is_some(),
-            "invalid_params: pin the version before paging"
+            request.offset == 0 || request.frontiers.is_some(),
+            "invalid_params: pin the frontiers before paging"
         );
         let active = request.thread_id.unwrap_or_else(|| self.primary.id());
-        let version = match request.version {
-            Some(version) => version,
-            None => self.thread_by_id(active)?.current_version(),
+        let frontiers = match request.frontiers {
+            Some(frontiers) => frontiers,
+            None => self.thread_by_id(active)?.current_frontiers(),
         };
         let revision = hash(&serde_json::to_vec(&semantics.status())?);
         ensure!(
@@ -206,27 +207,21 @@ impl Workspace {
             "resnapshot: parser configuration changed"
         );
         let mut threads = Vec::with_capacity(1 + request.threads.len());
-        threads.push(Identifier {
-            uuid: active,
-            version: version.clone(),
-        });
+        threads.push((active, frontiers.clone()));
         for entry in request.threads {
-            let (Some(thread), Some(version)) = (entry.get("thread_id"), entry.get("version"))
+            let (Some(thread), Some(frontiers)) = (entry.get("thread_id"), entry.get("frontiers"))
             else {
-                bail!("invalid_params: selected threads require thread_id and version");
+                bail!("invalid_params: selected threads require thread_id and frontiers");
             };
             ensure!(
                 entry.len() == 2,
-                "invalid_params: expected only thread_id and version"
+                "invalid_params: expected only thread_id and frontiers"
             );
             let thread_id = ThreadId::parse(thread, "thread_id")?;
-            let version = Version::parse(version)?;
-            threads.push(Identifier {
-                uuid: thread_id,
-                version,
-            });
+            let frontiers = protocol::decode_frontiers(frontiers)?;
+            threads.push((thread_id, frontiers));
         }
-        let selected = threads.iter().map(|pin| pin.uuid).collect::<BTreeSet<_>>();
+        let selected = threads.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
         ensure!(
             selected.len() == threads.len(),
             "invalid_params: duplicate Thread"
@@ -237,13 +232,13 @@ impl Workspace {
         let mut results = Vec::new();
         let mut coverage = Vec::new();
         let mut ambiguous = false;
-        for pin in threads {
-            let thread_id = pin.uuid;
+        for (thread_id, selected_frontiers) in threads {
             let view = self.memory_view(
-                pin,
+                thread_id,
+                selected_frontiers,
                 matches!(query, MemoryQuery::Related(_)).then_some((semantics, &revision)),
             )?;
-            let mut report = json!({"thread_id":thread_id, "version":view.version,"through":view.history.through});
+            let mut report = json!({"thread_id":thread_id, "frontiers":protocol::encode_frontiers(&view.frontiers),"through":view.history.through});
             let hits = match &query {
                 MemoryQuery::Thread => view
                     .files
@@ -294,7 +289,7 @@ impl Workspace {
         let next = request.offset + items.len();
         checked(
             json!({"workspace_id":self.store.workspace_id,"root_id":self.primary.root_id(),"thread_id":active,
-            "version":version,"scope":scope,"coverage":coverage,"index_revision":revision,"ambiguous":ambiguous,
+            "frontiers":protocol::encode_frontiers(&frontiers),"scope":scope,"coverage":coverage,"index_revision":revision,"ambiguous":ambiguous,
             "items":items,"next":next,"done":next == count}),
         )
     }
@@ -306,12 +301,12 @@ impl Workspace {
             .get(&thread)
             .context("missing Memory view")?;
         let file = view.files.get(&id).context("missing Memory file")?;
-        let mut item = json!({"thread_id":thread,"version":view.version,"file_id":id,
+        let mut item = json!({"thread_id":thread,"frontiers":protocol::encode_frontiers(&view.frontiers),"file_id":id,
                 "retired":file.retired,
                 "match":hit.reasons,"score":hit.score,"excerpt":hit.excerpt,"symbol":hit.symbol,
                 "discussion_ids":file.discussions.iter().take(MAX_SOURCES).collect::<Vec<_>>(),
                 "more_discussions":file.discussions.len()>MAX_SOURCES});
-        let version = view.version.clone();
+        let frontiers = view.frontiers.clone();
         let discussion = hit
             .excerpt
             .as_ref()
@@ -325,7 +320,7 @@ impl Workspace {
             file.created,
         ];
         let branch = self.thread_by_id(thread)?;
-        let doc = branch.checkout(&version)?;
+        let doc = branch.checkout(&frontiers)?;
         // A reply is keyed by its operation ID. Resolve only the excerpt on
         // this page, using the same checkout as the quoted text.
         let message = match hit.excerpt.and_then(|excerpt| excerpt.reply_id) {
@@ -338,7 +333,7 @@ impl Workspace {
         item["path_candidates"] = json!(document.path_candidates);
         item["content_hash"] = document.content_hash.clone().into();
         let mut spans =
-            branch.annotations_in(&id.to_string(), &version, 0..document.rope().len())?;
+            branch.annotations_in(&id.to_string(), &frontiers, 0..document.rope().len())?;
         item["more_spans"] = (spans.len() > MAX_SOURCES).into();
         spans.truncate(MAX_SOURCES);
         item["spans"] = serde_json::to_value(spans)?;
@@ -358,25 +353,22 @@ impl Workspace {
 
     fn memory_view(
         &mut self,
-        pin: Identifier<ThreadId>,
+        thread_id: ThreadId,
+        frontiers: Frontiers,
         search: Option<(&SemanticIndex, &str)>,
     ) -> Result<&View> {
-        let Identifier {
-            uuid: thread_id,
-            version,
-        } = pin;
         let mut view = match self
             .memory
             .views
             .remove(&thread_id)
-            .filter(|view| view.version == version)
+            .filter(|view| view.frontiers == frontiers)
         {
             Some(view) => view,
             None => {
                 let branch = self.thread_by_id(thread_id)?;
-                branch.require_published(&version)?;
+                branch.require_published(&frontiers)?;
                 let session = self.select_id(thread_id)?;
-                View::replay(&session, version)?
+                View::replay(&session, frontiers)?
             }
         };
         if let Some((semantics, revision)) = search
@@ -394,9 +386,9 @@ impl Workspace {
 
 impl super::WorkspaceStore {
     fn memory_citation(&self, delta: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
-        let (origin, version, metadata, position): (String, String, String, i64) =
+        let (origin, frontiers, metadata, position): (String, String, String, i64) =
             self.connection.query_row(
-                "SELECT d.thread_id,c.after_version,d.metadata,d.position FROM thread_deltas d
+                "SELECT d.thread_id,c.after_frontiers,d.metadata,d.position FROM thread_deltas d
                  JOIN workspace_changes c ON c.sequence=d.change_sequence WHERE d.delta_id=?",
                 [delta],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -408,13 +400,13 @@ impl super::WorkspaceStore {
             history.contains(origin, position),
             "storage: evidence outside pinned history"
         );
-        let checkpoint = doc.fork_at(&Version::parse(&version)?.into_checked_frontiers(origin)?)?;
+        let checkpoint = doc.fork_at(&protocol::decode_frontiers(&frontiers)?)?;
         let metadata: Value = serde_json::from_str(&metadata)?;
         let file = string(&metadata, "file_id")?;
         let document = super::Document::project(&checkpoint, file, None)?;
         let integration = self.integration_id(delta)?;
         Ok(
-            json!({"thread_id":origin,"version":version,"path":document.path,"file_id":file,"delta_id":delta,"candidate_id":integration,
+            json!({"thread_id":origin,"frontiers":frontiers,"path":document.path,"file_id":file,"delta_id":delta,"candidate_id":integration,
             "method":metadata["method"],"discussion_id":metadata["discussion_id"],
             "actor":metadata["actor"],"actor_id":metadata["actor"]["id"]}),
         )
@@ -422,12 +414,12 @@ impl super::WorkspaceStore {
 }
 
 impl View {
-    fn replay(workspace: &super::WorkspaceSession<'_>, version: Version) -> Result<Self> {
-        let doc = workspace.checkout(&version)?;
+    fn replay(workspace: &super::WorkspaceSession<'_>, frontiers: Frontiers) -> Result<Self> {
+        let doc = workspace.checkout(&frontiers)?;
         let snapshot = workspace.view().snapshot_for_checkout(&doc)?;
         let mut view = Self {
-            history: Arc::new(workspace.store.history_at(&version)?),
-            version,
+            history: Arc::new(workspace.store.history_at(workspace.id(), &frontiers)?),
+            frontiers,
             files: HashMap::new(),
             discussions: HashMap::new(),
             actors: HashMap::new(),
@@ -648,8 +640,8 @@ impl Search {
             truncated: false,
         };
         search.corpus.execute_batch(EVIDENCE_SCHEMA)?;
-        let version = view.version.to_string();
-        let doc = workspace.checkout(&view.version)?;
+        let frontiers = protocol::encode_frontiers(&view.frontiers);
+        let doc = workspace.checkout(&view.frontiers)?;
         let mut budget = MAX_SEARCH_BYTES;
         let transaction = search.corpus.transaction()?;
         {
@@ -693,7 +685,7 @@ impl Search {
                 let snapshot = semantics.snapshot(
                     &key,
                     path,
-                    &version,
+                    &frontiers,
                     file.snapshot(),
                     &file.content_hash,
                 )?;
@@ -964,7 +956,7 @@ mod tests {
             Method::DocumentReplace,
             json!({
                 "thread_id":child["thread_id"],"document_id":file["document_id"],
-                "base_version":child["version"],"text":"pinned"
+                "base_frontiers":child["frontiers"],"text":"pinned"
             }),
         );
         instance.edit(string(&file, "document_id")?, 0..4, "future root");
@@ -972,13 +964,13 @@ mod tests {
             Method::DocumentReplace,
             json!({
                 "thread_id":child["thread_id"],"document_id":file["document_id"],
-                "base_version":pinned["version"],"text":"future child"
+                "base_frontiers":pinned["frontiers"],"text":"future child"
             }),
         );
         let leaf = instance.request(
             Method::ThreadFork,
             json!({
-                "thread_id":child["thread_id"],"version":pinned["version"]
+                "thread_id":child["thread_id"],"frontiers":pinned["frontiers"]
             }),
         );
         instance.restart();
@@ -1005,7 +997,7 @@ mod tests {
         let root = instance.request(Method::ThreadRead, json!({}));
         let child = instance.request(Method::ThreadFork, json!({}));
         let id = &child["thread_id"];
-        let version = &child["version"];
+        let frontiers = &child["frontiers"];
         let mut query = |entry: Value| {
             lookup(
                 &mut instance,
@@ -1013,17 +1005,17 @@ mod tests {
                 json!({"scope":"selected","threads":[entry]}),
             )
         };
-        let valid = json!({"thread_id":id,"version":version});
+        let valid = json!({"thread_id":id,"frontiers":frontiers});
         let result = query(valid.clone())?;
         assert_eq!(result["coverage"][1]["thread_id"], *id);
-        assert_eq!(result["coverage"][1]["version"], *version);
+        assert_eq!(result["coverage"][1]["frontiers"], *frontiers);
         for malformed in [
             json!({"thread_id":id}),
-            json!({"version":version}),
-            json!({"thread_id":id,"version":version,"extra":true}),
-            json!({"thread_id":id,"version":root["version"]}),
-            json!({"thread_id":id,"version":"invalid"}),
-            json!([id, version]),
+            json!({"frontiers":frontiers}),
+            json!({"thread_id":id,"frontiers":frontiers,"extra":true}),
+            json!({"thread_id":id,"frontiers":root["frontiers"]}),
+            json!({"thread_id":id,"frontiers":"invalid"}),
+            json!([id, frontiers]),
         ] {
             assert!(query(malformed).is_err());
         }
@@ -1036,7 +1028,7 @@ mod tests {
         let mut owner = TestWorkspace::new();
         let file = owner.create("file", "text");
         let note = owner.request(Method::AnnotationCreate,
-            json!({"document_id":file["document_id"], "version":file["version"], "start":0, "end":1, "body":"note"}));
+            json!({"document_id":file["document_id"], "frontiers":file["frontiers"], "start":0, "end":1, "body":"note"}));
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         let reply = |operation: Uuid, body: &str| {
@@ -1082,7 +1074,7 @@ mod tests {
             let result = lookup(
                 &mut instance,
                 Method::MemoryRelated,
-                json!({"version":pin["version"],"query":"before"}),
+                json!({"frontiers":pin["frontiers"],"query":"before"}),
             )?;
             assert_eq!(
                 result["items"].as_array().context("items")?.len(),
@@ -1092,8 +1084,8 @@ mod tests {
             let views = &instance.workspace.memory.views;
             assert_eq!(views.len(), 1);
             assert_eq!(
-                views.get(&thread).context("view")?.version.to_string(),
-                pin["version"]
+                protocol::encode_frontiers(&views.get(&thread).context("view")?.frontiers),
+                pin["frontiers"]
             );
         }
         Ok(())
@@ -1157,7 +1149,7 @@ mod tests {
         assert_eq!(result["match"], json!(["current_path"]));
         assert_eq!(result["evidence"][0]["delta_id"], renamed["delta_id"]);
         assert_eq!(result["evidence"][1]["path"], "src/client.rs");
-        assert_eq!(result["evidence"][1]["version"], file["version"]);
+        assert_eq!(result["evidence"][1]["frontiers"], file["frontiers"]);
         let other = instance.create("src/client.rs", "another file");
         let both = lookup(&mut instance, Method::MemoryForFile, old.clone())?;
         assert_eq!(both["ambiguous"], true);
@@ -1181,14 +1173,14 @@ mod tests {
                 lookup(
                     &mut instance,
                     Method::MemoryForFile,
-                    json!({"path":"src/client.rs","version":file["version"]})
+                    json!({"path":"src/client.rs","frontiers":file["frontiers"]})
                 )?,
                 original
             );
         }
         instance.request(
             Method::DocumentRetire,
-            json!({"document_id":other["document_id"],"base_version":other["version"]}),
+            json!({"document_id":other["document_id"],"base_frontiers":other["frontiers"]}),
         );
         let fresh = instance.create("src/client.rs", "new incarnation");
         let all = lookup(&mut instance, Method::MemoryForFile, old)?;
@@ -1212,12 +1204,12 @@ mod tests {
         let file = instance.create("a.txt", "🙂 구문");
         let note = instance.request(
             Method::AnnotationCreate,
-            json!({"document_id":file["document_id"],"version":file["version"],
+            json!({"document_id":file["document_id"],"frontiers":file["frontiers"],
             "start":0,"end":4,"body":"cancel watchdog"}),
         );
         let root = instance.request(Method::ThreadRead, json!({}));
-        let child = instance.request(Method::ThreadFork, json!({"version":root["version"]}));
-        let other = instance.request(Method::ThreadFork, json!({"version":root["version"]}));
+        let child = instance.request(Method::ThreadFork, json!({"frontiers":root["frontiers"]}));
+        let other = instance.request(Method::ThreadFork, json!({"frontiers":root["frontiers"]}));
         let search = json!({"query":"watchdog"});
         let before = lookup(&mut instance, Method::MemoryRelated, search.clone())?;
         let inherited = lookup(
@@ -1238,7 +1230,7 @@ mod tests {
         instance.request(
             Method::DocumentReplace,
             json!({"thread_id":other["thread_id"],"document_id":file["document_id"],
-            "base_version":other["version"],"text":"siblingprivate"}),
+            "base_frontiers":other["frontiers"],"text":"siblingprivate"}),
         );
         assert_eq!(
             lookup(&mut instance, Method::MemoryRelated, search.clone())?,
@@ -1250,7 +1242,7 @@ mod tests {
             json!([])
         );
         query["scope"] = "selected".into();
-        query["threads"] = json!([{"thread_id":child["thread_id"],"version":reply["version"]}]);
+        query["threads"] = json!([{"thread_id":child["thread_id"],"frontiers":reply["frontiers"]}]);
         let page = lookup(&mut instance, Method::MemoryRelated, query.clone())?;
         let hit = item(&page, &file)?;
         assert_eq!(hit["thread_id"], child["thread_id"]);
@@ -1285,18 +1277,18 @@ mod tests {
             lookup(&mut instance, Method::MemoryRelated, query.clone())?,
             page
         );
-        query["threads"][0]["version"] = child["version"].clone();
+        query["threads"][0]["frontiers"] = child["frontiers"].clone();
         assert_eq!(
             lookup(&mut instance, Method::MemoryRelated, query.clone())?["items"],
             json!([])
         );
-        query["threads"][0]["version"] = root["version"].clone();
+        query["threads"][0]["frontiers"] = root["frontiers"].clone();
         assert!(lookup(&mut instance, Method::MemoryRelated, query).is_err());
         assert_eq!(
             lookup(
                 &mut instance,
                 Method::MemoryRelated,
-                json!({"query":"watchdog","version":file["version"]})
+                json!({"query":"watchdog","frontiers":file["frontiers"]})
             )?["items"],
             json!([])
         );
@@ -1310,7 +1302,7 @@ mod tests {
         let caller = instance.create("consumer.rs", "fn work() { retry(); }");
         let note = instance.request(
             Method::AnnotationCreate,
-            json!({"document_id":file["document_id"],"version":file["version"],
+            json!({"document_id":file["document_id"],"frontiers":file["frontiers"],
             "start":3,"end":8,"body":"backpressure"}),
         );
         let params = json!({"query":"backpressure"});
@@ -1338,7 +1330,7 @@ mod tests {
         assert_eq!(via["symbol"]["confidence"], "name_only");
         assert_eq!(via["symbol"]["via_file_id"], file["document_id"]);
         assert_eq!(via["symbol"]["range"], json!({"start":12,"end":17}));
-        assert_eq!(via["version"], note["version"]);
+        assert_eq!(via["frontiers"], note["frontiers"]);
         let symbols =
             instance
                 .workspace
@@ -1368,7 +1360,7 @@ mod tests {
         let next = lookup(
             &mut instance,
             Method::MemoryForThread,
-            json!({"offset":page["next"],"version":page["version"]}),
+            json!({"offset":page["next"],"frontiers":page["frontiers"]}),
         )?;
         assert_eq!(next["done"], true);
         assert_eq!(next["next"], 2);
@@ -1381,10 +1373,10 @@ mod tests {
             json!({"scope":null}),
             json!({"unknown":true}),
             json!([]),
-            json!({"threads":[{"thread_id":page["thread_id"],"version":page["version"]}]}),
-            json!({"scope":"selected","threads":[{"thread_id":page["thread_id"],"version":page["version"]}]}),
+            json!({"threads":[{"thread_id":page["thread_id"],"frontiers":page["frontiers"]}]}),
+            json!({"scope":"selected","threads":[{"thread_id":page["thread_id"],"frontiers":page["frontiers"]}]}),
             json!({"index_revision":"changed"}),
-            json!({"version":"bad"}),
+            json!({"frontiers":"bad"}),
             json!({"thread_id":"unknown"}),
         ] {
             assert!(lookup(&mut instance, Method::MemoryForThread, params).is_err());
@@ -1416,7 +1408,7 @@ mod tests {
         let target = peer.create("other", "new");
         let note = peer.request(
             Method::AnnotationCreate,
-            json!({"document_id":file["document_id"],"version":file["version"],
+            json!({"document_id":file["document_id"],"frontiers":file["frontiers"],
             "start":0,"end":3,"body":"reconsider"}),
         );
         let mut instance = peer;
@@ -1424,7 +1416,7 @@ mod tests {
         let rebound = instance.request(
             Method::AnnotationRebind,
             json!({"annotation_id":note["annotation_id"],"document_id":target["document_id"],
-            "version":target["version"],"start":0,"end":2,"supersedes":[]}),
+            "frontiers":target["frontiers"],"start":0,"end":2,"supersedes":[]}),
         );
         let alias = instance.request(
             Method::DocumentRename,

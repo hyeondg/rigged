@@ -382,19 +382,19 @@ class ProviderTests(unittest.TestCase):
         note = self.call(
             "annotation.create",
             document_id=file,
-            version=second["version"],
+            frontiers=second["frontiers"],
             start=3,
             end=6,
             body="uniquequartz",
             op_id=str(uuid.uuid4()),
         )
-        version = note["version"]
-        seed = dict(document_id=file, version=version, start=3, end=6)
+        frontiers = note["frontiers"]
+        seed = dict(document_id=file, frontiers=frontiers, start=3, end=6)
         context = self.call("context.selection", **seed)
         self.assertEqual(context["root"]["text"], "one")
         self.assertEqual(context["coverage"]["lsp"], "unconfigured")
         self.assertEqual(
-            self.call("treesitter.status", document_id=file, version=version)[
+            self.call("treesitter.status", document_id=file, frontiers=frontiers)[
                 "index_status"
             ],
             "unconfigured",
@@ -417,23 +417,25 @@ class ProviderTests(unittest.TestCase):
             self.call(
                 "context.selection",
                 annotation_id=note["annotation_id"],
-                version=version,
+                frontiers=frontiers,
             )["root"]["text"],
             "one",
         )
         self.denied(
             "context.page",
             context=context["context"],
-            version=first["version"],
+            frontiers=first["frontiers"],
             offset=0,
         )
         self.denied("memory.for_file", file_id=file)
-        self.denied("memory.for_thread", version=version, threads=[], scope="selected")
-        page = self.call("memory.for_thread", version=version, limit=1)
+        self.denied(
+            "memory.for_thread", frontiers=frontiers, threads=[], scope="selected"
+        )
+        page = self.call("memory.for_thread", frontiers=frontiers, limit=1)
         self.assertFalse(page["done"])
-        self.denied("memory.for_thread", version=version, offset=page["next"])
+        self.denied("memory.for_thread", frontiers=frontiers, offset=page["next"])
         continuation = dict(
-            version=version,
+            frontiers=frontiers,
             limit=1,
             offset=page["next"],
             index_revision=page["index_revision"],
@@ -442,35 +444,35 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(self.call("memory.for_thread", **continuation)["done"])
         self.denied("memory.for_thread", **{**continuation, "index_revision": "forged"})
         self.assertEqual(
-            self.call("memory.for_file", version=version, path="first.rs")["items"][0][
-                "file_id"
-            ],
-            file,
-        )
-        self.assertEqual(
-            self.call("memory.related", version=version, query="uniquequartz")["items"][
+            self.call("memory.for_file", frontiers=frontiers, path="first.rs")["items"][
                 0
             ]["file_id"],
             file,
         )
         self.assertEqual(
+            self.call("memory.related", frontiers=frontiers, query="uniquequartz")[
+                "items"
+            ][0]["file_id"],
+            file,
+        )
+        self.assertEqual(
             self.call(
-                "memory.related", version=second["version"], query="uniquequartz"
+                "memory.related", frontiers=second["frontiers"], query="uniquequartz"
             )["items"],
             [],
         )
-        child = self.call("thread.fork", op_id=str(uuid.uuid4()), version=version)
+        child = self.call("thread.fork", op_id=str(uuid.uuid4()), frontiers=frontiers)
         self.client.close()
         self.client = self.connect()
         self.attach(thread_id=child["thread_id"])
         self.denied("context.page", context=context["context"], offset=0)
-        self.denied("memory.for_thread", version=version)
-        self.denied("treesitter.status", document_id=file, version=version)
-        child_seed = dict(seed, version=self.call("workspace.subscribe")["version"])
+        self.denied("memory.for_thread", frontiers=frontiers)
+        self.denied("treesitter.status", document_id=file, frontiers=frontiers)
+        child_seed = dict(seed, frontiers=self.call("workspace.subscribe")["frontiers"])
         self.assertEqual(
-            self.call("memory.for_file", version=child_seed["version"], file_id=file)[
-                "thread_id"
-            ],
+            self.call(
+                "memory.for_file", frontiers=child_seed["frontiers"], file_id=file
+            )["thread_id"],
             child["thread_id"],
         )
         self.assertEqual(
@@ -502,7 +504,7 @@ class ProviderTests(unittest.TestCase):
         document = self.call(
             "document.open", path="lib.rs", text=text, op_id=str(uuid.uuid4())
         )
-        pin = dict(document_id=document["document_id"], version=document["version"])
+        pin = dict(document_id=document["document_id"], frontiers=document["frontiers"])
         status = self.call("treesitter.status", **pin)
         self.assertEqual(status["index_status"], "ready")
         self.assertNotIn(str(self.root), json.dumps(status))
@@ -516,7 +518,7 @@ class ProviderTests(unittest.TestCase):
         self.call(
             "document.replace",
             document_id=pin["document_id"],
-            base_version=pin["version"],
+            base_frontiers=pin["frontiers"],
             text="",
             op_id=str(uuid.uuid4()),
         )
@@ -581,7 +583,7 @@ class ProviderTests(unittest.TestCase):
             text="fn run(){ work() }",
             op_id=str(uuid.uuid4()),
         )
-        pin = dict(document_id=source["document_id"], version=target["version"])
+        pin = dict(document_id=source["document_id"], frontiers=target["frontiers"])
         self.assertEqual(
             self.call("lsp.status", **pin)["coverage"]["lsp"], "configured"
         )
@@ -589,7 +591,7 @@ class ProviderTests(unittest.TestCase):
             self.call(
                 "lsp.definition",
                 document_id=source["document_id"],
-                version=source["version"],
+                frontiers=source["frontiers"],
                 position=5,
             )["coverage"]["lsp"],
             "historical",
@@ -630,7 +632,7 @@ class ProviderTests(unittest.TestCase):
         hover = self.call("lsp.hover", **pin, position=5)["lsp"]["hover"]
         self.assertEqual(hover, [{"position": 5, "contents": ["fn run()"]}])
         symbols = self.call(
-            "lsp.symbols", document_id=target["document_id"], version=pin["version"]
+            "lsp.symbols", document_id=target["document_id"], frontiers=pin["frontiers"]
         )["lsp"]["symbols"]
         self.assertEqual(symbols[0]["name"], "run")
         lenses = self.call("lsp.code_lenses", **pin, start=5, end=8)["lsp"][
@@ -668,8 +670,8 @@ class ProviderTests(unittest.TestCase):
                 lambda message: (
                     message.get("method") == "_teammates/workspace.available"
                 )
-            )["params"]["version"],
-            document["version"],
+            )["params"]["frontiers"],
+            document["frontiers"],
         )
         self.client.close()
         self.client = self.connect()
@@ -683,11 +685,11 @@ class ProviderTests(unittest.TestCase):
             self.call("workspace.subscribe")["sequence"], cursor["sequence"] + 1
         )
         self.assertEqual(
-            self.call("document.list", version=cursor["version"])["documents"], []
+            self.call("document.list", frontiers=cursor["frontiers"])["documents"], []
         )
         self.denied("document.read", document_id=document["document_id"])
         child = self.call(
-            "thread.fork", op_id=str(uuid.uuid4()), version=document["version"]
+            "thread.fork", op_id=str(uuid.uuid4()), frontiers=document["frontiers"]
         )
         self.client.close()
         self.client = self.connect()
@@ -700,16 +702,16 @@ class ProviderTests(unittest.TestCase):
             "document.open", op_id=str(uuid.uuid4()), path="note", text="original"
         )
         child = self.call(
-            "thread.fork", op_id=str(uuid.uuid4()), version=document["version"]
+            "thread.fork", op_id=str(uuid.uuid4()), frontiers=document["frontiers"]
         )
         self.client.close()
         self.client = self.connect()
         self.attach(thread_id=child["thread_id"])
-        version = self.call("workspace.subscribe")["version"]
+        frontiers = self.call("workspace.subscribe")["frontiers"]
         self.call(
             "document.replace",
             document_id=document["document_id"],
-            base_version=version,
+            base_frontiers=frontiers,
             op_id=str(uuid.uuid4()),
             text="changed",
         )
@@ -746,14 +748,16 @@ class ProviderTests(unittest.TestCase):
         self.call("integration.reject", **candidate)
         self.denied("integration.commit", **approval)
         self.assertEqual(
-            self.call("workspace.subscribe")["version"], document["version"]
+            self.call("workspace.subscribe")["frontiers"], document["frontiers"]
         )
 
     def staged(self):
         document = self.call(
             "document.open", op_id=str(uuid.uuid4()), path="src.rs", text="before"
         )
-        source = dict(document_id=document["document_id"], version=document["version"])
+        source = dict(
+            document_id=document["document_id"], frontiers=document["frontiers"]
+        )
         evidence = self.call(
             "document.capture", **source, agent_id="reviewer", name="Reviewer"
         )
@@ -788,7 +792,7 @@ class ProviderTests(unittest.TestCase):
         self.denied(
             "candidate.commit",
             **approval,
-            expected_version=document["version"],
+            expected_frontiers=document["frontiers"],
             op_id=str(uuid.uuid4()),
         )
         self.denied("candidate.seal", **{**approval, "digest": "bad"})
@@ -798,7 +802,7 @@ class ProviderTests(unittest.TestCase):
     def test_review_and_recovery(self):
         source, _, approval = self.staged()
         commit = dict(
-            **approval, expected_version=source["version"], op_id=str(uuid.uuid4())
+            **approval, expected_frontiers=source["frontiers"], op_id=str(uuid.uuid4())
         )
         receipt = self.call("candidate.commit", **commit)
         self.assertEqual(receipt["document"]["text"], "after")
@@ -812,7 +816,7 @@ class ProviderTests(unittest.TestCase):
     def test_approval_and_crdt_write_rollback_together(self):
         source, _, approval = self.staged()
         commit = dict(
-            **approval, expected_version=source["version"], op_id=str(uuid.uuid4())
+            **approval, expected_frontiers=source["frontiers"], op_id=str(uuid.uuid4())
         )
         before = self.call("workspace.subscribe")
         db = sqlite3.connect(self.db)
@@ -851,7 +855,7 @@ class ProviderTests(unittest.TestCase):
         self.denied(
             "candidate.commit",
             **approval,
-            expected_version=source["version"],
+            expected_frontiers=source["frontiers"],
             op_id=str(uuid.uuid4()),
         )
 
@@ -861,7 +865,7 @@ class ProviderTests(unittest.TestCase):
         self.denied(
             "candidate.commit",
             **approval,
-            expected_version=source["version"],
+            expected_frontiers=source["frontiers"],
             op_id=str(uuid.uuid4()),
         )
 
@@ -872,25 +876,25 @@ class ProviderTests(unittest.TestCase):
         self.denied(
             "candidate.commit",
             **approval,
-            expected_version=source["version"],
+            expected_frontiers=source["frontiers"],
             op_id=str(uuid.uuid4()),
         )
 
     def test_edit_then_restore(self):
         source, _, approval = self.staged()
-        version = source["version"]
+        frontiers = source["frontiers"]
         for text in ["other", "before"]:
-            version = self.call(
+            frontiers = self.call(
                 "document.replace",
                 document_id=source["document_id"],
-                base_version=version,
+                base_frontiers=frontiers,
                 op_id=str(uuid.uuid4()),
                 text=text,
-            )["version"]
+            )["frontiers"]
         self.denied(
             "candidate.commit",
             **approval,
-            expected_version=source["version"],
+            expected_frontiers=source["frontiers"],
             op_id=str(uuid.uuid4()),
         )
 
@@ -1131,7 +1135,7 @@ class RigSessionTests(unittest.TestCase):
             "_teammates/document.capture",
             dict(
                 document_id=document["document_id"],
-                version=document["version"],
+                frontiers=document["frontiers"],
                 agent_id="review",
                 name="Reviewer",
             ),
@@ -1269,7 +1273,7 @@ class RigSessionTests(unittest.TestCase):
             "_teammates/document.read",
             dict(
                 document_id=self.document["document_id"],
-                version=self.document["version"],
+                frontiers=self.document["frontiers"],
             ),
         )
         self.assertEqual(original["text"], "before")
@@ -1278,7 +1282,7 @@ class RigSessionTests(unittest.TestCase):
             "_teammates/candidate.commit",
             dict(
                 **review,
-                expected_version=self.document["version"],
+                expected_frontiers=self.document["frontiers"],
                 op_id=str(uuid.uuid4()),
             ),
         )

@@ -194,7 +194,7 @@ CREATE TABLE responsibility_occurrences (
     task_id TEXT NOT NULL UNIQUE,
     run_id TEXT UNIQUE REFERENCES runs(id),
     run_thread_id TEXT,
-    source_version TEXT NOT NULL,
+    source_frontiers TEXT NOT NULL,
     scheduled_at INTEGER NOT NULL,
     admitted_at INTEGER NOT NULL,
     delta_id TEXT,
@@ -220,7 +220,7 @@ CREATE TABLE github_accounts (
 
 CREATE TABLE snapshot_sources (
  snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(id),
- document_id TEXT NOT NULL, version TEXT NOT NULL
+ document_id TEXT NOT NULL, thread_id TEXT NOT NULL, frontiers TEXT NOT NULL
 );
 
 CREATE TABLE task_runs (
@@ -362,6 +362,6 @@ CREATE TRIGGER task_links_preserved BEFORE DELETE ON task_links BEGIN
     SELECT RAISE(ABORT, 'task links are immutable');
 END;
 
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 
 COMMIT;

@@ -47,7 +47,7 @@ impl Evidence {
             }
             return Ok(());
         }
-        if !params["version"].is_string() {
+        if !params["frontiers"].is_string() {
             return Err(invalid());
         }
         if method.is_memory()
@@ -98,7 +98,7 @@ impl Evidence {
         }
         let root = &result["root"];
         let selection = key(&json!([
-            result["version"],
+            result["frontiers"],
             root["document_id"],
             root["start"],
             root["end"]
@@ -178,7 +178,7 @@ mod tests {
     fn cumulative_limits_preserve_direct_discussions() {
         let mut evidence = Evidence::default();
         let mut page = json!({
-            "version":"v1","root":{"document_id":"one","start":1,"end":2},
+            "frontiers":"v1","root":{"document_id":"one","start":1,"end":2},
             "threads":[{"body":"direct"}],
             "semantic":{"regions":[{"preview":{"text":"x".repeat(80*1024)}}]},
             "lsp":{"regions":[{"preview":{"text":"y".repeat(80*1024)}}]}
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(page["coverage"]["lsp"], "budget_exhausted");
         assert_eq!(page["threads"][0]["body"], "direct");
         let mut report = json!({
-            "version":"v1","root":page["root"],
+            "frontiers":"v1","root":page["root"],
             "lsp":{"positions":vec![1;24]}
         });
         evidence.record(Method::LspReferences, &Value::Null, &mut report);
@@ -197,7 +197,7 @@ mod tests {
         report["lsp"] = json!({"positions":[1]});
         evidence.record(Method::LspHover, &Value::Null, &mut report);
         assert!(report["lsp"].is_null());
-        report["version"] = json!("v2");
+        report["frontiers"] = json!("v2");
         report["lsp"] = json!({"positions":[1]});
         evidence.record(Method::LspHover, &Value::Null, &mut report);
         assert!(report["lsp"].is_object());
@@ -206,8 +206,8 @@ mod tests {
     #[test]
     fn preview_handle_stays_on_its_issuing_connection() {
         let mut evidence = Evidence::default();
-        let context = json!({"context_id":"a","seed":{"version":"pinned"}});
-        let mut result = json!({"version":"pinned","root":{"document_id":"one","start":3,"end":5},
+        let context = json!({"context_id":"a","seed":{"frontiers":"pinned"}});
+        let mut result = json!({"frontiers":"pinned","root":{"document_id":"one","start":3,"end":5},
             "lsp":{"regions":[{"preview":{"context":context}}]}});
         let mut request = json!({"context":context,"offset":0});
         evidence.record(Method::LspDefinition, &Value::Null, &mut result);
@@ -217,7 +217,7 @@ mod tests {
                 .authorize(Method::ContextPage, &request)
                 .is_err()
         );
-        request["context"]["seed"]["version"] = json!("changed");
+        request["context"]["seed"]["frontiers"] = json!("changed");
         assert!(evidence.authorize(Method::ContextPage, &request).is_err());
     }
 }

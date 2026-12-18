@@ -216,14 +216,14 @@ has not changed.
   "method": "context.selection",
   "params": {
     "document_id": "doc-main",
-    "version": "workspace-version",
+    "frontiers": "workspace-frontiers",
     "start": 420,
     "end": 462
   }
 }
 ```
 
-A thread seed uses `annotation_id` and `version` instead of document coordinates.
+A thread seed uses `annotation_id` and `frontiers` instead of document coordinates.
 The initial response contains the following fields.
 
 | Field | Local behavior |

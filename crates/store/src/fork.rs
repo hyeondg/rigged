@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use protocol::{ThreadId, Version};
+use protocol::ThreadId;
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
@@ -37,10 +37,11 @@ impl StagedFork {
             Some(Value::String(id)) => Some(id),
             _ => anyhow::bail!("missing parent Delta"),
         };
-        let origin = self.receipt["version"]
+        let origin = self.receipt["frontiers"]
             .as_str()
-            .context("missing fork version")?;
-        Version::parse_for_thread(origin, ThreadId::parse(id, "thread_id")?)?;
+            .context("missing fork frontiers")?;
+        ThreadId::parse(id, "thread_id")?;
+        protocol::decode_frontiers(origin)?;
         let workspace = self.receipt["workspace_id"]
             .as_str()
             .context("missing fork workspace_id")?;
@@ -54,8 +55,8 @@ impl StagedFork {
         )?;
         let created_at = now();
         tx.execute(
-            "INSERT INTO workspace_views VALUES(?,?)",
-            params![origin, created_at],
+            "INSERT INTO workspace_views VALUES(?,?,?)",
+            params![id, origin, created_at],
         )?;
         let kind = if operation.starts_with("subagent-fork:") {
             "subagent"
@@ -65,7 +66,7 @@ impl StagedFork {
             "fork"
         };
         tx.execute(
-            "INSERT INTO thread_metadata(branch_id,kind,version,created_at,updated_at)
+            "INSERT INTO thread_metadata(branch_id,kind,frontiers,created_at,updated_at)
              VALUES(?1,?2,?3,?4,?4)",
             params![id, kind, origin, created_at],
         )?;

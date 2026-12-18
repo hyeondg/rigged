@@ -302,15 +302,21 @@ impl Enrollment {
         }
         if method.is_review() {
             let allowed: &[&str] = match method {
-                Method::SourceCapture => {
-                    &["document_id", "version", "agent_id", "name", "ttl_seconds"]
-                }
-                Method::SourceRead => &["document_id", "version"],
+                Method::SourceCapture => &[
+                    "document_id",
+                    "frontiers",
+                    "agent_id",
+                    "name",
+                    "ttl_seconds",
+                ],
+                Method::SourceRead => &["document_id", "frontiers"],
                 Method::SourceRevoke => &["source_id"],
                 Method::CandidateStage => &["read_receipt", "text"],
                 Method::CandidateRead => &["candidate_id"],
                 Method::CandidateSeal | Method::CandidateReject => &["candidate_id", "digest"],
-                Method::CandidateCommit => &["candidate_id", "digest", "op_id", "expected_version"],
+                Method::CandidateCommit => {
+                    &["candidate_id", "digest", "op_id", "expected_frontiers"]
+                }
                 _ => return Err(invalid()),
             };
             if params.as_object().is_none_or(|object| {
@@ -325,7 +331,7 @@ impl Enrollment {
         if self.child || method.is_integration() {
             params["thread_id"] = json!(self.thread);
         }
-        if method == Method::DocumentRead && !params["version"].is_string() {
+        if method == Method::DocumentRead && !params["frontiers"].is_string() {
             return Err(invalid());
         }
         if (method.is_workspace_mutation()
@@ -408,7 +414,7 @@ impl Enrollment {
         {
             return Ok(());
         }
-        let mut cursor = json!({"workspace_id":data["workspace_id"],"stream_id":data["stream_id"],"sequence":data["sequence"],"version":data["version"]});
+        let mut cursor = json!({"workspace_id":data["workspace_id"],"stream_id":data["stream_id"],"sequence":data["sequence"],"frontiers":data["frontiers"]});
         if self.child {
             cursor["thread_id"] = json!(self.thread);
         }

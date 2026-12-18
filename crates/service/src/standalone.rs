@@ -122,7 +122,7 @@ async fn prepare(
         output
             .send(protocol::notification(
                 "workspace.changed",
-                json!({"version":head["version"]}),
+                json!({"frontiers":head["frontiers"]}),
             ))
             .await?;
     }

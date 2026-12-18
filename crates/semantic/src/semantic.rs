@@ -2,7 +2,7 @@
 //! hashes are deliberately never used as logical symbol identities.
 //!
 //! Trees are reusable across frontiers only with the same trusted grammar.
-//! Occurrence identities always describe the requested workspace version.
+//! Occurrence identities always describe the requested workspace frontiers.
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub struct Occurrence {
     pub occurrence_id: String,
     pub document_id: String,
     pub path: String,
-    pub version: String,
+    pub frontiers: String,
     pub language: String,
     pub kind: String,
     #[serde(default)]
@@ -48,7 +48,7 @@ pub struct Reference {
 pub struct ParsedDocument {
     pub document_id: String,
     pub path: String,
-    pub version: String,
+    pub frontiers: String,
     pub language: Option<String>,
     pub parser_fingerprint: Option<String>,
     pub content_hash: String,
@@ -446,7 +446,7 @@ fn part_range(owner: &Occurrence, part: &str) -> ByteRange {
 }
 
 fn target_for(owner: &Occurrence, range: &ByteRange, doc: &ParsedDocument) -> Value {
-    json!({ "document_id": doc.document_id, "path": doc.path, "version": doc.version,
+    json!({ "document_id": doc.document_id, "path": doc.path, "frontiers": doc.frontiers,
         "start": range.start, "end": range.end, "quote": coordinates::slice(&doc.text, range).unwrap_or(""),
         "occurrence_id": owner.occurrence_id, "owner_name": owner.name })
 }
@@ -481,7 +481,7 @@ mod tests {
         let initial = index.indexed("d", "file.rs", "v0", source)?;
         let reused = index.indexed("d", "file.rs", "metadata", source)?;
         assert!(std::sync::Arc::ptr_eq(&initial, &reused));
-        for (version, text) in [
+        for (frontiers, text) in [
             ("metadata", source),
             ("v1", "// 🙂\nfn café() { work(); }\nfn keep() {}"),
             ("v2", "// 🙂\nfn cafê() {\n other();\n}\nfn renamed() {}"),
@@ -489,22 +489,22 @@ mod tests {
             ("empty", ""),
             ("v0", source),
         ] {
-            let warm = index.extract("d", "file.rs", version, text)?;
+            let warm = index.extract("d", "file.rs", frontiers, text)?;
             let cold =
                 SemanticIndex::fixture("rust", tree_sitter_rust::LANGUAGE.into(), Some(QUERY))?
-                    .extract("d", "file.rs", version, text)?;
+                    .extract("d", "file.rs", frontiers, text)?;
             assert_eq!(
                 serde_json::to_value(&warm)?,
                 serde_json::to_value(&cold)?,
-                "{version}"
+                "{frontiers}"
             );
             assert!(
                 warm.occurrences
                     .iter()
-                    .all(|symbol| symbol.version == version)
+                    .all(|symbol| symbol.frontiers == frontiers)
             );
         }
-        assert_eq!(initial.version, "v0");
+        assert_eq!(initial.frontiers, "v0");
         assert_eq!(initial.text, source);
         assert_eq!(
             index.extract("d", "file.txt", "v0", source)?.index_status,

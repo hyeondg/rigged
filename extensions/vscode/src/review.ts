@@ -123,7 +123,7 @@ export class Reviews implements v.TextDocumentContentProvider {
     const head = await wire.request("thread.read");
     const pinned = await wire.request("document.read", {
       document_id: file,
-      version: head.version,
+      frontiers: head.frontiers,
     });
     check();
     if (
@@ -137,12 +137,12 @@ export class Reviews implements v.TextDocumentContentProvider {
       ? head
       : await wire.request("thread.fork", {
           op_id: randomUUID(),
-          version: head.version,
+          frontiers: head.frontiers,
         });
     check();
     const run = await wire.request("jobs.submit", {
       thread_id: scopeHead.thread_id,
-      version: scopeHead.version,
+      frontiers: scopeHead.frontiers,
       ...(actor.coordinated
         ? { limits: { max_delegations: 3 }, delegate_drafts_only: true }
         : {}),

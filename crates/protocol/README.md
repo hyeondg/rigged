@@ -40,42 +40,34 @@ the protocol reference together.
 | Question | Representation | Example |
 | --- | --- | --- |
 | Which object? | Typed UUID | `DocumentId` survives a rename. |
-| Which observation? | `Identifier<DocumentId>` | A document UUID paired with a `Version`. |
+| Which observation? | `Identifier<DocumentId>` | A document UUID with its Thread ID and causal frontiers. |
 | Which logical write? | `OperationId` | Reuse it with the same input after a lost reply. |
 | Which request on this connection? | `Request.id` | A string such as `hello-1`. |
 
 [identity.rs](src/identity.rs) accepts canonical lowercase, hyphenated,
 non-nil UUID strings. `stable_uuid` derives repeatable IDs using a domain
 and key. Keep the domain stable when reconstructing existing records.
-A standalone `Identifier` has fields `uuid` and `version`. Endpoints can
-carry the same information under specific names such as `document_id`
-and `version`.
+A document pin has three fields, `uuid`, `thread_id` and `frontiers`.
+An endpoint can use `document_id` for the entity or select a Thread once
+for an entire request. A Thread stores its ID once. Its origin and local
+Delta entries contain Loro `Frontiers` without any UUID prefix.
 
-A `Version` pairs a `ThreadId` with Loro state frontiers. The wire format is
-`<thread UUID>:<base64 frontiers>`. The UUID is the same ID used to route
-requests, including on the primary Thread. Siblings can retain the same
-frontiers while their versions remain distinct.
+`encode_frontiers` produces standard base64 of Loro's canonical encoding.
+`decode_frontiers` rejects malformed and noncanonical data. Decoding cannot
+establish Thread membership. The [workspace](../workspace/README.md)
+checks the selected Thread's origin, fork markers and retained history.
+Only published frontiers can select a fork point or a Memory view.
 
-The immutable `origin` in a `thread.ancestry` item is the child's first
-`Version`. It equals the `version` issued by `thread.fork`. Use `thread.read`
-for the latest committed version and `parent.version` to reopen the exact
-parent checkout.
-
-1. Clients should keep the entire token opaque and retain its `thread_id`.
-2. Use `Version::parse_for_thread(token, thread_id)` when the expected
-   Thread is known. `Version::parse` alone checks only the encoding.
-   For a decoded value use `version.checked_frontiers(thread_id)`.
-3. Let the [workspace](../workspace/README.md) check history availability
-   and ancestry. Parsing a token alone cannot establish either property.
-
-`Version::current` observes the current checkout, including a detached
-checkout. Lexical ordering of tokens and local SQLite sequence numbers
-cannot establish causal order.
+The immutable `origin` in a `thread.ancestry` item equals the child's
+`frontiers` at creation. Use `parent.thread_id` with `parent.frontiers`
+to reopen the parent checkout. A mixed history page supplies
+`origin_thread_id` for each Delta. Preserve it when extracting a citation.
+Lexical ordering of base64 strings cannot establish causal order.
 
 ## Preserving a capture
 
-[snapshot.rs](src/snapshot.rs) binds each capture to a document ID and
-workspace version. The SHA-256 digest in `content_hash` covers the entire
+[snapshot.rs](src/snapshot.rs) binds each capture to a document ID,
+Thread ID and causal frontiers. The SHA-256 digest in `content_hash` covers the entire
 UTF-8 text, including any final LF. A trailing empty element in `lines`
 preserves that LF when `Proposal::replacement_text` joins the lines.
 `ProjectPath` checks lexical form. The store also checks filesystem paths.
@@ -103,7 +95,7 @@ cargo test --locked -p protocol
 cargo test --locked -p protocol delegation_never_expands_either_set_of_grants
 ```
 
-The unit tests cover Thread identity in version tokens, wire spellings, actor decoding
+The unit tests cover independent Thread identity and frontier encoding, wire spellings, actor decoding
 and policy composition. For a client change, also build the binary with
 `cargo build --workspace --locked` and run [tests/protocol.py](../../tests/protocol.py)
 with Python 3.

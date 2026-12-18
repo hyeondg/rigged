@@ -168,8 +168,10 @@ fn verify(ddl: &str, root: &Path, expected: &Connection) -> Result<()> {
                 "op_id":Uuid::new_v4(),"path":"sample.txt","text":"first edit"
             }),
         )?;
-        ensure!(workspace.cursor()?["version"] == result["version"]);
-        ensure!(workspace.request(Method::ThreadRead, json!({}))?["version"] == result["version"]);
+        ensure!(workspace.cursor()?["frontiers"] == result["frontiers"]);
+        ensure!(
+            workspace.request(Method::ThreadRead, json!({}))?["frontiers"] == result["frontiers"]
+        );
     }
     let connection = Connection::open(path)?;
     ensure!(
@@ -212,7 +214,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
         row.get::<_, Vec<u8>>(0)
     })?;
     db.execute(
-        "UPDATE workspace_meta SET value='9' WHERE key='schema_version'",
+        "UPDATE workspace_meta SET value='10' WHERE key='schema_version'",
         [],
     )?;
     assert!(Store::open_workspace(&path, root).is_err());
@@ -224,7 +226,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
             [],
             |row| row.get::<_, String>(0)
         )?,
-        "9"
+        "10"
     );
     assert_eq!(
         db.query_row("SELECT snapshot FROM workspace_state", [], |row| row
@@ -242,7 +244,7 @@ fn primary_checkpoint_rejects_a_workspace_prefixed_version() -> Result<()> {
     migrate(&path, root)?;
     Workspace::observe(&path, root)?;
     Connection::open(&path)?.execute(
-        "UPDATE workspace_state SET version = workspace_id || substr(version, instr(version, ':'))",
+        "UPDATE workspace_state SET frontiers = workspace_id || ':' || frontiers",
         [],
     )?;
     for result in [

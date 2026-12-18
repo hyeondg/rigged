@@ -472,8 +472,8 @@ mod tests {
         );
         let before = first.syntax().occurrences.first().context("old syntax")?;
         let after = next.syntax().occurrences.first().context("new syntax")?;
-        assert_eq!(before.version, "v1");
-        assert_eq!(after.version, "v2");
+        assert_eq!(before.frontiers, "v1");
+        assert_eq!(after.frontiers, "v2");
         assert_ne!(before.occurrence_id, after.occurrence_id);
         Ok(())
     }

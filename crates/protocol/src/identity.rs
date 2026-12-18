@@ -4,7 +4,7 @@ use crate::parse_uuid;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use loro::{Frontiers, LoroDoc};
+pub use loro::Frontiers;
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
@@ -72,7 +72,9 @@ identifier!(
 pub struct Identifier<Id: Into<Uuid> = Uuid> {
     #[serde(deserialize_with = "entity_uuid")]
     pub uuid: Id,
-    pub version: Version,
+    pub thread_id: ThreadId,
+    #[serde(with = "frontiers")]
+    pub frontiers: Frontiers,
 }
 
 fn entity_uuid<'de, Id: From<Uuid>, D: serde::Deserializer<'de>>(
@@ -97,119 +99,61 @@ impl ActorId {
     }
 }
 
-/// A Loro checkout identified by its Thread ID and causal frontiers.
-/// Display and Serde use the same opaque `<thread UUID>:<base64 frontiers>` token.
-/// Equality includes both fields. Use the owning history for causal ordering.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct Version {
-    thread_id: ThreadId,
-    frontiers: Frontiers,
+/// Canonical base64 for a causal position. The owning Thread is selected separately.
+pub fn encode_frontiers(value: &Frontiers) -> String {
+    BASE64.encode(value.encode())
 }
 
-impl Version {
-    /// Decodes a token without consulting any workspace or retained history.
-    ///
-    /// # Errors
-    ///
-    /// Rejects a missing separator, a noncanonical or nil UUID, invalid base64,
-    /// or a payload Loro cannot decode as frontiers.
-    pub fn parse(token: &str) -> Result<Self> {
-        let (thread_id, encoded) = token
-            .split_once(':')
-            .context("invalid_params: invalid version token")?;
-        let thread_id = ThreadId::parse(thread_id, "version thread_id")?;
-        let frontiers = Frontiers::decode(
-            &BASE64
-                .decode(encoded)
-                .context("invalid_params: invalid version encoding")?,
-        )
-        .context("invalid_params: invalid version frontiers")?;
-        Ok(Self {
-            thread_id,
-            frontiers,
-        })
+pub fn decode_frontiers(encoded: &str) -> Result<Frontiers> {
+    let bytes = BASE64
+        .decode(encoded)
+        .context("invalid_params: invalid frontier encoding")?;
+    let value = Frontiers::decode(&bytes).context("invalid_params: invalid Loro frontiers")?;
+    ensure!(
+        value.encode() == bytes,
+        "invalid_params: noncanonical frontiers"
+    );
+    Ok(value)
+}
+
+pub mod frontiers {
+    use super::*;
+    use serde::{Deserializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &Frontiers, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode_frontiers(value))
     }
 
-    /// Decodes a version and checks the owning Thread before resolving history.
-    pub fn parse_for_thread(token: &str, thread_id: ThreadId) -> Result<Self> {
-        let version = Self::parse(token)?;
-        version.checked_frontiers(thread_id)?;
-        Ok(version)
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Frontiers, D::Error> {
+        decode_frontiers(&String::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 
-    /// Captures the current checkout, which may be detached from the latest state.
-    pub fn current(thread_id: ThreadId, doc: &LoroDoc) -> Self {
-        Self {
-            thread_id,
-            frontiers: doc.state_frontiers(),
+    pub mod optional {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<Frontiers>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            value.as_ref().map(encode_frontiers).serialize(serializer)
         }
-    }
 
-    /// Returns the ID of the Thread that owns this checkout.
-    pub fn thread_id(&self) -> ThreadId {
-        self.thread_id
-    }
-
-    /// Borrows the causal position without checking the Thread ID. Inherited anchors
-    /// retain their originating Thread ID. Validate their origin against the lineage first.
-    pub fn frontiers(&self) -> &Frontiers {
-        &self.frontiers
-    }
-
-    /// Borrows the position after checking the Thread ID.
-    /// The caller must still check history availability and fork ancestry.
-    ///
-    /// # Errors
-    ///
-    /// Rejects a Thread ID mismatch, including between siblings in the same workspace.
-    pub fn checked_frontiers(&self, expected: ThreadId) -> Result<&Frontiers> {
-        ensure!(
-            self.thread_id == expected,
-            "invalid_params: version belongs to another workspace or thread"
-        );
-        Ok(&self.frontiers)
-    }
-
-    /// Consumes the token and returns its frontiers for the expected Thread.
-    /// The caller must still check history availability and fork ancestry.
-    ///
-    /// # Errors
-    ///
-    /// Rejects a Thread ID mismatch, including between siblings in the same workspace.
-    pub fn into_checked_frontiers(self, expected: ThreadId) -> Result<Frontiers> {
-        self.checked_frontiers(expected)?;
-        Ok(self.frontiers)
-    }
-}
-
-impl TryFrom<String> for Version {
-    type Error = anyhow::Error;
-    fn try_from(value: String) -> Result<Self> {
-        Self::parse(&value)
-    }
-}
-
-impl Serialize for Version {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl fmt::Display for Version {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}:{}",
-            self.thread_id,
-            BASE64.encode(self.frontiers.encode())
-        )
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Frontiers>, D::Error> {
+            Option::<String>::deserialize(deserializer)?
+                .as_deref()
+                .map(decode_frontiers)
+                .transpose()
+                .map_err(D::Error::custom)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loro::LoroDoc;
 
     #[test]
     fn a_pin_changes_without_rekeying_the_entity() -> Result<()> {
@@ -218,18 +162,20 @@ mod tests {
         let uuid = DocumentId::from(Uuid::new_v4());
         let before = Identifier {
             uuid,
-            version: Version::current(thread_id, &doc),
+            thread_id,
+            frontiers: doc.state_frontiers(),
         };
         doc.get_text("text").insert(0, "abc")?;
         let after = Identifier {
             uuid,
-            version: Version::current(thread_id, &doc),
+            thread_id,
+            frontiers: doc.state_frontiers(),
         };
         assert_ne!(before, after);
         assert_eq!(before.uuid, after.uuid);
         let mut wire = serde_json::to_value(&after)?;
         assert_eq!(wire["uuid"], uuid.to_string());
-        assert_eq!(wire["version"], after.version.to_string());
+        assert_eq!(wire["frontiers"], encode_frontiers(&after.frontiers));
         assert_eq!(
             serde_json::from_value::<Identifier<DocumentId>>(wire.clone())?,
             after
@@ -237,30 +183,22 @@ mod tests {
         wire["uuid"] = format!("{uuid}@1").into();
         assert!(serde_json::from_value::<Identifier>(wire).is_err());
         assert!(DocumentId::parse(&format!("{uuid}@1"), "document_id").is_err());
-        assert!(Version::parse(&format!("{uuid}@1:AA==")).is_err());
+        assert!(decode_frontiers(&format!("{uuid}@1:AA==")).is_err());
         Ok(())
     }
 
     #[test]
-    fn version_tokens_encode_the_thread_id() -> Result<()> {
-        let primary = ThreadId::parse("10000000-0000-4000-8000-000000000001", "thread_id")?;
-        let empty = "10000000-0000-4000-8000-000000000001:AA==";
-        assert_eq!(
-            Version::current(primary, &LoroDoc::new()).to_string(),
-            empty
-        );
-        let token = "10000000-0000-4000-8000-000000000001:AQEA";
-        let version = Version::parse(token)?;
-        assert_eq!(version.thread_id(), primary);
-        assert_eq!(version.to_string(), token);
-        assert_eq!(serde_json::to_value(&version)?, token);
-        assert!(Version::parse(&format!("{}:AA==", Uuid::nil())).is_err());
-        assert!(Version::parse("10000000000040008000000000000001:AA==").is_err());
+    fn frontiers_are_canonical_and_have_no_thread_prefix() -> Result<()> {
+        assert_eq!(encode_frontiers(&Frontiers::new()), "AA==");
+        assert_eq!(encode_frontiers(&decode_frontiers("AQEA")?), "AQEA");
+        for token in ["10000000-0000-4000-8000-000000000001:AA==", "!", "AAA=", ""] {
+            assert!(decode_frontiers(token).is_err(), "{token}");
+        }
         Ok(())
     }
 
     #[test]
-    fn ids_and_versions_retain_wire_identity() -> Result<()> {
+    fn ids_and_frontiers_retain_wire_identity() -> Result<()> {
         let uuid = Uuid::new_v4();
         let id = DocumentId::from(uuid);
         assert_eq!(serde_json::to_value(id)?, serde_json::to_value(uuid)?);
@@ -274,19 +212,17 @@ mod tests {
         let workspace = WorkspaceId::from(Uuid::new_v4());
         let primary = workspace.primary_thread_id();
         let fork = ThreadId::from(Uuid::new_v4());
-        let version = Version::current(primary, &doc);
-        let child = Version::current(fork, &doc);
-        assert_eq!(child.frontiers(), version.frontiers());
-        assert!(child.checked_frontiers(primary).is_err());
-        let token = version.to_string();
-        assert_eq!(serde_json::to_value(&version)?, token);
-        assert_ne!(version, child);
-        let parsed: Version = serde_json::from_value(serde_json::json!(token))?;
-        assert_eq!(parsed, version);
-        assert!(token.starts_with(&format!("{primary}:")));
-        assert!(Version::parse_for_thread(&format!("{workspace}:AA=="), primary).is_err());
-        assert!(parsed.into_checked_frontiers(fork).is_err());
-        assert!(Version::parse(&format!("{primary}:!")).is_err());
+        let pin = Identifier {
+            uuid: id,
+            thread_id: primary,
+            frontiers: doc.state_frontiers(),
+        };
+        let other = Identifier {
+            thread_id: fork,
+            ..pin.clone()
+        };
+        assert_eq!(pin.frontiers, other.frontiers);
+        assert_ne!(pin, other);
         Ok(())
     }
 }

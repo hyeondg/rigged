@@ -88,7 +88,7 @@ impl WorkspaceSession<'_> {
         coordinates::initialize(&self.doc.get_text(text_root(&id)), &text)?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        let mut value = serde_json::to_value(document.view(self.current_version()))?;
+        let mut value = serde_json::to_value(document.view(self.id(), self.current_frontiers()))?;
         *staged = Some(document);
         value["created"] = true.into();
         value["path_incarnation"] = id.into();
@@ -108,7 +108,7 @@ impl WorkspaceSession<'_> {
         let thread_id = self.id().to_string();
         let previous: i64 = self.store.connection.query_row(
             "SELECT coalesce(max(chain_sequence),0) FROM shared_operations
-             WHERE thread_id=? AND client=? AND document_id=? AND authored_version IS NOT NULL",
+             WHERE thread_id=? AND client=? AND document_id=? AND authored_frontiers IS NOT NULL",
             params![thread_id, client, id],
             |row| row.get(0),
         )?;
@@ -117,26 +117,26 @@ impl WorkspaceSession<'_> {
         }
         let base = match edit.base {
             EditBase::Previous(dependency) => self.store.connection.query_row(
-                "SELECT authored_version FROM shared_operations
+                "SELECT authored_frontiers FROM shared_operations
                  WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",
                 params![thread_id,client,id,dependency,previous],
                 |row| row.get::<_, String>(0),
             ).context("dependency: missing preceding authored edit")?,
-            EditBase::Version(version) => version.to_owned(),
+            EditBase::Frontiers(frontiers) => frontiers.to_owned(),
         };
-        let authored_base = Version::parse(&base)?;
-        let base_frontiers = authored_base.checked_frontiers(self.id())?;
+        let authored_base = protocol::decode_frontiers(&base)?;
+        let base_frontiers = &authored_base;
         let retained: bool = self.store.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE version=?)",
-            [&base],
+            "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE thread_id=? AND frontiers=?)",
+            params![thread_id, base],
             |r| r.get(0),
         )?;
         if !retained {
             bail!("unavailable_history: unknown retained view")
         }
         let owned: bool = self.store.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_version=? AND branch_id IS ?)
-              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_version=? AND client=? AND document_id=? AND thread_id=?)
+            "SELECT EXISTS(SELECT 1 FROM workspace_changes WHERE after_frontiers=? AND branch_id IS ?)
+              OR EXISTS(SELECT 1 FROM shared_operations WHERE authored_frontiers=? AND client=? AND document_id=? AND thread_id=?)
               OR EXISTS(SELECT 1 FROM thread_forks WHERE thread_id=? AND origin=?)",
             params![base, self.child_id().map(|id| id.to_string()), base, client, id, thread_id, thread_id, base],
             |r| r.get(0),
@@ -156,16 +156,16 @@ impl WorkspaceSession<'_> {
             bail!("preimage: wrong source hash")
         }
         self.apply_edits(edit.edits, current, edit.agent, Some(edit.after), staged)?;
-        let authored = self.current_version();
+        let authored = self.current_frontiers();
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
         let key = (edit.client, DocumentId::parse(id, "document_id")?);
         self.undo.record(key, before, after);
         // Detached edits may merge with newer work when returning to head.
         let merged = Document::project(&self.doc, id, staged.as_ref())?;
-        let mut view = serde_json::to_value(merged.view(self.current_version()))?;
+        let mut view = serde_json::to_value(merged.view(self.id(), self.current_frontiers()))?;
         *staged = Some(merged);
-        view["authored_version"] = json!(authored);
+        view["authored_frontiers"] = json!(protocol::encode_frontiers(&authored));
         delta.record_edit(authored_base, authored);
         Ok(view)
     }
@@ -192,7 +192,7 @@ impl WorkspaceSession<'_> {
     pub(super) fn replace_document(
         &mut self,
         id: &str,
-        base: &Version,
+        base: &Frontiers,
         text: &str,
         agent: bool,
         staged: &mut Option<Arc<Document>>,
@@ -221,7 +221,9 @@ impl WorkspaceSession<'_> {
         apply: impl FnOnce(&loro::LoroText) -> Result<()>,
     ) -> Result<Value> {
         let id = document.id.to_string();
-        let mut result = checked(serde_json::to_value(document.view(self.current_version()))?)?;
+        let mut result = checked(serde_json::to_value(
+            document.view(self.id(), self.current_frontiers()),
+        )?)?;
         if is_agent || local {
             self.pause_undo();
         } else {
@@ -244,7 +246,7 @@ impl WorkspaceSession<'_> {
             )?;
         }
         self.pause_undo();
-        result["version"] = json!(self.current_version());
+        result["frontiers"] = json!(protocol::encode_frontiers(&self.current_frontiers()));
         *staged = Some(document);
         Ok(result)
     }
@@ -254,9 +256,9 @@ impl ThreadView<'_> {
         &self,
         id: &str,
         current: &Document,
-        version: &Version,
+        frontiers: &Frontiers,
     ) -> Result<()> {
-        let historical = self.checkout(version)?;
+        let historical = self.checkout(frontiers)?;
         let base = self.projected(&historical, id)?;
         let before = read_map::<OperationId>(&historical, "operations")?;
         let text_operation_since_base = read_map::<OperationId>(&self.doc, "operations")?
@@ -425,30 +427,30 @@ mod tests {
         let mut a = TestWorkspace::new();
         let doc = a.create("a.txt", "a🙂b");
         let id = doc["document_id"].as_str().unwrap();
-        let before = a.workspace.primary().current_version();
+        let before = a.workspace.primary().current_frontiers();
         let bad = a.workspace.request(
             Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","invalid-boundary"),"document_id":id,
-            "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}),
+            "base_frontiers":doc["frontiers"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}),
         );
         assert!(bad.unwrap_err().to_string().contains("UTF-8"));
-        assert_eq!(before, a.workspace.primary().current_version());
+        assert_eq!(before, a.workspace.primary().current_frontiers());
         a.edit(id, 0..1, "x");
-        let before = a.workspace.primary().current_version();
+        let before = a.workspace.primary().current_frontiers();
         let stale = a.workspace.request(
             Method::DocumentEdit,
             json!({"op_id":protocol::stable_uuid("test","stale"),"document_id":id,
-            "base_version":doc["version"],"edits":[{"start":0,"end":1,"text":"z"}]}),
+            "base_frontiers":doc["frontiers"],"edits":[{"start":0,"end":1,"text":"z"}]}),
         );
         assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));
-        assert_eq!(before, a.workspace.primary().current_version());
+        assert_eq!(before, a.workspace.primary().current_frontiers());
         assert_eq!(a.read(id).text(), "x🙂b");
         a.edit(id, 0..1, "a");
         assert_eq!(a.read(id).text(), "a🙂b");
         assert!(
             a.workspace
                 .primary()
-                .validate_text_base(id, doc["version"].as_str().unwrap())
+                .validate_text_base(id, doc["frontiers"].as_str().unwrap())
                 .unwrap_err()
                 .to_string()
                 .starts_with("stale_version:"),
@@ -468,7 +470,7 @@ mod tests {
         let annotation = a.request(
             Method::AnnotationCreate,
             json!({"document_id":first_id,
-            "version":a.read(first_id).version,"start":0,"end":1,"body":"Keep this"}),
+            "frontiers":protocol::encode_frontiers(&a.read(first_id).frontiers),"start":0,"end":1,"body":"Keep this"}),
         );
         a.request(Method::DocumentUndo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "A");
@@ -501,14 +503,14 @@ mod tests {
         let id = doc["document_id"].as_str().unwrap();
         let annotation = a.request(
             Method::AnnotationCreate,
-            json!({"document_id":id,"version":doc["version"],
+            json!({"document_id":id,"frontiers":doc["frontiers"],
             "start":6,"end":10,"body":"Preserve identity"}),
         );
         a.edit(id, 0..0, "local ");
         let current = a.read(id);
         a.request(
             Method::DocumentReplace,
-            json!({"document_id":id,"base_version":current.version,
+            json!({"document_id":id,"base_frontiers":protocol::encode_frontiers(&current.frontiers),
             "text":"local changed KEEP ending","origin":"agent:run-1"}),
         );
         let resolved = a

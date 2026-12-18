@@ -40,7 +40,7 @@ struct Start {
     actor_id: String,
     thread_id: String,
     file_id: String,
-    version: String,
+    frontiers: String,
     prompt: String,
     #[serde(default)]
     limits: Limits,
@@ -297,12 +297,12 @@ impl Service {
         let document = self
             .workspace
             .thread(&input.thread_id)?
-            .document(&input.file_id, Some(&input.version))?;
+            .document(&input.file_id, Some(&input.frontiers))?;
         ensure!(
-            document.version.to_string() == input.version
+            protocol::encode_frontiers(&document.frontiers) == input.frontiers
                 && document.path_candidates.len() == 1
                 && !document.retired,
-            "invalid_params: require one live, unambiguous file at the pinned version"
+            "invalid_params: require one live, unambiguous file at the pinned frontiers"
         );
         ensure!(
             document.byte_length() <= 256 * 1024,
@@ -316,14 +316,15 @@ impl Service {
             .store()
             .agent_actor(&input.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
-        let mut context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
+        let mut context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"frontiers":input.frontiers,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
         if !page.is_null() {
             ensure!(
-                profile.grants.enabled(Permission::ReadContext) && page["version"] == input.version,
+                profile.grants.enabled(Permission::ReadContext)
+                    && page["frontiers"] == input.frontiers,
                 "permission_denied: pinned context is unavailable for this profile"
             );
             if let Some(id) = annotation {
@@ -337,10 +338,10 @@ impl Service {
             let child = self
                 .workspace
                 .thread(&input.thread_id)?
-                .stage_fork(&document.version, actor)?;
+                .stage_fork(&document.frontiers, actor)?;
             context["source_thread_id"] = json!(input.thread_id);
             context["thread_id"] = child.receipt()["thread_id"].clone();
-            context["version"] = child.receipt()["version"].clone();
+            context["frontiers"] = child.receipt()["frontiers"].clone();
             Some(child)
         } else {
             None
@@ -627,9 +628,9 @@ impl Service {
     async fn task_tool(&mut self, run: &Run, context: &Value, input: Input) -> Result<Outcome> {
         let file = string(context, "file_id")?;
         let thread = string(context, "thread_id")?;
-        let version = context["version"]
+        let frontiers = context["frontiers"]
             .as_str()
-            .context("missing pinned version")?;
+            .context("missing pinned frontiers")?;
         let actor = run.agent()?;
         match input {
             Input::Read(id) | Input::Memory(id) if id != file => {
@@ -638,12 +639,12 @@ impl Service {
             Input::Read(_) if actor.grants.enabled(Permission::ReadFile) => {
                 let snapshot = self.store.snapshot(&run.snapshot_id)?;
                 Ok(Outcome::Read(
-                    json!({"thread_id":thread,"version":version,"file_id":file,
+                    json!({"thread_id":thread,"frontiers":frontiers,"file_id":file,
                     "path":snapshot.path,"content_hash":snapshot.blob_hash(),"text":snapshot.text()}),
                 ))
             }
             Input::Memory(_) if actor.grants.enabled(Permission::ReadContext) => {
-                let page = self.file_memory(thread, file, version).await?;
+                let page = self.file_memory(thread, file, frontiers).await?;
                 let item = page["items"]
                     .as_array()
                     .and_then(|items| items.iter().find(|item| item["file_id"] == file))
@@ -655,7 +656,7 @@ impl Service {
                     .filter(|citation| citation["file_id"] == file)
                     .collect::<Vec<_>>();
                 Ok(Outcome::Read(
-                    json!({"thread_id":thread,"version":version,"file_id":file,
+                    json!({"thread_id":thread,"frontiers":frontiers,"file_id":file,
                     "evidence":evidence,"discussion_ids":item["discussion_ids"]}),
                 ))
             }
@@ -666,7 +667,7 @@ impl Service {
                     || current.path_candidates.len() != 1
                     || context["path"] != current.path_str()?
                     || context["content_hash"] != current.content_hash
-                    || branch.validate_text_base(file, version).is_err()
+                    || branch.validate_text_base(file, frontiers).is_err()
                 {
                     return Ok(Outcome::Denied("stale_version"));
                 }
@@ -739,22 +740,22 @@ impl Service {
         let author = parent.agent()?;
         let thread = string(context, "thread_id")?;
         let file = string(context, "file_id")?.to_owned();
-        let version = context["version"]
+        let frontiers = context["frontiers"]
             .as_str()
-            .context("missing pinned version")?;
+            .context("missing pinned frontiers")?;
         let profile_actor = self
             .workspace
             .store()
             .agent_actor(&actor, profile.name.as_deref());
         let branch = self.workspace.thread(thread)?;
-        let document = branch.document(&file, Some(version))?;
+        let document = branch.document(&file, Some(frontiers))?;
 
         let (identity, mut child_actor, fork) = if spawn {
             let child = author.delegated_agent(name.as_deref().unwrap_or(&profile_actor.name))?;
             (
                 format!("subagent:{}", child.id),
                 child,
-                Some(branch.stage_fork(&document.version, author.clone())?),
+                Some(branch.stage_fork(&document.frontiers, author.clone())?),
             )
         } else {
             (actor.clone(), profile_actor, None)
@@ -782,7 +783,7 @@ impl Service {
         };
         let child_context = json!({
             "task_id":task,"revision":if spawn {json!(0)} else {context["revision"].clone()},
-            "thread_id":scope["thread_id"],"version":scope["version"],"file_id":file,
+            "thread_id":scope["thread_id"],"frontiers":scope["frontiers"],"file_id":file,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":profile_revision,
             "actor":child_actor,"profile_actor_id":actor,"model":profile.model,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":0},
@@ -910,13 +911,13 @@ impl Service {
         profile.restrict_to(run.agent()?.grants.clone());
         profile.grants.scope_to_path(string(context, "path")?);
         let file = string(context, "file_id")?.to_owned();
-        let version = context["version"]
+        let frontiers = context["frontiers"]
             .as_str()
-            .context("missing pinned version")?;
+            .context("missing pinned frontiers")?;
         let document = self
             .workspace
             .thread(thread)?
-            .document(&file, Some(version))?;
+            .document(&file, Some(frontiers))?;
         let mut next = context.clone();
         next["revision"] = revision
             .checked_add(1)

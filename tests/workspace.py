@@ -61,7 +61,7 @@ class WorkspaceFixture(unittest.TestCase):
             "document.edit",
             {
                 "document_id": document["document_id"],
-                "base_version": document["version"],
+                "base_frontiers": document["frontiers"],
                 "edits": edits,
             },
         )
@@ -75,7 +75,7 @@ class WorkspaceFixture(unittest.TestCase):
             "annotation.create",
             {
                 "document_id": document["document_id"],
-                "version": document["version"],
+                "frontiers": document["frontiers"],
                 "start": start,
                 "end": start + len(quote.encode()),
                 "body": body,
@@ -92,57 +92,71 @@ class WorkspaceTests(WorkspaceFixture):
         root = self.a.request("thread.read")
         thread_id = root["thread_id"]
         self.assertNotEqual(thread_id, root["workspace_id"])
-        self.assertEqual(root["version"].split(":")[0], thread_id)
+        self.assertNotIn(":", root["frontiers"])
         document = self.open("primary")
-        prefix, frontier = document["version"].split(":")
-        self.assertEqual(prefix, thread_id)
-        workspace_version = root["workspace_id"] + ":" + frontier
+        frontier = document["frontiers"]
+        self.assertEqual(document["thread_id"], thread_id)
+        self.assertNotIn(":", frontier)
+        workspace_frontiers = root["workspace_id"] + ":" + frontier
         invalid_read = self.a.request_raw(
             "document.read",
-            dict(document_id=document["document_id"], version=workspace_version),
+            dict(document_id=document["document_id"], frontiers=workspace_frontiers),
         )
         self.assertEqual(invalid_read["error"]["code"], "invalid_params")
+        obsolete = self.a.request_raw(
+            "document.read",
+            dict(document_id=document["document_id"], version=workspace_frontiers),
+        )
+        self.assertEqual(obsolete["error"]["code"], "invalid_params")
 
         self.a.close()
         self.a = self.client("a")
         restored = self.a.request("thread.read")
         self.assertEqual(restored["thread_id"], thread_id)
-        self.assertEqual(restored["version"], document["version"])
+        self.assertEqual(restored["frontiers"], document["frontiers"])
         delta = self.a.request("thread.history", restored)["items"][0]
         self.assertEqual(delta["delta_id"], document["delta_id"])
         self.assertEqual(delta["origin_thread_id"], thread_id)
-        for field in ("base_version", "authored_version", "after_version"):
-            self.assertEqual(delta[field].split(":")[0], thread_id)
+        for field in ("base_frontiers", "authored_frontiers", "after_frontiers"):
+            self.assertNotIn(":", delta[field])
 
     def test_integration_composes_rename_and_disjoint_edits_without_child_discussions(
         self,
     ):
         document = self.open("a\nb\nc\n")
         root = self.a.request("thread.read")
-        child = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        child = self.mutate(self.a, "thread.fork", dict(frontiers=root["frontiers"]))
         file = document["document_id"]
         branch = dict(thread_id=child["thread_id"], document_id=file)
         renamed = self.mutate(
             self.a,
             "document.rename",
-            dict(**branch, observed_version=child["version"], path="moved.rs"),
+            dict(**branch, observed_frontiers=child["frontiers"], path="moved.rs"),
         )
         edited = self.mutate(
             self.a,
             "document.replace",
-            dict(**branch, base_version=renamed["version"], text="a\nb\n한\n"),
+            dict(**branch, base_frontiers=renamed["frontiers"], text="a\nb\n한\n"),
         )
         self.mutate(
             self.a,
             "annotation.create",
             dict(
-                **branch, version=edited["version"], start=0, end=1, body="child only"
+                **branch,
+                frontiers=edited["frontiers"],
+                start=0,
+                end=1,
+                body="child only",
             ),
         )
         self.mutate(
             self.a,
             "document.replace",
-            dict(document_id=file, base_version=root["version"], text="parent\nb\nc\n"),
+            dict(
+                document_id=file,
+                base_frontiers=root["frontiers"],
+                text="parent\nb\nc\n",
+            ),
         )
         scope = dict(
             thread_id=root["thread_id"],
@@ -186,25 +200,27 @@ class WorkspaceTests(WorkspaceFixture):
         document = self.open("original")
         root = self.a.request("thread.read")
         self.edit(document, [dict(start=0, end=8, text="advanced")])
-        parent = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        parent = self.mutate(self.a, "thread.fork", dict(frontiers=root["frontiers"]))
         child = self.mutate(self.a, "thread.fork", dict(thread_id=parent["thread_id"]))
         for edge in (parent, child):
-            self.assertEqual(edge["version"].split(":")[0], edge["thread_id"])
+            self.assertNotIn(":", edge["frontiers"])
             source = edge["parent"]
-            self.assertEqual(source["version"].split(":")[0], source["thread_id"])
+            self.assertNotIn(":", source["frontiers"])
+            self.assertNotEqual(edge["thread_id"], source["thread_id"])
+            self.assertNotEqual(edge["frontiers"], source["frontiers"])
         first = self.a.request(
             "thread.ancestry", dict(thread_id=child["thread_id"], limit=1)
         )
         self.assertFalse(first["done"])
-        self.assertEqual(first["items"][0]["origin"], child["version"])
+        self.assertEqual(first["items"][0]["origin"], child["frontiers"])
         self.assertEqual(first["items"][0]["parent"], child["parent"])
         self.assertEqual(first["next"], parent["thread_id"])
         last = self.a.request("thread.ancestry", dict(thread_id=first["next"], limit=1))
         self.assertTrue(last["done"])
         self.assertIsNone(last["next"])
-        self.assertEqual(last["items"][0]["origin"], parent["version"])
+        self.assertEqual(last["items"][0]["origin"], parent["frontiers"])
         self.assertEqual(last["items"][0]["parent"], parent["parent"])
-        self.assertEqual(last["items"][0]["parent"]["version"], root["version"])
+        self.assertEqual(last["items"][0]["parent"]["frontiers"], root["frontiers"])
         head = self.a.request("thread.read", dict(thread_id=child["thread_id"]))
         history = self.a.request("thread.history", head)
         self.assertEqual(history["inherited_through"], 1)
@@ -212,7 +228,10 @@ class WorkspaceTests(WorkspaceFixture):
         inherited = history["items"][0]
         self.assertEqual(inherited["origin_thread_id"], root["thread_id"])
         self.assertEqual(inherited["delta_id"], document["delta_id"])
-        self.assertEqual(inherited["authored_version"].split(":")[0], root["thread_id"])
+        original = self.a.request("thread.history", root)["items"][0]
+        for field in ("base_frontiers", "authored_frontiers", "after_frontiers"):
+            self.assertEqual(inherited[field], original[field])
+        self.assertEqual(inherited["after_frontiers"], document["frontiers"])
         listed = self.a.request("thread.list")["items"]
         self.assertEqual(len(listed), 3)
         by_id = {item["thread_id"]: item for item in listed}
@@ -223,17 +242,17 @@ class WorkspaceTests(WorkspaceFixture):
         document = self.open("old")
         file = document["document_id"]
         root = self.a.request("thread.read")
-        parent = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        parent = self.mutate(self.a, "thread.fork", dict(frontiers=root["frontiers"]))
         source = self.mutate(
             self.a,
             "thread.fork",
-            dict(thread_id=parent["thread_id"], version=parent["version"]),
+            dict(thread_id=parent["thread_id"], frontiers=parent["frontiers"]),
         )
         child = dict(thread_id=source["thread_id"], document_id=file)
         changed = self.mutate(
             self.a,
             "document.replace",
-            dict(**child, base_version=source["version"], text="new"),
+            dict(**child, base_frontiers=source["frontiers"], text="new"),
         )
         scope = dict(
             thread_id=parent["thread_id"],
@@ -259,12 +278,14 @@ class WorkspaceTests(WorkspaceFixture):
             middle = self.mutate(
                 self.a,
                 "document.replace",
-                dict(**write, base_version=original["version"], text="other"),
+                dict(**write, base_frontiers=original["frontiers"], text="other"),
             )
             self.mutate(
                 self.a,
                 "document.replace",
-                dict(**write, base_version=middle["version"], text=original["text"]),
+                dict(
+                    **write, base_frontiers=middle["frontiers"], text=original["text"]
+                ),
             )
             stale = self.a.request_raw(
                 "integration.commit",
@@ -300,18 +321,22 @@ class WorkspaceTests(WorkspaceFixture):
     def test_divergent_renames_and_retirement_require_reconciliation(self):
         document = self.open("old")
         root = self.a.request("thread.read")
-        child = self.mutate(self.a, "thread.fork", dict(version=root["version"]))
+        child = self.mutate(self.a, "thread.fork", dict(frontiers=root["frontiers"]))
         file = document["document_id"]
         branch = dict(thread_id=child["thread_id"], document_id=file)
         self.mutate(
             self.a,
             "document.rename",
-            dict(**branch, observed_version=child["version"], path="different.rs"),
+            dict(**branch, observed_frontiers=child["frontiers"], path="different.rs"),
         )
         parent = self.mutate(
             self.a,
             "document.rename",
-            dict(document_id=file, observed_version=root["version"], path="another.rs"),
+            dict(
+                document_id=file,
+                observed_frontiers=root["frontiers"],
+                path="another.rs",
+            ),
         )
         scope = dict(
             thread_id=root["thread_id"],
@@ -325,7 +350,7 @@ class WorkspaceTests(WorkspaceFixture):
         self.mutate(
             self.a,
             "document.retire",
-            dict(document_id=file, base_version=parent["version"]),
+            dict(document_id=file, base_frontiers=parent["frontiers"]),
         )
         self.open("replacement", "another.rs")
         self.assertEqual(
@@ -372,7 +397,7 @@ class WorkspaceTests(WorkspaceFixture):
             {
                 "document_id": evidence["file_id"],
                 "thread_id": evidence["thread_id"],
-                "version": evidence["version"],
+                "frontiers": evidence["frontiers"],
             },
         )
         self.assertEqual(source["text"], original["text"])
@@ -393,7 +418,7 @@ class WorkspaceTests(WorkspaceFixture):
             _client=str(uuid.uuid4()),
             _external=str(uuid.uuid4()),
             document_id=doc["document_id"],
-            base_version=base["version"],
+            base_frontiers=base["frontiers"],
             sequence=1,
             before_hash=sha(base["text"]),
             after_hash=sha(base["text"] + "// offline\n"),
@@ -428,7 +453,7 @@ class WorkspaceTests(WorkspaceFixture):
         code = "fn compute(x: i32) -> i32 { x + 1 }"
         doc = self.open(code, "old.rs")
         note = self.annotate(doc, code, intent="symbol")
-        historical = note["version"]
+        historical = note["frontiers"]
         current = self.read(doc)
         self.edit(current, [{"start": 0, "end": len(code.encode()), "text": ""}])
         moved = self.open("fn calculate(x: i32) -> i32 { x + 1 }", "new.rs")
@@ -448,7 +473,7 @@ class WorkspaceTests(WorkspaceFixture):
         )
         old = self.a.request(
             "annotation.read",
-            {"annotation_id": note["annotation_id"], "version": historical},
+            {"annotation_id": note["annotation_id"], "frontiers": historical},
         )
         self.assertEqual(
             old["semantic_resolution"]["targets"][0]["document_id"], doc["document_id"]

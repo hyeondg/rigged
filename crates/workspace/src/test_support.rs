@@ -49,10 +49,10 @@ impl TestWorkspace {
     }
 
     pub(super) fn edit(&mut self, id: &str, range: Range<usize>, text: &str) -> Value {
-        let base = self.read(id).version;
+        let base = self.read(id).frontiers;
         self.request(
             Method::DocumentEdit,
-            json!({"document_id":id,"base_version":base,
+            json!({"document_id":id,"base_frontiers":protocol::encode_frontiers(&base),
             "edits":[{"start":range.start,"end":range.end,"text":text}]}),
         )
     }

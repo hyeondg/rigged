@@ -34,14 +34,14 @@ local function source(body)
 end
 
 local function fake()
-  local server = { version = 0, documents = {}, annotations = {}, requests = {}, outcomes = {}, held = {}, hold_edit = false }
+  local server = { frontiers = 0, documents = {}, annotations = {}, requests = {}, outcomes = {}, held = {}, hold_edit = false }
   local ws
   local function snapshot(doc, created)
     return {
       document_id = doc.id,
       path = doc.path,
       text = doc.text,
-      version = tostring(server.version),
+      frontiers = tostring(server.frontiers),
       content_hash = vim.fn.sha256(doc.text),
       byte_length = #doc.text,
       created = created or false,
@@ -58,8 +58,8 @@ local function fake()
       local doc = server.documents[p.path]
       local created = not doc
       if created then
-        server.version = server.version + 1
-        doc = { id = 'document-' .. server.version, path = p.path, text = p.text }
+        server.frontiers = server.frontiers + 1
+        doc = { id = 'document-' .. server.frontiers, path = p.path, text = p.text }
         server.documents[p.path], server.documents[doc.id] = doc, doc
       end
       result = snapshot(doc, created)
@@ -67,11 +67,11 @@ local function fake()
       result = snapshot(assert(server.documents[p.document_id]))
     elseif method == 'document.edit' then
       local doc = assert(server.documents[p.document_id])
-      if p.base_version ~= tostring(server.version) then
+      if p.base_frontiers ~= tostring(server.frontiers) then
         err = { code = 'stale_version', message = 'The shared document changed' }
       else
         doc.text = text.apply(doc.text, p.edits)
-        server.version = server.version + 1
+        server.frontiers = server.frontiers + 1
         result = snapshot(doc)
       end
     elseif method == 'annotation.list' then
@@ -81,13 +81,13 @@ local function fake()
           annotations[#annotations + 1] = vim.deepcopy(annotation)
         end
       end
-      result = { annotations = annotations, version = tostring(server.version) }
+      result = { annotations = annotations, frontiers = tostring(server.frontiers) }
     elseif method == 'annotation.create' then
-      server.version = server.version + 1
+      server.frontiers = server.frontiers + 1
       local doc = server.documents[p.document_id]
       local target = { document_id = doc.id, path = doc.path, start = p.start, ['end'] = p['end'], quote = doc.text:sub(p.start + 1, p['end']) }
       result = {
-        annotation_id = 'annotation-' .. server.version,
+        annotation_id = 'annotation-' .. server.frontiers,
         body = p.body,
         author = p.author,
         status = 'open',
@@ -97,11 +97,11 @@ local function fake()
       }
       server.annotations[result.annotation_id] = result
     elseif method == 'annotation.reply' then
-      server.version = server.version + 1
+      server.frontiers = server.frontiers + 1
       result = server.annotations[p.annotation_id]
       result.replies[#result.replies + 1] = { body = p.body, author = p.author }
     elseif method == 'annotation.set_status' then
-      server.version = server.version + 1
+      server.frontiers = server.frontiers + 1
       result = server.annotations[p.annotation_id]
       result.status = p.status
     else
@@ -144,7 +144,7 @@ local function fake()
   workspaces[#workspaces + 1] = ws
   server.remote = function(document_id, body)
     server.documents[document_id].text = body
-    server.version = server.version + 1
+    server.frontiers = server.frontiers + 1
   end
   server.release = function()
     server.hold_edit = false
@@ -329,14 +329,14 @@ local function unit()
       confidence = 'inferred',
       targets = { moved },
     }
-    server.version = server.version + 1
+    server.frontiers = server.frontiers + 1
     ws:on_event('workspace.changed')
     await(function()
       local marks = vim.api.nvim_buf_get_extmarks(buf, ws.namespace, 0, -1, {})
       return #marks == 1 and marks[1][3] == 3
     end, 'comment extmarks prefer the semantic target over the original positional target')
     server.annotations[result.annotation_id].semantic_resolution.status = 'pending'
-    server.version = server.version + 1
+    server.frontiers = server.frontiers + 1
     ws:on_event('workspace.changed')
     await(function()
       return #vim.api.nvim_buf_get_extmarks(buf, ws.namespace, 0, -1, {}) == 0
@@ -372,7 +372,7 @@ local function agent_review_choices()
   function state.client:request(method, params, done)
     requests[method] = params
     local responses = {
-      ['thread.read'] = { thread_id = 'root', version = 'base' },
+      ['thread.read'] = { thread_id = 'root', frontiers = 'base' },
       ['document.read'] = { path = entry.path, text = entry.ack.text },
       ['jobs.actors'] = {
         actors = {
@@ -405,7 +405,7 @@ local function agent_review_choices()
       ['jobs.responsibility.templates'] = { items = { { template_id = 'reliability', prompt = 'Review' } } },
       ['jobs.responsibility.set'] = { active = false },
       ['jobs.responsibility.activate'] = { active = true },
-      ['thread.fork'] = { thread_id = 'child', version = 'initial' },
+      ['thread.fork'] = { thread_id = 'child', frontiers = 'initial' },
       ['jobs.submit'] = { thread_id = params.thread_id, run_id = 'run' },
       ['jobs.get'] = { status = 'completed', actor_id = 'a', answer = 'Done', dependents = {} },
     }
@@ -454,7 +454,7 @@ local function agent_review_choices()
   check(not requests['thread.fork'], 'the owner forks only for scoped subagents')
   local start = requests['jobs.submit']
   same(
-    { start.thread_id, start.version, start.delegate_drafts_only, start.limits.max_delegations },
+    { start.thread_id, start.frontiers, start.delegate_drafts_only, start.limits.max_delegations },
     { 'root', 'base', true, 3 },
     'coordinator starts on pinned parent and delegates drafts'
   )
@@ -596,13 +596,13 @@ local function service()
   same(vim.fn.readfile(path), { 'fn main() { println!("disk"); }' }, 'shared editing leaves disk materialization untouched')
   vim.api.nvim_set_current_buf(buf)
   local parent = rpc('thread.read', {})
-  local child = rpc('thread.fork', { op_id = Workspace.operation_id(), version = parent.version })
+  local child = rpc('thread.fork', { op_id = Workspace.operation_id(), frontiers = parent.frontiers })
   local reviewed = '// child edit 🌐\n' .. edited
   rpc('document.replace', {
     op_id = Workspace.operation_id(),
     thread_id = child.thread_id,
     document_id = document_id,
-    base_version = child.version,
+    base_frontiers = child.frontiers,
     text = reviewed,
   })
   vim.cmd('TeammatesReviewIntegration')
@@ -629,12 +629,12 @@ local function service()
   edited = reviewed
   vim.cmd('tabclose')
   local base = rpc('thread.read', {})
-  local competing = rpc('thread.fork', { op_id = Workspace.operation_id(), version = base.version })
+  local competing = rpc('thread.fork', { op_id = Workspace.operation_id(), frontiers = base.frontiers })
   rpc('document.replace', {
     thread_id = competing.thread_id,
     op_id = Workspace.operation_id(),
     document_id = document_id,
-    base_version = competing.version,
+    base_frontiers = competing.frontiers,
     text = '// incoming\n' .. edited,
   })
   vim.api.nvim_buf_set_lines(buf, 0, 0, true, { '// local' })

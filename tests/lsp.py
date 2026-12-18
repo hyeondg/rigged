@@ -207,14 +207,14 @@ class LanguageServerFixture(unittest.TestCase):
         self.note = self.a.call(
             "annotation.create",
             document_id=self.target,
-            version=target["version"],
+            frontiers=target["frontiers"],
             op_id=fixture_uuid("comment"),
             start=10,
             end=14,
             body="why work?",
         )
         self.seed = dict(
-            version=self.note["version"], document_id=self.source, start=5, end=8
+            frontiers=self.note["frontiers"], document_id=self.source, start=5, end=8
         )
 
     def select(self):
@@ -225,7 +225,7 @@ class LanguageServerFixture(unittest.TestCase):
             "document.edit",
             op_id=fixture_uuid("change"),
             document_id=self.target,
-            base_version=self.seed["version"],
+            base_frontiers=self.seed["frontiers"],
             edits=[{"start": 0, "end": 0, "text": " "}],
         )
 
@@ -292,7 +292,7 @@ class LanguageServerTests(LanguageServerFixture):
         self.assertNotIn("lsp", result)
         self.assertEqual(result["root"]["text"], "run")
         self.assertEqual(self.select()["coverage"]["lsp"], "historical")
-        self.seed["version"] = updated["version"]
+        self.seed["frontiers"] = updated["frontiers"]
         current = self.select()["lsp"]["regions"][0]
         self.assertEqual(current["document_version"], 2)
         self.assertEqual(current["preview"]["text"], " fn run(){ work() }")
@@ -385,7 +385,7 @@ class AssignmentTests(LanguageServerFixture):
             op_id=fixture_uuid("focal"),
             body="explain run",
         )
-        seed = dict(annotation_id=focal["annotation_id"], version=focal["version"])
+        seed = dict(annotation_id=focal["annotation_id"], frontiers=focal["frontiers"])
         page = self.a.call("context.selection", **seed)
         task = self.jobs.call(
             "_teammates/jobs.assign",
@@ -396,7 +396,7 @@ class AssignmentTests(LanguageServerFixture):
         (self.root / "crash").touch()
         before = (self.root / "methods").read_text()
         pinned = self.jobs.pinned(task)
-        self.assertEqual(pinned["selection"]["version"], focal["version"])
+        self.assertEqual(pinned["selection"]["frontiers"], focal["frontiers"])
         self.assertEqual(pinned["selection"], page)
         self.assertEqual(
             pinned["selection"]["lsp"]["regions"][0]["preview"]["threads"][0][

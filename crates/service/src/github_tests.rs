@@ -110,7 +110,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         Method::DocumentOpen,
         json!({"op_id":protocol::stable_uuid("test","doc"),"path":"demo","text":"abc"}),
     )?;
-    let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"version":doc["version"],"start":0,"end":1,"body":"why?"}))?;
+    let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"frontiers":doc["frontiers"],"start":0,"end":1,"body":"why?"}))?;
     let thread = &note["annotation_id"];
     let expected_actor = workspace.store().human_actor("github:42", "octocat");
     let listener = TcpListener::bind("127.0.0.1:0").await?;

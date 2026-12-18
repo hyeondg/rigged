@@ -1,6 +1,6 @@
 //! Pinned workspace evidence shared by both local owners.
 use coordinates::ByteRange;
-use protocol::{DocumentId, Identifier, Version};
+use protocol::{DocumentId, Frontiers, Identifier};
 use workspace::DocumentView;
 
 use super::*;
@@ -51,11 +51,12 @@ pub fn prepare(
             .context("invalid_params: malformed language query")?;
         let document = thread.document_at(&Identifier {
             uuid: query.document_id,
-            version: query.version.clone(),
+            thread_id: thread.id(),
+            frontiers: query.frontiers.clone(),
         })?;
         ensure!(
             !document.retired,
-            "retired: select a retained version before retirement"
+            "retired: select a retained checkout before retirement"
         );
         let range = query.range(method, &document)?;
         if method.is_treesitter() {
@@ -64,7 +65,7 @@ pub fn prepare(
             return Ok(ready(result));
         }
         ensure!(method.is_lsp(), "unknown_method: expected language request");
-        json!({"version":document.version, "thread_id":thread.id(),
+        json!({"frontiers":protocol::encode_frontiers(&document.frontiers), "thread_id":thread.id(),
             "root":{"document_id":document.id, "document_hash":document.content_hash, "path":document.path,
                     "start":range.start, "end":range.end}})
     };
@@ -84,7 +85,8 @@ fn ready(value: Value) -> Preparation {
 #[serde(deny_unknown_fields)]
 struct LanguageQuery {
     document_id: DocumentId,
-    version: Version,
+    #[serde(with = "protocol::frontiers")]
+    frontiers: Frontiers,
     position: Option<usize>,
     start: Option<usize>,
     end: Option<usize>,
@@ -143,7 +145,8 @@ fn syntax(
     range: ByteRange,
     semantics: &SemanticIndex,
 ) -> Result<Value> {
-    let snapshot = document.language_snapshot(semantics, &document.version.to_string())?;
+    let snapshot =
+        document.language_snapshot(semantics, &protocol::encode_frontiers(&document.frontiers))?;
     let parsed = snapshot.syntax();
     if query.offset.unwrap_or(0) > 0 || query.parser_fingerprint.is_some() {
         ensure!(
@@ -153,7 +156,7 @@ fn syntax(
         );
     }
     let mut result = json!({
-        "document_id":document.id, "version":document.version, "path":document.path,
+        "document_id":document.id, "frontiers":protocol::encode_frontiers(&document.frontiers), "path":document.path,
         "content_hash":document.content_hash,"range":range,"language":parsed.language,
         "parser_fingerprint":parsed.parser_fingerprint, "index_status":parsed.index_status,
         "coverage":parsed.coverage, "has_error":parsed.has_error, "missing_nodes":parsed.missing_nodes,

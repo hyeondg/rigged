@@ -71,7 +71,7 @@ pub struct Event {
 #[serde(deny_unknown_fields)]
 pub struct RunSelection {
     pub document_id: String,
-    pub version: String,
+    pub frontiers: String,
     #[serde(flatten)]
     pub range: Range<usize>,
 }

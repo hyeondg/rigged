@@ -45,7 +45,7 @@ pub struct Slot {
     pub key: String,
     pub at: i64,
     pub next: Option<i64>,
-    pub version: Option<String>,
+    pub frontiers: Option<String>,
     pub delta: Option<String>,
     pub cursor: Option<i64>,
     pub coalesced: i64,
@@ -57,7 +57,7 @@ impl Slot {
             key: format!("manual:{fingerprint}"),
             at,
             next: None,
-            version: None,
+            frontiers: None,
             delta: None,
             cursor: None,
             coalesced: 0,
@@ -161,7 +161,7 @@ impl Trigger {
             key: format!("time:{at}"),
             at,
             next,
-            version: None,
+            frontiers: None,
             delta: None,
             cursor: None,
             coalesced,
@@ -338,7 +338,7 @@ impl Store {
                 Trigger::OnChange { debounce_seconds } => {
                     let after: i64 = row.get(2)?;
                     let mut events = self.connection.prepare_cached(
-                        "SELECT d.sequence,d.delta_id,c.after_version,CAST(c.created_at AS INTEGER),count(*) OVER()
+                        "SELECT d.sequence,d.delta_id,c.after_frontiers,CAST(c.created_at AS INTEGER),count(*) OVER()
                         FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
                         WHERE d.thread_id=? AND d.sequence>?
                         AND json_extract(d.metadata,'$.file_id')=? AND c.method IN (
@@ -362,7 +362,7 @@ impl Store {
                         key: format!("delta:{delta}"),
                         at,
                         next: None,
-                        version: Some(event.get(2)?),
+                        frontiers: Some(event.get(2)?),
                         delta: Some(delta),
                         cursor: Some(event.get(0)?),
                         coalesced: event.get::<_, i64>(4)? - 1,
@@ -380,7 +380,7 @@ impl Store {
 pub struct Occurrence<'a> {
     pub id: String,
     pub task: String,
-    pub source_version: String,
+    pub source_frontiers: String,
     pub plan: &'a Plan,
     pub slot: Slot,
     pub now: i64,
@@ -440,10 +440,10 @@ impl Store {
             Admission::Denied(code) => (None, None, Some(code)),
         };
         tx.execute("INSERT INTO responsibility_occurrences
-            (id,responsibility_id,revision,slot,task_id,run_id,run_thread_id,source_version,scheduled_at,admitted_at,delta_id,coalesced,denial)
+            (id,responsibility_id,revision,slot,task_id,run_id,run_thread_id,source_frontiers,scheduled_at,admitted_at,delta_id,coalesced,denial)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![occurrence.id,id,plan.revision,slot.key,occurrence.task,run.as_ref().map(|r|&r.id),
-                    run_thread,occurrence.source_version,slot.at,occurrence.now,slot.delta,slot.coalesced,denial])?;
+                    run_thread,occurrence.source_frontiers,slot.at,occurrence.now,slot.delta,slot.coalesced,denial])?;
         if command.is_none() {
             tx.execute(
                 "UPDATE responsibilities SET next_at=?,after_delta=coalesce(?,after_delta),blocked=? WHERE id=?",
@@ -534,7 +534,7 @@ fn notifications(
 ) -> Result<Value> {
     let mut query = db.prepare(
         "SELECT n.sequence,n.status,o.id,o.responsibility_id,o.revision,o.slot,o.task_id,o.run_id,o.run_thread_id,
-         o.source_version,o.scheduled_at,o.admitted_at,o.delta_id,o.coalesced,o.denial,v.thread_id,
+         o.source_frontiers,o.scheduled_at,o.admitted_at,o.delta_id,o.coalesced,o.denial,v.thread_id,
          json_extract(v.definition,'$.actor_id'),json_extract(v.definition,'$.file_id')
          FROM responsibility_notifications n JOIN responsibility_occurrences o ON n.occurrence_id=o.id
          JOIN responsibility_revisions v ON o.responsibility_id=v.id AND o.revision=v.revision
@@ -554,7 +554,7 @@ fn notifications(
         items.push(json!({"sequence":next,"status":row.get::<_,String>(1)?,"occurrence_id":row.get::<_,String>(2)?,
             "responsibility_id":row.get::<_,String>(3)?,"revision":row.get::<_,i64>(4)?,"slot":row.get::<_,String>(5)?,
             "task_id":row.get::<_,String>(6)?,"run_id":row.get::<_,Option<String>>(7)?,
-            "run_thread_id":row.get::<_,Option<String>>(8)?,"source_version":row.get::<_,String>(9)?,
+            "run_thread_id":row.get::<_,Option<String>>(8)?,"source_frontiers":row.get::<_,String>(9)?,
             "scheduled_at":row.get::<_,i64>(10)?,"admitted_at":row.get::<_,i64>(11)?,"delta_id":row.get::<_,Option<String>>(12)?,
             "coalesced":row.get::<_,i64>(13)?,"denial":row.get::<_,Option<String>>(14)?,"thread_id":row.get::<_,String>(15)?,
             "actor_id":row.get::<_,String>(16)?,"file_id":row.get::<_,String>(17)?}));

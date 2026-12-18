@@ -208,7 +208,7 @@ local function integration()
   end, 'history opens in a separate view')
   vim.ui.select = select
   local history = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), '\n')
-  check(history:find(fork.parent.version, 1, true), 'history shows the immutable fork point')
+  check(history:find(fork.parent.frontiers, 1, true), 'history shows the immutable fork point')
   check(not vim.bo.modifiable, 'history cannot edit the checkout')
   vim.cmd('close')
   teammates.stop()

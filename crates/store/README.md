@@ -27,26 +27,27 @@ can interrupt active runs, so use the existing socket for another client.
 
 The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
-[018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 8.
+[018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 9.
 [019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
-schema 10. Stored versions and deterministic Delta IDs use the originating
-Thread ID, including for the primary Thread. The owner rejects earlier
-workspace schemas before applying any store migration. Start a new database
-and editor journals for schema 10. Preserve the original database with its WAL
-and matching binary if you need access to earlier history.
+schema 11. The owner rejects previous layouts. Finish pending work on the
+old installation and preserve the original database, WAL and journals with
+the matching binary. Start with a new database and fresh editor journals.
 
-`workspace_state.origin` holds the primary Thread's first checkout.
-`thread_forks.origin` holds each child's first checkout. The store checks
-the Thread ID in each token against the expected routing key. Later
-publications update `workspace_state.version` or `thread_heads.version`
-and leave the origin fixed. The first local Delta must start at that origin.
+`workspace_state.origin` and `thread_forks.origin` contain the initial
+frontiers. Publications change `workspace_state.frontiers` or
+`thread_heads.frontiers`. Each row inherits its scope from the owner or
+the Thread key. The primary ID derives from `workspace_id`. A retained
+view uses the composite key `(thread_id, frontiers)`. Separate uniqueness
+indexes cover primary and child publications because SQLite treats null
+branch keys as distinct.
 
-[020_document_snapshots.sql](../../migrations/020_document_snapshots.sql)
-upgrades the independent store version from 7 to 8 after verifying that every snapshot is bound to
-a workspace document and version. The transaction removes three unused
-editor fields. An unbound snapshot prevents the upgrade. Back up the database
-and WAL before upgrading. Open the owner once before reading the archive.
-
+`thread_deltas.thread_id` supplies the scope for the base, authored and
+published frontiers. Restoration checks the local chain, ownership of
+each change and causal bounds against the Loro checkpoint. A detached
+edit can be concurrent with the previous publication. Its authored
+frontiers must still be reachable from the merged result.
+`snapshot_sources` saves the Thread ID alongside the document ID and
+frontiers so an agent capture can be verified outside its original session.
 
 ## Current SQLite schema
 

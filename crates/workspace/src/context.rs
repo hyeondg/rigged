@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
-use protocol::{AnnotationId, ContextId, DocumentId, Method, Version};
+use protocol::{AnnotationId, ContextId, DocumentId, Frontiers, Method};
 use semantic::{ByteRange, SemanticIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,21 +21,23 @@ const PAGE_SIZE: usize = 64;
 #[serde(untagged, deny_unknown_fields)]
 enum Seed {
     Selection {
-        version: Version,
+        #[serde(with = "protocol::frontiers")]
+        frontiers: Frontiers,
         document_id: DocumentId,
         #[serde(flatten)]
         range: Range<usize>,
     },
     Thread {
-        version: Version,
+        #[serde(with = "protocol::frontiers")]
+        frontiers: Frontiers,
         annotation_id: AnnotationId,
     },
 }
 
 impl Seed {
-    fn version(&self) -> &Version {
+    fn frontiers(&self) -> &Frontiers {
         match self {
-            Self::Selection { version, .. } | Self::Thread { version, .. } => version,
+            Self::Selection { frontiers, .. } | Self::Thread { frontiers, .. } => frontiers,
         }
     }
 
@@ -61,7 +63,7 @@ impl Handle {
         if method == Method::ContextSelection {
             super::validate_ids(input)?;
             let seed: Seed = serde_json::from_value(input.clone())
-                .context("invalid_params: expected version and either document_id/start/end or annotation_id")?;
+                .context("invalid_params: expected frontiers and either document_id/start/end or annotation_id")?;
             Ok(Self {
                 context_id: seed.digest()?,
                 seed,
@@ -150,8 +152,8 @@ impl ThreadView<'_> {
         provider: Option<&SemanticIndex>,
     ) -> Result<Value> {
         let handle = Handle::from_request(method, input)?;
-        let version = handle.seed.version();
-        let doc = self.checkout(version)?;
+        let frontiers = handle.seed.frontiers();
+        let doc = self.checkout(frontiers)?;
         let mut focus = None;
         let mut discussions = Discussions::default();
         let mut semantic = None;
@@ -191,7 +193,7 @@ impl ThreadView<'_> {
             let id = document.id;
             ensure!(
                 !document.retired,
-                "retired: select a retained version before retirement"
+                "retired: select a retained checkout before retirement"
             );
             let text = document.text_in(range.clone())?;
             let threads = self.annotation_index(&doc, &document)?;
@@ -199,7 +201,7 @@ impl ThreadView<'_> {
             if let Some(provider) = provider {
                 semantic = Some(expand_semantic(
                     &doc,
-                    &document.view(version.to_owned()),
+                    &document.view(self.id(), frontiers.to_owned()),
                     &threads,
                     provider,
                     &range,
@@ -260,7 +262,7 @@ impl Discussions {
             let item = json!({
                 "annotation_id":discussion.id,"author":note["author"],"body":note["body"],
                 "matches":discussion.matches,
-                "original":{"document_id":original["document_id"],"version":original["version"],
+                "original":{"thread_id":original["thread_id"],"document_id":original["document_id"],"frontiers":original["frontiers"],
                     "start":original["start"],"end":original["end"],"quote":original["quote"]}
             });
             bytes += serde_json::to_vec(&item)?.len();
@@ -273,7 +275,7 @@ impl Discussions {
         let end = offset + threads.len();
         let next = (end < self.items.len()).then(|| json!({"context":handle,"offset":end}));
         Ok(json!({
-            "context":handle,"version":handle.seed.version(),
+            "context":handle,"frontiers":protocol::encode_frontiers(handle.seed.frontiers()),
             "threads":threads,"total":self.items.len(),"next":next,
             "coverage":{"threads":"native_and_explicit","semantic":"not_requested"}
         }))
@@ -288,8 +290,8 @@ fn expand_semantic(
     range: &Range<usize>,
 ) -> Result<Value> {
     let id = view.id;
-    let version = &view.version;
-    let snapshot = view.language_snapshot(provider, &version.to_string())?;
+    let frontiers = &view.frontiers;
+    let snapshot = view.language_snapshot(provider, &protocol::encode_frontiers(frontiers))?;
     let parsed = snapshot.syntax();
     let selection = snapshot.selection(range);
     let mut regions = Vec::new();
@@ -300,14 +302,14 @@ fn expand_semantic(
         let mut target = json!({
             "name":symbol.name,"kind":symbol.kind,"range":symbol.range,
             "name_range":symbol.name_range,"body_range":symbol.body_range,
-            "seed":{"document_id":id,"version":version,"start":start,"end":end,"max_depth":0}
+            "seed":{"document_id":id,"frontiers":protocol::encode_frontiers(frontiers),"start":start,"end":end,"max_depth":0}
         });
         // The root page has priority. Deferred targets remain addressable
         // without recursively expanding the same declaration.
         if end - start <= remaining {
             let seed = Seed::Selection {
                 document_id: id,
-                version: version.clone(),
+                frontiers: frontiers.clone(),
                 range: symbol.range.clone(),
             };
             let handle = Handle {
@@ -347,8 +349,9 @@ mod tests {
     #[test]
     fn selection_ranges_preserve_wire_fields_and_context_identity() -> Result<()> {
         let id = Uuid::new_v4();
-        let version = Version::current(ThreadId::from(Uuid::new_v4()), &LoroDoc::new());
-        let wire = format!(r#"{{"version":"{version}","document_id":"{id}","start":3,"end":3}}"#);
+        let frontiers = protocol::encode_frontiers(&Frontiers::new());
+        let wire =
+            format!(r#"{{"frontiers":"{frontiers}","document_id":"{id}","start":3,"end":3}}"#);
         let seed: super::Seed = serde_json::from_str(&wire)?;
         assert_eq!(serde_json::to_string(&seed)?, wire);
         assert_eq!(
@@ -371,7 +374,7 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let doc = instance.create("a", "code");
         let id = Uuid::parse_str(string(&doc, "document_id")?)?;
-        let seed = json!({"version":doc["version"],"document_id":id,"start":0,"end":1});
+        let seed = json!({"frontiers":doc["frontiers"],"document_id":id,"start":0,"end":1});
         let page = instance.workspace.request(Method::ContextSelection, seed)?;
         let mut handle = page["context"].clone();
         ContextId::parse(string(&handle, "context_id")?, "context_id")?;
@@ -383,8 +386,8 @@ mod tests {
                 .is_err()
         );
         for invalid in [
-            json!({"version":doc["version"],"annotation_id":"note"}),
-            json!({"version":doc["version"],"document_id":"file","start":0,"end":1}),
+            json!({"frontiers":doc["frontiers"],"annotation_id":"note"}),
+            json!({"frontiers":doc["frontiers"],"document_id":"file","start":0,"end":1}),
         ] {
             assert!(
                 instance
@@ -407,14 +410,14 @@ mod tests {
             let note = instance.request(
                 Method::AnnotationCreate,
                 json!({
-                    "document_id":id,"version":document["version"],"start":start,"end":end,
+                    "document_id":id,"frontiers":document["frontiers"],"start":start,"end":end,
                     "body":"x".repeat(50_000)
                 }),
             );
             ids.push(note["annotation_id"].clone());
         }
-        let version = instance.workspace.primary.current_version();
-        let seed = json!({"version":version,"document_id":id,"start":3,"end":6});
+        let frontiers = instance.workspace.primary.current_frontiers();
+        let seed = json!({"frontiers":protocol::encode_frontiers(&frontiers),"document_id":id,"start":3,"end":6});
         let first = instance
             .workspace
             .request(Method::ContextSelection, seed.clone())?;
@@ -443,7 +446,10 @@ mod tests {
         let detail = instance
             .workspace
             .request(Method::ContextRead, read(&ids[0]))?;
-        assert_eq!(detail["version"], json!(version));
+        assert_eq!(
+            detail["frontiers"],
+            json!(protocol::encode_frontiers(&frontiers))
+        );
         assert_eq!(detail["replies"], json!([]));
         assert!(
             instance
@@ -462,7 +468,7 @@ mod tests {
         let focal = instance.workspace.request(
             Method::ContextSelection,
             json!({
-                "version":instance.workspace.primary.current_version(),"annotation_id":ids[0]
+                "frontiers":protocol::encode_frontiers(&instance.workspace.primary.current_frontiers()),"annotation_id":ids[0]
             }),
         )?;
         assert_eq!(focal["total"], 1);
@@ -482,11 +488,11 @@ mod tests {
             thread = instance.request(
                 Method::AnnotationCreate,
                 json!({
-                    "version":doc["version"],"document_id":id,"start":start,"end":end,"body":"hello"
+                    "frontiers":doc["frontiers"],"document_id":id,"start":start,"end":end,"body":"hello"
                 }),
             );
         }
-        let seed = json!({"version":thread["version"],"annotation_id":thread["annotation_id"]});
+        let seed = json!({"frontiers":thread["frontiers"],"annotation_id":thread["annotation_id"]});
         let result = instance
             .workspace
             .request(Method::ContextSelection, seed.clone())?;
@@ -533,13 +539,14 @@ mod tests {
             let note = instance.request(
                 Method::AnnotationCreate,
                 json!({
-                    "document_id":id,"version":doc["version"],"start":pos,"end":pos+4,"body":label
+                    "document_id":id,"frontiers":doc["frontiers"],"start":pos,"end":pos+4,"body":label
                 }),
             );
             notes.push(note["annotation_id"].clone());
         }
-        let version = instance.workspace.primary.current_version();
-        let seed = json!({"annotation_id":notes[0],"version":version});
+        let frontiers = instance.workspace.primary.current_frontiers();
+        let seed =
+            json!({"annotation_id":notes[0],"frontiers":protocol::encode_frontiers(&frontiers)});
         let result = instance
             .workspace
             .primary()
@@ -574,7 +581,7 @@ mod tests {
         );
         instance.edit(id, 0..0, "fn retry() {}\n");
         let current = instance.workspace.primary().selection_context(
-            json!({"version":instance.workspace.primary.current_version(),"annotation_id":notes[0]}),
+            json!({"frontiers":protocol::encode_frontiers(&instance.workspace.primary.current_frontiers()),"annotation_id":notes[0]}),
             &provider,
         )?;
         assert_eq!(
@@ -622,10 +629,10 @@ mod tests {
         let start = code.rfind("big").context("missing call")?;
         let note = instance.request(
             Method::AnnotationCreate,
-            json!({"document_id":doc["document_id"],"version":doc["version"],
+            json!({"document_id":doc["document_id"],"frontiers":doc["frontiers"],
             "start":start,"end":start+3,"body":"why?"}),
         );
-        let mut seed = json!({"version":note["version"],"document_id":doc["document_id"],"start":start,"end":start});
+        let mut seed = json!({"frontiers":note["frontiers"],"document_id":doc["document_id"],"start":start,"end":start});
         let result = instance
             .workspace
             .primary()
@@ -681,7 +688,8 @@ mod benchmark {
         let seed = &workspace.primary;
         workspace.primary = Thread::from_document(
             seed.workspace_id,
-            seed.current_version(),
+            seed.id(),
+            seed.current_frontiers(),
             None,
             seed.doc.clone(),
             Vec::new(),
@@ -792,20 +800,20 @@ mod benchmark {
         let mut instance = TestWorkspace::new();
         let workspace = &mut instance.workspace;
         populate(workspace, documents, threads, dense)?;
-        let version = workspace.primary.current_version();
+        let frontiers = workspace.primary.current_frontiers();
         let start = SOURCE.rfind("retry").context("missing call")?;
         let end = start + 5;
         let provider = symbol_provider()?;
         for (number, expected) in [(1, 1), (0, dense)] {
             let id = fixture_id(number);
             let id = id.as_str();
-            let seed = json!({"document_id":id,"version":version,"start":start,"end":end});
+            let seed = json!({"document_id":id,"frontiers":protocol::encode_frontiers(&frontiers),"start":start,"end":end});
             let mut native = seed.clone();
             native["max_depth"] = 0.into();
             let cold = Instant::now();
             let spans = workspace
                 .primary()
-                .annotations_in(id, &version, start..end)?;
+                .annotations_in(id, &frontiers, start..end)?;
             println!(
                 "{id} cold_interval_ms={:.3} hits={}",
                 cold.elapsed().as_secs_f64() * 1000.,
@@ -813,7 +821,9 @@ mod benchmark {
             );
             assert_eq!(spans.len(), expected);
             measure(&format!("{id} interval"), samples, || {
-                workspace.primary().annotations_in(id, &version, start..end)
+                workspace
+                    .primary()
+                    .annotations_in(id, &frontiers, start..end)
             })?;
             let mut page = workspace
                 .primary()

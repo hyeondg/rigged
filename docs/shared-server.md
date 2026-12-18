@@ -216,8 +216,10 @@ owners. The workspace service never infers assignments by scanning comments.
 
 Back up a stopped database before upgrading, including any SQLite WAL files.
 Review the [database requirements](../crates/store/README.md#opening-a-database) before opening it. Neovim uses a separate
-`shared-v2.journal`. VS Code uses an endpoint/root-specific JSON journal in
-the extension's global storage. Journals contain source and discussion text.
+`shared-v3.journal`. VS Code uses an endpoint/root-specific JSON journal in
+the extension's global storage. Both clients use journal format 3. Sync
+pending edits with the old installation before switching to fresh journals.
+Journals contain source and discussion text.
 Protect them like the checkout. A held lock excludes another writer and
 releases on process exit.
 

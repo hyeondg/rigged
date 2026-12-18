@@ -41,7 +41,7 @@ pub fn project_workspace_changes(page: &mut Value) {
                 )
             ) {
                 *event = serde_json::json!({
-                    "method":"workspace.checkpoint", "sequence":event["sequence"], "version":event["version"]
+                    "method":"workspace.checkpoint", "sequence":event["sequence"], "frontiers":event["frontiers"]
                 });
             }
         }
@@ -69,7 +69,7 @@ pub fn stable_uuid(domain: &str, key: impl AsRef<[u8]>) -> Uuid {
     Builder::from_custom_bytes(bytes).into_uuid()
 }
 
-pub const WORKSPACE_SCHEMA: &str = "10";
+pub const WORKSPACE_SCHEMA: &str = "11";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;

@@ -166,7 +166,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
             "op_id": Uuid::new_v4(),
             "actor_id": "review",
             "thread_id": thread,
-            "version": document["version"],
+            "frontiers": document["frontiers"],
             "file_id": document["document_id"],
             "prompt": "Read the file."
         });

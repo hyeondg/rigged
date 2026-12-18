@@ -302,7 +302,7 @@ export class Wire {
 }
 
 type Params = Record<string, any>;
-type Source = { version?: string; dependency?: string };
+type Source = { frontiers?: string; dependency?: string };
 export type Capture = ReturnType<typeof span> &
   Source & {
     path: string;
@@ -329,7 +329,7 @@ type Mirror = {
   base?: Params;
 };
 type State = {
-  format: 2;
+  format: 3;
   threadId?: string;
   client: string;
   workspace?: string;
@@ -377,14 +377,14 @@ export class Journal {
       this.state = fs.existsSync(file)
         ? JSON.parse(fs.readFileSync(file, "utf8"))
         : {
-            format: 2,
+            format: 3,
             threadId,
             client: randomUUID(),
             docs: {},
             queue: [],
             receipts: {},
           };
-      if (this.state.format !== 2) throw Error("Unknown journal version");
+      if (this.state.format !== 3) throw Error("Unknown journal version");
       if (this.state.threadId !== threadId)
         throw Error("Journal belongs to a different Thread");
       this.save();
@@ -442,7 +442,7 @@ export class Journal {
         before_hash: hash(d.text),
         after_hash: hash(text),
         edits: [patch(d.text, text)],
-        base_version: d.source.version,
+        base_frontiers: d.source.frontiers,
       };
       this.state.queue.push({
         method: "document.edit_local",
@@ -485,14 +485,14 @@ export class Journal {
     const doc = this.state.docs[capture.path];
     const receipt =
       capture.dependency && this.state.receipts[capture.dependency];
-    const version = receipt
-      ? receipt.authored_version || receipt.version
-      : capture.version;
-    if (!doc?.id || doc.blocked || !version)
+    const frontiers = receipt
+      ? receipt.authored_frontiers || receipt.frontiers
+      : capture.frontiers;
+    if (!doc?.id || doc.blocked || !frontiers)
       throw Error(doc?.blocked || "Wait for the captured edit to synchronize");
     return {
       document_id: doc.id,
-      version,
+      frontiers,
       start: capture.start,
       end: capture.end,
     };
@@ -511,14 +511,16 @@ export class Journal {
         if (depends) {
           const receipt = receipts[depends];
           if (method === "jobs.assign") p.annotation_id = receipt.annotation_id;
-          else if (receipt.authored_version) p.previous_op = depends;
-          else p.base_version = receipt.version;
+          else if (receipt.authored_frontiers) p.previous_op = depends;
+          else p.base_frontiers = receipt.frontiers;
         }
         if (capture) {
           const r = capture.dependency && receipts[capture.dependency];
           Object.assign(p, {
             document_id: d.id,
-            version: r ? r.authored_version || r.version : capture.version,
+            frontiers: r
+              ? r.authored_frontiers || r.frontiers
+              : capture.frontiers,
             start: capture.start,
             end: capture.end,
             quote: capture.quote,
@@ -567,13 +569,13 @@ export class Journal {
         }
       }
       receipts[params.op_id] = {
-        version: result.version,
-        authored_version: result.authored_version,
+        frontiers: result.frontiers,
+        authored_frontiers: result.authored_frontiers,
         annotation_id: result.annotation_id,
         id: result.id,
       };
       if (d.source.dependency === params.op_id)
-        d.source = { version: result.authored_version || result.version };
+        d.source = { frontiers: result.authored_frontiers || result.frontiers };
       queue.shift();
       this.save();
       admitted(params.op_id, result);

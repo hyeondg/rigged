@@ -82,8 +82,11 @@ envelope as a command.
 | `lsp` | `lsp.status`, `lsp.definition`, `lsp.declaration`, `lsp.type_definition`, `lsp.implementation`, `lsp.references`, `lsp.hover`, `lsp.symbols`, `lsp.code_lenses` |
 | `candidate` | `candidate.read`, `candidate.seal`, `candidate.commit`, `candidate.reject` |
 
-`document.read` requires `document_id` and `version`. `document.list` accepts a
-historical version. The provider uses the same issuer-qualified operation
+`document.read` requires `document_id` and `frontiers`. `document.list` accepts a
+historical checkout. Keep `thread_id` with the opaque base64 frontiers
+when retaining a result. A bound connection supplies the Thread for the
+request. The capability group's numeric `version` is independent of Loro.
+The checkout field change requires matching clients and owner binaries. The provider uses the same issuer-qualified operation
 UUIDs as local shared v1 clients. If an acknowledgement is lost, submit the
 identical command with the same `op_id` and journal identity, using a new
 JSON-RPC ID. A changed payload conflicts. This rule covers edits and commits.
@@ -135,12 +138,12 @@ A single `position` is a caret. Send the following frames separately after
 replacing the example ID and version with values from the attached Thread.
 
 ```json
-{"jsonrpc":"2.0","id":10,"method":"_teammates/memory.for_file","params":{"version":"<version>","file_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33"}}
-{"jsonrpc":"2.0","id":11,"method":"_teammates/treesitter.enclosing","params":{"version":"<version>","document_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33","position":5}}
-{"jsonrpc":"2.0","id":12,"method":"_teammates/lsp.definition","params":{"version":"<version>","document_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33","position":5}}
+{"jsonrpc":"2.0","id":10,"method":"_teammates/memory.for_file","params":{"frontiers":"<frontiers>","file_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33"}}
+{"jsonrpc":"2.0","id":11,"method":"_teammates/treesitter.enclosing","params":{"frontiers":"<frontiers>","document_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33","position":5}}
+{"jsonrpc":"2.0","id":12,"method":"_teammates/lsp.definition","params":{"frontiers":"<frontiers>","document_id":"7bb89cd4-1675-41c9-9e18-10a8524f2c33","position":5}}
 ```
 
-| Operation | Input alongside `version` | Result and continuation |
+| Operation | Input alongside `frontiers` | Result and continuation |
 | --- | --- | --- |
 | `memory.for_file` | Exactly one of `file_id` or `path` | File bindings, rename and retirement evidence, citations and ambiguity. |
 | `memory.for_thread` | No selector | Files at the attached checkout, including inherited and retired files. |
@@ -166,7 +169,7 @@ fresh first page. The provider keeps up to 4,096 cursor digests.
 
 ### Language servers
 
-Each request requires `version` and `document_id`. `lsp.status` inspects
+Each request requires `frontiers` and `document_id`. `lsp.status` inspects
 the configured provider without starting a process. `configured` indicates
 a cold server. A running server reports its generation, encoding, optional
 server version and supported methods.
@@ -193,7 +196,7 @@ discussions. Open a new connection after 4,096 distinct expanded selections.
 ## One review
 
 1. On the trusted connection, call `document.capture` with `document_id`,
-   `version`, `agent_id`, a human-readable `name` and optional `ttl_seconds`
+   `frontiers`, `agent_id`, a human-readable `name` and optional `ttl_seconds`
    from 1 to 3600, default 900. Retain the returned `source`, `grant` and
    Unix expiry privately. A source includes a UUID, workspace and Thread,
    document version, path, hash and attributed actor.
@@ -224,7 +227,7 @@ discussions. Open a new connection after 4,096 distinct expanded selections.
    controller can call `candidate.seal` with `candidate_id` and `digest`.
    A reviewer retrieves the exact text with `candidate.read` using the ID.
    Reject with `candidate.reject` and the same ID and digest, or explicitly
-   approve with `candidate.commit` carrying the ID, digest, `expected_version`
+   approve with `candidate.commit` carrying the ID, digest, `expected_frontiers`
    and a new `op_id`. Use the original source version. This first release
    requires the entire Thread head to match. Even an unrelated change
    requires a fresh review.
