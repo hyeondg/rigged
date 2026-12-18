@@ -1,0 +1,109 @@
+# store
+
+`Store` persists sessions, immutable captures, event history, agent runs and
+proposal receipts in SQLite. It also records native coordination, scheduled
+work and GitHub sharing grants. The [workspace](../workspace/README.md)
+manages Loro history in the same database. The [assignment](../assignment/README.md)
+crate owns local execution grants and the canonical commit journal.
+
+## Opening a database
+
+The [CLI](../teammates/src/main.rs) acquires an exclusive owner lock before
+calling [Store::open](src/store.rs). Supply an absolute database path and
+an existing project directory. The store canonicalizes the root and checks
+the stored project binding before startup recovery. Opening a second owner
+can interrupt active runs, so use the existing socket for another client.
+
+The connection uses foreign keys, recursive triggers, WAL, full synchronous
+writes and a three-second busy timeout. On a new file the store installs
+[001_initial.sql](../../migrations/001_initial.sql). An unrecognized
+nonempty database with user version zero is rejected. SQLite `user_version`
+and the workspace's `workspace_meta.schema_version` are checked separately.
+Use the migration conditions in `Store::open` and `Workspace::open` when
+changing a schema. File numbering alone does not define execution order.
+
+## Following a session through storage
+
+| Step | API | Durable evidence |
+| --- | --- | --- |
+| Open | `create_session` | Root-bound session and opening event. |
+| Capture | `capture` or `capture_workspace` | Snapshot, content blob and source metadata. |
+| Start | `start_with_context` | Run, request manifest, pinned context and event dependencies. |
+| Execute | `record_tool_event` | Event associated with a running generation. |
+| Finish | `complete_run`, `fail_run` or `cancel_run` | Terminal state and event. Only completed structured messages enter later history. |
+
+A partial unique index permits one active run per session.
+Generation checks prevent a late worker from completing a cancelled run. When adding
+a side effect, keep its receipt and state transition in the same transaction
+where possible. A model call can outlive a database transaction, so record
+enough information to distinguish a retry from new work.
+
+### Captures and history
+
+`capture` validates an editor lease, project path and line representation.
+`capture_workspace` pins a document UUID and version. The
+[source migration](../../migrations/013_snapshot_sources.sql) records this
+distinction. The [protocol snapshot](../protocol/src/snapshot.rs) preserves
+the difference between the stored body and complete LF text.
+
+Event payloads reference SHA-256 blobs. The sequence orders display and
+reconnection. `event_parents` records dependencies within a session.
+Use `event_page` for bounded replay, `run_context` to recover the input
+context and `history` for the completed conversation. Replaying every
+diagnostic and tool event as a chat message would duplicate information
+and include unfinished work.
+
+`search` quotes each whitespace-separated term and combines terms with
+AND in FTS5. It ranks by BM25 and then descending event sequence. It
+accepts limits from 1 to 100 and excludes sessions containing native runs.
+For file relationships and citations at a pinned Thread version use
+[workspace Memory](../workspace/src/memory.rs).
+
+## Proposal application and recovery
+
+An unprepared proposal can be rejected or prepared. `prepare_proposal`
+moves it to `applying` with an apply token. For shared documents,
+`prepare_canonical_proposal` also inserts the canonical journal intent in
+the same transaction. `record_proposal` validates the token and receipt.
+An `applied` receipt must include the SHA-256 digest of the replacement
+lines joined by LF. A repeated receipt must agree with the stored one.
+
+Consider a crash after an editor applied a change but before it acknowledged
+the write. `reconcile_startup` performs the following transitions.
+
+| Before restart | After restart | Consequence |
+| --- | --- | --- |
+| Running run | `interrupted`, generation advanced | Old workers lose authority. No automatic relaunch occurs. |
+| Applying proposal | `unknown`, token retained | A genuine late receipt may resolve the outcome. Do not issue the edit again. |
+
+The canonical broker can separately resume a recorded intent using its
+stable workspace operation ID. Inspect the journal before concluding that
+a missing final result means no mutation occurred.
+
+## Other transaction boundaries
+
+- [native.rs](src/native.rs) records native command fingerprints, invocation
+  results, dependent runs and task handoffs. A draft refers to a prior
+  read receipt.
+- [fork.rs](src/fork.rs) persists a `StagedFork` inside the caller's
+  transaction. It inserts the fork point, checkpoint, metadata and inherited
+  history prefix. A dependent run and its fork can commit together.
+- [schedule.rs](src/schedule.rs) stores versioned responsibility plans and
+  occurrence slots. Weekly schedules use IANA zones and ISO weekdays.
+  A missing local time is skipped and a repeated time uses its first instant.
+- [github.rs](src/github.rs) associates access with a numeric account ID.
+  A changed login updates the display name without transferring grants.
+
+## Verification
+
+Run from the repository root.
+
+```sh
+cargo test --locked -p store
+cargo test --locked -p store canonical_prepare_and_journal_admission_are_atomic
+cargo test --locked -p store startup_interrupts_run_and_preserves_unknown_effect_without_replay
+```
+
+The focused tests inject a journal failure and reopen a database with
+unfinished work. For a migration change also inspect the baseline binary
+requirements in [upgrade.py](../../tests/upgrade.py).

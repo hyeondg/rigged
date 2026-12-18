@@ -1052,17 +1052,21 @@ The [CLI](crates/teammates/src/main.rs) and [public library](crates/teammates/sr
 share the `teammates` package. Existing imports such as `teammates::workspace::Workspace`
 continue to work through re-exports.
 
-| Crate | Responsibility | Direct internal dependencies |
+Each crate name links to its guide. The dependency column lists regular
+dependencies among members of the root workspace.
+
+| Crate | Responsibility | Direct workspace dependencies |
 | --- | --- | --- |
-| [`teammates`](crates/teammates/src/teammates.rs) | CLI, access commands and public Rust API | All eight libraries below |
-| [`service`](crates/service/src/service.rs) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `protocol`, `semantic`, `store`, `workspace` |
-| [`workspace`](crates/workspace/src/workspace.rs) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees, Deltas and history queries](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `protocol`, `semantic`, `store` |
-| [`store`](crates/store/src/store.rs) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
-| [`agent`](crates/agent/src/agent.rs) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
-| [`acp`](crates/acp/src/acp.rs) | ACP server adapter for editor sessions and reviews | `protocol` |
-| [`assignment`](crates/assignment/src/assignment.rs) | Local execution grants, assignments and commit journal | `protocol` |
-| [`semantic`](crates/semantic/src/semantic.rs) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | None |
-| [`protocol`](crates/protocol/src/protocol.rs) | Shared [actor identity](crates/protocol/src/actor.rs), wire types, limits, responses and notifications | None |
+| [`teammates`](crates/teammates/README.md) | CLI, access commands and public Rust API | `acp`, `agent`, `assignment`, `protocol`, `semantic`, `service`, `store`, `workspace` |
+| [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and [native coordinator](crates/service/src/native.rs) | `agent`, `assignment`, `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
+| [`workspace`](crates/workspace/README.md) | [Documents](crates/workspace/src/document.rs), [replication](crates/workspace/src/crdt.rs), [Thread trees, Deltas and history queries](crates/workspace/src/thread.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `coordinates`, `protocol`, `semantic`, `store` |
+| [`store`](crates/store/README.md) | SQLite sessions, [native receipts](crates/store/src/native.rs), schedules and atomic fork persistence | `protocol` |
+| [`agent`](crates/agent/README.md) | ACP client, [command registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `protocol` |
+| [`acp`](crates/acp/README.md) | ACP server adapter for editor sessions and reviews | `protocol` |
+| [`assignment`](crates/assignment/README.md) | Local execution grants, assignments and commit journal | `protocol` |
+| [`semantic`](crates/semantic/README.md) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | `coordinates` |
+| [`coordinates`](crates/coordinates/README.md) | UTF-8 ranges, Loro anchors, rope edits, LSP positions and Tree-sitter coordinates | None |
+| [`protocol`](crates/protocol/README.md) | Shared [actor identity](crates/protocol/src/actor.rs), wire types, limits, responses and notifications | None |
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the
@@ -1072,7 +1076,10 @@ All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.
 
 The [VS Code extension](extensions/vscode/) and [Neovim plugin](lua/teammates/)
-use the same server. See the [Neovim help](doc/teammates.txt) for commands. Rust integration tests live in [the application crate](crates/teammates/tests/).
+use the same server. See the [Neovim help](doc/teammates.txt) for commands.
+Rust integration tests cover
+[coordinate conversions](crates/coordinates/tests/) and
+[the application crate](crates/teammates/tests/).
 The root [tests](tests/) exercise server processes, migrations and editor
 interoperability. The [Teammates plan](docs/design/teammates.md#delivery-plan)
 tracks the coordination and scheduling milestones.
