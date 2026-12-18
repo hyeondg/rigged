@@ -34,6 +34,9 @@ function Transport:_finish(message)
     return
   end
   self.closed = true
+  if self.automation then
+    self.automation:stop()
+  end
   if self.pipe and not self.pipe:is_closing() then
     self.pipe:close()
   end
@@ -190,6 +193,18 @@ local execution = {
 }
 
 function Transport:request(method, params, callback)
+  if self.automation then
+    local family = method:match('^([^.]+)%.')
+    if family == 'agent' or family == 'actor' or family == 'permission' or family == 'responsibility' or family == 'task' or method == 'annotation.assign' then
+      return self.automation:request(method, params, callback)
+    end
+    if family == 'integration' then
+      params = vim.tbl_extend('force', params or {}, { review_drafts = true })
+    elseif execution[method] or execution[family] then
+      call(callback, { code = 'unknown_method', message = 'Unsupported automation operation' }, nil)
+      return nil
+    end
+  end
   if self.agent_tasks == false and (execution[method] or execution[method:match('^([^.]+)%.')]) then
     call(callback, {
       code = 'agent_configuration',

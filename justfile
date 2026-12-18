@@ -81,7 +81,7 @@ shared: build legacy
     python3 tests/shared.py
     TEAMMATES_BIN="$PWD/target/debug/teammates" nvim --headless -u NONE -l tests/neovim_offline.lua
 
-host: build legacy extension
+host: build extension
     cd extensions/vscode && npm run host
 
 # Build both sides of the F5 session, including JS dependencies on first use.

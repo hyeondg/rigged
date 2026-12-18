@@ -582,7 +582,13 @@ impl Connection {
     }
 
     async fn prompt(&mut self, prompt: PromptRequest) -> Result<()> {
-        let _: PromptResponse = self.request(3, "session/prompt", prompt).await?;
+        let accepted: PromptResponse = self.request(3, "session/prompt", prompt).await?;
+        record(
+            &self.tools.events,
+            "acp.prompt_accepted",
+            json!({"session_id":self.session, "message_id":accepted.message_id}),
+        )
+        .await?;
         let idle = self.output.idle.take().context("missing ACP completion")?;
         let session = self.session.take().context("missing session")?;
         let close = self.request::<schema::CloseSessionResponse>(
@@ -733,7 +739,7 @@ pub async fn run(
         matches!(actor.kind, protocol::ActorKind::Agent { .. }) && actor.grants == expected,
         "permission_denied: actor does not match the configured agent"
     );
-    if input.task.is_none() && supports(actor, CONTEXT) {
+    if (input.task.is_none() || !input.workspace_context.is_null()) && supports(actor, CONTEXT) {
         tokio::select! {
             _ = &mut cancelled => bail!("cancelled"),
             result = authorize(
@@ -751,6 +757,8 @@ pub async fn run(
             .args(&profile.args)
             .current_dir(&root)
             .env_remove("TEAMMATES_TOKEN")
+            .env_remove("TEAMMATES_SOCKET")
+            .env_remove("TEAMMATES_AUTOMATION_SOCKET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -888,7 +896,13 @@ async fn exchange(
     if let Some(task) = &input.task {
         meta.get_mut("teammates").context("missing access")?["task"] = task.metadata(actor);
     }
-    let prompt = PromptRequest::new(new.session_id, blocks).meta(meta);
+    let key = schema::IdempotencyKey::new(input.task.as_ref().map_or_else(
+        || uuid::Uuid::new_v4().to_string(),
+        |task| task.run_id.clone(),
+    ))?;
+    let prompt = PromptRequest::new(new.session_id, blocks)
+        .meta(meta)
+        .idempotency_key(key);
     record(
         &events,
         "acp.request_prepared",

@@ -67,6 +67,33 @@ impl Store {
         Ok(store)
     }
 
+    /// Open an already enrolled workspace under the caller's exclusive automation lock.
+    pub fn open_automation(db: &Path, root: &Path, workspace: &str, replica: &str) -> Result<Self> {
+        let connection =
+            Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(Duration::from_secs(3))?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL;",
+        )?;
+        let matches: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_state WHERE workspace_id=?1
+             AND (SELECT value FROM workspace_meta WHERE key='replica_id')=?2
+             AND (SELECT value FROM metadata WHERE key='project_root')=?3)",
+            params![workspace, replica, path_text(root)?],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            matches,
+            "workspace_mismatch: provider and automation database disagree"
+        );
+        let mut store = Self {
+            connection,
+            root: root.to_owned(),
+        };
+        store.reconcile_startup()?;
+        Ok(store)
+    }
+
     /// Initialize shared storage without taking ownership of any agent jobs.
     pub fn initialize_workspace(db: &Path, root: &Path) -> Result<()> {
         Self::migrate(db, root).map(drop)

@@ -134,6 +134,12 @@ struct WorkspaceContext {
     local_name: String,
 }
 
+fn observer_connection(db: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(std::time::Duration::from_secs(3))?;
+    Ok(connection)
+}
+
 fn open_connection(db: &Path) -> Result<Connection> {
     let connection = Connection::open(db)?;
     connection.busy_timeout(Duration::from_secs(3))?;
@@ -273,6 +279,38 @@ impl Workspace {
              ON thread_deltas(thread_id, json_extract(metadata,'$.file_id'), sequence) WHERE source='local';",
         )?;
         tx.commit()?;
+        Self::restore_workspace(connection, root, workspace_id, replica_id, doc)
+    }
+
+    /// Restore a read-only projection for staging atomic, colocated Thread forks.
+    pub fn observe(db: &Path, root: &Path) -> Result<Self> {
+        let connection = observer_connection(db)?;
+        connection.execute_batch("BEGIN")?;
+        let (id, snapshot, replica): (String, Vec<u8>, String) = connection.query_row(
+            "SELECT workspace_id,snapshot,(SELECT value FROM workspace_meta WHERE key='replica_id')
+             FROM workspace_state WHERE singleton=1 AND (SELECT value FROM metadata WHERE key='project_root')=?",
+            [root.to_string_lossy().as_ref()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).context("root_mismatch: no workspace checkpoint at this root")?;
+        let doc = LoroDoc::new();
+        doc.import(&snapshot)?;
+        let workspace = Self::restore_workspace(
+            connection,
+            root.to_path_buf(),
+            WorkspaceId::parse(&id, "workspace_id")?,
+            ReplicaId::parse(&replica, "replica_id")?,
+            doc,
+        )?;
+        workspace.primary.connection.execute_batch("COMMIT")?;
+        Ok(workspace)
+    }
+
+    fn restore_workspace(
+        connection: Connection,
+        root: std::path::PathBuf,
+        workspace_id: WorkspaceId,
+        replica_id: ReplicaId,
+        doc: LoroDoc,
+    ) -> Result<Self> {
         let context = Arc::new(WorkspaceContext {
             root,
             workspace_id,
@@ -284,6 +322,15 @@ impl Workspace {
             branches: BTreeMap::new(),
             memory: memory::Memory::default(),
         })
+    }
+
+    pub fn clear_observed_branches(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.primary.connection.is_readonly("main")?,
+            "expected read-only observer"
+        );
+        self.branches.clear();
+        Ok(())
     }
 
     /// Canonical project directory for local language server mirrors.

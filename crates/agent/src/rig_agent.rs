@@ -103,7 +103,7 @@ impl Worker {
         };
         let mut preamble = profile.instructions;
         let tools = access.definitions(task, &mut preamble)?;
-        let mut prompt = if task.is_object() || !legacy {
+        let mut prompt = if !legacy || (task.is_object() && context["workspace"].is_null()) {
             Message::user(prompt)
         } else {
             Message::user(format!("Context:\n{context}\n\nRequest:\n{prompt}"))

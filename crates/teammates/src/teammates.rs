@@ -39,3 +39,15 @@ pub fn lock_workspace(root: PathBuf, db: PathBuf) -> Result<(PathBuf, PathBuf, s
         .context("another Teammates sidecar owns this state database")?;
     Ok((root, db, owner_lock))
 }
+
+pub fn lock_automation(db: &std::path::Path) -> Result<std::fs::File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(db.with_extension("automation.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .context("another ACP automation client owns this database")?;
+    Ok(lock)
+}

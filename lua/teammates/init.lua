@@ -197,6 +197,7 @@ function M.setup(opts)
   end
   state.opts = {
     socket = opts.socket,
+    automation_socket = opts.automation_socket,
     thread_id = opts.thread_id,
     server = opts.server,
     root = root,
@@ -374,7 +375,7 @@ local function service(callback)
     end
     if
       hello.protocol_version ~= 1
-      or (state.opts.socket and not state.workspace:enroll(hello))
+      or (state.opts.socket and (not hello.workspace_id or not hello.stream_id))
       or (state.opts.server and not vim.tbl_contains(hello.capabilities or {}, 'shared_discussions'))
       or (not state.opts.server and not state.opts.socket and vim.fs.normalize(hello.root) ~= state.opts.root)
     then
@@ -382,19 +383,74 @@ local function service(callback)
       client:stop()
       return
     end
-    client.agent_tasks = vim.tbl_contains(hello.capabilities or {}, 'agent_tasks')
-    state.selection_runs = client.agent_tasks and vim.tbl_contains(hello.capabilities or {}, 'run_selection_context')
-    state.username = hello.username
-    state.agents = hello.acp and hello.acp.agents or {}
-    state.default_agent = hello.acp and type(hello.acp.default) == 'string' and hello.acp.default or nil
-    state.ready = true
-    state.opts.delay = nil
-    if state.opts.socket then
-      state.workspace:connected(client)
+    local function ready(jobs)
+      if state.client ~= client or client.closed then
+        return
+      end
+      hello.acp = jobs.acp
+      if state.opts.socket and not state.workspace:enroll(hello) then
+        finish_connect({ code = 'wrong_service', message = 'Workspace enrollment failed' })
+        client:stop()
+        return
+      end
+      client.agent_tasks = vim.tbl_contains(jobs.capabilities or {}, 'agent_tasks')
+      state.selection_runs = client.agent_tasks and vim.tbl_contains(jobs.capabilities or {}, 'run_selection_context')
+      state.username = hello.username
+      state.agents = hello.acp and hello.acp.agents or {}
+      state.default_agent = hello.acp and type(hello.acp.default) == 'string' and hello.acp.default or nil
+      state.ready = true
+      state.opts.delay = nil
+      if state.opts.socket then
+        state.workspace:connected(client)
+      end
+      state.treesitter:connected()
+      finish_connect(nil)
+      state.treesitter:bind_all()
     end
-    state.treesitter:connected()
-    finish_connect(nil)
-    state.treesitter:bind_all()
+    if not state.opts.automation_socket or not state.opts.socket or state.opts.thread_id then
+      ready(state.opts.socket and {} or hello)
+      return
+    end
+    local automation
+    automation = Transport.new({
+      socket = state.opts.automation_socket,
+      on_event = client.on_event,
+      on_error = client.on_error,
+      on_exit = function()
+        if client.automation == automation and not client.closed then
+          client.automation = nil
+          client.agent_tasks = false
+          state.selection_runs = false
+          state.agents = {}
+          ui.error('Automation disconnected. Reconnect to resume agent work.')
+        end
+      end,
+    })
+    if not automation:start() then
+      ready({})
+      return
+    end
+    automation:request('hello', { client_instance_id = identity, workspace_id = hello.workspace_id, stream_id = hello.stream_id }, function(failure, jobs)
+      if client.closed or state.client ~= client then
+        automation:stop()
+        return
+      end
+      if
+        failure
+        or not vim.tbl_contains(jobs.capabilities or {}, 'acp_automation')
+        or jobs.workspace_id ~= hello.workspace_id
+        or jobs.stream_id ~= hello.stream_id
+        or jobs.primary_thread_id ~= hello.primary_thread_id
+      then
+        automation:stop()
+        ui.error(failure and failure.message or 'Wrong automation workspace')
+        ready({})
+        return
+      end
+      client.automation = automation
+      client.automation_thread = jobs.primary_thread_id
+      ready(jobs)
+    end)
   end)
 end
 
@@ -444,6 +500,68 @@ local function start_prompt(prompt, capture, selection)
       state.starting = nil
     end
     ui.error(error_text(err))
+  end
+  if state.client and state.client.automation then
+    local client = state.client
+    if not selection then
+      fail('Wait for the synchronized selection before asking a teammate')
+      return
+    end
+    local params = {
+      op_id = Workspace.operation_id(),
+      thread_id = client.automation_thread,
+      agent_id = state.opts.agent_id or state.default_agent,
+      selection = selection,
+      prompt = prompt,
+    }
+    client:request('agent.start', params, function(err, run)
+      if err then
+        fail(err)
+        return
+      end
+      if state.client ~= client then
+        return
+      end
+      state.starting = nil
+      run.id = run.run_id
+      remember_run(run)
+      state.active_run = run.id
+      if start.cancelled then
+        cancel_run(run.id)
+        return
+      end
+      local function poll()
+        if state.client ~= client or client.closed or state.fences[run.id] then
+          return
+        end
+        client:request('agent.get', { thread_id = run.thread_id, run_id = run.id }, function(failure, result)
+          if state.client ~= client or state.fences[run.id] then
+            return
+          end
+          if failure then
+            state.active_run = nil
+            fail(failure)
+            return
+          end
+          result.id = run.id
+          remember_run(result)
+          if result.status == 'running' then
+            vim.defer_fn(poll, 500)
+          else
+            ui.message('Teammates · ' .. result.status, result.answer or run.id)
+            if result.draft then
+              ui.message('Draft available', 'Review the child Thread before integration.')
+            end
+          end
+        end)
+      end
+      poll()
+    end)
+    return
+  end
+  if state.opts.socket then
+    fail('Configure automation_socket for this worktree to ask an agent')
+    return
   end
   local function capture_begin(session)
     if start.cancelled then
@@ -556,7 +674,8 @@ function M.ask(prompt, range)
     ui.error(error_text(err))
     return
   end
-  if range then
+  if range or state.opts.automation_socket then
+    range = range or { line1 = 1, line2 = vim.api.nvim_buf_line_count(buf) }
     with_selection(buf, range, function(selection)
       start_prompt(prompt, capture, selection)
     end)
@@ -1186,6 +1305,10 @@ function M.assign(id, opts, bound)
       ui.message('Annotation assigned', id .. '\nTask: ' .. task.id .. '\nMode: ' .. (task.mode or params.mode))
     end)
   end
+  if opts.mode == 'direct' and state.client and state.client.automation then
+    ui.error('ACP assignments require review. Use :TeammatesAssign and :TeammatesReviewIntegration.')
+    return
+  end
   if opts.mode == 'direct' then
     request('annotation.read', { annotation_id = id }, function(err, annotation)
       if err then
@@ -1338,7 +1461,22 @@ cancel_run = function(id)
     ui.message('Run fenced', 'The connection is closed; the service outcome requires reconciliation.')
     return
   end
-  state.client:request('run.cancel', { run_id = id }, function(err, run)
+  local method, params = 'run.cancel', { run_id = id }
+  if state.client.automation then
+    local current = state.runs[id]
+    if not current then
+      ui.error('Unknown task')
+      return
+    end
+    method = 'agent.cancel'
+    params.thread_id = current.thread_id
+    params.generation = current.generation
+    params.op_id = Workspace.operation_id()
+  end
+  state.client:request(method, params, function(err, run)
+    if run then
+      run.id = id
+    end
     if err then
       ui.error(error_text(err))
       return

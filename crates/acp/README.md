@@ -28,8 +28,7 @@ ID. Unrelated session traffic never crosses the provider connection.
 
 Connect the ACP client directly to its chosen command or to `teammates-rig`.
 A prompt, cancellation or permission decision sent to the provider fails
-before any workspace operation. The temporary [chat adapter](../legacy/README.md)
-is packaged separately. It has no entry point in this crate.
+before any workspace operation. The [automation client](../automation/README.md) uses `serve_io` to attach over a bounded duplex stream. Its job controls are private to that client.
 
 ## Verification
 

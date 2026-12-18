@@ -611,7 +611,7 @@ Count every model attempt, including retries, against an explicit model-call bud
 For the current Rust crate boundaries, see the [repository guide](../../README.md#repository-guide).
 The [workspace](../../crates/workspace/src/thread.rs) builds an isolated Loro checkpoint.
 The [store](../../crates/store/src/fork.rs) persists it in the transaction that admits
-the dependent Run. The [service](../../crates/legacy/src/coordinator.rs) dispatches the
+the dependent Run. The [service](../../crates/automation/src/coordinator.rs) dispatches the
 worker only after commit. The implementation stages below describe the original plan.
 
 | Existing implementation | Change to make | Invariant to preserve |
@@ -620,7 +620,7 @@ worker only after commit. The implementation stages below describe the original 
 | [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage endpoints, snapshot reads and drafts | Use the same session lifecycle and permission checks across transports. | Every agent request crosses ACP. |
 | [Workspace](../../crates/workspace/src/workspace.rs) holds one `LoroDoc` and uses `at_version`, `local_edit` and `request_with_receipt` | Introduce a Thread catalog, branch-local state handles, scoped version decoder, Delta attribution and batch admission. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
 | [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/annotation.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Use `AnnotationSpan` for resolved Discussion ranges. | A child cannot borrow a parent’s current spans or parser results. |
-| [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/legacy/src/selection.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
+| [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/evidence.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |
 | [Store](../../crates/store/src/store.rs) journals Sessions, Runs and FTS5 event search | Add private invocation records and separate Memory projections. Maintain the existing event search response shape. | Private transcripts stay private. |
 | [Assignments](../../crates/assignment/src/assignment.rs) separates grants and execution from replicated records | Add scoped grants, Task revisions, leases, schedules, mailbox receipts and multi-file integration intents. | Imported records cannot authorize execution. |
 | [Shared owner](../../crates/service/src/shared.rs) and [WebSocket access](../../crates/service/src/websocket.rs) separate owner and guest rights | Derive Actor from connection identity and enforce capabilities on reads, streams, search and effects. | Guests retain only the items and operations explicitly shared. |

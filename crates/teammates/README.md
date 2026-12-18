@@ -75,7 +75,7 @@ private socket grants owner access. Keep it separate from guest access.
 - Pass `--treesitter-config` for [grammar manifests](../semantic/README.md)
   and `--lsp-config` for trusted language servers. Both `serve --workspace-only`
   and `provider --db` accept these options. For `provider --socket` configure them on the existing owner.
-- Only the Rig endpoint and compatibility executable read `TEAMMATES_ACP_CONFIG` for the [agent registry](../agent/README.md).
+- Only the Rig endpoint and automation client read `TEAMMATES_ACP_CONFIG` for the [agent registry](../agent/README.md).
   Configure commands and Rig endpoints together under `agents`. Editing and
   commenting work without any registered agents.
 - `serve --listen` requires a socket and binds a loopback endpoint.
@@ -101,7 +101,7 @@ teammates archive --db "$db" --root "$PWD" search "parser" --limit 10
 
 Each query prints JSON. Use the last sequence for the next page. A historical
 run has no resumable ACP identity. Keep its receipts and start a new conversation
-explicitly. Existing assignments and plans require the [compatibility executable](../legacy/README.md).
+explicitly. Use [automation](../automation/README.md) for assignments and scheduled plans.
 
 ## Verification
 
@@ -113,7 +113,7 @@ cargo test --locked -p teammates --test dependencies
 cargo test --locked --workspace
 ```
 
-[rig_acp.rs](../legacy/tests/rig_acp.rs) uses a loopback model fixture and
+[rig_acp.rs](../../tests/compat/tests/rig_acp.rs) uses a loopback model fixture and
 the actual binary to verify that the ACP callback reads the editor snapshot
 even when the disk contains different text. The workspace flag includes sibling crates that a default
 Cargo invocation would omit. See the [justfile](../../justfile) for

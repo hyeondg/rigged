@@ -135,7 +135,7 @@ pub(super) struct RequestMessage {
     reply: oneshot::Sender<Result<Value>>,
 }
 
-fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
+pub(super) fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
     let operation = string(&request.params, "op_id")?;
     ensure!(operation.len() <= 256, "invalid_params: long operation id");
     let bytes = serde_json::to_vec(&(&request.method, &request.params))?;
@@ -158,7 +158,7 @@ impl Service {
             if let Some(receipt) = self.store.task_replay(&command)? {
                 return Ok(receipt);
             }
-            return self.start_task(command, params(input)?);
+            return self.submit_context(command, input.clone(), Value::Null, None);
         }
         let id = string(input, "run_id")?;
         let (run, context) = self.task_run(id)?;
@@ -246,7 +246,25 @@ impl Service {
         Ok((run, self.store.run_context(id)?))
     }
 
-    fn start_task(&mut self, command: Command<'_>, input: Start) -> Result<Value> {
+    pub(super) fn submit_context(
+        &mut self,
+        command: Command<'_>,
+        mut input: Value,
+        page: Value,
+        annotation: Option<&str>,
+    ) -> Result<Value> {
+        input["op_id"] = json!(command.operation);
+        input["thread_id"] = json!(command.thread);
+        self.start_task(command, params(&input)?, page, annotation)
+    }
+
+    fn start_task(
+        &mut self,
+        command: Command<'_>,
+        input: Start,
+        page: Value,
+        annotation: Option<&str>,
+    ) -> Result<Value> {
         ensure!(
             input.op_id == command.operation
                 && !input.prompt.trim().is_empty()
@@ -297,13 +315,37 @@ impl Service {
             .primary()
             .agent_actor(&input.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
-        let context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
+        let mut context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"version":input.version,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
-        let capture = Self::workspace_capture(&document, None)?;
-        let (run, receipt) = self.store.start_task(
+        if !page.is_null() {
+            ensure!(
+                profile.grants.enabled(Permission::ReadContext) && page["version"] == input.version,
+                "permission_denied: pinned context is unavailable for this profile"
+            );
+            if let Some(id) = annotation {
+                context["annotation_id"] = json!(id);
+            }
+            context["selection"] = page;
+        }
+        let fork = if context.get("selection").is_some()
+            && actor.grants.enabled(Permission::ProposeEdit)
+        {
+            let child = self
+                .workspace
+                .thread(&input.thread_id)?
+                .stage_fork(&document.version, actor)?;
+            context["source_thread_id"] = json!(input.thread_id);
+            context["thread_id"] = child.receipt()["thread_id"].clone();
+            context["version"] = child.receipt()["version"].clone();
+            Some(child)
+        } else {
+            None
+        };
+        let capture = Self::workspace_capture(&document, fork.as_ref())?;
+        let (run, receipt) = self.store.start_scoped_task(
             &command,
             TaskInput {
                 capture,
@@ -311,6 +353,7 @@ impl Service {
                 prompt: input.prompt,
                 context: &context,
             },
+            fork,
         )?;
         self.launch_task(run, profile, input.file_id, turns, tools)?;
         Ok(receipt)
@@ -330,8 +373,9 @@ impl Service {
             prompt: run.prompt.clone(),
             agent_id: run.agent_id.clone(),
             history: json!([]),
-            workspace_context: Value::Null,
+            workspace_context: self.store.run_context(&run.id)?["selection"].take(),
             task: Some(agent::Task {
+                run_id: run.id.clone(),
                 file_id,
                 turns,
                 tools,
@@ -455,7 +499,7 @@ impl Service {
             input,
             reply,
         } = message;
-        let result = self.task_action(&run_id, &generation, call, input);
+        let result = self.task_action(&run_id, &generation, call, input).await;
         match result {
             Ok((thread, kind, Dispatch::Waiting { child, invocation })) => {
                 self.waiting_peers.insert(
@@ -481,7 +525,7 @@ impl Service {
         }
     }
 
-    fn task_action(
+    async fn task_action(
         &mut self,
         id: &str,
         generation: &str,
@@ -508,7 +552,7 @@ impl Service {
             };
             return Ok((thread, kind, dispatch));
         }
-        let outcome = self.task_tool(&run, &context, input)?;
+        let outcome = self.task_tool(&run, &context, input).await?;
         let value = self
             .store
             .invocation_result(id, generation, &call, outcome)?;
@@ -553,7 +597,7 @@ impl Service {
             .await
     }
 
-    fn task_tool(&mut self, run: &Run, context: &Value, input: Input) -> Result<Outcome> {
+    async fn task_tool(&mut self, run: &Run, context: &Value, input: Input) -> Result<Outcome> {
         let file = string(context, "file_id")?;
         let thread = string(context, "thread_id")?;
         let version = context["version"]
@@ -572,11 +616,7 @@ impl Service {
                 ))
             }
             Input::Memory(_) if actor.grants.enabled(Permission::ReadContext) => {
-                let page = self.workspace.memory(
-                    Method::MemoryForFile,
-                    &json!({"thread_id":thread,"file_id":file,"version":version}),
-                    &self.semantics,
-                )?;
+                let page = self.file_memory(thread, file, version).await?;
                 let item = page["items"]
                     .as_array()
                     .and_then(|items| items.iter().find(|item| item["file_id"] == file))

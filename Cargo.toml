@@ -10,11 +10,12 @@ members = [
     "crates/teammates",
     "crates/semantic",
     "crates/service",
-    "crates/legacy",
+    "crates/automation",
+    "tests/compat",
     "crates/store",
     "crates/workspace",
 ]
-default-members = ["crates/teammates", "crates/agent"]
+default-members = ["crates/teammates", "crates/agent", "crates/automation"]
 
 [workspace.package]
 version = "0.1.0"

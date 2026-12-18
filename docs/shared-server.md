@@ -254,10 +254,9 @@ and Git remotes do not identify the collaboration workspace.
 target/debug/teammates provider --socket /home/me/.local/state/teammates/demo/owner.sock
 ```
 
-Existing deployments that need v1 assignments, scheduling or the chat
-adapter must opt into [the compatibility owner](../crates/legacy/README.md).
-Stop and reconcile the old writer before changing owners. The workspace
-service never infers assignments by scanning comments.
+Run [automation](../crates/automation/README.md) separately for local editor
+assignments and schedules. Stop and reconcile the old writer before changing
+owners. The workspace service never infers assignments by scanning comments.
 
 ## Storage and recovery
 
@@ -306,7 +305,7 @@ development dependencies. The host test needs a display, or use
 `CODE_BIN` selects an already installed executable. The test invokes native
 extension commands in VS Code and starts real headless Neovim against the
 same owner. The suite runs once with the production workspace and once
-with the compatibility owner and a test ACP agent. It checks convergence,
+with the automation client and a test ACP agent. It checks convergence,
 unchanged disk bytes, selection, rebinding, reply, offline recovery, child
 review and the assignment capability boundary. To verify the pre-rename
 format boundary, build revision `ee164ee` in another directory and run

@@ -255,7 +255,7 @@ impl Registry {
     pub fn resolve(&self, id: &str) -> Result<(String, Profile)> {
         ensure!(
             !self.agents.is_empty(),
-            "agent_configuration: configure an ACP agent in ~/.config/teammates/agents.json and restart the owner"
+            "agent_configuration: configure an ACP agent in ~/.config/teammates/agents.json and restart the ACP client"
         );
         let id = if id.is_empty() {
             self.default

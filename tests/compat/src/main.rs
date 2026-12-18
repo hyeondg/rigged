@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
                 SemanticIndex::from_config(treesitter_config.as_deref())?,
                 lsp_config.as_deref(),
             )?;
+            let _automation_lock = teammates::lock_automation(&db)?;
             let store = Store::open(&db, &root)?;
             let workspace = Workspace::open(&db, &root)?;
             let assignments = Assignments::open(&db)?;

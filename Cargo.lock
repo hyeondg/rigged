@@ -3550,6 +3550,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "teammates-automation"
+version = "0.1.0"
+dependencies = [
+ "agent",
+ "anyhow",
+ "clap",
+ "coordinates",
+ "futures-util",
+ "protocol",
+ "rustix",
+ "serde",
+ "serde_json",
+ "service",
+ "sha2 0.10.9",
+ "store",
+ "teammates",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "workspace",
+]
+
+[[package]]
 name = "teammates-legacy"
 version = "0.1.0"
 dependencies = [

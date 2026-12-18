@@ -169,12 +169,12 @@ exports.run = async () => {
         ),
       "preserved composer",
     );
-    if (process.env.TEAMMATES_TEST_LEGACY === "true") {
+    if (process.env.TEAMMATES_TEST_AUTOMATION === "true") {
       await v.commands.executeCommand("teammates.assign", moved());
       await until(() => !r.j.state.queue.length, "explicit assignment");
       const tasks = (await r.wire.request("task.list")).tasks;
       assert.equal(tasks.length, 1);
-      assert.equal(tasks[0].agent_id, "edit");
+      assert.equal(tasks[0].actor_id, "edit");
     } else {
       assert.equal(r.wire.agentTasks, false);
       await assert.rejects(r.wire.request("task.list"), /agent_configuration/);

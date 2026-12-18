@@ -65,6 +65,8 @@ class Client:
         self.plan = database.with_suffix(".fixture.json")
         environment["TEAMMATES_FIXTURE_PLAN"] = str(self.plan)
         command = [str(binary), "serve", "--db", str(database), "--root", str(root)]
+        if binary.name == "teammates-automation":
+            command.remove("serve")
         if treesitter_config is not None:
             command.extend(["--treesitter-config", str(treesitter_config)])
         self.process = subprocess.Popen(
@@ -1313,6 +1315,189 @@ class AgentTaskTests(unittest.TestCase):
         self.assertEqual(
             len(self.client.request("responsibility.events", self.parent)["items"]), 10
         )
+
+    def automate(self):
+        self.client.close()
+        self.client = Client(
+            self.root,
+            self.root / "state",
+            acp_config=self.config,
+            binary=BINARY.with_name("teammates-automation"),
+        )
+        self.addCleanup(self.client.close)
+        hello = self.client.request("hello", self.enrollment)
+        self.assertIn("acp_automation", hello["capabilities"])
+
+    def test_automation_cutover(self):
+        annotation = self.client.request(
+            "annotation.create",
+            dict(
+                op_id=fixture_uuid("note"),
+                document_id=self.file,
+                version=self.document["version"],
+                start=0,
+                end=4,
+                body="Check this code",
+            ),
+        )
+        status = self.client.request("workspace.status")
+        self.enrollment = dict(
+            workspace_id=status["workspace_id"],
+            stream_id=status["replica_id"],
+            client_instance_id=fixture_uuid("editor"),
+        )
+        self.automate()
+        for method in [
+            "session.open",
+            "run.start",
+            "document.open",
+            "workspace.status",
+        ]:
+            self.assertIn("error", self.client.request_raw(method))
+        assignment = dict(
+            op_id=fixture_uuid("assign"),
+            annotation_id=annotation["annotation_id"],
+            agent_id="review",
+        )
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "annotation.assign", dict(assignment, mode="direct")
+            ),
+        )
+        receipt = self.client.request("annotation.assign", assignment)
+        self.scope = {field: receipt[field] for field in ("run_id", "thread_id")}
+        self.assertIn("Check this code", json.dumps(self.receive()))
+        self.respond(self.memory)
+        self.assertIn("evidence", self.results()["m"])
+        self.respond()
+        self.assertEqual(self.finish()["status"], "completed")
+        self.assertNotEqual(receipt["thread_id"], self.start["thread_id"])
+        events = self.events()
+        self.assertEqual(
+            sum(item["kind"] == "acp.request_prepared" for item in events), 1
+        )
+        self.assertEqual(
+            sum(item["kind"] == "acp.prompt_accepted" for item in events), 1
+        )
+        self.automate()
+        self.assertEqual(receipt, self.client.request("annotation.assign", assignment))
+        assigned = self.client.request("task.get", dict(task_id=receipt["id"]))
+        self.assertEqual(assigned["status"], "completed")
+        self.assertEqual([assigned], self.client.request("task.list")["tasks"])
+        request = next(
+            item["payload"]["request"]
+            for item in events
+            if item["kind"] == "acp.request_prepared"
+        )
+        self.assertEqual(request["idempotencyKey"], receipt["run_id"])
+        self.assertIn(
+            "error",
+            self.client.request_raw(
+                "annotation.assign", dict(assignment, agent_id="reader")
+            ),
+        )
+        self.begin(limits=dict(max_delegations=2))
+        self.receive()
+        self.respond(
+            self.call(
+                "question",
+                "message",
+                actor_id="reader",
+                question="Review the latest edit.",
+            )
+        )
+        self.receive()
+        self.respond(answer="Looks good.")
+        self.assertIn("Looks good.", json.dumps(self.results()))
+        self.respond()
+        self.finish()
+
+    def test_automation_command_cancel_and_draft(self):
+        status = self.client.request("workspace.status")
+        self.enrollment = dict(
+            workspace_id=status["workspace_id"],
+            stream_id=status["replica_id"],
+            client_instance_id=fixture_uuid("editor"),
+        )
+        self.config = Path(__file__).with_name("agents.json").resolve()
+        self.automate()
+        self.client.plan.write_text(json.dumps({"observe_cancel": True}))
+        self.begin(actor_id="slow")
+        for _ in range(200):
+            if self.client.plan.with_suffix(".ready").exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue(self.client.plan.with_suffix(".ready").exists())
+        self.client.request(
+            "agent.cancel",
+            dict(
+                self.scope,
+                op_id=fixture_uuid("stop"),
+                generation=self.handle["generation"],
+            ),
+        )
+        self.finish("cancelled")
+        for _ in range(200):
+            if self.client.plan.with_suffix(".cancelled").exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue(self.client.plan.with_suffix(".cancelled").exists())
+        self.client.plan.unlink()
+        selection = dict(
+            document_id=self.file, version=self.start["version"], start=0, end=3
+        )
+        task = self.client.request(
+            "agent.start",
+            dict(
+                thread_id=self.start["thread_id"],
+                selection=selection,
+                prompt="Review",
+                agent_id="teammates",
+                op_id=fixture_uuid("review"),
+            ),
+        )
+        self.scope = dict(thread_id=task["thread_id"], run_id=task["run_id"])
+        result = self.finish()
+        self.assertEqual(result["draft"]["mode"], "review")
+        self.assertNotEqual(result["thread_id"], self.start["thread_id"])
+
+    def test_automation_plan_transfer_and_selection(self):
+        plan = self.schedule(trigger=dict(kind="manual"), allow_drafts=True)
+        status = self.client.request("workspace.status")
+        self.enrollment = dict(
+            workspace_id=status["workspace_id"],
+            stream_id=status["replica_id"],
+            client_instance_id=fixture_uuid("editor"),
+        )
+        self.automate()
+        event = self.control("run", plan)
+        self.assertEqual(event, self.control("run", plan))
+        self.receive()
+        self.respond(self.read)
+        self.assertIn("receipt_id", self.results()["r"])
+        self.respond()
+        self.scope = dict(run_id=event["run_id"], thread_id=event["run_thread_id"])
+        self.finish()
+        selection = dict(
+            document_id=self.file, version=self.start["version"], start=0, end=3
+        )
+        query = dict(
+            op_id=fixture_uuid("selection"),
+            agent_id="reader",
+            thread_id=self.start["thread_id"],
+            selection=selection,
+            prompt="Explain my selection",
+        )
+        self.assertIn(
+            "error",
+            self.client.request_raw("agent.start", dict(query, source_hash="stale")),
+        )
+        receipt = self.client.request("agent.start", query)
+        self.scope = {field: receipt[field] for field in ("run_id", "thread_id")}
+        self.assertIn("pin", json.dumps(self.receive()))
+        self.respond()
+        self.finish()
 
     def test_schedule_manual_atomicity_pause_and_policy(self):
         self.assertIn("responsibilities", self.client.request("hello")["capabilities"])

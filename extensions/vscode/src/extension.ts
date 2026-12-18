@@ -232,7 +232,6 @@ async function frozenSelection() {
 
 class Root {
   syncing?: Promise<void>;
-  prompts = new Set<string>();
   selectionRuns = false;
   username?: string;
   actors: Record<string, { name: string }> = {};
@@ -310,15 +309,6 @@ class Root {
         this.show("Offline");
         this.timer = setTimeout(() => this.connect(), this.delay);
         this.delay = Math.min(15000, this.delay * 2);
-        if (this.prompts.size) {
-          message(
-            Error(
-              "Connection lost. Resume Teammates sessions " +
-                [...this.prompts].join(", "),
-            ),
-          );
-          this.prompts.clear();
-        }
       },
       (name, data) => {
         if (name === "permission.requested") {
@@ -357,35 +347,12 @@ class Root {
           }
           return;
         }
-        if (!this.prompts.has(data?.session_id)) return;
-        if (
-          name === "run.completed" ||
-          name === "run.failed" ||
-          name === "run.cancelled"
-        ) {
-          this.prompts.delete(data.session_id);
-          this.show(data.status || "Run finished");
-          void v.workspace
-            .openTextDocument({
-              language: "plaintext",
-              content:
-                "Teammates session " +
-                data.session_id +
-                "\nRun " +
-                (data.id || data.run_id) +
-                "\n\n" +
-                (data.answer || data.message || data.status),
-            })
-            .then((document) =>
-              v.window.showTextDocument(document, v.ViewColumn.Beside),
-            );
-        }
       },
       this.threadId,
     ));
     const s = this.j.state;
     w.request("hello", { client_instance_id: s.client })
-      .then((h) => {
+      .then(async (h) => {
         if (this.stopped || this.fenced || w !== this.wire) return;
         if (
           h.thread_id !== this.threadId ||
@@ -399,12 +366,26 @@ class Root {
           throw Error("Wrong workspace or incompatible service");
         }
         this.username = h.username;
-        s.agents = h.acp?.agents ?? [];
-        this.actors = h.acp?.actors ?? {};
+        const socket =
+          !this.threadId &&
+          !development &&
+          config().get<Record<string, string>>("automationSockets")?.[this.dir];
+        let jobs: any = { capabilities: [] };
+        if (socket) {
+          try {
+            jobs = await w.attachAutomation(socket, s.client, h);
+          } catch (error) {
+            message(error);
+            jobs = { capabilities: [] };
+          }
+          if (this.stopped || this.fenced || w !== this.wire) return;
+        }
+        s.agents = jobs.acp?.agents ?? [];
+        this.actors = jobs.acp?.actors ?? {};
         debugSidebar?.showAgents(s.agents ?? []);
-        w.agentTasks = h.capabilities.includes("agent_tasks");
+        w.agentTasks = jobs.capabilities.includes("agent_tasks");
         this.selectionRuns =
-          w.agentTasks && h.capabilities.includes("run_selection_context");
+          w.agentTasks && jobs.capabilities.includes("run_selection_context");
         s.workspace = h.workspace_id;
         s.stream = h.stream_id;
         this.j.save();
@@ -760,7 +741,7 @@ export async function activate(context: v.ExtensionContext) {
       binding = root.bindings.get(document);
     if (start && !root.wire?.agentTasks)
       throw Error(
-        "Connect your ACP client directly to the agent. This owner only synchronizes workspaces.",
+        "Connect teammates-automation to start a review for this worktree.",
       );
     if (start && root.threadId)
       throw Error("Start a teammate from the default Thread.");
@@ -938,31 +919,51 @@ export async function activate(context: v.ExtensionContext) {
     if (!prompt?.trim()) return;
     if (root.stopped || root.fenced || wire !== root.wire)
       throw Error("Attachment changed");
-    const session = await wire.request("session.open", {
-      title: "Selection in " + source.path.slice(0, 100),
+    if (!wire.automationThread)
+      throw Error("Configure the automation socket for this worktree");
+
+    const run = await wire.request("agent.start", {
+      op_id: randomUUID(),
+      thread_id: wire.automationThread,
+      selection,
+      source_hash: source.source_hash,
+      prompt,
+      agent_id,
     });
-    const snapshot = await wire.request("document.capture", {
-      session_id: session.id,
-      document_id: selection.document_id,
-      version: selection.version,
-    });
-    if (snapshot.content_hash !== source.source_hash)
-      throw Error("Captured source differs from the registered version");
-    root.prompts.add(session.id);
-    try {
-      const run = await wire.request("run.start", {
-        session_id: session.id,
-        snapshot_id: snapshot.id,
-        selection,
-        prompt,
-        agent_id,
-      });
-      if (root.prompts.has(session.id)) root.show("Running · " + session.id);
-      return run;
-    } catch (error) {
-      root.prompts.delete(session.id);
-      throw error;
-    }
+    const scope = { run_id: run.run_id, thread_id: run.thread_id };
+    return v.window.withProgress(
+      {
+        location: v.ProgressLocation.Notification,
+        title: "Teammates · " + agent_id,
+        cancellable: true,
+      },
+      async (_, token) => {
+        while (!root.stopped && !root.fenced && root.wire === wire) {
+          const current = await wire.request("agent.get", scope);
+          if (current.status !== "running") {
+            if (current.status !== "completed")
+              throw Error("Selection task " + current.status);
+            const answer = await v.workspace.openTextDocument({
+              language: "markdown",
+              content:
+                current.answer +
+                (current.draft
+                  ? "\n\nDraft available in Review Child Changes."
+                  : ""),
+            });
+            await v.window.showTextDocument(answer, v.ViewColumn.Beside);
+            return current;
+          }
+          if (token.isCancellationRequested)
+            return wire.request("agent.cancel", {
+              ...scope,
+              op_id: randomUUID(),
+              generation: current.generation,
+            });
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      },
+    );
   });
   command("add", async (uri?: v.Uri) => {
     const f = await capture(uri),
@@ -1010,7 +1011,7 @@ export async function activate(context: v.ExtensionContext) {
       } else if (action === "assign") {
         if (!m.root.wire?.agentTasks)
           throw Error(
-            "Assignment requires a compatibility owner. Use an ACP agent for new conversations.",
+            "Configure teammates.automationSockets for this worktree to assign an agent.",
           );
         params.agent_id = await chooseAgent(m.root);
         if (!params.agent_id) return;

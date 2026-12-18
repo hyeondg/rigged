@@ -8,6 +8,7 @@ docs/shared-server.md. Connect from each Neovim checkout with
     require('teammates').setup({
       root = '/absolute/client/checkout',
       socket = '/absolute/private/owner.sock',
+      automation_socket = '/absolute/private/automation.sock', -- optional
       outbox_dir = vim.fn.stdpath('state') .. '/teammates/demo',
     })
 <
@@ -15,24 +16,25 @@ Run :TeammatesAttach for each buffer. Clients under the same trusted account
 receive automatic updates. Use a separate outbox for each active client and
 reuse it for recovery. Submitted comments and edits are journaled offline.
 Use :lua print(vim.inspect(require('teammates').status().workspace)) for queue
-and error details. Parser settings and ACP profiles belong on the owner.
-Attach a trusted ACP client with teammates provider --socket PATH.
-Use a separate ACP agent connection for conversations. Session, assignment,
-proposal and scheduling commands below require a teammates-legacy owner.
-Ordinary owners synchronize documents, comments and Thread reviews.
+and error details. Configure parsers on the workspace owner. To enable
+assignments, selection questions and schedules, run teammates-automation
+following crates/automation/README.md. Both socket paths must refer to
+the same workspace and replica. Use :TeammatesReviewIntegration for drafts.
+Direct assignment is disabled for ACP jobs. Use the selected ACP endpoint
+for chat and teammates archive to inspect historical conversations.
 
 STANDALONE MODE                                            *teammates-standalone*
 
-From the plugin root, run `cargo install --path crates/legacy --locked`.
-Then configure the sidecar as follows.
+For local workspace operations install with `cargo install --path crates/teammates --locked`.
 >lua
-    require('teammates').setup({ binary = 'teammates-legacy', agent_id = 'reviewer' })
+    require('teammates').setup({ binary = 'teammates' })
 <
 Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
 path. `root` and `db` override the project root and local SQLite state file.
-Agent tasks use the owner's ~/.config/teammates/agents.json or TEAMMATES_ACP_CONFIG.
+Use sockets for agent work. Configure ~/.config/teammates/agents.json or
+TEAMMATES_ACP_CONFIG in the automation environment.
 Agent permissions default to false. Register trusted ACP profiles on the
-owner and restart it. This example allows reading files and discussions.
+automation client and restart it. This example allows reading files and discussions.
 >json
     {
       "agents": {
@@ -52,13 +54,7 @@ COMMANDS                                                    *teammates-commands*
 :TeammatesAgent [id]           Select a registered ACP agent by ID or picker.
 :Teammates                     Open the activity pane.
 :TeammatesAsk [prompt]          Ask about the current named UTF-8 file buffer.
-:TeammatesReview [id]           Review the captured base and proposal in a diff tab.
-:TeammatesApply [id]            Apply only if the live buffer still matches its base.
-:TeammatesReject [id]           Reject an unprepared proposal.
 :TeammatesCancel                Cancel the active run and fence delayed results.
-:TeammatesSessions              Select or create a project session.
-:TeammatesResume {id}           Restore a recorded session for another turn.
-:TeammatesSearch [query]        Search recorded project events.
 
 SHARED DOCUMENTS                                            *teammates-workspace*
 
@@ -91,8 +87,6 @@ SHARED DOCUMENTS                                            *teammates-workspace
 :TeammatesResolve [id]         Record a discussion resolution.
 :[range]TeammatesRebind [id]    Confirm a source target and supersede seen claims.
 :TeammatesAssign [id]          Explicitly assign a reviewed task.
-:TeammatesAssignDirect [id]    Grant document-scoped direct edits and assign work.
-:TeammatesRevoke [grant-id]    Revoke a local direct-edit grant.
 :TeammatesUndo / :TeammatesRedo   Selective local shared-text undo and redo.
 :TeammatesSyncExport [file]    Write a full-history replication packet.
 :TeammatesSyncImport [file]    Merge a packet without executing imported tasks.
@@ -108,7 +102,7 @@ Neovim extmarks display current attachment. Durable comments retain their
 original quotation, causal version, and CRDT insertion identities. Tree-sitter
 uses installed parsers and configurable declaration queries. Inferred moves are
 labelled; ambiguous, pending, and deleted targets do not render as precise marks.
-Use TeammatesRebind to confirm a candidate before authorizing direct edits.
+Use TeammatesRebind to confirm a candidate before assigning a review.
 
 Use TeammatesUndo for shared text: it excludes imported and canonical agent edits.
 Its stack lasts for the current sidecar session; resulting operations persist.
@@ -157,46 +151,21 @@ and semantic.bind to select a configured parser for a document in this process.
 
 EDITS                                                       *teammates-edits*
 
-An accepted proposal changes the buffer without saving the file. It is one undo
-operation. A user edit, reload, changed file format, or obsolete editor lease
-causes a stale proposal to be rejected. Start another run from current content.
-
-The first version captures one existing regular file, including unsaved text,
-up to 1 MiB. ACP file requests read that snapshot and stage one replacement
-for review. Registered commands run with the owner's OS permissions. Teammates
-does not save source files automatically.
-
-Shared assignment proposals use a canonical version-checked broker. Review is
-the default. TeammatesAssignDirect explicitly grants one document and agent for one
-hour; the grant is rechecked before applying and can be revoked. Importing or
-replaying an assignment never starts another agent.
+A draft is isolated in a child Thread. Review and verify it before approving
+integration. Approval checks the parent and child snapshots again. An accepted
+edit synchronizes the buffer without saving the file. Command agents run with
+the local account's privileges. Only register trusted commands.
 
 RECOVERY                                                    *teammates-recovery*
 
-State defaults to stdpath('state')/teammates/<root-hash>.sqlite3. Sessions include
-captured source, prompts, tool results, proposal receipts, and successful
-agent turns. Interrupted runs are retained and never automatically rerun.
-Prepared edits without a receipt become unknown and are never reapplied.
-An explicit identical canonical commit request can resume its durable journal;
-startup alone does not replay it. Local queued/running assignments become
-interrupted and need a new explicit assignment.
+Preserve the outbox and workspace database when changing sockets. Retry using
+the same journal identity and operation IDs. An interrupted job requires a new
+explicit submission. Use teammates archive for historical conversations.
 
 ACP                                                         *teammates-acp*
 
-For existing v1 jobs only, a compatibility client may launch
->
-    teammates-legacy acp --db /absolute/state.sqlite3 --root /absolute/project
-<
-The adapter speaks ACP v2. Use session/list and session/resume to reconnect.
-Set replayFrom to {"type":"start"} for history. A prompt response reports
-the inserted message ID. Process session/update and permission requests until
-the active session returns to idle. Use session/cancel to stop work and
-session/close to release the session.
-
-Use _meta.teammates.document_id for a registered shared target. The adapter
-checks the shared version before committing an approved edit. Linked files
-require the _teammates/read_text_file extension. Their drafts require explicit
-application. MCP servers and terminals are unsupported. The Neovim plugin
-uses the local workspace protocol for text synchronization and comments.
+Connect your ACP client to the configured command or teammates-rig for chat.
+Use teammates provider --socket PATH for workspace extensions. The automation
+client manages a separate ACP v2 session for each submitted job.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

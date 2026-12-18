@@ -55,6 +55,58 @@ impl Store {
         )?)
     }
 
+    pub fn historical_assignment(&self, operation: &str, input: &Value) -> Result<Option<Value>> {
+        if !self.connection.table_exists(None, "task_assignments")? {
+            return Ok(None);
+        }
+        let saved: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT fingerprint,record FROM task_assignments WHERE op_id=?",
+                [operation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((fingerprint, record)) = saved else {
+            return Ok(None);
+        };
+        ensure!(
+            fingerprint == hash_bytes(&serde_json::to_vec(input)?),
+            "operation_reused: historical assignment differs"
+        );
+        let mut task: Value = serde_json::from_str(&record)?;
+        if matches!(
+            task["status"].as_str(),
+            Some("queued" | "starting" | "running")
+        ) {
+            task["status"] = json!("interrupted");
+        }
+        Ok(Some(task))
+    }
+
+    pub fn assigned_tasks(&self, id: Option<&str>, offset: usize) -> Result<Vec<Value>> {
+        let mut statement=self.connection.prepare(
+            "SELECT e.run_id FROM task_runs t JOIN events e ON e.run_id=t.run_id
+             JOIN blobs b ON b.hash=e.payload_hash
+             WHERE e.kind='run.context_pinned' AND json_extract(CAST(b.bytes AS TEXT),'$.annotation_id') IS NOT NULL
+             AND (?1 IS NULL OR json_extract(CAST(b.bytes AS TEXT),'$.task_id')=?1)
+             ORDER BY e.rowid DESC LIMIT 50 OFFSET ?2")?;
+        let rows = statement.query_map(params![id, i64::try_from(offset)?], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            let run = self.get_run(&row?)?;
+            let context = self.run_context(&run.id)?;
+            let mut task = handle(&run, &context);
+            task["id"] = context["task_id"].clone();
+            task["annotation_id"] = context["annotation_id"].clone();
+            task["mode"] = json!("review");
+            tasks.push(task);
+        }
+        Ok(tasks)
+    }
+
     pub fn task_replay(&self, command: &Command<'_>) -> Result<Option<Value>> {
         let saved: Option<(String, String)> = self
             .connection
@@ -107,9 +159,25 @@ impl Store {
     }
 
     pub fn start_task(&mut self, command: &Command<'_>, input: TaskInput) -> Result<(Run, Value)> {
+        self.start_scoped_task(command, input, None)
+    }
+
+    pub fn start_scoped_task(
+        &mut self,
+        command: &Command<'_>,
+        input: TaskInput,
+        fork: Option<StagedFork>,
+    ) -> Result<(Run, Value)> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(fork) = fork {
+            fork.persist(
+                &transaction,
+                &format!("review-fork:{}", command.operation),
+                &command.fingerprint,
+            )?;
+        }
         let context = input.context;
         let run = Self::create_task_in(&transaction, &self.root, input)?;
         let receipt = handle(&run, context);

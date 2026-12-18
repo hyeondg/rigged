@@ -4,6 +4,7 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub struct Task {
+    pub run_id: String,
     pub file_id: String,
     pub turns: usize,
     pub tools: usize,

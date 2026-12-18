@@ -224,6 +224,102 @@ class Shared(unittest.TestCase):
         self.assertEqual(view["text"], "abc\n")
         return view
 
+    def test_separate_automation_and_workspace_review(self):
+        view = self.open()
+        endpoint = self.root / "jobs"
+        args = [
+            BIN.with_name("teammates-automation"),
+            "--workspace-socket",
+            self.path,
+            "--socket",
+            endpoint,
+            "--db",
+            self.root / "state.sqlite3",
+            "--root",
+            self.root,
+        ]
+        env = dict(
+            os.environ,
+            TEAMMATES_ACP_CONFIG=str(Path(__file__).with_name("agents.json").resolve()),
+        )
+        controller = subprocess.Popen(args, env=env)
+        self.addCleanup(controller.wait, 5)
+        self.addCleanup(controller.terminate)
+        identity = dict(
+            workspace_id=self.a.hello["workspace_id"],
+            stream_id=self.a.hello["stream_id"],
+        )
+        jobs = Client(endpoint, "a", server=controller, **identity)
+        self.addCleanup(jobs.close)
+        self.assertIn("acp_automation", jobs.hello["capabilities"])
+        self.assertNotIn("agent_tasks", self.a.hello["capabilities"])
+        duplicate = subprocess.run(args, env=env, capture_output=True, timeout=5)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn(b"another ACP automation client", duplicate.stderr)
+        for method in [
+            "session.open",
+            "run.start",
+            "workspace.status",
+            "integration.commit",
+        ]:
+            with self.assertRaises(ValueError):
+                jobs.call(method)
+        note = self.a.call(
+            "annotation.create",
+            op_id=fixture_uuid("new-note"),
+            document_id=self.doc,
+            version=view["version"],
+            start=0,
+            end=2,
+            body="Suggest an edit",
+        )
+        params = dict(
+            op_id=fixture_uuid("assign"),
+            annotation_id=note["annotation_id"],
+            agent_id="teammates",
+        )
+        with self.assertRaises(ValueError):
+            self.a.call("annotation.assign", **params)
+        receipt = jobs.call("annotation.assign", **params)
+        scope = dict(run_id=receipt["run_id"], thread_id=receipt["thread_id"])
+        for _ in range(150):
+            task = jobs.call("agent.get", **scope)
+            if task["status"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(task["status"], "completed", task)
+        target = dict(thread_id=self.a.hello["primary_thread_id"], file_id=self.doc)
+        self.assertEqual(self.a.call("integration.list", **target)["items"], [])
+        source = dict(
+            **target,
+            source_thread_id=scope["thread_id"],
+            proposal_id=task["draft"]["id"],
+        )
+        with self.assertRaises(ValueError):
+            self.a.call("integration.prepare", **source)
+        candidate = self.a.call("integration.prepare", **source, review_drafts=True)
+        self.assertEqual(
+            self.b.call("document.read", document_id=self.doc)["text"], view["text"]
+        )
+        handle = dict(
+            thread_id=target["thread_id"],
+            candidate_id=candidate["candidate_id"],
+            review_drafts=True,
+        )
+        checked = self.a.call("integration.verify", **handle)
+        approval = dict(
+            **handle,
+            verification_id=checked["verification_id"],
+            op_id=fixture_uuid("approved"),
+        )
+        result = self.a.call("integration.commit", **approval)
+        self.assertEqual(self.a.call("integration.commit", **approval), result)
+        self.assertTrue(
+            self.b.call("document.read", document_id=self.doc)["text"].startswith(
+                "after"
+            )
+        )
+
     def test_private_clients_share_responsibility_and_recover_denial(self):
         self.stop()
         config = self.root / "agents.json"

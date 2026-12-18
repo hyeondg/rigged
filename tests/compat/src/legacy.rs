@@ -1,5 +1,7 @@
 pub mod bridge;
+#[path = "../../../crates/automation/src/confirmation.rs"]
 mod confirmation;
+#[path = "../../../crates/automation/src/coordinator.rs"]
 mod coordinator;
 use domain::{Domain, Projection};
 use service::{
@@ -112,6 +114,14 @@ fn check_shared_dispatch(kind: ActorKind, method: Method) -> Result<()> {
 }
 
 impl Service {
+    async fn file_memory(&mut self, thread: &str, file: &str, version: &str) -> Result<Value> {
+        self.workspace.memory(
+            Method::MemoryForFile,
+            &json!({"thread_id":thread,"file_id":file,"version":version}),
+            &self.semantics,
+        )
+    }
+
     async fn emit(&self, event: &str, data: impl serde::Serialize) -> Result<()> {
         let mut notification = protocol::notification(event, data);
         if matches!(event, "tool.called" | "tool.result")

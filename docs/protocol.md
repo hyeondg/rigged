@@ -19,14 +19,27 @@ guest projections when enabled. The command never starts a registry or
 recovers execution jobs. Older execution publications appear as
 `workspace.checkpoint` with their original sequence and version.
 
-Only [teammates-legacy](../crates/legacy/README.md) accepts the v1
-`actor.*`, `agent.*`, `buffer.*`, `session.*`, `task.*`, `run.*`, `proposal.*`,
-`permission.*` and `responsibility.*` families, `annotation.assign`,
-`document.capture` and `memory.search`. These sections document existing
-deployments. Use the ACP agent directly for session operations. The
-provider's `_teammates/document.capture` issues a scoped source grant.
-Use the [local archive](../crates/teammates/README.md#historical-sessions)
-to read old transcripts without reactivating the compatibility owner.
+The private [automation client](../crates/automation/README.md) reuses
+the local JSONL envelope for editor controls. Enroll separately with
+`hello`, sending the editor's `client_instance_id`, `workspace_id` and
+`stream_id` from the workspace connection. Require `acp_automation` and
+matching IDs. Send `agent.list`, `actor.list`, `agent.start/get/events/cancel`,
+`annotation.assign`, `task.get/list/handoff/accept`, `permission.respond` and
+`responsibility.*` only to this endpoint. These operations reference jobs.
+Every actual agent connection, prompt, update, cancellation and close uses
+ACP v2. No profile or provider command can be supplied by a job request.
+
+The original `session.*`, `run.*`, `buffer.*`, `proposal.*`, `document.capture`,
+`memory.search` and direct-edit commands below are historical contracts for
+[regression tests](../tests/compat/README.md). Start conversations on the chosen
+ACP agent. The provider's `_teammates/document.capture` issues a scoped source
+grant. Use the [local archive](../crates/teammates/README.md#historical-sessions)
+to read old transcripts.
+
+On the private workspace socket set `review_drafts: true` on integration
+requests to include eligible child proposals from automation. The owner
+checks task eligibility again on approval. Guest, delegated and public ACP
+provider connections cannot select execution records.
 
 ## Workspace identifiers
 
@@ -415,14 +428,14 @@ a retrieval limit was reached. Pagination covers the resulting set.
 
 ### Agent tasks
 
-The private socket and standalone JSONL service advertise `agent_tasks`.
-[Configure agents](../README.md#agent-tasks) on the owner. `agent.list`
-and `actor.list` share one registry. Each profile ID selects an ACP
-endpoint. Requests cannot override its credentials, command, provider,
-instructions or policy. Both `agent.start` and `run.start` use
-the ACP v2 sequence `initialize`, `session/new`, `session/prompt` and
-`session/close`. A task pins a Thread
-version, while an editor session uses its captured snapshot.
+The automation socket advertises `agent_tasks`. Each [configured profile](../README.md#agent-tasks)
+selects an ACP endpoint. Requests cannot override credentials, command,
+provider, instructions or policy. A selection request uses `agent.start`
+with `op_id`, `thread_id`, `selection`, `prompt` and optional `agent_id`
+and `source_hash`. The selection contains `document_id`, `version`, `start` and
+`end` in UTF-8 bytes. `annotation.assign` accepts review mode only.
+Both return the actual execution Thread, which may be a new child.
+Use the following steps for a file task.
 
 1. Call `actor.list` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
    `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
@@ -545,7 +558,7 @@ Use the reviewed integration path below for a child draft.
 
 ### Agent coordination
 
-The private owner advertises `agent_coordination`. A new `agent.start`
+The automation client advertises `agent_coordination`. A new `agent.start`
 receipt contains a stable `task_id` and integer `revision` starting at zero.
 Older runs may have null values. Existing clients can continue to run a
 single reviewer. Configure eligible recipients on the owner and explicitly

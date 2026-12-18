@@ -31,8 +31,11 @@ reads. See [shared-server.md](../../docs/shared-server.md) for deployment.
 [domain.rs](src/domain.rs) contains document, discussion and Thread dispatch.
 Socket clients share normalization and issuer-qualified journal IDs. A
 delegated connection receives only the source read and staging operations.
-The [compatibility executable](../legacy/README.md) reuses these handlers
-and owns the older execution workflow.
+The [automation client](../automation/README.md) enrolls on the provider
+and listens separately for editor job controls. Only a private client of
+the normal owner can opt into draft integration with `review_drafts`.
+The provider forces Thread-only comparisons. The owner never loads the
+agent registry, admits a job or polls plans.
 
 ## Following a shared request
 

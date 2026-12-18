@@ -421,8 +421,17 @@ pub async fn serve(
     owner: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     access: Access,
 ) -> Result<()> {
+    serve_io(owner, access, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+pub async fn serve_io(
+    owner: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    access: Access,
+    reader: impl AsyncRead + Send + 'static,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+) -> Result<()> {
     let (sender, requests) = mpsc::channel(32);
-    let (output, input) = transport(tokio::io::stdin(), tokio::io::stdout());
+    let (output, input) = transport(reader, writer);
     let agent = Agent.v2().name("teammates-provider").on_receive_dispatch(
         async move |message: Dispatch, _| match message {
             Dispatch::Request(request, responder) => sender

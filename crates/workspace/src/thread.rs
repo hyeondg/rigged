@@ -481,11 +481,16 @@ impl Thread {
             version.to_string() == head,
             "storage: inconsistent child checkpoint"
         );
-        let connection = super::open_connection(std::path::Path::new(
+        let db = std::path::Path::new(
             self.connection
                 .path()
                 .context("storage: missing database path")?,
-        ))?;
+        );
+        let connection = if self.connection.is_readonly("main")? {
+            super::observer_connection(db)?
+        } else {
+            super::open_connection(db)?
+        };
         Self::restore(connection, Arc::clone(&self.context), doc, Some(fork))
     }
 

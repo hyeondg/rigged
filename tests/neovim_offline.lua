@@ -27,9 +27,34 @@ vim.cmd('enew!')
 submit('frozen offline')
 assert(teammates.status().workspace.queued == 4, vim.inspect(teammates.status()))
 teammates.stop()
-local server =
-  vim.system({ vim.env.TEAMMATES_LEGACY_BIN or 'target/debug/teammates-legacy', 'serve', '--db', root .. '/db', '--root', root, '--socket', opts.socket })
+local server = vim.system({ vim.env.TEAMMATES_BIN or 'target/debug/teammates', 'serve', '--db', root .. '/db', '--root', root, '--socket', opts.socket })
+local automation
 local ok, err = pcall(function()
+  local uv = vim.uv or vim.loop
+  assert(
+    vim.wait(5000, function()
+      return uv.fs_stat(opts.socket) ~= nil
+    end, 10),
+    'workspace unavailable'
+  )
+  opts.automation_socket = root .. '/jobs'
+  automation = vim.system({
+    'target/debug/teammates-automation',
+    '--workspace-socket',
+    opts.socket,
+    '--socket',
+    opts.automation_socket,
+    '--root',
+    root,
+    '--db',
+    root .. '/db',
+  })
+  assert(
+    vim.wait(5000, function()
+      return uv.fs_stat(opts.automation_socket) ~= nil
+    end, 10),
+    'automation unavailable'
+  )
   vim.cmd('edit! ' .. vim.fn.fnameescape(root .. '/sample'))
   buf = vim.api.nvim_get_current_buf()
   teammates.setup(opts)
@@ -60,16 +85,25 @@ local ok, err = pcall(function()
   prompt('Explain the original prefix')
   assert(
     vim.wait(5000, function()
-      return teammates.status().latest_proposal ~= nil
+      for _, run in pairs(teammates.status().runs) do
+        if run.draft and run.status == 'completed' then
+          return true
+        end
+      end
+      return false
     end, 10),
     'ACP did not finish'
   )
-  local status = teammates.status()
-  local proposal = status.proposals[status.latest_proposal]
+  local _, run = next(teammates.status().runs)
+  local proposal = run.draft
   local pinned
-  teammates.request('run.context', { run_id = proposal.run_id }, function(failure, result)
+  teammates.request('agent.events', { thread_id = run.thread_id, run_id = run.id }, function(failure, result)
     assert(not failure, vim.inspect(failure))
-    pinned = result
+    for _, event in ipairs(result.events) do
+      if event.kind == 'run.context_pinned' then
+        pinned = event.payload
+      end
+    end
   end)
   assert(
     vim.wait(5000, function()
@@ -82,6 +116,10 @@ local ok, err = pcall(function()
   assert(proposal.base.lines[1] == 'later한😀hello')
 end)
 teammates.stop()
+if automation then
+  automation:kill(15)
+  automation:wait(3000)
+end
 server:kill(15)
 server:wait(3000)
 assert(ok, err)

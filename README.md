@@ -18,11 +18,12 @@ Connect an ACP v2 client directly to a command agent or `teammates-rig` for
 conversations. Use the [workspace provider](docs/acp-provider.md) on a separate
 connection for source access, language evidence and reviewed changes.
 
-**Upgrading an existing owner.** The default `teammates serve` ignores agent
-configuration and never resumes jobs. Pause recurring plans and reconcile
-pending proposals before switching. Existing users of editor assignments,
-mentions, peer delegation or scheduling can explicitly run
-[teammates-legacy](crates/legacy/README.md) until those workflows migrate.
+**Upgrading an existing owner.** Stop the old writer, reconcile pending edits
+and back up the database and WAL. Start the workspace owner, then start
+[automation](crates/automation/README.md) once per database to transfer
+assignments, coordination and schedules. Existing active plans can run
+immediately. The owner alone never resumes jobs.
+
 Use [archive](crates/teammates/README.md#historical-sessions) to inspect
 historical conversations without launching a job.
 
@@ -168,12 +169,10 @@ still write them. Use separate checkouts if both editors may save at once.
 
 ## Editor commands
 
-Agent commands, including assignment, session search, prompt submission
-and scheduled work, require a compatibility owner advertising `agent_tasks`.
-With the default owner, mentions remain discussion text. Both editors can
-still review shared child edits. New conversations use the
-[separate ACP endpoints](#separate-acp-v2-endpoints).
-
+Agent review, assignment, selection prompts and scheduled work require
+[automation](#connect-automation). Without it, mentions remain discussion
+text and both editors can review shared child edits. Use the
+[separate ACP endpoints](#separate-acp-v2-endpoints) for conversations.
 
 ### VS Code
 
@@ -290,10 +289,8 @@ a model authorized to see that workspace. Offline changes appear after sync.
 
 ## Actor permissions
 
-The following permission and task examples apply to the
-[compatibility owner](crates/legacy/README.md). New ACP clients use
-[single-use source grants and checked review](docs/acp-provider.md).
-
+Configure policy in the [automation client](crates/automation/README.md).
+Independent ACP clients use [single-use source grants and checked review](docs/acp-provider.md).
 
 Teammates recognizes two roles. Humans have full access on the private owner
 connection. WebSocket guests remain limited to the resources shared with
@@ -301,7 +298,7 @@ them. Configured and spawned agents share the Agent role. A spawned agent
 records its parent and receives a distinct UUID.
 
 Set `tool_permissions` on an individual agent profile and
-restart the owner. The following example allows ordinary source reads, asks
+restart automation. The following example allows ordinary source reads, asks
 before reading private source files, blocks secrets, and asks before drafting.
 
 ```json
@@ -358,23 +355,43 @@ and a successful read. A draft does not authorize a direct edit. Scheduling,
 delegation and direct edits retain their separate grants and limits.
 
 Use `agent.list` to inspect each ACP agent's effective role and grants.
-The [ACP adapter](docs/protocol.md#acp-transport) reports the selected agent's
-access on review requests and terminal session updates. The owner checks each callback
-against the permissions in effect when the run began.
+The automation client checks each callback against the permissions in
+effect when the job began.
+
+## Connect automation
+
+Run this optional process in a second terminal on the same machine and
+under the same account as the owner. Use the same absolute project root and
+state directory as in [quick start](#quick-start). Configure [agent profiles](#agent-tasks) first.
+
+```sh
+export TEAMMATES_STATE="$HOME/.local/state/teammates/demo"
+./target/debug/teammates-automation --root "$PWD" \
+  --db "$TEAMMATES_STATE/state.sqlite3" \
+  --workspace-socket "$TEAMMATES_STATE/owner.sock" \
+  --socket "$TEAMMATES_STATE/automation.sock"
+```
+
+Keep the existing workspace socket. In VS Code user settings add an entry
+to `teammates.automationSockets` mapping the absolute Git root to the absolute
+automation socket path. In Neovim add `automation_socket` to the same setup
+table as `socket`. Restart the editor. Both editors check the workspace and
+replica IDs before enabling jobs on the default Thread. The automation socket
+is private and can launch trusted commands. Never expose it to remote guests.
 
 ## Agent tasks
 
 Every request to an agent uses [ACP v2](https://agentclientprotocol.com/protocol/v2/overview).
-The owner resolves one profile, initializes a session and sends a prompt.
+The automation client resolves one profile, initializes a session and sends a prompt.
 The same [ACP client](crates/agent/README.md) handles editor reviews, Thread
 tasks, peer questions, delegated work, handoffs and scheduled runs.
 
-Configure `~/.config/teammates/agents.json` on the owner or point
+Configure `~/.config/teammates/agents.json` for automation or point
 `TEAMMATES_ACP_CONFIG` at another file. Each entry selects an ACP endpoint.
 A `command` speaks ACP over stdio. A model profile starts the embedded
 [Rig ACP server](crates/agent/src/rig_agent.rs) over an in-memory stream.
 Only that server calls the Chat Completions provider. Set the named key
-in the owner's environment and restart the owner. Choose a trusted
+in the automation process environment and restart it. Choose a trusted
 executable and a provider authorized to see the assigned material.
 
 ```json
@@ -403,7 +420,7 @@ executable and a provider authorized to see the assigned material.
 ```
 
 Use `agent.list` for selection and `actor.list` for coordination policy.
-Both expose the same IDs. Use `run.start` with an editor capture or
+Both expose the same IDs. Submit a synchronized selection or use
 [`agent.start`](docs/protocol.md#agent-tasks) with a Thread, version and file ID.
 For example, `review` can ask `reader` a question when the request permits
 delegation. Each recipient gets its own ACP session.
@@ -413,18 +430,18 @@ Changing the display name preserves the UUID in `actor.id` and earlier attributi
 A delegated agent’s `parent_id` is the UUID of the actor that spawned it.
 The orchestrator can give each subagent a name in `spawn_agent`. Each spawn
 receives its own UUID, even when two subagents share a name.
-A draft remains in SQLite until a person reviews it. Only a completed
-default Thread run can be approved with `proposal.commit`. Both editors
-can review a child draft through the integration workflow below.
+An assignment or selection with draft permission runs on an isolated
+child Thread. Review its draft through the integration workflow below.
+Automation never applies it automatically.
 
-**Upgrading an existing installation.** The owner still imports
+**Upgrading an existing installation.** Automation still imports
 `TEAMMATES_NATIVE_CONFIG` into the registry. To consolidate files, move each
 old `profiles` entry into `agents` under its existing route (for example,
 `native:review`), keep references to that route and unset the old variable.
 An ID change creates a different actor. Duplicate IDs fail startup. The
 [storage migration](crates/store/README.md) preserves pending task reviews.
 
-Test both endpoints with `cargo build --locked` followed by
+Test both endpoints with `cargo build --workspace --locked` followed by
 `python3 tests/protocol.py AgentTaskTests`. The fixture supplies a local
 provider and a test credential.
 
@@ -476,11 +493,11 @@ on that agent profile and restart the owner. The default is off.
    scheduled time. **Pause** cancels a running check and stops recurrence.
    Review each proposed patch with the child review workflow below.
 
-After downtime, the owner combines missed checks into one run. It records
+After downtime, automation combines missed checks into one run. It records
 interrupted work and avoids resending the same provider request. A denied
 automatic check blocks further dispatch. Resolve the cause, pause and
 reactivate. If the provider profile changed, review and save a new
-definition first. The [owner protocol](docs/protocol.md#recurring-responsibilities)
+definition first. The [automation protocol](docs/protocol.md#recurring-responsibilities)
 also supports custom prompts, intervals, weekly times and debounce windows.
 
 ### Review a child Thread
@@ -512,8 +529,7 @@ never writes the working tree during approval.
 
 ## Agent review
 
-The [compatibility registry](#agent-tasks) serves annotation assignments and editor
-sessions. Editing, discussion and context lookup work with an empty registry.
+The [agent registry](#agent-tasks) serves annotation assignments and selection prompts. Editing, discussion and context lookup work with an empty registry.
 To register executable agents over stdio, follow these steps.
 
 1. Install and authenticate each agent on the machine running the owner.
@@ -542,8 +558,8 @@ To register executable agents over stdio, follow these steps.
    }
    ```
 
-3. Restart `teammates-legacy serve`. The F5 host and `just serve` run the workspace owner.
-   Teammates resolves bare command names on the owner's PATH and relative
+3. Restart `teammates-automation`. The F5 host and `just serve` run the workspace owner.
+   Teammates resolves bare command names on the automation client's PATH and relative
    paths such as `./bin/agent` from the configuration directory. Each
    argument is a separate string. IDs accept 1–64 ASCII letters, digits,
    underscores and hyphens. A single agent becomes the default. With several,
@@ -560,39 +576,19 @@ private connection to the owner. WebSocket guests can discuss code.
 In either shared editor, post `@reviewer Check the error handling` or mention
 several registered IDs in one comment or reply. Each distinct ID queues one
 review task. Rendering or replaying a thread never dispatches new work.
-Use Neovim or an ACP client to review proposals.
+Use **Review Child Changes** or `:TeammatesReviewIntegration` to inspect,
+verify and approve drafts. The owner rechecks Thread ancestry, source text,
+generation and approval at commit. Direct assignment and legacy buffer
+application are disabled on this route.
 
-```vim
-:TeammatesAssign <annotation-id>
-:TeammatesReview
-:TeammatesApply
-```
+Use `:TeammatesAssign <annotation-id>` to request a review or
+`:TeammatesAsk [prompt]` to ask about synchronized code. Use `:TeammatesCancel`
+to stop an active prompt. Each job creates a new ACP session. Profile policy
+governs the pinned evidence included with the prompt and every tool call.
 
-Wait for the proposal before reviewing. Use `:TeammatesReject` to decline.
-Review, apply and reject also accept a proposal ID. Shared application
-checks the document identity, version and preimage. Intervening text edits
-can invalidate the proposal even if undo restored the same bytes.
-
-| Command | Scope |
-| --- | --- |
-| `:TeammatesAssignDirect <id>` | Grant direct editing for the target document and agent, then assign work. |
-| `:TeammatesRevoke <grant-id>` | Revoke a grant. The server checks authorization again at application. |
-| `:TeammatesCancel` | Cancel the active run and fence delayed results. |
-| `:TeammatesSessions` / `:TeammatesResume <session-id>` | Browse sessions or restore a recorded session for another turn. |
-| `:TeammatesSearch <query>` | Search stored project events. |
-| `:TeammatesAsk [prompt]` | Capture the current buffer for a separate, lease-checked proposal workflow. |
-
-Direct grants expire after one hour by default. Confirm an inferred attachment
-with a rebind before granting direct edits. Proposals affect one document.
-Teammates opens a fresh ACP session per run and supplies the prompt. With context
-access, the agent also receives session history and pinned context. Authorized
-`_teammates/read_text_file` requests return the captured document, including
-unsaved text. After a read, `_teammates/propose_edit` stages one proposal. Teammates
-declines arbitrary permission requests initiated by an agent.
-Only the owner can issue a tool confirmation. **Only register trusted commands.** The
-process runs with the owner's OS permissions and environment in the project
-directory. ACP checks do not sandbox it. Check where each agent sends data
-before sharing private code or comments.
+**Only register trusted commands.** The process runs in the project
+directory with the local account’s privileges. ACP checks do not sandbox it.
+Check where each agent sends data before sharing private code or comments.
 
 ### Separate ACP v2 endpoints
 
@@ -615,8 +611,7 @@ teammates serve --workspace-only --root "$PWD" --db "$state/workspace.db" --sock
 The provider can also own a database exclusively with `provider --root "$PWD" --db "$state/workspace.db"`.
 It requires no agent profile. Keep the agent session database separate. The
 [extension reference](docs/acp-provider.md) describes grants, cancellation,
-source receipts and review. Existing clients that launch agents through v1
-still require the compatibility owner.
+source receipts and review.
 
 The trusted provider exposes [Memory, selection context, Tree-sitter and
 LSP](docs/acp-provider.md#pinned-evidence) without opening an agent session.
@@ -624,33 +619,8 @@ Use the version returned by `workspace.subscribe` to read a consistent
 checkout. Pass `--treesitter-config FILE` and `--lsp-config FILE` at owner
 startup to enable language analysis. Both are optional.
 
-### ACP sessions through the compatibility adapter
-
-Configure an [Agent Client Protocol](https://agentclientprotocol.com/) client
-to launch the adapter with the `teammates-legacy serve` socket and its local project root.
-
-```sh
-./target/debug/teammates-legacy acp --root "$PWD" \
-  --socket "$HOME/.local/state/teammates/demo/owner.sock" --agent-id reviewer
-```
-
-Teammates uses the [agent-client-protocol Rust SDK](https://crates.io/crates/agent-client-protocol)
-for ACP v2 over stdio. The editor and any registered command must support
-version 2. Teammates enables the SDK’s `unstable_protocol_v2` feature while
-the [specification is in preview](https://agentclientprotocol.com/protocol/v2/overview).
-The private owner protocol retains its own version, `"v":1`.
-
-Use `session/list` to find sessions, then `session/resume` with
-`"replayFrom":{"type":"start"}` to replay history. A successful
-`session/prompt` returns the inserted user message’s `messageId`.
-Continue processing `session/update` and permission requests until the
-session returns to `idle`. The final `state_update` carries `stopReason`.
-
-Attach a registered document with `"_meta":{"teammates":{"document_id":"<document-id>"}}`.
-Approval applies the proposal through the shared version checks. An external
-attachment retains a draft for explicit application. See the
-[adapter guide](crates/legacy/README.md) for linked files, cancellation and retries.
-Teammates does not offer terminal execution or accept nonempty MCP server lists.
+For chat, configure the selected command or Rig endpoint directly in the
+ACP client. An archived v1 session cannot be resumed as an ACP conversation.
 
 ## Offline recovery
 
@@ -1001,45 +971,17 @@ for large projects or long offline queues. Neovim's filtered thread list
 must fit a frame. VS Code can page through annotation IDs. See the
 [protocol reference](docs/protocol.md) for request fields and retry rules.
 
-## Standalone compatibility
+## Standalone use
 
-For a private Neovim sidecar with the original agent commands, install the compatibility executable and omit both `socket` and `server`.
-
-```sh
-cargo install --path crates/legacy --locked
-```
-
-```lua
-require('teammates').setup({
-  binary = 'teammates-legacy',
-  agent_id = 'reviewer',
-})
-```
-
-With the plugin on `runtimepath`, try `:TeammatesAsk Prepare an example` in
-a scratch project with an existing named file, then `:TeammatesReview`.
-If the agent proposes a change, inspect it before applying. Save through
-Neovim when ready.
-
-Standalone Neovim starts its child on demand. The default database is
-`stdpath('state')/teammates/<project-root-hash>.sqlite3`. Override `root`,
-`db` or `binary` as needed. Local Tree-sitter discovery reads Neovim's
-runtime parsers and `teammates.scm` or `tags.scm` queries. Set
-`treesitter = false` to disable discovery or supply
-`treesitter = { config = '/absolute/treesitter.json' }`.
-
-Standalone replicas can exchange full-history packets with
-`:TeammatesSyncExport` and `:TeammatesSyncImport`. Bootstrap a new replica by
-importing before attaching buffers and give each replica a separate database.
-These commands are disabled on the shared socket. For standalone ACP use
-`teammates-legacy acp --db /absolute/state.sqlite3 --root /absolute/project`.
-Never start a second owner on a running server's database.
+For private workspace synchronization, the Neovim client can launch
+`teammates serve` over stdio. Use private sockets for editor automation.
+See [automation](crates/automation/README.md) for headless operation.
 
 ## Development
 
-The [Cargo workspace](Cargo.toml) builds `teammates` and `teammates-rig` by
+The [Cargo workspace](Cargo.toml) builds `teammates`, `teammates-automation` and `teammates-rig` by
 default. Run `cargo run -p teammates --locked -- --help` for owner commands.
-Use `--workspace` to include the compatibility executable in checks and tests.
+Use `--workspace` to include the historical protocol fixture in checks and tests.
 For a focused test, run `cargo test --locked -p workspace` or
 `cargo test --locked -p teammates-legacy --test rig_acp`. See the
 [crate guide](#repository-guide) for dependency boundaries.
@@ -1154,7 +1096,7 @@ dependencies among members of the root workspace.
 | [`store`](crates/store/README.md) | SQLite sessions, [task receipts](crates/store/src/task.rs), schedules and atomic fork persistence | `protocol` |
 | [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `acp`, `protocol` |
 | [`acp`](crates/acp/README.md) | ACP v2 workspace extension endpoint | `protocol` |
-| [`teammates-legacy`](crates/legacy/README.md) | Opt-in v1 job owner and session adapter | `acp`, `agent`, `assignment`, `coordinates`, `protocol`, `semantic`, `service`, `store`, `teammates`, `workspace` |
+| [`teammates-automation`](crates/automation/README.md) | ACP client, assignments, peer and child coordination, scheduling | `agent`, `coordinates`, `protocol`, `service`, `store`, `teammates`, `workspace` |
 | [`assignment`](crates/assignment/README.md) | Local execution grants, assignments and commit journal | `protocol` |
 | [`semantic`](crates/semantic/README.md) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | `coordinates` |
 | [`coordinates`](crates/coordinates/README.md) | UTF-8 ranges, Loro anchors, rope edits, LSP positions and Tree-sitter coordinates | None |
@@ -1162,7 +1104,7 @@ dependencies among members of the root workspace.
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the
-dependent Run. The compatibility executable starts an [ACP session](crates/agent/src/agent.rs)
+dependent Run. The automation client starts an [ACP session](crates/agent/src/agent.rs)
 after commit. This keeps the store independent of the CRDT and model clients.
 All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.

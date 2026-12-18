@@ -13,8 +13,18 @@ open tracked text files with that server, including dirty contents.
 The default owner provides document synchronization, discussions, history
 and child review. Use a separate [ACP v2 agent connection](../../docs/acp-provider.md)
 for conversations. Assignment, agent review and scheduling commands require
-the [compatibility owner](../../crates/legacy/README.md). Mentions on a
-workspace-only connection are ordinary text.
+the [automation client](../../crates/automation/README.md). Keep the workspace
+socket configured and set `teammates.automationSockets` in user settings.
+
+```json
+{
+  "teammates.socket": "/private/demo/owner.sock",
+  "teammates.automationSockets": { "/work/demo": "/private/demo/automation.sock" }
+}
+```
+
+Reload the window after changing endpoints. Only the default Thread can
+initiate work. Without a matching automation endpoint mentions remain text.
 
 ## Connect to shared discussions
 
@@ -50,17 +60,17 @@ With a private socket, select code and choose **Teammates: Show Selection
 Context** to inspect the source, paired discussions and related symbols.
 **Teammates: Ask About Selection** freezes the selection before opening the
 prompt. [Configure ACP agents](https://github.com/hyeondg/teammates#agent-review)
-on the compatibility owner and restart it. Choose an agent for the prompt or use **Assign
+in the automation process and restart it. Choose an agent for the prompt or use **Assign
 to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
 `@editor` in one submitted comment or reply to request separate reviews.
-Review proposed edits in Neovim or an ACP client.
+Open **Review Child Changes** to verify and approve a proposed edit.
 
 ## Recurring reviews
 
 Enable `allow_schedules` on a trusted agent profile. Open a synchronized
 default Thread file and choose **Teammates: Manage Responsibilities**. Save
 a template, run it once and inspect the result before activating automatic
-checks. The owner can send file contents and history while editors are
+checks. Automation can send file contents and history while editors are
 closed. Use the same command to pause or approve revised instructions.
 [Scheduling and recovery](https://github.com/hyeondg/rigged#recurring-responsibilities)
 explains missed checks, blocked profiles and notification history.

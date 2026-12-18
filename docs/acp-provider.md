@@ -11,7 +11,7 @@ workspace change. A conversation ID has no meaning to the provider.
 | `teammates provider --socket PATH --delegated` | One agent's restricted callback route | Single-use grant bound to one connection |
 | `teammates provider --db FILE --root DIR` | Exclusive workspace access over stdio | In-process workspace owner. Also supports `--delegated` |
 | `teammates rig --agent-id ID --state FILE` | Standalone agent with reusable sessions | Private SQLite transcript scoped to the profile and its revision |
-| `teammates-legacy acp` | Existing chat and review clients during migration | Legacy owner and its job store |
+| [`teammates-automation`](../crates/automation/README.md) | Trusted ACP client for background jobs | Private editor control socket and separate provider attachment |
 
 Run `teammates serve --root DIR --db FILE --socket PATH`
 for a shared owner without registry lookup, agent startup or scheduling.
@@ -122,8 +122,7 @@ teammates provider --root "$PWD" --db "$state/workspace.db" \
   --treesitter-config "$state/grammars.json" --lsp-config "$state/lsp.json"
 ```
 
-With `provider --socket`, pass these options to `serve --workspace-only`
-or the compatibility owner instead. Native grammars run in the owner process.
+With `provider --socket`, pass these options to the workspace owner at startup. Native grammars run in the owner process.
 A trusted server may receive other eligible files of the same language in
 the primary checkout. Omit either manifest to disable that source.
 
@@ -250,8 +249,6 @@ verification. [The original 92 wire names](../tests/v1-methods.txt) and
 The [production CLI](../crates/teammates/README.md) excludes the
 compatibility runtime and Rig from its dependency graph. Build it alone
 with `cargo build --locked -p teammates`. Use `cargo build --workspace --locked`
-to include both agent executables for process tests. The
-[delivery plan](design/acp-v2-provider.md#delivery-order) tracks direct
-editor conversations, guest provider access and automation migration.
-Only [teammates-legacy](../crates/legacy/README.md) can translate a chat
-prompt into a v1 job.
+to include the historical test harness. [Automation](../crates/automation/README.md)
+owns job policy and opens an independent ACP v2 connection to each agent.
+No job control operation is exposed as a workspace extension.

@@ -45,6 +45,15 @@
           "scope": "machine",
           "description": "Private Unix socket. Leave empty to disable."
         },
+        "teammates.automationSockets": {
+          "type": "object",
+          "scope": "machine",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Map absolute Git worktree roots to private teammates-automation sockets. The workspace and replica must match the workspace socket."
+        },
         "teammates.threadIds": {
           "type": "object",
           "scope": "machine",

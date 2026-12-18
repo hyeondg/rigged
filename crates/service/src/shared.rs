@@ -336,6 +336,14 @@ pub fn normalize(
     Ok(())
 }
 
+pub async fn local_connection(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    tx: mpsc::Sender<Call>,
+    events: broadcast::Receiver<Value>,
+) -> Result<()> {
+    connection(stream, tx, events, None).await
+}
+
 async fn connection(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     tx: mpsc::Sender<Call>,
@@ -372,6 +380,7 @@ async fn connection(
 
 #[derive(Default)]
 struct Session {
+    automation: bool,
     delegated: bool,
     bound_child: Option<String>,
     subscribed_child: Option<String>,
@@ -385,6 +394,9 @@ impl Session {
     fn accepts(&self, event: &Value) -> bool {
         if self.delegated {
             return false;
+        }
+        if self.automation {
+            return true;
         }
         if event["event"] == "agent.progress" || event["event"] == "responsibility.progress" {
             return match &self.subscribed_child {
@@ -487,6 +499,9 @@ impl Session {
                 if answer["result"].is_null() {
                     self.client.clear();
                 }
+                self.automation = answer["result"]["capabilities"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "acp_automation"));
                 self.bound_child = answer["result"]["thread_id"].as_str().map(str::to_owned);
             }
             if (subscribe || enroll) && answer["result"].is_object() {
@@ -526,6 +541,7 @@ fn invalidate(events: &broadcast::Sender<Value>, name: &str, cursor: impl serde:
 pub enum WorkspaceTransport {
     Socket(PathBuf),
     Local(tokio::io::DuplexStream),
+    LocalClients(mpsc::Receiver<tokio::io::DuplexStream>),
 }
 
 pub async fn workspace_owner(
@@ -540,7 +556,7 @@ async fn run_owner(
     mut workspace: Workspace,
     services: LanguageServices,
     transport: WorkspaceTransport,
-    store: Option<Store>,
+    mut store: Option<Store>,
     mode: Mode,
 ) -> Result<()> {
     let LanguageServices {
@@ -636,7 +652,29 @@ async fn run_owner(
                     normalize(&workspace, &call.client, uid, &principal, req)?;
                     return evidence::prepare(&mut workspace, &semantics, &languages, req);
                 }
-                let outcome = if req.method.is_review() || req.method.is_integration() {
+                let outcome = if req.method.is_integration()
+                    && req.params["_threads_only"] != true
+                    && req.params["review_drafts"] == true
+                {
+                    let store = store
+                        .as_mut()
+                        .context("permission_denied: draft review requires a private owner")?;
+                    normalize(&workspace, &call.client, uid, &principal, req)?;
+                    req.params
+                        .as_object_mut()
+                        .context("invalid_params")?
+                        .remove("review_drafts");
+                    let thread = selected(&mut workspace, &req.params)?;
+                    let before = thread.cursor()?;
+                    let child = thread.parent().is_some();
+                    let value = workspace.integration(req.method, &req.params, store)?;
+                    let after = selected(&mut workspace, &req.params)?.cursor()?;
+                    domain::Outcome {
+                        value,
+                        primary_change: !child && before != after,
+                        child_change: (child && before != after).then_some(after),
+                    }
+                } else if req.method.is_review() || req.method.is_integration() {
                     review(
                         &mut workspace,
                         req,
@@ -697,6 +735,21 @@ async fn run_owner(
         Ok(())
     };
     match transport {
+        WorkspaceTransport::LocalClients(mut clients) => {
+            let accept = async {
+                while let Some(stream) = clients.recv().await {
+                    let tx = tx.clone();
+                    let receiver = events.subscribe();
+                    tokio::spawn(async move {
+                        if let Err(error) = local_connection(stream, tx, receiver).await {
+                            eprintln!("local provider disconnected: {error:#}");
+                        }
+                    });
+                }
+                std::future::pending().await
+            };
+            tokio::select! { result=owner=>result, result=accept=>result }
+        }
         WorkspaceTransport::Local(stream) => {
             tokio::select! {
                 result=owner=>result,

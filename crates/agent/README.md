@@ -1,6 +1,6 @@
 # agent
 
-This crate implements an ACP v2 client for compatibility jobs and an independent
+This crate implements an ACP v2 client for [automation jobs](../automation/README.md) and an independent
 Rig agent. [rig_session.rs](src/rig_session.rs) owns session state and request
 ordering. [rig_agent.rs](src/rig_agent.rs) drives model calls and tool execution.
 
@@ -39,9 +39,9 @@ decision never commits an edit.
 Otherwise it looks for `$HOME/.config/teammates/agents.json`. Without a
 default file, the registry can be empty and editing still works. An
 explicitly configured unreadable file produces an error. Restart the
-owner after changing the configuration.
+automation after changing the configuration.
 
-For a local test, point the owner at the repository's
+For a local test, point the automation client at the repository's
 [fixture registry](../../tests/agents.json) before starting it.
 
 ```sh
@@ -80,7 +80,7 @@ ambiguous entries and unknown peers. Provider URLs require HTTPS except
 for HTTP on loopback IP addresses. The HTTP client disables redirects
 and automatic retries. Credentials remain outside ACP frames.
 
-## Following one compatibility run
+## Following one automation job
 
 1. [run](src/agent.rs) verifies the actor's grants against the `Profile`
    scoped to the snapshot path. Sending session history and pinned
@@ -88,15 +88,15 @@ and automatic retries. Credentials remain outside ACP frames.
 2. The transport supplies a reader and a writer to `exchange`. A child
    process starts in the project root with piped stdin and stdout,
    discarded stderr and `TEAMMATES_TOKEN` removed. Trust the executable
-   with the owner's OS privileges. The embedded server uses a bounded
+   with the automation client's OS privileges. The embedded server uses a bounded
    Tokio duplex stream and has no workspace or store handle.
 3. `initialize` and `session/new` share a 30-second timeout. The agent
    must select version 2 and advertise `capabilities.session`. Each run
    starts a new ACP session. Earlier completed messages travel in the
    context when access permits.
 4. The prompt contains instructions, serialized context and the user's
-   text. `record` waits for the owner's durable acknowledgement of
-   `acp.request_prepared` before sending `session/prompt`.
+   text. `record` waits for the automation client's durable acknowledgement of
+   `acp.request_prepared` before sending `session/prompt`. The durable job ID is the prompt idempotency key. The acceptance receipt links the ACP session and message IDs.
 5. The client waits for both the prompt’s `messageId` and a transition from
    active work to idle. Either can arrive first. A ready-state notification
    after `session/new` cannot finish the run.
@@ -118,15 +118,15 @@ the snapshot callback. The run’s scoped actor remains authoritative.
 
 | Agent request | Conditions and result |
 | --- | --- |
-| `_teammates/read_text_file` | Read the entire captured path. Omit `limit` and use line 1 or omit `line`. The owner supplies the captured text, including unsaved changes. |
-| `_teammates/context` | For editor sessions supply `name` and `arguments` for `query_threads`, `find_symbols`, `read_thread`, `read_context_region` or `expand_symbol`. The service resolves the lookup. |
+| `_teammates/read_text_file` | Read the entire captured path. Omit `limit` and use line 1 or omit `line`. The automation client supplies the captured text, including unsaved changes. |
+| `_teammates/context` | Task callbacks accept `memory_for_file` for the assigned file at the pinned version. |
 | `_teammates/propose_edit` | After a successful read, send the same path and complete replacement `content`. The first valid draft occupies the run's only proposal slot. |
 | `session/request_permission` | The agent's generic permission request receives a cancelled outcome. Teammates handles its own policy confirmations separately. |
 
 A replacement is normalized to the snapshot's line representation. An
 invalid draft leaves the slot available. A successful callback returns
-`applied: false`. [Assignment policy](../assignment/README.md) and the
-proposal broker determine what happens after the run.
+`applied: false`. An eligible draft can be reviewed through
+[child integration](../workspace/src/integration.rs) after the job succeeds.
 
 ### Thread tasks
 
@@ -140,7 +140,7 @@ For multiple calls in one turn, send [`_teammates/tools`](../../docs/protocol.md
 The client assigns the batch number, charges its budget before dispatch
 and pairs replies in request order. A draft requires a read from an
 earlier batch in the same generation. Each approved peer question or
-delegation starts a new ACP exchange through the owner.
+delegation starts a new ACP exchange through the automation client.
 
 ### Rig completion loop
 

@@ -99,6 +99,8 @@ function openServer(endpoint: string, github?: boolean): Duplex {
 
 export class Wire {
   agentTasks = false;
+  private automation?: Wire;
+  automationThread?: string;
   private socket;
   private seq = 0;
   private pending = new Map<
@@ -109,7 +111,7 @@ export class Wire {
     endpoint: string | { server: string; github?: boolean },
     available: () => void,
     closed: () => void,
-    event?: (name: string, data: any) => void,
+    private readonly event?: (name: string, data: any) => void,
     private readonly threadId?: string,
   ) {
     const s = (this.socket =
@@ -159,10 +161,60 @@ export class Wire {
     s.on("close", () => {
       for (const p of this.pending.values()) p.reject(Error(disconnected));
       this.pending.clear();
+      this.automation?.close();
       closed();
     });
   }
+  async attachAutomation(socket: string, client: string, owner: any) {
+    const automation = new Wire(
+      socket,
+      () => {},
+      () => {
+        if (this.automation !== automation) return;
+        this.agentTasks = false;
+        this.automationThread = undefined;
+        this.automation = undefined;
+      },
+      this.event,
+    );
+    try {
+      const hello = await automation.request("hello", {
+        client_instance_id: client,
+        workspace_id: owner.workspace_id,
+        stream_id: owner.stream_id,
+      });
+      if (
+        !hello.capabilities?.includes("acp_automation") ||
+        hello.workspace_id !== owner.workspace_id ||
+        hello.stream_id !== owner.stream_id ||
+        hello.primary_thread_id !== owner.primary_thread_id ||
+        this.socket.destroyed
+      )
+        throw Error("Wrong automation workspace or incompatible client");
+      automation.agentTasks = true;
+      this.automation = automation;
+      this.automationThread = hello.primary_thread_id;
+      this.agentTasks = true;
+      return hello;
+    } catch (error) {
+      automation.close();
+      throw error;
+    }
+  }
+
   request(method: string, params: object = {}): Promise<any> {
+    if (this.automation) {
+      if (
+        /^(agent|actor|permission|responsibility|task)\.|^annotation\.assign$/.test(
+          method,
+        )
+      )
+        return this.automation.request(method, params);
+      if (method.startsWith("integration."))
+        params = { ...params, review_drafts: true };
+      if (/^(session|run|buffer|proposal)\.|^document\.capture$/.test(method))
+        return Promise.reject(Error("Unsupported automation operation"));
+    }
     return new Promise((resolve, reject) => {
       if (this.socket.destroyed) throw Error("Disconnected");
       if (

@@ -3,12 +3,23 @@ const fs = require("node:fs"),
   path = require("node:path"),
   os = require("node:os");
 const { spawn, execFileSync } = require("node:child_process");
-async function main(legacy) {
+const { setTimeout: delay } = require("node:timers/promises");
+async function waitForSocket(path, child) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (child.exitCode !== null)
+      throw Error("Teammates stopped during startup");
+    if (fs.existsSync(path)) return;
+    await delay(50);
+  }
+  throw Error("Socket unavailable " + path);
+}
+async function main(automation) {
   // Keep the Unix socket short and pass the same physical root to both editors.
   const temp = process.platform === "darwin" ? "/tmp" : os.tmpdir();
   const home = fs.realpathSync(fs.mkdtempSync(path.join(temp, "teammates-")));
   const root = path.join(home, "repo"),
     socket = path.join(home, "owner");
+  const jobs = path.join(home, "automation");
   fs.mkdirSync(root);
   execFileSync("git", ["init", "-q", root]);
   fs.writeFileSync(path.join(root, "demo.txt"), "A한😀éZ\n");
@@ -20,6 +31,7 @@ async function main(legacy) {
     path.join(user, "User/settings.json"),
     JSON.stringify({
       "teammates.socket": socket,
+      "teammates.automationSockets": automation ? { [root]: jobs } : {},
       "git.openRepositoryInParentFolders": "always",
       "workbench.startupEditor": "none",
       "security.workspace.trust.enabled": false,
@@ -41,11 +53,7 @@ async function main(legacy) {
     }),
   );
   const server = spawn(
-    path.resolve(
-      legacy
-        ? "../../target/debug/teammates-legacy"
-        : "../../target/debug/teammates",
-    ),
+    path.resolve("../../target/debug/teammates"),
     [
       "serve",
       "--socket",
@@ -60,7 +68,29 @@ async function main(legacy) {
       env: { ...process.env, TEAMMATES_ACP_CONFIG: registry },
     },
   );
+  let controller;
   try {
+    if (automation) {
+      await waitForSocket(socket, server);
+      controller = spawn(
+        path.resolve("../../target/debug/teammates-automation"),
+        [
+          "--workspace-socket",
+          socket,
+          "--socket",
+          jobs,
+          "--root",
+          root,
+          "--db",
+          path.join(home, "db"),
+        ],
+        {
+          stdio: "inherit",
+          env: { ...process.env, TEAMMATES_ACP_CONFIG: registry },
+        },
+      );
+      await waitForSocket(jobs, controller);
+    }
     await runTests({
       version: process.env.VSCODE_VERSION || "stable",
       vscodeExecutablePath: process.env.CODE_BIN,
@@ -68,7 +98,7 @@ async function main(legacy) {
       extensionTestsPath: path.resolve("test/suite.js"),
       extensionTestsEnv: {
         TEAMMATES_TEST_HOME: home,
-        TEAMMATES_TEST_LEGACY: String(legacy),
+        TEAMMATES_TEST_AUTOMATION: String(automation),
         TEAMMATES_NVIM: execFileSync("which", ["nvim"], {
           encoding: "utf8",
         }).trim(),
@@ -84,6 +114,7 @@ async function main(legacy) {
       ],
     });
   } finally {
+    controller?.kill();
     server.kill();
   }
 }
