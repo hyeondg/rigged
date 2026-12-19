@@ -47,8 +47,8 @@ export async function threadHistory(
   if (!ancestry.items.length) lines.push("Primary thread");
   for (const edge of ancestry.items) {
     lines.push(
-      "Parent " + edge.parent.thread_id,
-      "  Fork point " + edge.parent.frontiers,
+      "Parent " + edge.parent.version.thread_id,
+      "  Fork point " + edge.parent.version.frontiers,
       "  Inherited changes " + edge.inherited_through,
     );
   }
@@ -61,7 +61,9 @@ export async function threadHistory(
         item.sequence +
         "  " +
         item.method +
-        (item.inherited ? "  · inherited from " + item.origin_thread_id : ""),
+        (item.inherited
+          ? "  · inherited from " + item.transition.after.version.thread_id
+          : ""),
       "  " + item.delta_id,
     );
   }

@@ -23,7 +23,7 @@ pub(super) enum MutationOrigin<'a> {
 
 pub(super) struct AppliedMutation {
     pub result: Value,
-    pub authored: Transition,
+    pub authored: Transition<Version>,
 }
 
 impl WorkspaceSession<'_> {
@@ -102,8 +102,7 @@ impl WorkspaceSession<'_> {
             "task_id": task_id,
             "file_id": file_id,
             "annotation_id": annotation_id,
-            "base_frontiers": protocol::encode_frontiers(&applied.authored.before),
-            "authored_frontiers": protocol::encode_frontiers(&applied.authored.after),
+            "authored":applied.authored,
         });
         insert_record(
             &self.doc,
@@ -123,8 +122,6 @@ impl WorkspaceSession<'_> {
             .commit_with(CommitOptions::new().origin("teammates/meta"));
         let delta = Delta {
             delta_id,
-            thread_id: self.id(),
-            parent_delta_id: self.store.publication_parent(self.thread)?,
             method,
             actor,
             run_id,
@@ -133,10 +130,16 @@ impl WorkspaceSession<'_> {
             annotation_id,
             transition: Transition {
                 before: self.last_publication().clone(),
-                after: self.current_frontiers(),
+                after: Identifier::publication(
+                    Version::new(self.id(), self.current_frontiers()),
+                    self.last_publication()
+                        .revision()
+                        .checked_add(1)
+                        .context("storage: revision overflow")?,
+                ),
             },
         };
-        delta.validate_transitions(&self.doc, self.origin(), &applied.authored)?;
+        delta.validate_transitions(&self.doc, self.origin().frontiers(), &applied.authored)?;
         Ok((delta, record))
     }
 }

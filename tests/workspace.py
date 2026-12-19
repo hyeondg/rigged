@@ -116,9 +116,19 @@ class WorkspaceTests(WorkspaceFixture):
         self.assertEqual(restored["frontiers"], document["frontiers"])
         delta = self.a.request("thread.history", restored)["items"][0]
         self.assertEqual(delta["delta_id"], document["delta_id"])
-        self.assertEqual(delta["origin_thread_id"], thread_id)
-        for field in ("base_frontiers", "authored_frontiers", "after_frontiers"):
-            self.assertNotIn(":", delta[field])
+        self.assertNotIn("parent_delta_id", delta)
+        self.assertNotIn("origin_thread_id", delta)
+        self.assertEqual(delta["transition"]["after"], restored["publication"])
+        for revision, side in enumerate(("before", "after")):
+            endpoint = delta["transition"][side]
+            self.assertNotEqual(
+                uuid.UUID(endpoint["uuid"]), uuid.UUID(delta["delta_id"])
+            )
+            self.assertEqual(endpoint["version"]["thread_id"], thread_id)
+            self.assertEqual(endpoint["version"]["revision"], revision)
+            self.assertNotIn(":", endpoint["version"]["frontiers"])
+            self.assertEqual(delta["authored"][side]["thread_id"], thread_id)
+            self.assertNotIn("revision", delta["authored"][side])
 
     def test_integration_composes_rename_and_disjoint_edits_without_child_discussions(
         self,
@@ -204,7 +214,7 @@ class WorkspaceTests(WorkspaceFixture):
         child = self.mutate(self.a, "thread.fork", dict(thread_id=parent["thread_id"]))
         for edge in (parent, child):
             self.assertNotIn(":", edge["frontiers"])
-            source = edge["parent"]
+            source = edge["parent"]["version"]
             self.assertNotIn(":", source["frontiers"])
             self.assertNotEqual(edge["thread_id"], source["thread_id"])
             self.assertNotEqual(edge["frontiers"], source["frontiers"])
@@ -212,26 +222,33 @@ class WorkspaceTests(WorkspaceFixture):
             "thread.ancestry", dict(thread_id=child["thread_id"], limit=1)
         )
         self.assertFalse(first["done"])
-        self.assertEqual(first["items"][0]["origin"], child["frontiers"])
+        self.assertEqual(first["items"][0]["origin"], child["origin"])
         self.assertEqual(first["items"][0]["parent"], child["parent"])
         self.assertEqual(first["next"], parent["thread_id"])
         last = self.a.request("thread.ancestry", dict(thread_id=first["next"], limit=1))
         self.assertTrue(last["done"])
         self.assertIsNone(last["next"])
-        self.assertEqual(last["items"][0]["origin"], parent["frontiers"])
+        self.assertEqual(last["items"][0]["origin"], parent["origin"])
         self.assertEqual(last["items"][0]["parent"], parent["parent"])
-        self.assertEqual(last["items"][0]["parent"]["frontiers"], root["frontiers"])
+        self.assertEqual(
+            last["items"][0]["parent"]["version"]["frontiers"], root["frontiers"]
+        )
         head = self.a.request("thread.read", dict(thread_id=child["thread_id"]))
         history = self.a.request("thread.history", head)
         self.assertEqual(history["inherited_through"], 1)
         self.assertEqual(history["parent"], child["parent"])
         inherited = history["items"][0]
-        self.assertEqual(inherited["origin_thread_id"], root["thread_id"])
+        self.assertEqual(
+            inherited["transition"]["after"]["version"]["thread_id"], root["thread_id"]
+        )
         self.assertEqual(inherited["delta_id"], document["delta_id"])
         original = self.a.request("thread.history", root)["items"][0]
-        for field in ("base_frontiers", "authored_frontiers", "after_frontiers"):
+        for field in ("authored", "transition"):
             self.assertEqual(inherited[field], original[field])
-        self.assertEqual(inherited["after_frontiers"], document["frontiers"])
+        self.assertEqual(
+            inherited["transition"]["after"]["version"]["frontiers"],
+            document["frontiers"],
+        )
         listed = self.a.request("thread.list")["items"]
         self.assertEqual(len(listed), 3)
         by_id = {item["thread_id"]: item for item in listed}

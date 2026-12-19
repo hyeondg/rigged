@@ -189,7 +189,7 @@ impl Workspace {
         let child = self.child(source)?;
         let origin = child.parent().context("missing child")?;
         ensure!(
-            origin.0.to_string() == target,
+            origin.thread_id().to_string() == target,
             "thread_mismatch: select a direct child of this target"
         );
         let incoming = child.live_file(file)?;
@@ -217,16 +217,16 @@ impl Workspace {
             .take(1025)
             .map(Delta::id)
             .collect();
-        let fork = self.store.parent_checkout(origin.0, origin.1)?;
+        let fork = origin.clone();
         ensure!(
             source_deltas.len() <= 1024,
             "budget_exceeded: too many source edits"
         );
         let parent = self.select(target)?;
+        parent.validate_publication(&fork)?;
         let base = parent.view().document_at(&Identifier {
             uuid: incoming.id,
-            thread_id: parent.id(),
-            frontiers: fork,
+            version: fork.version.checkout,
         })?;
         let current = parent.view().live_file(file)?;
         ensure!(
@@ -247,7 +247,7 @@ impl Workspace {
         let current_text = current.text();
         let (text, conflicts) = merge::merge(&base_text, &current_text, &incoming_text)?;
         let candidate = json!({"thread_id":target,"source_thread_id":source,"file_id":file,
-            "base_frontiers":protocol::encode_frontiers(&base.frontiers),"source_frontiers":protocol::encode_frontiers(&incoming.frontiers),"target_frontiers":protocol::encode_frontiers(&current.frontiers),
+            "base_frontiers":protocol::encode_frontiers(&base.version.frontiers),"source_frontiers":protocol::encode_frontiers(&incoming.version.frontiers),"target_frontiers":protocol::encode_frontiers(&current.version.frontiers),
             "base_path":base.path,"target_path":current.path,"source_path":incoming.path,"path":path,
             "base_text":base_text,"target_text":current_text,"source_text":incoming_text,"text":text,
             "source_delta_ids":source_deltas,"draft":draft,"conflicts":conflicts,

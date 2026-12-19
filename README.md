@@ -657,18 +657,18 @@ pages through the complete history and can include delegated subagents.
 A Thread contains the Workspace's registered files and discussions. Each
 editor comment thread remains a discussion with its original ID and source
 anchors. Each Thread stores only its own Deltas. A child starts with an
-empty log. Its parent link pins a Thread ID and the last included local
-Delta ID. A null Delta pins the parent’s initial checkout. History pages show
-the parent's changes through that checkout followed by the child's own
-changes. Later parent edits stay outside the child's history.
+empty log. Its parent link pins a publication by UUID, Thread, local revision
+and Loro frontiers. Revision zero identifies a real publication, even for a
+Thread with no local edits. History pages show the parent's changes through
+that checkout followed by the child's own changes. Later parent edits stay
+outside the child's history.
 
-The child's **origin** is its first checkout, recorded immediately after
-the fork marker. `thread.ancestry` returns this fixed `origin` even after
-edits advance the current `frontiers` returned by `thread.read`.
-The [protocol](docs/protocol.md#thread-trees-and-worktrees) carries
-`thread_id` and `frontiers` separately. Keep the ID with the opaque
-base64 frontiers when storing a checkout. For an inherited Delta, use
-`origin_thread_id` to reopen its original history.
+The child's **origin** is the publication immediately after its fork
+marker. `thread.ancestry` returns this fixed pin as the child advances.
+In [Thread history](docs/protocol.md#thread-trees-and-worktrees), each
+Delta connects two consecutive publications on the same Thread.
+Use `transition.after.version.thread_id` and `transition.after.version.frontiers`
+to inspect an inherited change in its original Thread.
 
 1. Connect to the private owner and let pending edits synchronize.
 2. Run **Teammates: Fork Synchronized Thread** in VS Code or
@@ -742,7 +742,7 @@ check in the Rust test suite.
   `shared-v3.journal` for the default Thread and adds a separate file per
   child. Finish queued work before updating the editors and owner together.
 - Stop the owner and back up the database, WAL files and journals together.
-  **Store schema 9 and workspace schema 12 require a new database and fresh journals.**
+  **Store schema 10 and workspace schema 13 require a new database and fresh journals.**
   There is no upgrade from earlier workspace schemas. Keep the original
   installation with its data to access earlier history. Editors reconnect to
   the same owner and submit queued edits from their journals. Native checkpoints

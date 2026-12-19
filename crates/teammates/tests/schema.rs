@@ -168,9 +168,18 @@ fn verify(ddl: &str, root: &Path, expected: &Connection) -> Result<()> {
             }),
         )?;
         ensure!(workspace.cursor()?["frontiers"] == result["frontiers"]);
-        ensure!(
-            workspace.request(Method::ThreadRead, json!({}))?["frontiers"] == result["frontiers"]
-        );
+        let head = workspace.request(Method::ThreadRead, json!({}))?;
+        ensure!(head["frontiers"] == result["frontiers"]);
+        let fork = workspace.request(
+            Method::ThreadFork,
+            json!({"op_id":protocol::OperationId::random()}),
+        )?;
+        ensure!(fork["parent"] == head["publication"]);
+        let child =
+            workspace.request(Method::ThreadRead, json!({"thread_id":fork["thread_id"]}))?;
+        ensure!(child["publication"] == fork["origin"]);
+        let history = workspace.request(Method::ThreadHistory, child)?;
+        ensure!(history["items"][0]["transition"]["after"] == head["publication"]);
     }
     let connection = Connection::open(path)?;
     ensure!(
@@ -228,7 +237,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
         row.get::<_, Vec<u8>>(0)
     })?;
     db.execute(
-        "UPDATE workspace_meta SET value='11' WHERE key='schema_version'",
+        "UPDATE workspace_meta SET value='12' WHERE key='schema_version'",
         [],
     )?;
     assert!(Store::open_workspace(&path, root).is_err());
@@ -240,7 +249,7 @@ fn unsupported_schema_preserves_the_original_workspace() -> Result<()> {
             [],
             |row| row.get::<_, String>(0)
         )?,
-        "11"
+        "12"
     );
     assert_eq!(
         db.query_row("SELECT snapshot FROM workspace_state", [], |row| row

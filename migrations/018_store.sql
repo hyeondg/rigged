@@ -362,6 +362,6 @@ CREATE TRIGGER task_links_preserved BEFORE DELETE ON task_links BEGIN
     SELECT RAISE(ABORT, 'task links are immutable');
 END;
 
-PRAGMA user_version = 9;
+PRAGMA user_version = 10;
 
 COMMIT;

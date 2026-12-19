@@ -31,8 +31,8 @@
 //!
 //! let thread = project.primary();
 //! let delta = thread.deltas().first().ok_or_else(|| anyhow::anyhow!("missing publication"))?;
-//! assert_eq!(delta.transition().before, initial);
-//! assert_eq!(delta.transition().after, thread.current_frontiers());
+//! assert_eq!(delta.transition().before.frontiers(), &initial);
+//! assert_eq!(delta.transition().after.frontiers(), &thread.current_frontiers());
 //! assert!(thread.snapshot_at(&initial)?.documents().next().is_none());
 //! let view = thread.cached_snapshot()?.documents().next().ok_or_else(|| anyhow::anyhow!("missing file"))?;
 //! let pin = view.identifier();
@@ -103,14 +103,15 @@ pub use document::{Document, DocumentView, Edit};
 use mutation::{AppliedMutation, Claim, Mutation, MutationOrigin, Rename, TextChange};
 pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, Identifier,
-    OperationId, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, WorkspaceId,
+    OperationId, Publication, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, Version,
+    WorkspaceId,
 };
 pub use thread::{Delta, Thread, Transition};
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
 const MAX_SELECTION: usize = 64 * 1024;
-const FORMAT: &str = "teammates-thread-v2";
+const FORMAT: &str = "teammates-thread-v3";
 const MAPS: &[&str] = &[
     "identity",
     "documents",
@@ -294,6 +295,9 @@ impl Workspace {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !tx.table_exists(None, "workspace_meta")? {
             tx.execute_batch(include_str!("../../../migrations/019_workspace.sql"))?;
+            tx.execute_batch(include_str!(
+                "../../../migrations/021_thread_publications.sql"
+            ))?;
         }
         check_workspace_schema(&tx)?;
         let replica_id = match tx
@@ -337,6 +341,13 @@ impl Workspace {
                     &json!({"workspace_id":id,"format":FORMAT}),
                 )?;
                 doc.commit_with(CommitOptions::new().origin("teammates/meta"));
+                store::insert_publication(
+                    &tx,
+                    &Identifier::publication(
+                        Version::new(id.primary_thread_id(), doc.state_frontiers()),
+                        0,
+                    ),
+                )?;
                 tx.execute(
                     "INSERT INTO workspace_state(singleton,workspace_id,origin,snapshot,frontiers) VALUES (1,?1,?3,?2,?3)",
                     params![
@@ -514,10 +525,13 @@ impl ThreadView<'_> {
     /// The checkout validates the pin’s Thread ID and fork lineage.
     pub fn document_at(&self, pin: &Identifier<DocumentId>) -> Result<DocumentView> {
         anyhow::ensure!(
-            pin.thread_id == self.id(),
+            pin.version.thread_id == self.id(),
             "thread_mismatch: foreign document pin"
         );
-        self.document_view(&self.checkout(&pin.frontiers)?, &pin.uuid.to_string())
+        self.document_view(
+            &self.checkout(&pin.version.frontiers)?,
+            &pin.uuid.to_string(),
+        )
     }
 
     /// Visits each annotation as it appeared at `frontiers`.
@@ -871,7 +885,7 @@ impl WorkspaceSession<'_> {
         let before = self.doc.export(ExportMode::Snapshot)?;
         let before_frontiers = self.current_frontiers();
         ensure!(
-            &before_frontiers == self.last_publication(),
+            &before_frontiers == self.last_publication().frontiers(),
             "storage: Delta history differs from Thread head"
         );
         let before_vv = self.doc.oplog_vv();
@@ -888,7 +902,7 @@ impl WorkspaceSession<'_> {
                         observed: before_frontiers.clone(),
                         author: author(&input)?,
                     })?;
-                    applied.authored.after = self.current_frontiers();
+                    applied.authored.after = Version::new(self.id(), self.current_frontiers());
                 }
                 approval.validate_result(&applied.result)?;
             }
@@ -899,12 +913,12 @@ impl WorkspaceSession<'_> {
                 result = self.view().annotation_view(&self.doc, id)?;
             }
             let authored_frontiers = if method == Method::DocumentEditLocal {
-                Some(string(&record, "authored_frontiers")?)
+                Some(string(&record["authored"]["after"], "frontiers")?)
             } else {
                 None
             };
             let transition = delta.transition();
-            let after_frontiers = protocol::encode_frontiers(&transition.after);
+            let after_frontiers = protocol::encode_frontiers(transition.after.frontiers());
             if let Some(object) = result.as_object_mut() {
                 object.insert("frontiers".into(), json!(after_frontiers));
                 object.insert("delta_id".into(), json!(delta.id()));
@@ -920,7 +934,7 @@ impl WorkspaceSession<'_> {
                     &self.doc,
                     self.workspace_id,
                     self.id(),
-                    transition.after.clone(),
+                    transition.after.frontiers().clone(),
                     Some(&previous),
                     staged.as_ref(),
                     |id| match method {
@@ -935,9 +949,8 @@ impl WorkspaceSession<'_> {
             };
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
-            let position = self.deltas().len() + 1;
             let thread_id = self.id();
-            let before_frontiers = protocol::encode_frontiers(&transition.before);
+            let before_frontiers = protocol::encode_frontiers(transition.before.frontiers());
             let thread = self.id().to_string();
             let child_id = self.child_id();
             let tx = self
@@ -989,7 +1002,7 @@ impl WorkspaceSession<'_> {
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_frontiers,after_frontiers,update_bytes,created_at,branch_id) VALUES (?,?,?,?,?,?,?)",
                 params![op_id,method.as_str(),before_frontiers,after_frontiers,update,now(),child_id.map(|id| id.to_string())])?;
             let change = tx.last_insert_rowid();
-            history::append_delta(&tx, position, change, &delta, &record)?;
+            history::append_delta(&tx, change, &delta, &record)?;
             if let Some(approval) = approval {
                 approval.record(&tx, &op_id, &result)?;
             }
@@ -1071,7 +1084,7 @@ impl WorkspaceSession<'_> {
                 match change {
                     TextChange::Retire { base, operation } => {
                         let view = self.view().document_view(&self.doc, id)?;
-                        if view.frontiers != base || view.path_candidates.len() != 1 {
+                        if view.version.frontiers != base || view.path_candidates.len() != 1 {
                             bail!("stale_version: refresh before retiring")
                         }
                         insert_record(&self.doc, "retired", id, &json!({"op_id":operation}))?;
@@ -1151,8 +1164,8 @@ impl WorkspaceSession<'_> {
         Ok(AppliedMutation {
             result,
             authored: Transition {
-                before: base,
-                after: self.current_frontiers(),
+                before: Version::new(self.id(), base),
+                after: Version::new(self.id(), self.current_frontiers()),
             },
         })
     }
@@ -1300,7 +1313,10 @@ fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> 
     }
     validate_ids(value)?;
     match namespace {
-        "identity" => validate_ids(&value["parent"])?,
+        "identity" if key != "workspace" => {
+            serde_json::from_value::<Identifier<Publication>>(value["parent"].clone())
+                .context("storage: invalid fork parent")?;
+        }
         "annotations" => validate_ids(&value["original"])?,
         "bindings" => validate_ids(&value["target"])?,
         "operations" => {
@@ -1604,7 +1620,7 @@ impl ThreadView<'_> {
     fn document_view(&self, doc: &LoroDoc, id: &str) -> Result<DocumentView> {
         Ok(self
             .projected(doc, id)?
-            .view(self.id(), doc.state_frontiers()))
+            .view(Version::new(self.id(), doc.state_frontiers())))
     }
 }
 
@@ -1742,7 +1758,7 @@ mod tests {
         a.request(
             Method::AnnotationRebind,
             json!({"op_id":"10000000-0000-4000-8000-000000000001","annotation_id":annotation_id,
-            "document_id":id,"frontiers":protocol::encode_frontiers(&a.read(id).frontiers),"start":4,"end":7,"supersedes":[]}),
+            "document_id":id,"frontiers":protocol::encode_frontiers(&a.read(id).version.frontiers),"start":4,"end":7,"supersedes":[]}),
         );
         let before = a
             .workspace
@@ -1793,7 +1809,7 @@ mod tests {
         let resolved = a.request(
             Method::AnnotationRebind,
             json!({"annotation_id":annotation_id,"document_id":id,
-            "frontiers":protocol::encode_frontiers(&a.read(id).frontiers),"start":4,"end":7,"supersedes":["10000000-0000-4000-8000-000000000001","10000000-0000-4000-8000-000000000002"]}),
+            "frontiers":protocol::encode_frontiers(&a.read(id).version.frontiers),"start":4,"end":7,"supersedes":["10000000-0000-4000-8000-000000000001","10000000-0000-4000-8000-000000000002"]}),
         );
         assert_eq!(resolved["resolution"]["status"], "present_unchanged");
         assert_eq!(resolved["claims"].as_array().unwrap().len(), 3);

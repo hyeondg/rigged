@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use protocol::ThreadId;
+use protocol::{Identifier, Publication, ThreadId, Version};
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
@@ -29,26 +29,43 @@ impl StagedFork {
         let id = self.receipt["thread_id"]
             .as_str()
             .context("missing fork thread_id")?;
-        let parent = self.receipt["parent"]["thread_id"]
-            .as_str()
-            .context("missing parent thread_id")?;
-        let parent_delta = match self.receipt["parent"].get("delta_id") {
-            Some(Value::Null) => None,
-            Some(Value::String(id)) => Some(id),
-            _ => anyhow::bail!("missing parent Delta"),
-        };
+        let parent: Identifier<Publication> =
+            serde_json::from_value(self.receipt["parent"].clone())?;
+        let parent_id = parent.thread_id().to_string();
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_publications
+             WHERE thread_id=? AND revision=? AND publication_id=? AND frontiers=?)",
+            params![
+                parent_id,
+                i64::try_from(parent.revision())?,
+                parent.uuid.to_string(),
+                protocol::encode_frontiers(parent.frontiers())
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(matches, "storage: fork parent is not a publication");
         let origin = self.receipt["frontiers"]
             .as_str()
             .context("missing fork frontiers")?;
-        ThreadId::parse(id, "thread_id")?;
-        protocol::decode_frontiers(origin)?;
+        let child = Identifier::publication(
+            Version::new(
+                ThreadId::parse(id, "thread_id")?,
+                protocol::decode_frontiers(origin)?,
+            ),
+            0,
+        );
+        anyhow::ensure!(
+            self.receipt["origin"] == serde_json::to_value(&child)?,
+            "storage: inconsistent child origin"
+        );
+        insert_publication(tx, &child)?;
         let workspace = self.receipt["workspace_id"]
             .as_str()
             .context("missing fork workspace_id")?;
         tx.execute(
-            "INSERT INTO thread_forks(thread_id,workspace_id,parent_id,parent_delta_id,origin,op_id,fingerprint,receipt)
+            "INSERT INTO thread_forks(thread_id,workspace_id,parent_id,parent_publication_id,origin,op_id,fingerprint,receipt)
              VALUES(?,?,?,?,?,?,?,?)",
-            params![id,workspace,parent,parent_delta,origin,operation,fingerprint,serde_json::to_string(&self.receipt)?])?;
+            params![id,workspace,parent_id,parent.uuid.to_string(),origin,operation,fingerprint,serde_json::to_string(&self.receipt)?])?;
         tx.execute(
             "INSERT INTO thread_heads VALUES(?,?,?)",
             params![id, origin, self.snapshot],
@@ -72,4 +89,13 @@ impl StagedFork {
         )?;
         Ok(())
     }
+}
+
+/// Inserted in the same transaction as the origin or Delta that establishes it.
+pub fn insert_publication(tx: &Transaction<'_>, pin: &Identifier<Publication>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO thread_publications(thread_id,revision,publication_id,frontiers) VALUES (?,?,?,?)",
+        params![pin.thread_id().to_string(),i64::try_from(pin.revision())?,pin.uuid.to_string(),protocol::encode_frontiers(pin.frontiers())],
+    )?;
+    Ok(())
 }

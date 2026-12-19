@@ -148,7 +148,10 @@ impl Service {
                 protocol::ThreadId::parse(string(child.receipt(), "thread_id")?, "thread_id")?,
                 protocol::decode_frontiers(string(child.receipt(), "frontiers")?)?,
             ),
-            None => (document.thread_id, document.frontiers.clone()),
+            None => (
+                document.version.thread_id,
+                document.version.frontiers.clone(),
+            ),
         };
         Ok(store::WorkspaceCapture {
             document_id: document.id,

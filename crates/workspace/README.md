@@ -47,10 +47,10 @@ fn read_selection(project: &mut Workspace) -> anyhow::Result<()> {
 }
 ```
 
-[DocumentView](src/document.rs) holds an `Arc<Document>`, a `ThreadId` and Loro `Frontiers`.
+[DocumentView](src/document.rs) holds an `Arc<Document>` and a scoped `Version`.
 Cloning a view shares the buffer. Keeping only `Identifier<DocumentId>`
 lets the buffer go and retains a way to reopen it while history is available.
-Use `pin.thread_id` for routing. A path can be
+Use `pin.version.thread_id` for routing. A path can be
 renamed, disputed or reused after retirement.
 
 ## Choosing a view of history
@@ -66,10 +66,25 @@ renamed, disputed or reused after retirement.
 | Which files can be addressed by path? | `unambiguous_documents` | Use `documents` to include disputed and retired items. |
 
 [WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
-primary Thread UUID. A [Thread](src/thread.rs) stores `id: ThreadId` once.
-The Thread ID scopes its `origin: Frontiers` and both endpoints of
-every local Delta. Deterministic Delta IDs use this Thread ID and the
-operation key.
+primary Thread UUID. A [Thread](src/thread.rs) derives its ID from its
+immutable origin. The origin, parent and Delta endpoints are all
+`Identifier<Publication>` values. Each identifies one vertex. A `DeltaId`
+identifies the edge produced by one admitted operation.
+
+### Publication invariants
+
+- `Version` scopes Loro frontiers to one Thread. Detached authorship and
+  selective undo use `Transition<Version>` and have no publication ordinal.
+- `Identifier<Publication>` pairs a deterministic UUID with the checkout
+  and its Thread-local `u64` revision. The UUID derives from the Thread
+  and canonical frontiers. `Thread::validate_publication` checks the entire
+  pin at the claimed revision, including both the UUID and the frontiers.
+- Revision zero follows the identity marker. Each Delta advances exactly
+  one revision and strictly advances Loro causality. Metadata writes count.
+  An exact retry reuses the original receipt and creates no vertex.
+- A fork pins the parent publication, then creates its own origin. Ancestor
+  revisions never enter the child's local numbering. Content positions,
+  paginated sequences and scheduler cursors have separate meanings.
 
 `Thread::origin()` identifies the checkout immediately after the workspace
 identity or child fork marker commits. The live `LoroDoc` retains the
@@ -85,7 +100,7 @@ previous local head to the new publication.
 
 B0, B1 and B2 stand for opaque versions on the same child. The parent
 checkout lives on a different Thread. Forking from B0 therefore links
-the new child to B with a null parent Delta. At B2, `snapshot_at(&B2)`
+the new child to B’s revision-zero publication. At B2, `snapshot_at(B2.frontiers())`
 returns the B1 content. Use B2 as the current revision for write
 preconditions. A document read at B2 carries B2 even if it shares B1's buffer.
 
@@ -97,11 +112,10 @@ has no Delta. `Thread::parent()` encodes the entire edge.
 | Parent link | Meaning |
 | --- | --- |
 | `None` | Primary Thread |
-| `Some((parent, None))` | Child at its parent's initial checkout |
-| `Some((parent, Some(delta)))` | Child immediately after that local parent Delta |
+| `Some(pin)` with `pin.revision() == 0` | Parent origin, including any inherited history |
+| `Some(pin)` with `pin.revision() == n` for positive `n` | Parent after its first `n` local Deltas |
 
-The middle case also covers a parent with inherited history and no local
-writes. The parent may advance later without changing any child's prefix.
+The parent may advance later without changing any child's prefix.
 
 [WorkspaceStore](src/workspace.rs) owns the SQLite connection. For writes,
 `Workspace::edit_primary()` or `Workspace::select(id)` borrows the store and
@@ -123,13 +137,14 @@ history for document checkout.
 inherits three Deltas and publishes two, its local positions 1 and 2 appear
 at sequences 4 and 5 in `thread.history`. `thread.read` reports
 `inherited_through = 3` and `through = 5`. Pass `after = 3` to read just
-the two child Deltas. Each item carries its publishing `thread_id` (also
-returned as `origin_thread_id`) and its own frontiers.
+the two child Deltas. Each endpoint retains its original publishing Thread,
+local revision, UUID and frontiers.
 
 ## What a Delta records
 
-[Delta::transition()](src/thread.rs) borrows a `Transition { before, after }`.
-Both endpoints are Loro frontiers scoped to the publishing Thread. The first
+[Delta::transition()](src/thread.rs) borrows a
+`Transition<Identifier<Publication>>`. Both endpoints belong to one Thread.
+The first
 local transition starts at `Thread::origin()`. Every subsequent transition
 starts at the preceding local transition's `after`. Its result includes
 the owner's operation record, even when the files and annotations are unchanged.
@@ -147,12 +162,10 @@ Use `transition().before` to inspect the previous publication.
 `Thread::previous_frontiers` walks the content index and can skip service
 records. Use `transition().after` to reopen the published result.
 
-`Delta::thread_id()` identifies the publishing Thread. `Delta::parent_delta_id()`
-identifies the preceding publication in visible history, including service
-records. Only the first entry of the entire visible history has no parent.
-If A publishes D, B forks at D and C forks at B’s origin, C’s first local
-Delta points to D. Its `before_frontiers` still identifies C’s own origin.
-Later publications on A or B cannot change that link.
+Use `transition().after.thread_id()` for the publishing Thread. If A
+publishes D, B forks at D's result and C forks at B's origin, C's first
+local Delta starts at C's origin. The two parent pins preserve the path
+back to D. A history page boundary cannot change these endpoints.
 
 An offline edit follows the last admitted publication even when its author
 worked from an older checkout. An integration follows the destination Thread’s
@@ -165,10 +178,10 @@ identifies four checkouts.
 
 | History field | Text | Source |
 | --- | --- | --- |
-| `base_frontiers` | `ab` | The operation record identifies the source VS Code edited. |
-| `authored_frontiers` | `abV` | The operation record captures the result before reconciliation. |
-| `before_frontiers` | `aNb` | The preceding publication includes Neovim's edit. |
-| `after_frontiers` | `aNbV` | The published checkout at `delta.transition().after` includes both edits and the operation record. |
+| `authored.before.frontiers` | `ab` | The operation record identifies the source VS Code edited. |
+| `authored.after.frontiers` | `abV` | The operation record captures the result before reconciliation. |
+| `transition.before.version.frontiers` | `aNb` | The preceding publication includes Neovim's edit. |
+| `transition.after.version.frontiers` | `aNbV` | The published checkout at `delta.transition().after` includes both edits and the operation record. |
 
 ## Finding content changes
 
@@ -241,8 +254,8 @@ Follow `Workspace::request` and `WorkspaceSession::admit` in
    changed Loro state from the checkpoint. Restoration can reset ephemeral
    undo stacks.
 
-SQLite stores `AppliedMutation::authored` as `base_frontiers` and
-`authored_frontiers` in `thread_deltas.metadata`. The operation record
+SQLite stores `AppliedMutation::authored` as a `Transition<Version>`
+in the `authored` field of `thread_deltas.metadata`. The operation record
 cannot contain the version of its own commit. The linked `workspace_changes`
 row supplies `before_frontiers` and `after_frontiers` for the publication.
 Content positions exist only in memory and survive projection cache eviction.
@@ -270,7 +283,7 @@ against that client's saved chain on the same Thread and document.
 
 Use [coordinates](../coordinates/README.md) for all byte ranges. Selective
 undo is scoped to client and document. Each client stack stores a separate
-`Transition` from the current head to the merged text before the owner
+`Transition<Version>` from the current head to the merged text before the owner
 commits metadata. Undo computes the inverse from `after` to `before`,
 transforms it over intervening changes, and records the applied transition
 for redo. Inverting the full Delta would also undo its operation record.

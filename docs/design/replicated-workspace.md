@@ -75,8 +75,7 @@ therefore pin a single retained project frontier.
 ```rust
 struct DocumentView {
     document: Arc<Document>,
-    thread_id: ThreadId,
-    frontiers: Frontiers,
+    version: Version,
 }
 ```
 
@@ -131,6 +130,7 @@ workspace_state or thread_heads: native snapshot and current frontier
 thread_deltas:     local position, Delta ID, metadata and publication link
 workspace_changes: operation ID, method, before/after frontiers, native update
 workspace_receipts: operation ID, canonical request fingerprint, exact result
+thread_publications: immutable UUID, Thread, local revision and causal frontiers
 workspace_views:   retained observed frontiers
 ```
 
@@ -139,7 +139,7 @@ checkpoint; a retry with the same ID and parameters returns the durable receipt.
 The same ID with different parameters fails.
 
 Each Thread owns only its local Deltas. The workspace store persists one
-Delta per mutation. A fork records the parent Thread and optional Delta,
+Delta per mutation. A fork pins the parent publication and creates a new origin,
 then begins with an empty log. See [Thread history](teammates.md#snapshots-on-one-thread).
 
 For example, an editor queues an insertion at the end of `abc` while another

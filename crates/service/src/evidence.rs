@@ -51,8 +51,7 @@ pub fn prepare(
             .context("invalid_params: malformed language query")?;
         let document = thread.document_at(&Identifier {
             uuid: query.document_id,
-            thread_id: thread.id(),
-            frontiers: query.frontiers.clone(),
+            version: protocol::Version::new(thread.id(), query.frontiers.clone()),
         })?;
         ensure!(
             !document.retired,
@@ -65,7 +64,7 @@ pub fn prepare(
             return Ok(ready(result));
         }
         ensure!(method.is_lsp(), "unknown_method: expected language request");
-        json!({"frontiers":protocol::encode_frontiers(&document.frontiers), "thread_id":thread.id(),
+        json!({"frontiers":protocol::encode_frontiers(&document.version.frontiers), "thread_id":thread.id(),
             "root":{"document_id":document.id, "document_hash":document.content_hash, "path":document.path,
                     "start":range.start, "end":range.end}})
     };
@@ -145,8 +144,10 @@ fn syntax(
     range: ByteRange,
     semantics: &SemanticIndex,
 ) -> Result<Value> {
-    let snapshot =
-        document.language_snapshot(semantics, &protocol::encode_frontiers(&document.frontiers))?;
+    let snapshot = document.language_snapshot(
+        semantics,
+        &protocol::encode_frontiers(&document.version.frontiers),
+    )?;
     let parsed = snapshot.syntax();
     if query.offset.unwrap_or(0) > 0 || query.parser_fingerprint.is_some() {
         ensure!(
@@ -156,7 +157,7 @@ fn syntax(
         );
     }
     let mut result = json!({
-        "document_id":document.id, "frontiers":protocol::encode_frontiers(&document.frontiers), "path":document.path,
+        "document_id":document.id, "frontiers":protocol::encode_frontiers(&document.version.frontiers), "path":document.path,
         "content_hash":document.content_hash,"range":range,"language":parsed.language,
         "parser_fingerprint":parsed.parser_fingerprint, "index_status":parsed.index_status,
         "coverage":parsed.coverage, "has_error":parsed.has_error, "missing_nodes":parsed.missing_nodes,

@@ -47,10 +47,17 @@ the protocol reference together.
 [identity.rs](src/identity.rs) accepts canonical lowercase, hyphenated,
 non-nil UUID strings. Each registered type derives repeatable IDs using
 a domain and key. Keep the domain stable when reconstructing existing records.
-A document pin has three fields, `uuid`, `thread_id` and `frontiers`.
-An endpoint can use `document_id` for the entity or select a Thread once
-for an entire request. Each Delta identifies its publishing Thread separately
-from its Loro `Frontiers`, which have no UUID prefix.
+`Identifier<Id>` pairs a registered UUID with its associated version.
+A document pin contains `uuid: DocumentId` and `version: Version`. The
+version holds `thread_id` and `frontiers`. Detached checkouts can carry
+this pair without appearing in the publication log.
+
+`Identifier<Publication>` carries a UUID and a `PublishedVersion`. This
+wraps the checkout with a `u64` revision, flattened into one `version`
+object on the wire. The UUID derives from the domain `publication` and
+the UTF-8 key `<thread UUID>/<canonical base64 frontiers>`. The ordinal
+is verified against the log independently. Deserialization validates shape
+and encoding. Only the workspace can establish that a pin was admitted.
 
 `encode_frontiers` produces standard base64 of Loro's canonical encoding.
 `decode_frontiers` rejects malformed and noncanonical data. Decoding cannot
@@ -58,11 +65,10 @@ establish Thread membership. The [workspace](../workspace/README.md)
 checks the selected Thread's origin, fork markers and retained history.
 Only published frontiers can select a fork point or a Memory view.
 
-The immutable `origin` in a `thread.ancestry` item equals the child's
-`frontiers` at creation. Use `parent.thread_id` with `parent.frontiers`
-to reopen the parent checkout. Each history item carries `thread_id` (also
-returned as `origin_thread_id`) for citations. Its `parent_delta_id` links
-to the preceding visible publication, including across a fork or page boundary.
+Each `thread.ancestry` item identifies the child origin and its parent
+publication. History entries carry `transition.before` and `transition.after`
+pins. A child's first local transition starts at its own origin. Follow
+the parent pin to cross a fork, including one at revision zero.
 Lexical ordering of base64 strings cannot establish causal order.
 
 ## Identifier registry
@@ -92,7 +98,8 @@ provider call IDs and request correlation strings follow their own protocols.
 | `DocumentId` | Document across renames, also exposed as `file_id` |
 | `AnnotationId` | Anchored annotation (`annotation_id` in Delta history, `discussion_id` in memory search) |
 | `ActorId` | Human or agent identity, including an agent's parent |
-| `DeltaId` | Publication derived from the Thread and admitted operation |
+| `DeltaId` | Edge derived from the Thread and admitted operation |
+| `Publication` | A single admitted Thread checkout, including revision zero. |
 | `RunId` | Agent execution, including parent and child execution references |
 | `TaskId` | Assignment or task spanning execution attempts |
 | `ClientId` | Enrolled editor or automation client instance |

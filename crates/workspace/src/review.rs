@@ -134,7 +134,7 @@ impl WorkspaceSession<'_> {
             workspace_id: self.store.workspace_id,
             thread_id: self.id(),
             document_id: document.id,
-            frontiers: document.frontiers.clone(),
+            frontiers: document.version.frontiers.clone(),
             path: document.path.clone(),
             content_hash: document.content_hash.clone(),
             actor: self.store.agent_actor(agent, Some(name)),

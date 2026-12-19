@@ -33,7 +33,7 @@ A reviewer asks, “Why did we stop retrying a cancelled request?” Use this as
 | **Teammate** | A configured AI Agent Actor with an accountable Human, role, instructions, skills, allowed resources and ongoing responsibilities. | Survives individual tasks. A configuration change creates a revision. |
 | **Workspace** | `WorkspaceId` names a collection of directory roots containing text files. A `RootId` identifies each logical root. | Local absolute paths are bindings on one machine. |
 | **File** | `FileId` names a logical file incarnation. Reuse the existing `document_id`. Resolve `(RootId, relative_path)` at a version. | Rename preserves identity. Retire and recreate allocates another ID. |
-| **Thread** | A `ThreadId` names one edge of the tree, a linear sequence of local Deltas. A child pins its parent by Thread ID and optional Delta ID. | The primary starts at the workspace origin. Each child has one pinned parent. |
+| **Thread** | A `ThreadId` names one edge of the tree, a linear sequence of local Deltas. A child pins one parent publication by UUID and published version. | The primary starts at the workspace origin. Each child has one pinned parent. |
 | **ThreadSnapshot** | A node on one Thread, identified by its scoped content version. Each node after the first has one predecessor on the same Thread. | A file or annotation change advances the sequence. Retained nodes can be reopened. |
 | **Discussion** | `DiscussionId` is the existing `annotation_id`. A Discussion anchors comments and replies to evidence inside a Thread. | Keeps the original selection and later binding claims. |
 | **Worktree** | `(ThreadId, RootId)` selects a logical directory view inside the Thread. | Follows its Thread or resolves at a pinned version. |
@@ -74,9 +74,9 @@ millisecond ties and invalidates stale pages. Listing reads the metadata
 index and looks up the direct parent in `thread_forks` by child ID.
 
 [Staging a fork](../../crates/workspace/src/thread.rs) verifies a published
-parent checkout. The Thread finds the local Delta ending at the requested
-version, or uses `None` at the parent’s origin. Loro forks there and commits
-a marker carrying the parent Thread ID and that optional Delta ID.
+parent checkout. The Thread resolves its publication pin, including
+revision zero. Loro forks there and commits a marker that records the pin.
+The marker creates a distinct child origin at local revision zero.
 [Persistence](../../crates/store/src/fork.rs) writes the edge, child snapshot,
 initial view and receipt atomically. A dependent run can share that transaction.
 A retry returns the original receipt even if either head has advanced.
@@ -89,7 +89,7 @@ causal history, so snapshot creation can scale with the parent document.
 
 [Thread queries](../../crates/workspace/src/thread.rs) walk the parent links.
 Each step checks that the parent's creation ordinal precedes the child's.
-A null Delta contributes zero local rows, but the walk continues through
+A revision-zero pin contributes zero local rows, but the walk continues through
 that parent's own link. The owner orders the ranges from root to child and
 reads only rows overlapping the page. Memory uses the same ranges for replay
 and citation validation. A metadata query opens no ancestor documents.
@@ -111,7 +111,7 @@ local Deltas, undo state and a derived index of content positions.
 The last indexed Delta selects the content frontier. An empty index
 selects the Thread origin.
 The [ThreadSnapshot](../../crates/workspace/src/projection.rs) at that
-frontier can be reconstructed from the Loro document. The Thread stores its routing UUID once. Its immutable `origin` contains only Loro frontiers.
+frontier can be reconstructed from the Loro document. The Thread derives its routing UUID from its immutable `origin` publication.
 In this example the child’s origin is C0 and its parent
 link identifies P2. Solid arrows show local snapshot order. The dashed link records ancestry. The child origin has
 no local predecessor. Follow the immutable parent pin to continue traversal.
@@ -139,9 +139,9 @@ all file contents agree. Looking up B2 on C must fail the lower-bound check desp
 
 | Priority | Invariant and change | Risk |
 | --- | --- | --- |
-| P0 | Store `id: ThreadId` once per Thread. `stage_fork` creates the UUID and `persist` validates the origin before writing the head. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
-| P0 | Keep `parent_id` and `parent_delta_id` together on the fork. Staging writes the parent ID and optional Delta ID into the native marker and SQL receipt. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
-| P0 | Capture `origin: Frontiers` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. A Thread ID check alone admits relabelled frontiers. |
+| P0 | Derive the Thread ID from the origin pin. `stage_fork` creates the UUID and `persist` validates the origin before writing the head. [Publication](../../crates/workspace/src/workspace.rs) checks the previous revision on both primary and child writes and scopes child writes by ID. [Offline edits](../../crates/workspace/src/crdt.rs), receipts and change streams use the same separation. | Sharing a namespace can replay another child's receipt, advance the wrong cursor or overwrite a newer head. |
+| P0 | Bind `parent_id` to `parent_publication_id` with a composite foreign key. The marker and receipt carry the complete pin. [Integration](../../crates/workspace/src/integration.rs) verifies the direct target and reads the base document at that exact version. | Substituting the live parent head loses the evidence needed to detect overlapping edits. |
+| P0 | Capture `origin: Identifier<Publication>` after the marker commit. Restore checks that the parent frontier strictly precedes it and that it precedes or equals the selected child frontier. Historical reads check the native identity map and child lower bound. | Inherited operations can reconstruct states that predate the child. A Thread ID check alone admits relabelled frontiers. |
 | P0 | Derive `inherited_through` from the local log ranges at the pinned ancestor checkouts. A child stores only its direct parent link. | A later parent edit must stay out of a child. A global sequence includes unrelated Threads. |
 | P1 | Consolidate edge decoding in `parent_of`. Parent ordinals decrease toward the primary. On first load, `validate_lineage` checks every native marker against the stored edge and rejects missing or extra markers before caching. | A cold load reads one edge per generation. It opens no ancestor snapshots. Previously tolerated inconsistent snapshots can now fail to open. |
 | P1 | Keep the transaction boundary. `fork_thread` checks the operation fingerprint and replays an existing receipt before resolving an omitted version. `StagedFork::persist` lets a caller publish a dependent run and its fork atomically. | Re-resolving the head on retry can create a second fork at a different base. Separate commits can leave a partial run. |
@@ -155,7 +155,7 @@ all file contents agree. Looking up B2 on C must fail the lower-bound check desp
 | Page through Deltas | Pass the `thread_id` and `stream_id` from `thread.read` to `thread.history`. Preserve `through` and pass each `next` as `after`. `WorkspaceSession::cursor` is for workspace change delivery, a separate sequence. |
 | Create a child | Send `thread.fork` with a stable `op_id`, the desired parent `thread_id` and optionally the published `frontiers`. Omitting the parent selects the primary. `Thread::stage_fork` only prepares a transaction participant. |
 | Open state | `Workspace::primary()`, `thread(id)` and `child(id)` return a `ThreadView`. Use `edit_primary()` or `select(id)` for a write session. `WorkspaceSession::request_child` dispatches a supported operation on a bound child. |
-| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` returns the direct parent ID and optional Delta ID, or `None` for the primary. |
+| Inspect ancestry | `Thread::id()` identifies the selected Thread. `parent()` returns the direct parent publication, or `None` for the primary. |
 | Walk snapshots | Start at `Thread::head_frontiers()`. Use `Thread::snapshot()` for an independent reconstruction or `ThreadView::cached_snapshot()` for a shared snapshot. Resolve each `Thread::previous_frontiers(&frontiers)` with `Thread::snapshot_at(&frontiers)` until the origin. A service-only revision resolves to the preceding content node. Detached edits are excluded. |
 | Inspect a node | `ThreadSnapshot::documents()` includes retired and disputed documents. `unambiguous_documents()` selects active files with unique paths. `annotation_bindings()` yields active file and annotation pairs. |
 | Read an exact revision | Use `Thread::current_frontiers()` for receipts and write preconditions. `ThreadView::document(id, frontiers)` and `documents(frontiers)` take an optional revision and return [DocumentView](../../crates/workspace/src/document.rs) values. Pass `None` for the latest revision. Save `view.identifier()` and reopen it with `thread.document_at(&pin)`. `ThreadView::annotations_in` takes the view's version and a UTF-8 byte range. |
@@ -176,25 +176,47 @@ Each admitted workspace mutation produces one immutable [Delta](../../crates/wor
 The Thread owns a linear sequence of these records. Its Loro document retains
 the operations needed to reconstruct each checkout.
 
-```rust
-struct Transition {
-    before: Frontiers,
-    after: Frontiers,
-}
-
-struct Delta {
-    delta_id: DeltaId,
-    thread_id: ThreadId,
-    parent_delta_id: Option<DeltaId>,
-    method: Method,
-    actor: Option<Actor>,
-    run_id: Option<RunId>,
-    task_id: Option<TaskId>,
-    file_id: Option<DocumentId>,
-    annotation_id: Option<AnnotationId>,
-    transition: Transition,
-}
+```mermaid
+classDiagram
+    class Thread {
+        Identifier~Publication~ origin
+        Identifier~Publication~ parent
+        Vec~Delta~ deltas
+    }
+    class Delta {
+        DeltaId delta_id
+        Transition transition
+    }
+    class Transition~T~ {
+        T before
+        T after
+    }
+    class Identifier~Id~ {
+        Id uuid
+        IdVersion version
+    }
+    class PublishedVersion {
+        Version checkout
+        u64 revision
+    }
+    class Version {
+        ThreadId thread_id
+        Frontiers frontiers
+    }
+    Thread "1" *-- "0..*" Delta : local log
+    Thread --> Identifier : origin and optional parent
+    Delta *-- Transition : publication endpoints
+    Transition --> Identifier : before and after
+    Identifier --> PublishedVersion : Publication
+    Identifier --> Version : DocumentId
+    PublishedVersion *-- Version
 ```
+
+`Identifier<Publication>` uses the registered UUID type `Publication`
+and its associated `PublishedVersion`. The publication UUID derives from
+the Thread ID and canonical frontiers. The Thread validates the local
+revision independently. An origin has its own UUID even though no Delta
+created it. A document pin carries a `Version` directly.
 
 Each Delta retains the owner's head before admission and the published
 state after reconciliation and the operation commit. The same Rust type
@@ -206,11 +228,12 @@ represents three intervals with different endpoints.
 | `AppliedMutation.authored` | Source checkout used for the command | Author's result before publication |
 | `ClientUndoHistory` | Head before the text operation | Merged text before the operation record |
 
-The publishing `thread_id` remains stable in every descendant. The
-`parent_delta_id` links to the previous local publication or, for the first
-local entry, to the last inherited publication. It is absent only when the
-visible prefix is empty. The first local checkout still starts from the
-Thread origin, which includes the child's fork marker.
+A Delta contains `Transition<Identifier<Publication>>`. Both endpoints
+belong to the same Thread and advance from revision `n` to `n + 1`.
+The initial vertex includes the child marker. Traverse the parent pin
+to cross a fork. Authored and undo intervals use `Transition<Version>`,
+since their endpoints can be private or intermediate states.
+
 The Thread stores zero-based positions of content publications in
 `content_positions`. The owner inspects the Loro containers touched between
 the previous and current publication. Opening a file for the first time
@@ -222,7 +245,7 @@ Restoration repeats the same container check for every adjacent pair of
 checkouts. Each child rebuilds its index from its own origin. A failed
 transaction or an exact retry adds nothing to either vector.
 
-The durable operation record retains `base_frontiers` and `authored_frontiers`.
+The durable operation record retains `authored.before` and `authored.after`.
 Restoration checks two independent causal relationships before appending each
 Delta to the in-memory log.
 
@@ -234,7 +257,7 @@ Delta to the in-memory log.
 - Derive one `DeltaId` from the Thread ID and operation key per committed mutation. The durable receipt identifies the Delta and its resulting version.
 - Keep `op_id` for idempotent admission. Qualify it with the authenticated writer, client journal and Thread. Bind it to a canonical fingerprint of public intent. A lost acknowledgement returns the stored receipt. Reuse with different input fails.
 - Scope each checkout to the originating Thread. Resolve an offline edit's `previous_op` through its client and document chain in `shared_operations`. Return the author's source and result through `thread.history`.
-- Use an initial seed record per file with retained bytes or a verified retrievable blob, content hash, encoding and optional Git OID. A root seed has no predecessor and is stored in the genesis record outside the ordinary Delta stream. A fork pins the parent Thread and optional local Delta and commits a new marker. Subsequent writes use the child ID and its own frontiers.
+- Use an initial seed record per file with retained bytes or a verified retrievable blob, content hash, encoding and optional Git OID. A root seed has no predecessor and is stored in the genesis record outside the ordinary Delta stream. A fork pins the parent publication and commits a new marker. Subsequent writes use the child ID and its own frontiers.
 - A causal predecessor, an explicit reason and a search correlation are different evidence. A message can motivate an edit even if many other changes were visible. Use an explicit evidence link to record that relationship. Never infer causation from a timestamp, similarity score or SQLite sequence.
 
 ### Admission and convergence
@@ -664,7 +687,7 @@ Keep Loro, SQLite and the existing serialized owner. Use separate tables for imm
 | Relation | Key or constraint | Contents and recovery |
 | --- | --- | --- |
 | `actors`, `actor_revisions` | Actor ID and unique revision | Stable identity and immutable role revisions. Keep personal credentials out of replicated facts. |
-| `workspace_state`, `thread_forks` | Unique child, existing parent and optional local Delta | Genesis, ancestry and seed references. No reparenting or cycles. |
+| `workspace_state`, `thread_forks` | Unique child and an existing parent publication | Genesis, ancestry and seed references. No reparenting or cycles. |
 | `thread_state`, `thread_views` | Thread ID, then Thread ID with frontier | Mutable latest checkpoint and retained historical views. Validate scope on every decode. |
 | `thread_deltas` | Unique Delta ID, unique publication and unique local position per Thread | Actor, method, base and authored versions, and entity references. |
 | `thread_operations` | Unique qualified operation ID and branch-scoped client chain | Fingerprint, receipt and authored version for offline retries. Prevent sequence reuse across clients. |
@@ -682,7 +705,7 @@ Treat native Loro history as authoritative for file contents and shared records.
 
 The [store](../../crates/store/README.md#opening-a-database) checks the SQLite
 and workspace versions separately. Back up the stopped database and editor
-journals before upgrading. Workspace schema 12 requires a new database and journals. Opening a database must never dispatch agent requests.
+journals before upgrading. Workspace schema 13 requires a new database and journals. Opening a database must never dispatch agent requests.
 
 
 ### Synchronization and editor experience

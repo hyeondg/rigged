@@ -91,8 +91,8 @@ function M.thread_history(head, ancestry, history)
     table.insert(lines, 'Primary thread')
   end
   for _, edge in ipairs(ancestry.items) do
-    table.insert(lines, 'Parent ' .. edge.parent.thread_id)
-    table.insert(lines, '  Fork point ' .. edge.parent.frontiers)
+    table.insert(lines, 'Parent ' .. edge.parent.version.thread_id)
+    table.insert(lines, '  Fork point ' .. edge.parent.version.frontiers)
     table.insert(lines, '  Inherited changes ' .. edge.inherited_through)
   end
   if not ancestry.done then
@@ -104,7 +104,7 @@ function M.thread_history(head, ancestry, history)
   end
   for index = #history.items, 1, -1 do
     local item = history.items[index]
-    local origin = item.inherited and ('  · inherited from ' .. item.origin_thread_id) or ''
+    local origin = item.inherited and ('  · inherited from ' .. item.transition.after.version.thread_id) or ''
     table.insert(lines, '#' .. item.sequence .. '  ' .. item.method .. origin)
     table.insert(lines, '  ' .. item.delta_id)
   end

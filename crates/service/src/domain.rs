@@ -193,7 +193,7 @@ impl Projection<'_> {
         self.semantics.extract(
             &document.id.to_string(),
             document.path_str()?,
-            &protocol::encode_frontiers(&document.frontiers),
+            &protocol::encode_frontiers(&document.version.frontiers),
             &document.text(),
         )
     }

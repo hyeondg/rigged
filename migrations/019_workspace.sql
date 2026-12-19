@@ -83,6 +83,7 @@ CREATE TABLE thread_deltas (
     delta_id TEXT NOT NULL UNIQUE,
     change_sequence INTEGER NOT NULL UNIQUE REFERENCES workspace_changes(sequence),
     metadata TEXT NOT NULL CHECK (json_valid(metadata)),
+    FOREIGN KEY(thread_id, position) REFERENCES thread_publications(thread_id, revision),
     UNIQUE(thread_id, delta_id)
 );
 
@@ -91,12 +92,12 @@ CREATE TABLE thread_forks (
     thread_id TEXT NOT NULL UNIQUE,
     workspace_id TEXT NOT NULL,
     parent_id TEXT NOT NULL,
-    parent_delta_id TEXT,
+    parent_publication_id TEXT NOT NULL,
     origin TEXT NOT NULL,
     op_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     receipt TEXT NOT NULL CHECK (json_valid(receipt)),
-    FOREIGN KEY(parent_id, parent_delta_id) REFERENCES thread_deltas(thread_id, delta_id),
+    FOREIGN KEY(parent_id, parent_publication_id) REFERENCES thread_publications(thread_id, publication_id),
     UNIQUE(parent_id, op_id)
 );
 
@@ -202,5 +203,3 @@ CREATE TRIGGER update_thread_metadata AFTER INSERT ON workspace_changes BEGIN
     WHERE branch_id IS NEW.branch_id;
     SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'missing thread metadata') END;
 END;
-
-INSERT INTO workspace_meta(key,value) VALUES ('schema_version','12');

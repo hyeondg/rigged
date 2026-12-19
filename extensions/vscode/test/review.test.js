@@ -178,7 +178,14 @@ test("thread history pins the tail and shows the original fork point without swi
             done: true,
             items: [
               {
-                parent: { thread_id: "parent", frontiers: "base" },
+                parent: {
+                  version: {
+                    thread_id: "parent",
+                    frontiers: "base",
+                    revision: 2,
+                  },
+                  uuid: "fork-point",
+                },
                 inherited_through: 89,
               },
             ],
@@ -193,7 +200,7 @@ test("thread history pins the tail and shows the original fork point without swi
                 sequence: 89,
                 method: "document.open",
                 inherited: true,
-                origin_thread_id: "parent",
+                transition: { after: { version: { thread_id: "parent" } } },
                 delta_id: "old",
               },
               {

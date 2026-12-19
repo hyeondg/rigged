@@ -8,8 +8,8 @@ use super::*;
 
 #[derive(Default)]
 struct ClientUndoHistory {
-    undo: VecDeque<Transition>,
-    redo: VecDeque<Transition>,
+    undo: VecDeque<Transition<Version>>,
+    redo: VecDeque<Transition<Version>>,
 }
 
 #[derive(Default)]
@@ -19,7 +19,7 @@ pub(super) struct UndoState {
 }
 
 impl UndoState {
-    fn record(&mut self, key: (ClientId, DocumentId), transition: Transition) {
+    fn record(&mut self, key: (ClientId, DocumentId), transition: Transition<Version>) {
         if self.clients.len() >= 128 && !self.clients.contains_key(&key) {
             self.clients.pop_first();
         }
@@ -88,7 +88,8 @@ impl WorkspaceSession<'_> {
         coordinates::initialize(&self.doc.get_text(text_root(&id)), &text)?;
         self.doc
             .commit_with(CommitOptions::new().origin("teammates/meta"));
-        let mut value = serde_json::to_value(document.view(self.id(), self.current_frontiers()))?;
+        let mut value =
+            serde_json::to_value(document.view(Version::new(self.id(), self.current_frontiers())))?;
         *staged = Some(document);
         value["created"] = true.into();
         value["path_incarnation"] = id.into();
@@ -155,16 +156,24 @@ impl WorkspaceSession<'_> {
         }
         self.apply_edits(edit.edits, current, edit.agent, Some(edit.after), staged)?;
         let authored = Transition {
-            before: authored_base,
-            after: self.current_frontiers(),
+            before: Version::new(self.id(), authored_base),
+            after: Version::new(self.id(), self.current_frontiers()),
         };
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
         let key = (edit.client, DocumentId::parse(id, "document_id")?);
-        self.undo.record(key, Transition { before, after });
+        let thread = self.id();
+        self.undo.record(
+            key,
+            Transition {
+                before: Version::new(thread, before),
+                after: Version::new(thread, after),
+            },
+        );
         // Detached edits may merge with newer work when returning to head.
         let merged = Document::project(&self.doc, id, staged.as_ref())?;
-        let view = serde_json::to_value(merged.view(self.id(), self.current_frontiers()))?;
+        let view =
+            serde_json::to_value(merged.view(Version::new(self.id(), self.current_frontiers())))?;
         *staged = Some(merged);
         Ok(AppliedMutation {
             result: view,
@@ -224,7 +233,7 @@ impl WorkspaceSession<'_> {
     ) -> Result<Value> {
         let id = document.id.to_string();
         let mut result = checked(serde_json::to_value(
-            document.view(self.id(), self.current_frontiers()),
+            document.view(Version::new(self.id(), self.current_frontiers())),
         )?)?;
         if is_agent || local {
             self.pause_undo();
@@ -370,6 +379,7 @@ impl WorkspaceSession<'_> {
         let key = self.view().document_view(&self.doc, id)?.id;
         self.pause_undo();
         if let Some(client) = client {
+            let thread = self.id();
             let ledger = self
                 .thread
                 .undo
@@ -383,18 +393,29 @@ impl WorkspaceSession<'_> {
             };
             let Transition { before, after } =
                 from.back().context("undo_unavailable: empty stack")?;
+            ensure!(
+                before.thread_id == thread && after.thread_id == thread,
+                "thread_mismatch: foreign undo interval"
+            );
             let head = self.thread.doc.state_frontiers();
             // The recorded interval contains only the merged text effect, never metadata.
-            let mut inverse = self.thread.doc.inner().diff(after, before)?;
-            inverse.transform(&self.thread.doc.inner().diff(after, &head)?, true);
+            let mut inverse = self
+                .thread
+                .doc
+                .inner()
+                .diff(&after.frontiers, &before.frontiers)?;
+            inverse.transform(
+                &self.thread.doc.inner().diff(&after.frontiers, &head)?,
+                true,
+            );
             self.thread.doc.inner().apply_diff(inverse)?;
             self.thread
                 .doc
                 .commit_with(CommitOptions::new().origin("teammates/text"));
             from.pop_back();
             to.push_back(Transition {
-                before: head,
-                after: self.thread.doc.state_frontiers(),
+                before: Version::new(thread, head),
+                after: Version::new(thread, self.thread.doc.state_frontiers()),
             });
             return Ok(serde_json::to_value(
                 self.view().document_view(&self.doc, id)?,
@@ -495,17 +516,17 @@ mod tests {
             .last()
             .context("missing publication")?
             .transition();
-        assert_eq!(text.before, publication.before);
+        assert_eq!(text.before, publication.before.version.checkout);
         assert_eq!(
-            protocol::encode_frontiers(&text.before),
+            protocol::encode_frontiers(&text.before.frontiers),
             concurrent["frontiers"]
         );
-        assert_ne!(text.after, publication.after);
+        assert_ne!(text.after, publication.after.version.checkout);
         assert_ne!(
-            protocol::encode_frontiers(&text.after),
+            protocol::encode_frontiers(&text.after.frontiers),
             receipt["authored_frontiers"]
         );
-        let merged = thread.doc.fork_at(&text.after)?;
+        let merged = thread.doc.fork_at(&text.after.frontiers)?;
         assert_eq!(merged.get_text(text_root(id)).to_string(), "NabV");
         assert!(read_record(&merged, "operations", &operation.to_string())?.is_none());
 
@@ -542,7 +563,7 @@ mod tests {
         let annotation = a.request(
             Method::AnnotationCreate,
             json!({"document_id":first_id,
-            "frontiers":protocol::encode_frontiers(&a.read(first_id).frontiers),"start":0,"end":1,"body":"Keep this"}),
+            "frontiers":protocol::encode_frontiers(&a.read(first_id).version.frontiers),"start":0,"end":1,"body":"Keep this"}),
         );
         a.request(Method::DocumentUndo, json!({"document_id":first_id}));
         assert_eq!(a.read(first_id).text(), "A");
@@ -582,7 +603,7 @@ mod tests {
         let current = a.read(id);
         a.request(
             Method::DocumentReplace,
-            json!({"document_id":id,"base_frontiers":protocol::encode_frontiers(&current.frontiers),
+            json!({"document_id":id,"base_frontiers":protocol::encode_frontiers(&current.version.frontiers),
             "text":"local changed KEEP ending","origin":"agent:run-1"}),
         );
         let resolved = a

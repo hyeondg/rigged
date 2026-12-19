@@ -201,7 +201,7 @@ impl ThreadView<'_> {
             if let Some(provider) = provider {
                 semantic = Some(expand_semantic(
                     &doc,
-                    &document.view(self.id(), frontiers.to_owned()),
+                    &document.view(protocol::Version::new(self.id(), frontiers.to_owned())),
                     &threads,
                     provider,
                     &range,
@@ -290,7 +290,7 @@ fn expand_semantic(
     range: &Range<usize>,
 ) -> Result<Value> {
     let id = view.id;
-    let frontiers = &view.frontiers;
+    let frontiers = &view.version.frontiers;
     let snapshot = view.language_snapshot(provider, &protocol::encode_frontiers(frontiers))?;
     let parsed = snapshot.syntax();
     let selection = snapshot.selection(range);

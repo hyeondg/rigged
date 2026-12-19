@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use protocol::{DocumentId, Frontiers, Identifier, MAX_BUFFER_BYTES, ThreadId};
+use protocol::{DocumentId, Identifier, MAX_BUFFER_BYTES, Version};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,8 +30,7 @@ pub struct DocumentView {
     /// Snapshot shared with other readers.
     pub document: Arc<Document>,
     /// Checkout at which selections refer to this document. Serde emits its opaque token.
-    pub thread_id: ThreadId,
-    pub frontiers: Frontiers,
+    pub version: Version,
 }
 
 impl DocumentView {
@@ -39,8 +38,7 @@ impl DocumentView {
     pub fn identifier(&self) -> Identifier<DocumentId> {
         Identifier {
             uuid: self.id,
-            thread_id: self.thread_id,
-            frontiers: self.frontiers.clone(),
+            version: self.version.clone(),
         }
     }
 }
@@ -58,8 +56,7 @@ impl fmt::Debug for DocumentView {
         formatter
             .debug_struct("DocumentView")
             .field("id", &self.id)
-            .field("thread_id", &self.thread_id)
-            .field("frontiers", &self.frontiers)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -70,8 +67,11 @@ impl Serialize for DocumentView {
         view.serialize_field("document_id", &self.id)?;
         view.serialize_field("path", &self.path)?;
         view.serialize_field("text", &format_args!("{}", self.rope()))?;
-        view.serialize_field("thread_id", &self.thread_id)?;
-        view.serialize_field("frontiers", &protocol::encode_frontiers(&self.frontiers))?;
+        view.serialize_field("thread_id", &self.version.thread_id)?;
+        view.serialize_field(
+            "frontiers",
+            &protocol::encode_frontiers(&self.version.frontiers),
+        )?;
         view.serialize_field("content_hash", &self.content_hash)?;
         view.serialize_field("byte_length", &self.byte_length())?;
         view.serialize_field("line_count", &self.line_count())?;
@@ -210,15 +210,10 @@ impl Document {
         }))
     }
 
-    pub(super) fn view(
-        self: &Arc<Self>,
-        thread_id: ThreadId,
-        frontiers: Frontiers,
-    ) -> DocumentView {
+    pub(super) fn view(self: &Arc<Self>, version: Version) -> DocumentView {
         DocumentView {
             document: Arc::clone(self),
-            thread_id,
-            frontiers,
+            version,
         }
     }
 }
@@ -248,7 +243,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&view.document, &head.document));
         let pin = view.identifier();
         assert_eq!(pin.uuid, head.id);
-        assert_ne!(pin.frontiers, head.frontiers);
+        assert_ne!(pin.version.frontiers, head.version.frontiers);
         assert_eq!(
             replica.workspace.primary().document_at(&pin)?.text(),
             view.text()
@@ -260,7 +255,7 @@ mod tests {
             serde_json::to_value(&view)?,
             json!({
                 "document_id":id, "path":"demo.txt", "path_candidates":["demo.txt"], "retired":false,
-                "text":"a한🙂\n", "thread_id":view.thread_id,"frontiers":file["frontiers"], "content_hash":file["content_hash"],
+                "text":"a한🙂\n", "thread_id":view.version.thread_id,"frontiers":file["frontiers"], "content_hash":file["content_hash"],
                 "byte_length":9, "line_count":2
             })
         );
@@ -318,12 +313,12 @@ mod tests {
         let result = replica.workspace.request(
             Method::DocumentEdit,
             json!({
-                "op_id":protocol::OperationId::random(), "document_id":id,"base_frontiers":protocol::encode_frontiers(&before.frontiers),
+                "op_id":protocol::OperationId::random(), "document_id":id,"base_frontiers":protocol::encode_frontiers(&before.version.frontiers),
                 "edits":[{"start":6,"end":6,"text":"\n"}]
             }),
         );
         assert!(result.is_err());
-        assert_eq!(replica.read(id).frontiers, before.frontiers);
+        assert_eq!(replica.read(id).version.frontiers, before.version.frontiers);
         assert_eq!(replica.read(id).text(), before.text());
         Ok(())
     }

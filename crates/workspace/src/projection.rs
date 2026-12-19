@@ -9,8 +9,7 @@ use super::*;
 /// immutable documents. Use [`Thread::previous_frontiers`] to walk publications.
 #[derive(Clone)]
 pub struct ThreadSnapshot {
-    thread_id: ThreadId,
-    frontiers: Frontiers,
+    version: Version,
     pub(super) attachments: super::annotation::AnnotationDirectory,
     pub(super) documents: BTreeMap<DocumentId, Arc<Document>>,
 }
@@ -89,27 +88,26 @@ impl ThreadSnapshot {
             }
         }
         Ok(Self {
-            thread_id,
-            frontiers,
+            version: Version::new(thread_id, frontiers),
             attachments,
             documents,
         })
     }
 
     pub fn thread_id(&self) -> ThreadId {
-        self.thread_id
+        self.version.thread_id
     }
 
     /// The exact checkout for reading this node's files and annotations.
     pub fn frontiers(&self) -> &Frontiers {
-        &self.frontiers
+        &self.version.frontiers
     }
 
     /// All files at this node, including disputed and retired documents.
     pub fn documents(&self) -> impl ExactSizeIterator<Item = DocumentView> + '_ {
         self.documents
             .values()
-            .map(|document| document.view(self.thread_id, self.frontiers.clone()))
+            .map(|document| document.view(self.version.clone()))
     }
 
     /// Borrows the shared snapshots of active documents with a unique path.
@@ -164,7 +162,7 @@ impl ProjectionCache {
         }
         // A resident parent may have advanced since the fork. Use it only as
         // a sharing hint. Document::project checks each file against the child.
-        let parent = thread.parent().and_then(|(id, _)| self.get(id));
+        let parent = thread.parent().and_then(|pin| self.get(pin.thread_id()));
         let snapshot =
             Arc::new(thread.project_frontiers(thread.head_frontiers(), parent.as_deref())?);
         self.entries.borrow_mut().insert(
@@ -184,7 +182,7 @@ impl ProjectionCache {
         document_id: Option<DocumentId>,
     ) {
         let entries = self.entries.get_mut();
-        let id = next.thread_id;
+        let id = next.thread_id();
         let mut indexes = entries
             .remove(&id)
             .map(|entry| entry.indexes)
@@ -238,8 +236,12 @@ impl ProjectionCache {
     }
 }
 
-pub(super) fn advances(doc: &LoroDoc, transition: &Transition) -> Result<bool> {
-    let changes = doc.try_find_id_spans_between(&transition.before, &transition.after)?;
+pub(super) fn advances(
+    doc: &LoroDoc,
+    transition: &Transition<Identifier<Publication>>,
+) -> Result<bool> {
+    let changes =
+        doc.try_find_id_spans_between(transition.before.frontiers(), transition.after.frontiers())?;
     ensure!(
         changes.retreat.is_empty(),
         "storage: thread publication moved backwards"
@@ -304,6 +306,7 @@ impl Thread {
             .last()
             .and_then(|&position| self.deltas().get(position))
             .map_or(self.origin(), |delta| &delta.transition().after)
+            .frontiers()
     }
 
     fn content_through(&self, revision: &Frontiers) -> Result<&[usize]> {
@@ -315,7 +318,7 @@ impl Thread {
 
     /// A detached or staged Loro checkout must never read the committed cache.
     pub(super) fn is_head_checkout(&self, revision: &Frontiers) -> bool {
-        revision == self.last_publication() || revision == self.head_frontiers()
+        revision == self.last_publication().frontiers() || revision == self.head_frontiers()
     }
 
     fn project_frontiers(
@@ -526,7 +529,7 @@ mod tests {
         let rebuilt = thread.cached_snapshot()?;
         assert!(!Arc::ptr_eq(&pinned, &rebuilt));
         assert_eq!(rebuilt.frontiers(), pinned.frontiers());
-        assert_eq!(owner.read(id).frontiers, revision);
+        assert_eq!(owner.read(id).version.frontiers, revision);
         assert_eq!(thread.annotation(annotation, None)?, discussion);
         assert_eq!(thread.annotations_in(id, &revision, 0..3)?, spans);
         assert!(
@@ -562,9 +565,12 @@ mod tests {
         let child_id = string(&fork, "thread_id")?;
         let child = owner.workspace.child(child_id)?;
         assert!(child.deltas().is_empty());
-        assert_eq!(child.cached_snapshot()?.frontiers(), child.origin());
+        assert_eq!(
+            child.cached_snapshot()?.frontiers(),
+            child.origin().frontiers()
+        );
         let inherited = child.document(id, None)?;
-        assert_ne!(inherited.frontiers, base.frontiers);
+        assert_ne!(inherited.version.frontiers, base.version.frontiers);
         assert!(Arc::ptr_eq(&inherited.document, &base.document));
 
         owner.request(
@@ -592,7 +598,10 @@ mod tests {
         assert_eq!(child.document(other_id, None)?.text(), "unchanged");
         assert_eq!(
             child
-                .document(id, Some(&protocol::encode_frontiers(&inherited.frontiers)))?
+                .document(
+                    id,
+                    Some(&protocol::encode_frontiers(&inherited.version.frontiers))
+                )?
                 .text(),
             "base"
         );
@@ -611,7 +620,7 @@ mod tests {
             )
         };
         service_record(&mut owner)?;
-        let origin = owner.workspace.primary().origin().clone();
+        let origin = owner.workspace.primary().origin().frontiers().clone();
         let first = owner.workspace.primary().current_frontiers();
         assert_eq!(owner.workspace.primary().head_frontiers(), &origin);
         assert_eq!(owner.workspace.primary().previous_frontiers(&first)?, None);
@@ -643,12 +652,14 @@ mod tests {
             assert_eq!(thread.deltas().len(), expected.len());
             for (delta, (content, previous)) in thread.deltas().iter().zip(expected) {
                 assert_eq!(
-                    thread.snapshot_at(&delta.transition().after)?.frontiers(),
+                    thread
+                        .snapshot_at(delta.transition().after.frontiers())?
+                        .frontiers(),
                     content
                 );
                 assert_eq!(
                     thread
-                        .previous_frontiers(&delta.transition().after)?
+                        .previous_frontiers(delta.transition().after.frontiers())?
                         .as_ref(),
                     previous
                 );
@@ -759,8 +770,8 @@ mod tests {
         let thread = owner.workspace.thread(child_id)?;
         assert_eq!(thread.content_positions(), &[0]);
         let pin = thread.parent().context("missing parent")?;
-        assert_eq!(pin.0, parent);
-        assert_eq!(pin.1.context("parent Delta")?.to_string(), file["delta_id"]);
+        assert_eq!(pin.thread_id(), parent);
+        assert_eq!(pin.frontiers(), &base);
         assert_eq!(
             thread.previous_frontiers(thread.head_frontiers())?,
             Some(initial.clone())

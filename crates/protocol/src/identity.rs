@@ -45,11 +45,14 @@ mod sealed {
 
 /// Only types declared in this module can identify an entity.
 pub trait EntityId: sealed::Registered + Copy + Ord + fmt::Display {
+    type Version: Clone + fmt::Debug + Eq + Serialize + serde::de::DeserializeOwned;
     fn parse(value: &str, field: &str) -> Result<Self>;
 }
 
 macro_rules! identifier {
-    ($($name:ident),+ $(,)?) => {$(
+    (@version) => { Version };
+    (@version $version:ty) => { $version };
+    ($($name:ident $(=> $version:ty)?),+ $(,)?) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String")]
         pub struct $name(Uuid);
@@ -70,6 +73,7 @@ macro_rules! identifier {
 
         impl sealed::Registered for $name {}
         impl EntityId for $name {
+            type Version = identifier!(@version $($version)?);
             fn parse(value: &str, field: &str) -> Result<Self> {
                 Self::parse(value, field)
             }
@@ -115,6 +119,7 @@ identifier!(
     AnnotationId,
     ActorId,
     DeltaId,
+    Publication => PublishedVersion,
     RunId,
     TaskId,
     ClientId,
@@ -146,6 +151,34 @@ identifier!(
     SemanticFileId,
 );
 
+/// A scoped Loro checkout, including detached states with no publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    pub thread_id: ThreadId,
+    #[serde(with = "frontiers")]
+    pub frontiers: Frontiers,
+}
+
+impl Version {
+    pub fn new(thread_id: ThreadId, frontiers: Frontiers) -> Self {
+        Self {
+            thread_id,
+            frontiers,
+        }
+    }
+}
+
+/// Only publication identifiers carry a local log position. Decoding a pin
+/// does not establish membership in a Thread's admitted history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedVersion {
+    #[serde(flatten)]
+    pub checkout: Version,
+    pub revision: u64,
+}
+
 /// An entity observed at a particular checkout. Keep the stable UUID alone
 /// for routing and storage. The owning thread checks the thread ID and
 /// history when resolving the version.
@@ -163,9 +196,35 @@ identifier!(
 #[serde(deny_unknown_fields)]
 pub struct Identifier<Id: EntityId> {
     pub uuid: Id,
-    pub thread_id: ThreadId,
-    #[serde(with = "frontiers")]
-    pub frontiers: Frontiers,
+    pub version: Id::Version,
+}
+
+impl Identifier<Publication> {
+    /// The immutable checkout determines the UUID. Its local ordinal is
+    /// checked independently against the owning Thread's publication log.
+    pub fn publication(checkout: Version, revision: u64) -> Self {
+        let key = format!(
+            "{}/{}",
+            checkout.thread_id,
+            encode_frontiers(&checkout.frontiers)
+        );
+        Self {
+            uuid: Publication::derive("publication", key),
+            version: PublishedVersion { checkout, revision },
+        }
+    }
+
+    pub fn thread_id(&self) -> ThreadId {
+        self.version.checkout.thread_id
+    }
+
+    pub fn frontiers(&self) -> &Frontiers {
+        &self.version.checkout.frontiers
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.version.revision
+    }
 }
 
 impl WorkspaceId {
@@ -263,20 +322,21 @@ mod tests {
         let uuid = DocumentId::random();
         let before = Identifier {
             uuid,
-            thread_id,
-            frontiers: doc.state_frontiers(),
+            version: Version::new(thread_id, doc.state_frontiers()),
         };
         doc.get_text("text").insert(0, "abc")?;
         let after = Identifier {
             uuid,
-            thread_id,
-            frontiers: doc.state_frontiers(),
+            version: Version::new(thread_id, doc.state_frontiers()),
         };
         assert_ne!(before, after);
         assert_eq!(before.uuid, after.uuid);
         let mut wire = serde_json::to_value(&after)?;
         assert_eq!(wire["uuid"], uuid.to_string());
-        assert_eq!(wire["frontiers"], encode_frontiers(&after.frontiers));
+        assert_eq!(
+            wire["version"]["frontiers"],
+            encode_frontiers(&after.version.frontiers)
+        );
         assert_eq!(
             serde_json::from_value::<Identifier<DocumentId>>(wire.clone())?,
             after
@@ -285,6 +345,42 @@ mod tests {
         assert!(serde_json::from_value::<Identifier<DocumentId>>(wire).is_err());
         assert!(DocumentId::parse(&format!("{uuid}@1"), "document_id").is_err());
         assert!(decode_frontiers(&format!("{uuid}@1:AA==")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_pins_require_a_scoped_version_and_revision() -> Result<()> {
+        let thread = ThreadId::random();
+        let checkout = Version::new(thread, Frontiers::new());
+        let origin = Identifier::publication(checkout.clone(), 0);
+        let wire = serde_json::to_value(&origin)?;
+        assert_eq!(
+            wire,
+            serde_json::json!({"uuid":origin.uuid, "version":{"thread_id":thread, "frontiers":"AA==", "revision":0}})
+        );
+        assert_eq!(
+            serde_json::from_value::<Identifier<Publication>>(wire.clone())?,
+            origin
+        );
+        assert_ne!(
+            origin.uuid,
+            Identifier::publication(Version::new(ThreadId::random(), Frontiers::new()), 0).uuid
+        );
+        for key in ["thread_id", "frontiers", "revision"] {
+            let mut damaged = wire.clone();
+            damaged["version"]
+                .as_object_mut()
+                .context("missing version")?
+                .remove(key);
+            assert!(serde_json::from_value::<Identifier<Publication>>(damaged).is_err());
+        }
+        assert!(serde_json::from_value::<Identifier<DocumentId>>(wire).is_err());
+        assert!(
+            serde_json::from_value::<Identifier<DocumentId>>(serde_json::json!({
+                "uuid":DocumentId::random(),"thread_id":thread,"frontiers":"AA=="
+            }))
+            .is_err()
+        );
         Ok(())
     }
 
@@ -315,14 +411,13 @@ mod tests {
         let fork = ThreadId::random();
         let pin = Identifier {
             uuid: id,
-            thread_id: primary,
-            frontiers: doc.state_frontiers(),
+            version: Version::new(primary, doc.state_frontiers()),
         };
         let other = Identifier {
-            thread_id: fork,
+            version: Version::new(fork, doc.state_frontiers()),
             ..pin.clone()
         };
-        assert_eq!(pin.frontiers, other.frontiers);
+        assert_eq!(pin.version.frontiers, other.version.frontiers);
         assert_ne!(pin, other);
         Ok(())
     }

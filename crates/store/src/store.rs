@@ -5,7 +5,7 @@
 mod archive;
 pub use archive::Archive;
 mod fork;
-pub use fork::StagedFork;
+pub use fork::{StagedFork, insert_publication};
 pub mod github;
 pub mod schedule;
 pub mod task;
@@ -82,11 +82,19 @@ impl Store {
         connection.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL;",
         )?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(version == 10, "unsupported automation schema {version}");
         let matches: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_state WHERE workspace_id=?1
+             AND (SELECT value FROM workspace_meta WHERE key='schema_version')=?4
              AND (SELECT value FROM workspace_meta WHERE key='replica_id')=?2
              AND (SELECT value FROM metadata WHERE key='project_root')=?3)",
-            params![workspace, replica, path_text(root)?],
+            params![
+                workspace,
+                replica,
+                path_text(root)?,
+                protocol::WORKSPACE_SCHEMA
+            ],
             |row| row.get(0),
         )?;
         ensure!(
@@ -160,7 +168,7 @@ impl Store {
                 }
                 connection.execute_batch(include_str!("../../../migrations/018_store.sql"))?;
             }
-            9 => {}
+            10 => {}
             other => bail!("storage: unsupported database schema version {other}"),
         }
         {

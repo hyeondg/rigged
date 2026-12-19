@@ -298,7 +298,7 @@ impl Service {
             .thread(&input.thread_id.to_string())?
             .document(&input.file_id.to_string(), Some(&input.frontiers))?;
         ensure!(
-            protocol::encode_frontiers(&document.frontiers) == input.frontiers
+            protocol::encode_frontiers(&document.version.frontiers) == input.frontiers
                 && document.path_candidates.len() == 1
                 && !document.retired,
             "invalid_params: require one live, unambiguous file at the pinned frontiers"
@@ -334,10 +334,9 @@ impl Service {
         let fork = if context.get("selection").is_some()
             && actor.grants.enabled(Permission::ProposeEdit)
         {
-            let child = self
-                .workspace
-                .thread(&input.thread_id.to_string())?
-                .stage_fork(&document.frontiers, actor)?;
+            let branch = self.workspace.thread(&input.thread_id.to_string())?;
+            let child =
+                branch.stage_fork(branch.publication(&document.version.frontiers)?, actor)?;
             context["source_thread_id"] = json!(input.thread_id);
             context["thread_id"] = child.receipt()["thread_id"].clone();
             context["frontiers"] = child.receipt()["frontiers"].clone();
@@ -767,7 +766,10 @@ impl Service {
             (
                 format!("subagent:{}", child.id),
                 child,
-                Some(branch.stage_fork(&document.frontiers, author.clone())?),
+                Some(branch.stage_fork(
+                    branch.publication(&document.version.frontiers)?,
+                    author.clone(),
+                )?),
             )
         } else {
             (actor.clone(), profile_actor, None)

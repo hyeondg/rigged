@@ -27,9 +27,10 @@ can interrupt active runs, so use the existing socket for another client.
 
 The connection uses foreign keys, recursive triggers, WAL, full synchronous
 writes and a three-second busy timeout. On a new file the store installs
-[018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 9.
-[019_workspace.sql](../../migrations/019_workspace.sql) initializes workspace
-schema 12. The owner rejects previous layouts. Finish pending work on the
+[018_store.sql](../../migrations/018_store.sql) at SQLite `user_version` 10.
+[019_workspace.sql](../../migrations/019_workspace.sql) and
+[021_thread_publications.sql](../../migrations/021_thread_publications.sql)
+initialize workspace schema 13. The owner rejects previous layouts. Finish pending work on the
 old installation and preserve the original database, WAL and journals with
 the matching binary. Start with a new database and fresh editor journals.
 
@@ -41,12 +42,19 @@ view uses the composite key `(thread_id, frontiers)`. Separate uniqueness
 indexes cover primary and child publications because SQLite treats null
 branch keys as distinct.
 
-`thread_deltas.thread_id` scopes each operation's base and authored
-checkouts in `thread_deltas.metadata`. The linked change supplies
-`workspace_changes.before_frontiers` and `workspace_changes.after_frontiers`
-for the loaded Delta's publication transition. Restoration validates the
-authoring checkouts against Loro. Each publication must start at the previous
-local result or the Thread origin and strictly advance that checkout.
+`thread_publications` stores each immutable vertex exactly once. The
+publication UUID is unique. Within a Thread both the revision and the
+canonical Loro frontiers are unique. Every origin has revision zero.
+A Delta at position `n` references publication `n` and starts at `n − 1`
+on the same Thread. The `thread_transitions` view joins the change to
+both pins. Each must match the linked change's
+`before_frontiers` and `after_frontiers`. Restoration recomputes each
+UUID, checks contiguous positions and verifies the final checkpoint.
+`thread_deltas.metadata.authored` retains two scoped author checkouts.
+Only published endpoints have local revisions. The publication transaction
+commits its new vertex, Delta, change, snapshot, receipt and any private
+offline dependency together.
+
 The owner derives the in-memory content positions from the Loro operations
 between consecutive checkouts, starting at the Thread origin. SQLite stores
 the publication order and the checkpoint used to rebuild that index.
@@ -108,17 +116,16 @@ cargo test --locked -p teammates --test schema
   read receipt.
 - [fork.rs](src/fork.rs) persists a `StagedFork` inside the caller's
   transaction. It inserts the fork point, checkpoint and metadata. The
-  pair `(parent_id, parent_delta_id)` identifies the inherited prefix.
-  A null Delta selects the parent’s initial checkout. The composite
-  foreign key prevents a fork from citing another Thread’s Delta.
+  pair `(parent_id, parent_publication_id)` identifies the inherited prefix.
+  The composite foreign key binds the publication to its owning Thread.
+  The new origin receives a separate UUID after the native marker commits.
   A dependent run and its fork can commit together.
 - [append_delta](../workspace/src/history.rs) appends one row per admitted
   Delta to `thread_deltas`. The unique `(thread_id, position)` key orders
   each Thread from 1. The global `sequence` drives the scheduler, and
   the unique `change_sequence` links a Delta to its publication.
-  A fork starts with zero Delta rows. Restoration derives the publishing
-  Thread from the row key and the preceding Delta from local order or the
-  last nonempty inherited prefix. Neither link is duplicated in the metadata.
+  A fork starts with a single origin publication and zero Delta rows.
+  The first Delta starts at that origin regardless of inherited history.
 - [schedule.rs](src/schedule.rs) stores versioned responsibility plans and
   occurrence slots. Weekly schedules use IANA zones and ISO weekdays.
   A missing local time is skipped and a repeated time uses its first instant.

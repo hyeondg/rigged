@@ -386,38 +386,34 @@ impl Workspace {
 
 impl super::WorkspaceStore {
     fn memory_citation(&self, id: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
-        let mut query = self.connection.prepare_cached(
-            "SELECT d.thread_id,d.position,d.metadata,c.before_frontiers,c.after_frontiers
-             FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
-             WHERE d.delta_id=?",
-        )?;
+        let mut query = self
+            .connection
+            .prepare_cached("SELECT * FROM thread_transitions WHERE delta_id=?")?;
         let mut rows = query.query([id])?;
         let row = rows.next()?.context("storage: missing evidence Delta")?;
         // Inherited checkpoints keep the originating Thread ID. Only use
         // frontiers present in this pinned descendant, never the parent's head.
-        let origin = ThreadId::parse(row.get_ref(0)?.as_str()?, "thread_id")?;
-        let sequence = history
-            .sequence(origin, row.get(1)?)
+        let transition = super::history::stored_transition(row)?;
+        let origin = transition.after.thread_id();
+        history
+            .sequence(origin, row.get("position")?)
             .context("storage: evidence outside pinned history")?;
         let delta = Delta::from_storage(
             doc,
             &self.thread_origin(origin)?,
-            origin,
-            history.delta_at(&self.connection, sequence - 1)?,
-            row.get_ref(2)?.as_str()?,
-            row.get_ref(3)?.as_str()?,
-            row.get_ref(4)?.as_str()?,
+            transition,
+            row.get_ref("metadata")?.as_str()?,
         )?;
         ensure!(
             delta.id().to_string() == id,
             "storage: mismatched evidence Delta"
         );
-        let checkpoint = doc.fork_at(&delta.transition().after)?;
+        let checkpoint = doc.fork_at(delta.transition().after.frontiers())?;
         let file = delta.file_id().context("storage: missing evidence file")?;
         let document = super::Document::project(&checkpoint, &file.to_string(), None)?;
         Ok(json!({
             "thread_id": origin,
-            "frontiers": protocol::encode_frontiers(&delta.transition().after),
+            "frontiers": protocol::encode_frontiers(delta.transition().after.frontiers()),
             "path": document.path,
             "file_id": file,
             "delta_id": delta.id(),

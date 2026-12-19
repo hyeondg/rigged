@@ -406,7 +406,7 @@ impl ThreadView<'_> {
     /// Return all native and explicitly bound spans in deterministic range order.
     /// Resolve inferred semantic attachments separately from these native facts.
     ///
-    /// Pass `&view.frontiers` from the corresponding [document view](crate::DocumentView).
+    /// Pass `&view.version.frontiers` from the corresponding [document view](crate::DocumentView).
     /// The query uses UTF-8 byte offsets at `frontiers`. Empty ranges select points,
     /// including the end of the file. Retired documents yield no spans.
     ///
