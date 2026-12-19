@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::{DeltaId, Frontiers, ThreadId, decode_frontiers};
 use rusqlite::{Connection, Transaction, params};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{
     Thread, WorkspaceStore,
@@ -40,6 +40,19 @@ fn at_or_before(doc: &LoroDoc, start: &Frontiers, end: &Frontiers) -> bool {
     )
 }
 
+fn delta_fields(record: &str) -> Result<Map<String, Value>> {
+    let mut fields: Map<String, Value> = serde_json::from_str(record)?;
+    // Older entries are immutable. Normalize their link for both restoration and history pages.
+    if let Some(id) = fields.remove("discussion_id") {
+        ensure!(
+            !fields.contains_key("annotation_id"),
+            "storage: invalid Delta record, duplicate annotation link"
+        );
+        fields.insert("annotation_id".into(), id);
+    }
+    Ok(fields)
+}
+
 impl Delta {
     pub(super) fn from_storage(
         doc: &LoroDoc,
@@ -47,7 +60,7 @@ impl Delta {
         record: &str,
         frontiers: &str,
     ) -> Result<Self> {
-        let mut fields: serde_json::Map<String, Value> = serde_json::from_str(record)?;
+        let mut fields = delta_fields(record)?;
         ensure!(
             !fields.contains_key("frontiers"),
             "storage: publication fields in operation record"
@@ -254,7 +267,7 @@ impl History {
             let origin = segment.thread_id;
             let mut rows = query.query(params![origin.to_string(), lower, upper])?;
             while let Some(row) = rows.next()? {
-                let mut item: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                let mut item = Value::Object(delta_fields(row.get_ref(1)?.as_str()?)?);
                 next += 1;
                 ensure!(
                     row.get::<_, i64>(0)? == next - segment.offset,

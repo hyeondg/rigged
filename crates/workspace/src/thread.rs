@@ -38,7 +38,7 @@ pub struct Delta {
     pub(super) run_id: Option<RunId>,
     pub(super) task_id: Option<TaskId>,
     pub(super) file_id: Option<DocumentId>,
-    pub(super) discussion_id: Option<AnnotationId>,
+    pub(super) annotation_id: Option<AnnotationId>,
     #[serde(with = "protocol::frontiers")]
     pub(super) frontiers: Frontiers,
 }
@@ -68,8 +68,8 @@ impl Delta {
         self.file_id
     }
 
-    pub fn discussion_id(&self) -> Option<AnnotationId> {
-        self.discussion_id
+    pub fn annotation_id(&self) -> Option<AnnotationId> {
+        self.annotation_id
     }
 
     /// The published checkout includes the owner's operation record.
@@ -1090,6 +1090,8 @@ mod tests {
             let record: Value = serde_json::from_str(&stored)?;
             assert_eq!(operation["delta"], record);
             assert_eq!(record["delta_id"], file["delta_id"]);
+            assert_eq!(record.get("annotation_id"), Some(&Value::Null));
+            assert!(record.get("discussion_id").is_none());
             assert!(record.get("metadata").is_none());
             assert!(record.get("frontiers").is_none());
             assert_eq!(log[0].id().to_string(), file["delta_id"]);
@@ -1106,6 +1108,47 @@ mod tests {
             assert_eq!(log[0].actor().map(|a| a.id), log[1].actor().map(|a| a.id));
             instance.restart();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_normalizes_legacy_annotation_links_after_restart() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("demo", "text");
+        let note = owner.request(
+            Method::AnnotationCreate,
+            json!({
+                "document_id": file["document_id"], "frontiers": file["frontiers"],
+                "start": 0, "end": 1, "body": "review",
+            }),
+        );
+        let snapshot = owner.request(Method::ThreadRead, json!({}));
+        let history = owner.request(Method::ThreadHistory, snapshot.clone());
+        let items = history["items"].as_array().context("missing history")?;
+        assert_eq!(items[0].get("annotation_id"), Some(&Value::Null));
+        assert_eq!(items[1]["annotation_id"], note["annotation_id"]);
+        assert!(items.iter().all(|item| item.get("discussion_id").is_none()));
+
+        owner.workspace.store.connection.execute_batch(
+            "DROP TRIGGER thread_deltas_no_update;
+             UPDATE thread_deltas SET metadata=json_remove(
+                 json_set(metadata,'$.discussion_id',json_extract(metadata,'$.annotation_id')),
+                 '$.annotation_id');",
+        )?;
+        owner.restart();
+        assert_eq!(
+            json!(owner.workspace.primary().deltas()[1].annotation_id()),
+            note["annotation_id"]
+        );
+        assert_eq!(owner.request(Method::ThreadHistory, snapshot), history);
+        let result = owner.workspace.memory(
+            Method::MemoryRelated,
+            &json!({"query":note["annotation_id"]}),
+            &semantic::SemanticIndex::default(),
+        )?;
+        let citation = &result["items"][0]["evidence"][0];
+        assert_eq!(citation["delta_id"], note["delta_id"]);
+        assert_eq!(citation["discussion_id"], note["annotation_id"]);
         Ok(())
     }
 
@@ -1143,16 +1186,16 @@ mod tests {
             };
             assert_eq!(assignment.task_id(), Some(task));
             assert_eq!(assignment.file_id(), opened.file_id());
-            assert_eq!(assignment.discussion_id(), annotated.discussion_id());
+            assert_eq!(assignment.annotation_id(), annotated.annotation_id());
             assert_eq!(json!(assignment.file_id()), file["document_id"]);
-            assert_eq!(json!(assignment.discussion_id()), note["annotation_id"]);
+            assert_eq!(json!(assignment.annotation_id()), note["annotation_id"]);
             assert!(assignment.actor().is_some());
             assert_eq!(assignment.run_id(), None);
             assert!(event.actor().is_none());
             assert_eq!(event.task_id(), Some(task));
             assert_eq!(event.run_id(), Some(run));
             assert_eq!(event.file_id(), None);
-            assert_eq!(event.discussion_id(), None);
+            assert_eq!(event.annotation_id(), None);
             assert_eq!(thread.content_positions(), &[0, 1]);
             assert_ne!(assignment.frontiers(), annotated.frontiers());
             assert_ne!(event.frontiers(), assignment.frontiers());

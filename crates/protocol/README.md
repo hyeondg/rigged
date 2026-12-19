@@ -89,7 +89,7 @@ provider call IDs and request correlation strings follow their own protocols.
 | `WorkspaceId` | Project workspace shared across replicas |
 | `ThreadId` | Primary or forked Thread, including the owner of a pinned observation |
 | `DocumentId` | Document across renames, also exposed as `file_id` |
-| `AnnotationId` | Anchored discussion, also exposed as `discussion_id` |
+| `AnnotationId` | Anchored annotation (`annotation_id` in Delta history, `discussion_id` in memory search) |
 | `ActorId` | Human or agent identity, including an agent's parent |
 | `DeltaId` | Publication derived from the Thread and admitted operation |
 | `RunId` | Agent execution, including parent and child execution references |

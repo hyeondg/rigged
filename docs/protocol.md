@@ -207,8 +207,9 @@ discussion grants and cannot enumerate the owner's history.
    original `through`. On `resnapshot`, request a new snapshot. Keep this
    cursor separate from the publication cursor used by `workspace.changes`.
 4. To inspect an edit, pass the item's `file_id` as `document_id` to
-   `document.read` with the desired version. Use `discussion_id` as
-   `annotation_id` with `annotation.read`. A file may first exist at the
+   `document.read` with the desired version. Pass the item's `annotation_id`
+   directly to `annotation.read`. History returns `annotation_id` even for
+   older entries stored with `discussion_id`. A file may first exist at the
    authored result of its creation.
 
 | Item field | Meaning |
@@ -216,7 +217,7 @@ discussion grants and cannot enumerate the owner's history.
 | `delta_id`, `method` | Stable identity across retries and restarts, and the originating Workspace method. New local mutation receipts include the ID. |
 | `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use this ID for all frontier fields on the item. |
 | `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
-| `file_id`, `discussion_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
+| `file_id`, `annotation_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_frontiers` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
 | `authored_frontiers` | The result of the author's operation before the owner adds its operation metadata. A detached edit can exclude concurrent changes already present at the owner. |
 | `before_frontiers`, `after_frontiers` | The owner's versions immediately before and after admitting this Delta. |

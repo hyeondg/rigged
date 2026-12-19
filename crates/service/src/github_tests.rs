@@ -216,7 +216,8 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             .and_then(|items| items.last())
             .context("missing reply Delta")?;
         assert_eq!(last["actor"], json!(expected_actor));
-        assert_eq!(last["discussion_id"], *thread);
+        assert_eq!(last["annotation_id"], *thread);
+        assert!(last.get("discussion_id").is_none());
         assert_eq!(
             request(&mut socket, Method::ThreadHistory, head).await?["error"]["code"],
             "permission_denied"

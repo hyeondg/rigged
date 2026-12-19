@@ -421,7 +421,7 @@ impl super::WorkspaceStore {
             "delta_id": delta.id(),
             "candidate_id": self.integration_id(id)?,
             "method": delta.method(),
-            "discussion_id": delta.discussion_id(),
+            "discussion_id": delta.annotation_id(),
             "actor": delta.actor(),
             "actor_id": delta.actor().map(|actor| actor.id),
         }))
@@ -479,7 +479,9 @@ impl View {
         }
         let mut statement = workspace.store.connection.prepare(
             "SELECT d.delta_id,json_extract(d.metadata,'$.method'),json_extract(d.metadata,'$.file_id'),
-                    json_extract(d.metadata,'$.actor'),json_extract(d.metadata,'$.discussion_id'),i.candidate_id
+                    json_extract(d.metadata,'$.actor'),
+                    coalesce(json_extract(d.metadata,'$.annotation_id'),json_extract(d.metadata,'$.discussion_id')),
+                    i.candidate_id
              FROM thread_deltas d LEFT JOIN integrations i USING(delta_id)
              WHERE d.thread_id=? AND d.position<=? ORDER BY d.position",
         )?;
@@ -504,7 +506,7 @@ impl View {
                 if method == Method::AnnotationCreate
                     && let Some(discussion) = row.get::<_, Option<String>>(4)?
                 {
-                    let discussion = AnnotationId::parse(&discussion, "discussion_id")?;
+                    let discussion = AnnotationId::parse(&discussion, "annotation_id")?;
                     view.discussions.entry(discussion).or_default().origin = Some(delta);
                 }
                 if method == Method::DocumentOpen && file.created.is_none() {
@@ -591,11 +593,13 @@ fn operation_delta(
         return Ok(None);
     };
     let delta = &record["delta"];
-    if let Some(discussion) = reply_to
-        && (delta["method"] != Method::AnnotationReply.as_str()
-            || delta["discussion_id"] != discussion.to_string())
-    {
-        return Ok(None);
+    if let Some(annotation) = reply_to {
+        let id = delta
+            .get("annotation_id")
+            .unwrap_or_else(|| &delta["discussion_id"]);
+        if delta["method"] != Method::AnnotationReply.as_str() || *id != annotation.to_string() {
+            return Ok(None);
+        }
     }
     delta["delta_id"]
         .as_str()

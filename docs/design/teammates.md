@@ -184,7 +184,7 @@ struct Delta {
     run_id: Option<RunId>,
     task_id: Option<TaskId>,
     file_id: Option<DocumentId>,
-    discussion_id: Option<AnnotationId>,
+    annotation_id: Option<AnnotationId>,
     frontiers: Frontiers,
 }
 ```

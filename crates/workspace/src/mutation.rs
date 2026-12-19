@@ -57,7 +57,7 @@ impl WorkspaceSession<'_> {
         };
         let result = &applied.result;
         let record = &input["value"];
-        let (file, discussion) = match method {
+        let (file, annotation) = match method {
             Method::WorkspaceRecord if input["namespace"] == "assignments" => {
                 task_id = Some(TaskId::parse(string(input, "record_id")?, "record_id")?);
                 (
@@ -90,7 +90,7 @@ impl WorkspaceSession<'_> {
         let file_id = file
             .map(|id| DocumentId::parse(id, "file_id"))
             .transpose()?;
-        let discussion_id = discussion
+        let annotation_id = annotation
             .map(|id| AnnotationId::parse(id, "annotation_id"))
             .transpose()?;
         let delta_id = thread::delta_id(self.id(), op_id);
@@ -102,7 +102,7 @@ impl WorkspaceSession<'_> {
             "run_id": run_id,
             "task_id": task_id,
             "file_id": file_id,
-            "discussion_id": discussion_id,
+            "annotation_id": annotation_id,
             "base_frontiers": protocol::encode_frontiers(&applied.base_frontiers),
             "authored_frontiers": protocol::encode_frontiers(&applied.authored_frontiers),
         });
@@ -129,7 +129,7 @@ impl WorkspaceSession<'_> {
             run_id,
             task_id,
             file_id,
-            discussion_id,
+            annotation_id,
             frontiers: self.current_frontiers(),
         };
         Ok((delta, record))
