@@ -982,7 +982,7 @@ impl WorkspaceSession<'_> {
             tx.execute("INSERT INTO workspace_changes(op_id,method,before_frontiers,after_frontiers,update_bytes,created_at,branch_id) VALUES (?,?,?,?,?,?,?)",
                 params![op_id,method.as_str(),before_frontiers,after_frontiers,update,now(),child_id.map(|id| id.to_string())])?;
             let change = tx.last_insert_rowid();
-            history::append_delta(&tx, thread_id, position, change, &delta, &record)?;
+            history::append_delta(&tx, position, change, &delta, &record)?;
             if let Some(approval) = approval {
                 approval.record(&tx, &op_id, &result)?;
             }

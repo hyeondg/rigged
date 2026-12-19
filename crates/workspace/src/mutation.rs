@@ -124,6 +124,8 @@ impl WorkspaceSession<'_> {
             .commit_with(CommitOptions::new().origin("teammates/meta"));
         let delta = Delta {
             delta_id,
+            thread_id: self.id(),
+            parent_delta_id: self.store.publication_parent(self.thread)?,
             method,
             actor,
             run_id,

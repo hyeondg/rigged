@@ -215,7 +215,9 @@ discussion grants and cannot enumerate the owner's history.
 | Item field | Meaning |
 | --- | --- |
 | `delta_id`, `method` | Stable identity across retries and restarts, and the originating Workspace method. New local mutation receipts include the ID. |
-| `origin_thread_id`, `inherited` | The originating Thread and whether the Delta belongs to the inherited prefix. Use this ID for all frontier fields on the item. |
+| `thread_id` | Thread that published this Delta. Use this ID with the item's frontiers. The enclosing response identifies the selected Thread. |
+| `parent_delta_id` | Previous visible publication, including across forks and page boundaries. Null only for the first entry in the full history. |
+| `origin_thread_id`, `inherited` | The same ID as the item's `thread_id` and whether the Delta belongs to the inherited prefix. |
 | `actor` | An identity with `kind` (role), `id` (UUID), `name` and effective `grants`. A spawned agent also has `parent_id` (the delegating actor’s ID). Unknown authorship and server status events use null. |
 | `file_id`, `annotation_id`, `task_id`, `run_id` | Optional links to the document incarnation, annotation, assignment and execution. |
 | `base_frontiers` | The source version used for the mutation. An offline chain resolves `previous_op` to its preceding authored version. Commands without an explicit source use the owner head at admission. |
@@ -363,7 +365,12 @@ A new child owns an empty Delta log. History pages concatenate each
 ancestor's visible log range with the selected Thread's local log. The
 one-based `sequence` is a position in that combined view. For example, a
 child's first local Delta has sequence 6 if it inherited five Deltas.
-Inherited items retain their original Delta IDs and frontiers.
+That Delta’s `parent_delta_id` points to entry 5 even when the page starts
+at 6 or intermediate Threads have no local entries. Its `before_frontiers`
+identifies the child origin. Inherited items retain their original Thread IDs,
+Delta IDs, parent links and frontiers. Publication order includes service events
+and offline edits. Integrations follow the destination history. Use Loro
+frontiers to determine causal dependencies.
 To read historical evidence, send the item's
 `origin_thread_id` and `after_frontiers` on an unbound owner connection.
 To read current child text use the child's ID and version instead. A reply

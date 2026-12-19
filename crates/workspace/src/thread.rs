@@ -33,6 +33,8 @@ pub struct Thread {
 #[serde(deny_unknown_fields)]
 pub struct Delta {
     pub(super) delta_id: DeltaId,
+    pub(super) thread_id: ThreadId,
+    pub(super) parent_delta_id: Option<DeltaId>,
     pub(super) method: Method,
     pub(super) actor: Option<Actor>,
     pub(super) run_id: Option<RunId>,
@@ -46,6 +48,16 @@ pub struct Delta {
 impl Delta {
     pub fn id(&self) -> DeltaId {
         self.delta_id
+    }
+
+    /// The publishing Thread, even when viewed through a descendant.
+    pub fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
+
+    /// The preceding publication in visible history, including inherited entries.
+    pub fn parent_delta_id(&self) -> Option<DeltaId> {
+        self.parent_delta_id
     }
 
     pub fn method(&self) -> Method {
@@ -981,8 +993,14 @@ mod tests {
             let log = thread.deltas();
             assert_eq!(log.len(), items.len());
             let mut before = thread.origin();
+            let mut parent = None;
             for (delta, item) in log.iter().zip(items) {
                 assert_eq!(delta.id().to_string(), item["delta_id"]);
+                assert_eq!(delta.thread_id(), thread.id());
+                assert_eq!(delta.parent_delta_id(), parent);
+                assert_eq!(item["thread_id"], json!(thread.id()));
+                assert_eq!(item.get("parent_delta_id"), Some(&json!(parent)));
+                parent = Some(delta.id());
                 assert_eq!(protocol::encode_frontiers(before), item["before_frontiers"]);
                 assert_eq!(
                     protocol::encode_frontiers(delta.frontiers()),
@@ -1043,6 +1061,8 @@ mod tests {
         let file = owner.create("demo", "text");
         let mut publication = json!({
             "delta_id": file["delta_id"],
+            "thread_id": owner.workspace.primary().id(),
+            "parent_delta_id": null,
             "method": Method::DocumentOpen,
             "file_id": file["document_id"],
             "frontiers": file["frontiers"],
@@ -1184,6 +1204,8 @@ mod tests {
             let [opened, annotated, assignment, event] = thread.deltas() else {
                 bail!("expected four local Deltas")
             };
+            assert_eq!(assignment.parent_delta_id(), Some(annotated.id()));
+            assert_eq!(event.parent_delta_id(), Some(assignment.id()));
             assert_eq!(assignment.task_id(), Some(task));
             assert_eq!(assignment.file_id(), opened.file_id());
             assert_eq!(assignment.annotation_id(), annotated.annotation_id());
@@ -1698,6 +1720,12 @@ mod tests {
         let items = history["items"].as_array().context("history")?;
         assert_eq!(items.len(), 4);
         assert!(items[..3].iter().all(|d| d["inherited"] == true));
+        for pair in items.windows(2) {
+            assert_eq!(pair[1]["parent_delta_id"], pair[0]["delta_id"]);
+        }
+        for item in items {
+            assert_eq!(item["thread_id"], item["origin_thread_id"]);
+        }
         assert_eq!(items[2]["origin_thread_id"], left["thread_id"]);
         assert_eq!(items[2]["delta_id"], left_edit["delta_id"]);
         assert_eq!(items[3]["inherited"], false);
@@ -1735,6 +1763,80 @@ mod tests {
                 assert_eq!(history["items"][1]["delta_id"], edit["delta_id"]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_publication_inherits_across_empty_threads_and_page_boundaries() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("demo", "base");
+        let root = instance.request(Method::ThreadRead, json!({}));
+        let middle = fork(&mut instance.workspace, &root, "middle")?;
+        let leaf = fork(&mut instance.workspace, &middle, "leaf")?;
+        assert_eq!(leaf["parent"]["delta_id"], Value::Null);
+        replace(&mut instance.workspace, &middle, &file, "later")?;
+        instance.create("later", "unrelated");
+        let edit = replace(&mut instance.workspace, &leaf, &file, "leaf")?;
+        let thread_id = string(&leaf, "thread_id")?;
+        for _ in 0..2 {
+            let owner = &mut instance.workspace;
+            let thread = owner.child(thread_id)?;
+            let [delta] = thread.deltas() else {
+                bail!("expected one local Delta")
+            };
+            assert_eq!(delta.thread_id(), thread.id());
+            assert_eq!(json!(delta.parent_delta_id()), file["delta_id"]);
+            let mut cursor = owner.request(Method::ThreadRead, json!({"thread_id":thread_id}))?;
+            cursor["limit"] = json!(1);
+            let first = owner.request(Method::ThreadHistory, cursor.clone())?;
+            let inherited = &first["items"][0];
+            assert_eq!(inherited["thread_id"], root["thread_id"]);
+            assert_eq!(inherited.get("parent_delta_id"), Some(&Value::Null));
+            cursor["after"] = first["next"].clone();
+            let last = owner.request(Method::ThreadHistory, cursor)?;
+            let local = &last["items"][0];
+            assert_eq!(local["thread_id"], thread_id);
+            assert_eq!(local["delta_id"], edit["delta_id"]);
+            assert_eq!(local["parent_delta_id"], inherited["delta_id"]);
+            assert_eq!(local["before_frontiers"], leaf["frontiers"]);
+            assert_eq!(last["done"], true);
+            instance.restart();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn integration_continues_the_destination_publication_chain() -> Result<()> {
+        let mut instance = TestWorkspace::new();
+        let file = instance.create("demo", "base");
+        let root = instance.request(Method::ThreadRead, json!({}));
+        let child = fork(&mut instance.workspace, &root, "child")?;
+        replace(&mut instance.workspace, &child, &file, "incoming")?;
+        let target = instance.create("other", "target");
+        let owner = &mut instance.workspace;
+        let candidate = owner.integrate_threads(
+            Method::IntegrationPrepare,
+            &json!({
+                "thread_id":root["thread_id"],"source_thread_id":child["thread_id"],
+                "file_id":file["document_id"]
+            }),
+        )?;
+        let mut input =
+            json!({"thread_id":root["thread_id"],"candidate_id":candidate["candidate_id"]});
+        let proof = owner.integrate_threads(Method::IntegrationVerify, &input)?;
+        input["op_id"] = json!(protocol::OperationId::random());
+        input["verification_id"] = proof["verification_id"].clone();
+        let receipt = owner.integrate_threads(Method::IntegrationCommit, &input)?;
+        assert_eq!(
+            owner.integrate_threads(Method::IntegrationCommit, &input)?,
+            receipt
+        );
+        instance.restart();
+        let thread = instance.workspace.primary();
+        let delta = thread.deltas().last().context("missing integration")?;
+        assert_eq!(json!(delta.id()), receipt["delta_id"]);
+        assert_eq!(delta.thread_id(), thread.id());
+        assert_eq!(json!(delta.parent_delta_id()), target["delta_id"]);
         Ok(())
     }
 

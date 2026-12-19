@@ -115,7 +115,9 @@ cargo test --locked -p teammates --test schema
   Delta to `thread_deltas`. The unique `(thread_id, position)` key orders
   each Thread from 1. The global `sequence` drives the scheduler, and
   the unique `change_sequence` links a Delta to its publication.
-  A fork starts with zero Delta rows.
+  A fork starts with zero Delta rows. Restoration derives the publishing
+  Thread from the row key and the preceding Delta from local order or the
+  last nonempty inherited prefix. Neither link is duplicated in the metadata.
 - [schedule.rs](src/schedule.rs) stores versioned responsibility plans and
   occurrence slots. Weekly schedules use IANA zones and ISO weekdays.
   A missing local time is skipped and a repeated time uses its first instant.

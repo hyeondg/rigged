@@ -49,8 +49,8 @@ non-nil UUID strings. Each registered type derives repeatable IDs using
 a domain and key. Keep the domain stable when reconstructing existing records.
 A document pin has three fields, `uuid`, `thread_id` and `frontiers`.
 An endpoint can use `document_id` for the entity or select a Thread once
-for an entire request. A Thread stores its ID once. Its origin and local
-Delta entries contain Loro `Frontiers` without any UUID prefix.
+for an entire request. Each Delta identifies its publishing Thread separately
+from its Loro `Frontiers`, which have no UUID prefix.
 
 `encode_frontiers` produces standard base64 of Loro's canonical encoding.
 `decode_frontiers` rejects malformed and noncanonical data. Decoding cannot
@@ -60,8 +60,9 @@ Only published frontiers can select a fork point or a Memory view.
 
 The immutable `origin` in a `thread.ancestry` item equals the child's
 `frontiers` at creation. Use `parent.thread_id` with `parent.frontiers`
-to reopen the parent checkout. A mixed history page supplies
-`origin_thread_id` for each Delta. Preserve it when extracting a citation.
+to reopen the parent checkout. Each history item carries `thread_id` (also
+returned as `origin_thread_id`) for citations. Its `parent_delta_id` links
+to the preceding visible publication, including across a fork or page boundary.
 Lexical ordering of base64 strings cannot establish causal order.
 
 ## Identifier registry

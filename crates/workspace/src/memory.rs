@@ -396,13 +396,14 @@ impl super::WorkspaceStore {
         // Inherited checkpoints keep the originating Thread ID. Only use
         // frontiers present in this pinned descendant, never the parent's head.
         let origin = ThreadId::parse(row.get_ref(0)?.as_str()?, "thread_id")?;
-        ensure!(
-            history.contains(origin, row.get(1)?),
-            "storage: evidence outside pinned history"
-        );
+        let sequence = history
+            .sequence(origin, row.get(1)?)
+            .context("storage: evidence outside pinned history")?;
         let delta = Delta::from_storage(
             doc,
             &self.thread_origin(origin)?,
+            origin,
+            history.delta_at(&self.connection, sequence - 1)?,
             row.get_ref(2)?.as_str()?,
             row.get_ref(3)?.as_str()?,
         )?;

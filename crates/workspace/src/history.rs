@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::{DeltaId, Frontiers, ThreadId, decode_frontiers};
 use rusqlite::{Connection, Transaction, params};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{
     Thread, WorkspaceStore,
@@ -13,7 +13,6 @@ use super::{
 
 pub(super) fn append_delta(
     transaction: &Transaction<'_>,
-    thread_id: ThreadId,
     position: usize,
     change: i64,
     delta: &Delta,
@@ -23,7 +22,7 @@ pub(super) fn append_delta(
         "INSERT INTO thread_deltas(thread_id,position,delta_id,change_sequence,metadata)
          VALUES (?,?,?,?,?)",
         params![
-            thread_id.to_string(),
+            delta.thread_id().to_string(),
             i64::try_from(position)?,
             delta.id().to_string(),
             change,
@@ -40,7 +39,11 @@ fn at_or_before(doc: &LoroDoc, start: &Frontiers, end: &Frontiers) -> bool {
     )
 }
 
-fn delta_fields(record: &str) -> Result<Map<String, Value>> {
+fn delta_fields(
+    record: &str,
+    thread_id: ThreadId,
+    parent_delta_id: Option<DeltaId>,
+) -> Result<Map<String, Value>> {
     let mut fields: Map<String, Value> = serde_json::from_str(record)?;
     // Older entries are immutable. Normalize their link for both restoration and history pages.
     if let Some(id) = fields.remove("discussion_id") {
@@ -50,6 +53,12 @@ fn delta_fields(record: &str) -> Result<Map<String, Value>> {
         );
         fields.insert("annotation_id".into(), id);
     }
+    ensure!(
+        !fields.contains_key("thread_id") && !fields.contains_key("parent_delta_id"),
+        "storage: publication links in operation record"
+    );
+    fields.insert("thread_id".into(), json!(thread_id));
+    fields.insert("parent_delta_id".into(), json!(parent_delta_id));
     Ok(fields)
 }
 
@@ -57,10 +66,12 @@ impl Delta {
     pub(super) fn from_storage(
         doc: &LoroDoc,
         origin: &Frontiers,
+        thread_id: ThreadId,
+        parent_delta_id: Option<DeltaId>,
         record: &str,
         frontiers: &str,
     ) -> Result<Self> {
-        let mut fields = delta_fields(record)?;
+        let mut fields = delta_fields(record, thread_id, parent_delta_id)?;
         ensure!(
             !fields.contains_key("frontiers"),
             "storage: publication fields in operation record"
@@ -90,6 +101,21 @@ impl Delta {
 }
 
 impl WorkspaceStore {
+    pub(super) fn publication_parent(&self, thread: &Thread) -> Result<Option<DeltaId>> {
+        if let Some(last) = thread.deltas().last() {
+            return Ok(Some(last.id()));
+        }
+        // A fork at its parent's origin still inherits that parent's pinned prefix.
+        let mut edge = thread.parent();
+        while let Some((parent, pinned)) = edge {
+            if pinned.is_some() {
+                return Ok(pinned);
+            }
+            edge = self.parent_of(parent)?;
+        }
+        Ok(None)
+    }
+
     pub(super) fn restore_deltas(&self, thread: &mut Thread) -> Result<()> {
         let id = thread.id();
         let mut query = self.connection.prepare_cached(
@@ -104,6 +130,8 @@ impl WorkspaceStore {
             let delta = Delta::from_storage(
                 &thread.doc,
                 thread.origin(),
+                id,
+                self.publication_parent(thread)?,
                 row.get_ref(2)?.as_str()?,
                 row.get_ref(6)?.as_str()?,
             )?;
@@ -228,10 +256,32 @@ pub(super) struct Segment {
 }
 
 impl History {
-    pub fn contains(&self, origin: ThreadId, position: i64) -> bool {
+    pub fn sequence(&self, origin: ThreadId, position: i64) -> Option<i64> {
         self.segments
             .iter()
-            .any(|segment| segment.thread_id == origin && (1..=segment.length).contains(&position))
+            .find(|segment| segment.thread_id == origin && (1..=segment.length).contains(&position))
+            .map(|segment| segment.offset + position)
+    }
+
+    pub fn delta_at(&self, connection: &Connection, sequence: i64) -> Result<Option<DeltaId>> {
+        if sequence == 0 {
+            return Ok(None);
+        }
+        let segment = self
+            .segments
+            .iter()
+            .find(|segment| {
+                sequence > segment.offset && sequence <= segment.offset + segment.length
+            })
+            .context("storage: sequence outside pinned history")?;
+        let id: String = connection
+            .query_row(
+                "SELECT delta_id FROM thread_deltas WHERE thread_id=? AND position=?",
+                params![segment.thread_id.to_string(), sequence - segment.offset],
+                |row| row.get(0),
+            )
+            .context("storage: missing preceding Delta")?;
+        Ok(Some(DeltaId::parse(&id, "delta_id")?))
     }
 
     pub fn page(
@@ -248,13 +298,15 @@ impl History {
             .context("storage: missing Thread")?
             .thread_id;
         let mut query = connection.prepare_cached(
-            "SELECT d.position,d.metadata,c.before_frontiers,c.after_frontiers,i.candidate_id
+            "SELECT d.position,d.metadata,c.before_frontiers,c.after_frontiers,i.candidate_id,d.delta_id
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              LEFT JOIN integrations i USING(delta_id)
              WHERE d.thread_id=? AND d.position>? AND d.position<=? ORDER BY d.position",
         )?;
         let mut items = Vec::new();
         let mut next = after;
+        // Seed the page once, then carry the predecessor across segment boundaries.
+        let mut parent = self.delta_at(connection, after)?;
         for segment in &self.segments {
             if segment.offset >= end {
                 break;
@@ -267,7 +319,14 @@ impl History {
             let origin = segment.thread_id;
             let mut rows = query.query(params![origin.to_string(), lower, upper])?;
             while let Some(row) = rows.next()? {
-                let mut item = Value::Object(delta_fields(row.get_ref(1)?.as_str()?)?);
+                let mut item =
+                    Value::Object(delta_fields(row.get_ref(1)?.as_str()?, origin, parent)?);
+                let id = row.get_ref(5)?.as_str()?;
+                ensure!(
+                    item["delta_id"] == id,
+                    "storage: inconsistent Delta identity"
+                );
+                parent = Some(DeltaId::parse(id, "delta_id")?);
                 next += 1;
                 ensure!(
                     row.get::<_, i64>(0)? == next - segment.offset,

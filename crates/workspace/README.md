@@ -123,7 +123,8 @@ history for document checkout.
 inherits three Deltas and publishes two, its local positions 1 and 2 appear
 at sequences 4 and 5 in `thread.history`. `thread.read` reports
 `inherited_through = 3` and `through = 5`. Pass `after = 3` to read just
-the two child Deltas. Each item carries `origin_thread_id` and its own frontiers.
+the two child Deltas. Each item carries its publishing `thread_id` (also
+returned as `origin_thread_id`) and its own frontiers.
 
 ## What a Delta records
 
@@ -133,10 +134,17 @@ the operation record. Loro follows the causal dependencies of these operation
 IDs to reconstruct the published state. The Delta also carries its ID, method,
 optional actor and entity links.
 
-To find the publication immediately before an entry, use the preceding local
-Delta or the Thread origin for the first entry. This includes service records
-even when the content head remains unchanged. To inspect the author's source
-and result, read `thread.history`.
+`Delta::thread_id()` identifies the publishing Thread. `Delta::parent_delta_id()`
+identifies the preceding publication in visible history, including service
+records. Only the first entry of the entire visible history has no parent.
+If A publishes D, B forks at D and C forks at B’s origin, C’s first local
+Delta points to D. Its `before_frontiers` still identifies C’s own origin.
+Later publications on A or B cannot change that link.
+
+An offline edit follows the last admitted publication even when its author
+worked from an older checkout. An integration follows the destination Thread’s
+last visible publication. Use `thread.history` to inspect the author's source
+and result and Loro frontiers to determine causality.
 
 Suppose both clients start with `ab`. Neovim inserts `N` and publishes `aNb`.
 VS Code appends `V` to its offline copy and reconnects. Its history item

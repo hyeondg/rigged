@@ -179,6 +179,8 @@ the operations needed to reconstruct each checkout.
 ```rust
 struct Delta {
     delta_id: DeltaId,
+    thread_id: ThreadId,
+    parent_delta_id: Option<DeltaId>,
     method: Method,
     actor: Option<Actor>,
     run_id: Option<RunId>,
@@ -191,7 +193,11 @@ struct Delta {
 
 The Thread log retains one checkout per Delta. The `frontiers` field identifies
 the published state after reconciliation and the owner's operation commit.
-The previous publication is the preceding local Delta or the Thread origin.
+The publishing `thread_id` remains stable in every descendant. The
+`parent_delta_id` links to the previous local publication or, for the first
+local entry, to the last inherited publication. It is absent only when the
+visible prefix is empty. The first local checkout still starts from the
+Thread origin, which includes the child's fork marker.
 The Thread stores zero-based positions of content publications in
 `content_positions`. The owner inspects the Loro containers touched between
 the previous and current publication. Opening a file for the first time
