@@ -27,7 +27,8 @@ the private owner's checked child integration path. Regression tests use the
 
 Automation runs [native profiles](../../crates/agent/README.md#native-execution)
 in process. A standalone ACP client can reach the same native implementation
-through `teammates-rig`. Command profiles retain the ACP v2 stdio transport.
+through `teammates-rig`. Profiles with `backend.kind` set to `stdio`
+launch the configured executable and use ACP v2 over stdio.
 The following sections retain the original audit and acceptance criteria.
 
 ### Decisions at a glance

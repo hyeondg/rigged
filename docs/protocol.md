@@ -48,8 +48,8 @@ assignments, file and selection tasks, permissions, handoffs and schedules.
 Notifications carry their data in `params`. Application errors have a numeric
 JSON-RPC error code and a symbolic `error.data.code`. Preserve `op_id` on retry.
 The job receipt identifies an execution Thread and a local audit record.
-Automation dispatches only after the job transaction commits. A model
-profile runs the native agent in process. A command profile opens a
+Automation dispatches only after the job transaction commits. A `native`
+profile runs the agent in process. A `stdio` profile opens a
 separate ACP v2 session and sends `session/prompt`.
 
 The [negative surface tests](../tests/acp.py) check that the workspace
@@ -484,8 +484,9 @@ a retrieval limit was reached. Pagination covers the resulting set.
 ### Agent tasks
 
 The automation socket advertises `agent_tasks`. Each [configured profile](../README.md#agent-tasks)
-selects a model or an ACP command. Requests cannot override credentials, command,
-provider, instructions or policy. A selection request uses `_teammates/jobs.submit`
+selects one backend. `backend.kind` is `native` for Teammates’ in-process Rig
+agent or `stdio` for an external ACP v2 agent. Requests cannot override credentials, executable,
+arguments, provider, instructions or policy. A selection request uses `_teammates/jobs.submit`
 with `op_id`, `thread_id`, `selection`, `prompt` and optional `agent_id`
 and `source_hash`. The selection contains `document_id`, `frontiers`, `start` and
 `end` in UTF-8 bytes. `_teammates/jobs.assign` accepts review mode only.
@@ -493,7 +494,10 @@ Both return the actual execution Thread, which may be a new child.
 Use the following steps for a file task.
 
 1. Call `_teammates/jobs.actors` to get `actors` with `actor_id`, `name`, `id`, `model`, `profile_revision`,
-   `allow_read_file`, `allow_read_context` and `allow_drafts`. The revision hashes the profile without the secret.
+   `allow_read_file`, `allow_read_context` and `allow_drafts`. The `model`
+   field is a string for `native` and JSON `null` for `stdio`. The
+   [revision](../crates/agent/README.md#profile-revisions) hashes the
+   resolved profile, including the backend but excluding secret values.
 2. Use `thread.read` to get `thread_id` and `frontiers`. Take the `file_id`
    from `memory.for_thread` or the `document_id` of a known document.
 3. Send one task as a prompt. Replace the example IDs with the returned values.
@@ -550,7 +554,7 @@ observe private inference inside a command.
 
 #### ACP task callbacks
 
-For a command profile, automation advertises `_meta["teammates/tools"]`
+For a `stdio` profile, automation advertises `_meta["teammates/tools"]`
 in the client capabilities. A native task submits the equivalent batch
 directly to the task broker.
 `session/prompt.params._meta.teammates.task` carries `limits`, `peers`,
@@ -803,7 +807,10 @@ Automatic denial consumes the slot, records a reason and blocks automatic
 dispatch without creating a child or contacting a model. Check the profile,
 credential, file and path. Restore authorization, pause and reactivate.
 Changed profiles require a newly saved definition or restoration of the
-original profile. A manual check leaves any automatic blocker in place.
+original profile. Converting a flat profile to the required `backend`
+object also changes the revision. Save the reviewed definition against
+the converted profile and activate it again. A manual check leaves any
+automatic blocker in place.
 
 ### Reviewed Thread integration
 

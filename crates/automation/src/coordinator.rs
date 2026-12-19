@@ -14,7 +14,7 @@ impl Service {
             .map(|(actor_id, profile)| {
                 let actor = self.workspace.store().agent_actor(actor_id, profile.name.as_deref())
                     .with_grants(profile.grants.clone());
-                Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model,
+                Ok(json!({"actor_id":actor_id,"name":actor.name,"id":actor.id,"model":profile.model(),
                 "profile_revision":profile.revision()?,"kind":"agent",
                 "tool_permissions":actor.grants.tool_permissions,"allow_read_file":actor.grants.allow_read_file,"allow_read_context":actor.grants.allow_read_context,
                 "allow_drafts":actor.grants.allow_drafts,"allow_schedules":profile.allow_schedules,"peers":profile.peers,"subagents":profile.subagents,
@@ -317,7 +317,7 @@ impl Service {
             .with_grants(profile.grants.clone());
         let mut context = json!({"actor":actor,"task_id":protocol::TaskId::random(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"frontiers":input.frontiers,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
-            "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
+            "peers":profile.peers,"subagents":profile.subagents,"model":profile.model(),
             "allow_subagent_drafts":allow_subagent_drafts,
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":limit}});
         if !page.is_null() {
@@ -799,7 +799,7 @@ impl Service {
             "task_id":task,"revision":if spawn {json!(0)} else {context["revision"].clone()},
             "thread_id":scope["thread_id"],"frontiers":scope["frontiers"],"file_id":file,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":profile_revision,
-            "actor":child_actor,"profile_actor_id":actor,"model":profile.model,
+            "actor":child_actor,"profile_actor_id":actor,"model":profile.model(),
             "limits":{"max_model_calls":turns,"max_tool_calls":tools,"max_delegations":0},
             "parent":{"task_id":context["task_id"],"run_id":parent.id,"generation":parent.generation,"actor_id":parent.agent_id,
                 "thread_id":thread,"call_id":call.call_id,"kind":call.name}
@@ -960,7 +960,7 @@ impl Service {
                 .with_grants(profile.grants.clone())
         );
         next["profile_revision"] = profile_revision.into();
-        next["model"] = json!(profile.model);
+        next["model"] = json!(profile.model());
         next.as_object_mut()
             .context("invalid handoff context")?
             .remove("grants");

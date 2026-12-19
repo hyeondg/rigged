@@ -78,7 +78,7 @@ export class Reviews implements v.TextDocumentContentProvider {
       actors: {
         actor_id: string;
         name?: string;
-        model: string;
+        model: string | null;
         peers?: string[];
         subagents?: string[];
       }[];

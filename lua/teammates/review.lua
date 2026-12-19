@@ -13,7 +13,7 @@ end
 
 local function profile_label(actor)
   local label = actor_label(actor, actor.actor_id)
-  return actor.model and actor.model ~= '' and label .. ' · ' .. actor.model or label
+  return type(actor.model) == 'string' and label .. ' · ' .. actor.model or label
 end
 
 local function request(target, method, params, done)

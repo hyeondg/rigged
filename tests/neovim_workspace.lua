@@ -379,12 +379,13 @@ local function agent_review_choices()
           {
             actor_id = 'a',
             name = 'Code Reviewer',
-            model = 'fixture',
+            model = vim.NIL,
             allow_schedules = true,
             allow_drafts = true,
             peers = { 'b' },
             subagents = { 'b' },
           },
+          { actor_id = 'b', model = 'fixture' },
         },
       },
       ['jobs.responsibility.list'] = {
@@ -413,8 +414,9 @@ local function agent_review_choices()
   end
   local select, message, notify = vim.ui.select, require('teammates.ui').message, vim.notify
   vim.ui.select = function(items, _, done)
-    check(items[1].label:find('Code Reviewer', 1, true), 'review choice shows the profile name')
-    check(#items == 2 and items[2].label:find('b', 1, true), 'review choice identifies additional recipients')
+    same(items[1].label, 'Code Reviewer · a', 'stdio review omits the null model')
+    check(#items == 3 and items[2].label:find('b', 1, true), 'review choice identifies additional recipients')
+    same(items[3].label, 'b · fixture', 'native review shows the model')
     done(items[selection], selection)
   end
   require('teammates.ui').message, vim.notify = function() end, function() end

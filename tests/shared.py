@@ -369,10 +369,13 @@ class Shared(unittest.TestCase):
     def test_private_clients_share_responsibility_and_recover_denial(self):
         config = self.root / "agents.json"
         profile = dict(
-            model="fixture",
-            instructions="Read.",
-            base_url="http://127.0.0.1:1/v1",
-            api_key_env="TEAMMATES_UNSET_CREDENTIAL",
+            backend=dict(
+                kind="native",
+                model="fixture",
+                instructions="Read.",
+                base_url="http://127.0.0.1:1/v1",
+                api_key_env="TEAMMATES_UNSET_CREDENTIAL",
+            ),
             allow_schedules=True,
         )
         config.write_text(json.dumps(dict(agents=dict(reviewer=profile))))

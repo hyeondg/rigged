@@ -1,8 +1,11 @@
 # agent
 
-This crate runs native model profiles for [automation jobs](../automation/README.md)
-and serves reusable ACP v2 sessions through `teammates-rig`. A command profile
-instead launches a trusted ACP v2 executable over stdio.
+For [automation jobs](../automation/README.md), `native` runs Teammates’
+Rig agent in process. The `stdio` backend starts an external ACP v2 agent
+and communicates over its stdin and stdout.
+
+The standalone `teammates-rig` program also speaks ACP v2 over standard I/O.
+It accepts only `native` profiles because it serves Teammates’ own Rig agent.
 
 ## Native execution
 
@@ -74,9 +77,10 @@ register a new tool or expand the actor's permissions.
 
 Build with `cargo build --locked -p agent`. The executable can run independently.
 The `teammates rig` shorthand executes the adjacent `teammates-rig` binary.
-Launch `teammates-rig --agent-id review --state /private/review.db` with a Rig
-profile. A command profile is already an ACP endpoint. Launch that command
-directly. Rig accepts ordinary text prompts without workspace metadata.
+Launch `teammates-rig --agent-id review --state /private/review.db` with
+the [native review profile](../../README.md#agent-tasks). A `stdio` profile
+already names an ACP endpoint. Launch it directly. Rig accepts ordinary
+text prompts without workspace metadata.
 The endpoint never opens a workspace or polls a schedule.
 
 The session database is private to one endpoint process. Sessions are scoped
@@ -105,8 +109,64 @@ decision never commits an edit.
 [Registry::load](src/registry.rs) reads `TEAMMATES_ACP_CONFIG` when set.
 Otherwise it looks for `$HOME/.config/teammates/agents.json`. Without a
 default file, the registry can be empty and editing still works. An
-explicitly configured unreadable file produces an error. Restart the
-automation after changing the configuration.
+explicitly configured unreadable file produces an error. Restart
+`teammates-automation` and any affected standalone endpoints after changing
+the configuration.
+
+### Profile and backend
+
+Each entry in `agents` defines a [profile](src/registry.rs). The required
+`backend.kind` selects exactly one configuration.
+The registry rejects missing or mixed backends, unknown fields and the
+old flat provider or command fields. Keep `name`, grants, `allow_schedules`,
+`peers`, `subagents` and `accept_handoffs_from` on the profile itself.
+
+```mermaid
+classDiagram
+    class Profile {
+        name
+        allow_schedules
+        peers
+        subagents
+        accept_handoffs_from
+    }
+    class Backend {
+        <<enumeration>>
+        Native
+        Stdio
+    }
+    class NativeConfig {
+        model
+        base_url
+        api_key_env
+        instructions
+    }
+    class StdioConfig {
+        executable
+        args
+    }
+    class Grants {
+        allow_read_file
+        allow_read_context
+        allow_drafts
+        tool_permissions
+    }
+    Profile "1" *-- "1" Backend : backend
+    Profile "1" *-- "1" Grants : flattened fields
+    Backend ..> NativeConfig : native variant
+    Backend ..> StdioConfig : stdio variant
+```
+
+| `backend.kind` | Required fields inside `backend` | Execution |
+| --- | --- | --- |
+| `native` | `model`, `base_url`, `api_key_env`, `instructions` | Rig uses the provider key from the named environment variable. The URL requires HTTPS except for HTTP on a loopback IP address. Redirects and automatic retries are disabled. |
+| `stdio` | `executable` | Teammates starts the external ACP v2 agent with the optional `args` array. Omitting `args` passes no arguments. |
+
+An executable can be an absolute path, a path relative to the configuration
+file such as `./bin/review`, or a bare name resolved on `PATH`. Teammates
+launches it directly without shell parsing, variable expansion or globbing.
+Put each argument in its own string. For example, `["--label", "Code Review"]`
+passes two arguments, preserving the space in the second one.
 
 For a local test, point the automation client at the repository's
 [fixture registry](../../tests/agents.json) before starting it.
@@ -121,10 +181,13 @@ Replace the executable path with a trusted ACP v2 program.
 ```json
 {
   "agents": {
-    "review": {
-      "name": "Code Reviewer",
-      "command": "/opt/agents/reviewer",
-      "args": ["--stdio"],
+    "reader": {
+      "name": "Read-only Reviewer",
+      "backend": {
+        "kind": "stdio",
+        "executable": "/opt/agents/reviewer",
+        "args": ["--stdio"]
+      },
       "allow_read_file": true,
       "allow_read_context": true,
       "allow_drafts": false
@@ -136,23 +199,35 @@ Replace the executable path with a trusted ACP v2 program.
 A single entry becomes the implicit default. With multiple entries, set
 `default` to an existing ID or select one explicitly. IDs contain 1–64
 ASCII letters, digits, underscores or hyphens. The registry accepts up to
-128 entries. A path such as `./bin/review` resolves relative to the
-configuration file. A bare executable name uses process command lookup.
-`info_for` exposes actors and their effective grants without command arguments.
+128 entries. Every coordination target must name a different configured
+profile. See the [mixed registry](../../README.md#agent-tasks) for a native
+reviewer consulting a stdio peer.
 
-For the [mixed configuration example](../../README.md#agent-tasks), each
-key names one profile. A command accepts `args`. A Rig profile requires
-`model`, `base_url`, `api_key_env` and `instructions`. The registry rejects
-ambiguous entries and unknown peers. Provider URLs require HTTPS except
-for HTTP on loopback IP addresses. The HTTP client disables redirects
-and automatic retries. Credentials remain outside ACP frames.
+### Profile revisions
+
+The profile key identifies the actor within a replica. `profile_revision` captures
+the resolved profile, including its backend and policy. For native profiles
+it includes the environment variable's name and excludes the secret value.
+Changing the backend preserves the actor ID under the same registry key
+but changes the revision. `_teammates/jobs.actors` returns the configured
+model name for `native` and JSON `null` for `stdio`.
+
+Converting a flat profile changes the revision even when the destination
+and permissions stay the same.
+
+- [Native session resume](src/stdio.rs) requires the original profile
+  ID, revision and working directory. Start a fresh session after conversion.
+  Previous transcript rows stay in the private database.
+- [Schedules](../automation/src/schedule.rs) pin the revision at save time.
+  A mismatch blocks automatic dispatch with `profile_changed`. Review and
+  save the definition with the new profile, then activate it explicitly.
 
 ## Following one automation job
 
 1. [run](src/agent.rs) verifies the actor's grants against the `Profile`
    scoped to the snapshot path. Sending pinned workspace context can
    require confirmation.
-2. A model profile receives a typed plan in process. The
+2. A `native` profile receives a typed plan in process. For `stdio`, the
    [command client](src/command.rs) starts a child process in the project
    root with piped stdin and stdout, discarded stderr and Teammates socket
    and token variables removed. Trust the executable with the automation
@@ -178,7 +253,7 @@ and automatic retries. Credentials remain outside ACP frames.
 
 ## Callback contract
 
-This wire contract applies to command profiles. Native jobs submit typed
+This wire contract applies to `stdio` profiles. Native jobs submit typed
 calls to the same [task broker](src/task.rs) in process. Direct Rig sessions
 use the separate [delegated source contract](../../docs/acp-provider.md).
 

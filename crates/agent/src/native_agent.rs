@@ -1,45 +1,35 @@
-use std::sync::Arc;
-
 use rig::message::Message;
 use rig::providers::openai::OpenAIConfig;
 use rig_agent::{Agent, AgentBuilder};
 use tokio::sync::OnceCell;
 
 use crate::model_execution_loop::ModelExecutionLoop;
+use crate::registry::NativeConfig;
 use crate::tools::ToolBroker;
-use crate::{AgentEvent, AgentThread, Profile, PromptPlan};
+use crate::{AgentEvent, AgentThread, PromptPlan};
 use agent_client_protocol::v2::schema::{
     self, PromptResponse, SessionUpdate, StateUpdate, StopReason,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
 /// Only immutable provider configuration is shared across conversations.
 /// Credentials are first needed on a live turn. Replay never opens a provider.
-#[derive(Clone)]
 pub(super) struct NativeAgent {
-    profile: Arc<Profile>,
-    agent: Arc<OnceCell<Agent>>,
+    config: NativeConfig,
+    agent: OnceCell<Agent>,
 }
 
 impl NativeAgent {
-    pub(super) fn new(profile: Profile) -> Result<Self> {
-        ensure!(profile.command.is_none(), "Select a Rig agent profile");
-        Ok(Self {
-            profile: Arc::new(profile),
-            agent: Arc::new(OnceCell::new()),
-        })
-    }
-
-    pub(super) fn grants(&self) -> protocol::Grants {
-        self.profile.grants()
+    pub(super) fn new(config: NativeConfig) -> Self {
+        Self {
+            config,
+            agent: OnceCell::new(),
+        }
     }
 
     fn build(&self) -> Result<Agent> {
-        let key = self
-            .profile
-            .credential()
-            .context("missing Rig credential")?;
+        let key = self.config.credential().context("missing Rig credential")?;
         // Redirects can forward private prompts even after stripping the key.
         // Reissuing an uncertain request also bypasses the run's call budget.
         let http = reqwest::Client::builder()
@@ -48,11 +38,11 @@ impl NativeAgent {
             .build()
             .context("transport_error")?;
         let model = OpenAIConfig::new(key)
-            .with_base_url(self.profile.base_url.clone())
+            .with_base_url(self.config.base_url.clone())
             .connect(rig_reqwest::ReqwestClient::from(http))
-            .chat(self.profile.model.clone());
+            .chat(self.config.model.clone());
         Ok(AgentBuilder::new(model)
-            .preamble(self.profile.instructions.clone())
+            .preamble(self.config.instructions.clone())
             .max_tokens(8192)
             .build())
     }

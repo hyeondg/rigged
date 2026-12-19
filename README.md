@@ -184,7 +184,7 @@ text and both editors can review shared child edits. Use the
 | Post | Submit the frozen selection and body, or reply to an existing thread. Draft keystrokes stay in VS Code until submission. |
 | Resolve / Reopen | Change the discussion state. A reply the resolver had not seen can reopen the thread. |
 | Rebind to Selection | Select the current target and confirm it from the thread. The original quote remains available. |
-| Assign to ACP Agent | Request a reviewed task for the thread. |
+| Assign to Agent | Request a reviewed task for the thread. |
 | Teammates: Undo / Redo | Undo or redo this client's collaborative text edits in the active document. |
 | Teammates: Sync Status | Inspect connection state, queue length, and the journal location. |
 | Teammates: Accept Shared File | After reviewing a registration conflict, explicitly replace the buffer with the shared copy when no dependent requests would be lost. |
@@ -344,7 +344,7 @@ Without `tool_permissions`, the following flags retain their original meaning
 and default to false. With a policy, omitted flags defer to that policy.
 An explicit false always disables the corresponding capability.
 
-| Grant | Access for any ACP agent |
+| Grant | Access for either backend |
 | --- | --- |
 | `allow_read_file` | Read the captured buffer or pinned Thread file, including unsaved text. |
 | `allow_read_context` | Receive pinned context, query evidence for an assigned file, and accept annotation assignments. |
@@ -354,7 +354,7 @@ Context can contain source excerpts. Drafting also requires file access
 and a successful read. A draft does not authorize a direct edit. Scheduling,
 delegation and direct edits retain their separate grants and limits.
 
-Use `_teammates/jobs.agents` to inspect each ACP agent's effective role and grants.
+Use `_teammates/jobs.agents` to inspect each agent's effective role and grants.
 The automation client checks each callback against the permissions in
 effect when the job began.
 
@@ -388,14 +388,18 @@ each editor review, Thread task, peer question, delegation or scheduled run.
 The profile determines how the agent receives the prompt.
 
 Configure `~/.config/teammates/agents.json` for automation or point
-`TEAMMATES_ACP_CONFIG` at another file.
+`TEAMMATES_ACP_CONFIG` at another file. Give every profile exactly one
+`backend` object. Keep its display name, grants, scheduling permission
+and coordination lists alongside `backend`.
 
-- A model profile runs [`NativeAgent`](crates/agent/README.md#native-execution)
+- `"kind": "native"` runs [`NativeAgent`](crates/agent/README.md#native-execution)
   in the automation process. Rig calls the configured Chat Completions
   provider. Set the named key in the automation process environment and
   restart it. Choose a provider authorized to see the assigned material.
-- A `command` profile launches a trusted executable and speaks
-  [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) over stdio.
+- `"kind": "stdio"` launches a trusted [ACP v2](https://agentclientprotocol.com/protocol/v2/overview)
+  `executable` directly.
+  Each string in the optional `args` array is one literal argument.
+  Teammates does not invoke a shell.
 
 ```json
 {
@@ -403,24 +407,37 @@ Configure `~/.config/teammates/agents.json` for automation or point
   "agents": {
     "review": {
       "name": "Code Reviewer",
-      "base_url": "https://provider.example/v1",
-      "model": "your-model",
-      "api_key_env": "TEAMMATES_REVIEW_KEY",
-      "instructions": "Explain the last edit and suggest a minimal correction.",
+      "backend": {
+        "kind": "native",
+        "base_url": "https://provider.example/v1",
+        "model": "your-model",
+        "api_key_env": "TEAMMATES_REVIEW_KEY",
+        "instructions": "Explain the last edit and suggest a minimal correction."
+      },
       "allow_read_file": true,
       "allow_read_context": true,
       "allow_drafts": true,
       "peers": ["reader"]
     },
     "reader": {
-      "command": "/opt/agents/reviewer",
-      "args": ["--stdio"],
+      "backend": {
+        "kind": "stdio",
+        "executable": "/opt/agents/reviewer",
+        "args": ["--stdio"]
+      },
       "allow_read_file": true,
       "allow_read_context": true
     }
   }
 }
 ```
+
+**Upgrading an existing registry.** Flat backend fields are rejected. Move
+provider settings under `backend` for native profiles. For stdio profiles,
+move `command` to `backend.executable` and `args` to `backend.args`. Set
+`backend.kind` in both cases. This changes the [profile revision](crates/agent/README.md#profile-revisions).
+Start new native conversations after conversion. Review and save affected
+schedules before reactivating them.
 
 Use `_teammates/jobs.agents` for selection and `_teammates/jobs.actors` for coordination policy.
 Both expose the same IDs. Submit a synchronized selection or use
@@ -476,7 +493,7 @@ supports explicit transfers of active work between configured profiles.
 
 Before enabling automatic reviews, choose a provider authorized to receive
 the synchronized file and its edit history. Set `"allow_schedules": true`
-on that agent profile and restart the owner. The default is off.
+on that agent profile and restart `teammates-automation`. The default is off.
 
 1. In a synchronized file on the default Thread, open **Manage Responsibilities**
    in VS Code or `:TeammatesResponsibilities` in Neovim.
@@ -487,7 +504,7 @@ on that agent profile and restart the owner. The default is off.
 3. Reopen the command and select **Run once** to evaluate a sample.
    Inspect the result and approve revised instructions if necessary.
    Select **Activate** separately to start an automatic rule.
-4. Keep the owner running for timely checks. The editors may disconnect.
+4. Keep the owner and automation running for timely checks. The editors may disconnect.
    Reopen the command to see the last result, any blocker or the next
    scheduled time. **Pause** cancels a running check and stops recurrence.
    Review each proposed patch with the child review workflow below.
@@ -531,8 +548,8 @@ never writes the working tree during approval.
 The [agent registry](#agent-tasks) serves annotation assignments and selection prompts. Editing, discussion and context lookup work with an empty registry.
 To register executable agents over stdio, follow these steps.
 
-1. Install and authenticate each agent on the machine running the owner.
-   Check that its ACP executable is available to the server process.
+1. Install and authenticate each agent on the machine running `teammates-automation`.
+   Check that its ACP executable is available to the automation process.
 2. Create `~/.config/teammates/agents.json` on that machine, or set
    `TEAMMATES_ACP_CONFIG` to another configuration file. For example, if
    `codex-acp` and `claude-agent-acp` are installed, you could use
@@ -543,12 +560,12 @@ To register executable agents over stdio, follow these steps.
      "agents": {
        "reviewer": {
          "name": "Code Reviewer",
-         "command": "codex-acp",
+         "backend": { "kind": "stdio", "executable": "codex-acp" },
          "allow_read_file": true,
          "allow_read_context": true
        },
        "editor": {
-         "command": "claude-agent-acp",
+         "backend": { "kind": "stdio", "executable": "claude-agent-acp" },
          "allow_read_file": true,
          "allow_read_context": true,
          "allow_drafts": true
@@ -558,7 +575,7 @@ To register executable agents over stdio, follow these steps.
    ```
 
 3. Restart `teammates-automation`. The F5 host and `just serve` run the workspace owner.
-   Teammates resolves bare command names on the automation client's PATH and relative
+   Teammates resolves bare executable names on the automation client's `PATH` and relative
    paths such as `./bin/agent` from the configuration directory. Each
    argument is a separate string. IDs accept 1–64 ASCII letters, digits,
    underscores and hyphens. A single agent becomes the default. With several,
@@ -566,7 +583,7 @@ To register executable agents over stdio, follow these steps.
    `name` defaults to the ID. Changing the name preserves the UUID and
    existing assignments. Keep using the ID for mentions and permissions.
 
-Use **Assign to ACP Agent** on a VS Code thread or **Teammates: Ask About
+Use **Assign to Agent** on a VS Code thread or **Teammates: Ask About
 Selection**. Both offer a picker when multiple agents are available. In
 Neovim, use `:TeammatesAgent` to pick an agent, `:TeammatesAgent reviewer` to select
 one by ID or `agent_id = 'reviewer'` in setup. Agent execution requires a
@@ -604,7 +621,7 @@ teammates serve --workspace-only --root "$PWD" --db "$state/workspace.db" --sock
 | --- | --- | --- |
 | Trusted editor | `teammates provider --socket "$state/owner.sock"` | `_teammates/workspace.attach` with a stable `client_instance_id` |
 | Restricted tool callbacks | `teammates provider --delegated --socket "$state/owner.sock"` | `_teammates/workspace.attach` with a single-use source grant |
-| Rig conversation | `teammates rig --agent-id reviewer --state "$state/reviewer.db"` | `session/new` or `session/resume` on the configured Rig profile |
+| Rig conversation | `teammates rig --agent-id review --state "$state/review.db"` | `session/new` or `session/resume` on the [native profile](#agent-tasks) |
 
 The provider can also own a database exclusively with `provider --root "$PWD" --db "$state/workspace.db"`.
 It requires no agent profile. Keep the agent session database separate. The
@@ -939,11 +956,12 @@ limits and fallback behavior.
 flowchart LR
     V[VS Code and journal] <--> S[Rust workspace owner]
     N[Neovim and journal] <--> S
-    A[ACP client] <--> B[Workspace provider]
+    A[Automation client] <--> B[Workspace provider]
     B <--> S
     S <--> D[(SQLite)]
     S --> P[Tree-sitter]
-    A <--> R[ACP agent]
+    A <--> R[Native Rig agent]
+    A <--> X[External ACP agent]
 ```
 
 Each [Thread](crates/workspace/README.md#rebuilding-and-sharing-snapshots)

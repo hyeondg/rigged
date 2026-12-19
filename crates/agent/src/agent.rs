@@ -13,6 +13,7 @@ mod tools;
 use agent_thread::AgentThread;
 use native_agent::NativeAgent;
 use prompt::PromptPlan;
+use registry::Backend;
 pub use stdio::{SESSION_SCHEMA, serve_stdio};
 pub use task::{Call, Task};
 
@@ -128,6 +129,11 @@ fn supports(actor: &Actor, method: &str) -> bool {
     callback_permission(method).is_some_and(|permission| actor.grants.enabled(permission))
 }
 
+enum Session {
+    Native(Box<NativeAgent>),
+    Stdio(Box<command::Connection>),
+}
+
 pub async fn run(
     root: PathBuf,
     profile: Profile,
@@ -156,19 +162,20 @@ pub async fn run(
     }
 
     let plan = PromptPlan::task(&root, &input);
-    let (session, mut connection) = if let Some(executable) = &profile.command {
-        let (session, connection) = tokio::select! {
-            _ = &mut cancelled => bail!("cancelled"),
-            result = command::Connection::open(root, executable, &profile.args, &input, &events) => result?,
-        };
-        (session, Some(connection))
-    } else {
-        (
+    let (session_id, mut session) = match profile.backend {
+        Backend::Native(config) => (
             schema::SessionId::new(protocol::RigSessionId::random().to_string()),
-            None,
-        )
+            Session::Native(Box::new(NativeAgent::new(config))),
+        ),
+        Backend::Stdio(config) => {
+            let (id, connection) = tokio::select! {
+                _ = &mut cancelled => bail!("cancelled"),
+                result = command::Connection::open(root, &config, &input, &events) => result?,
+            };
+            (id, Session::Stdio(Box::new(connection)))
+        }
     };
-    let prompt = plan.request(session, &input.task, actor)?;
+    let prompt = plan.request(session_id, &input.task, actor)?;
     let prepared = json!({"agent_id":input.agent_id,"request":prompt});
     ensure!(
         serde_json::to_vec(&prepared)?.len() <= MAX_FRAME_BYTES,
@@ -181,16 +188,15 @@ pub async fn run(
     let result = tokio::select! {
         biased;
         _ = &mut cancelled => {
-            if let Some(connection) = &mut connection {
+            if let Session::Stdio(connection) = &mut session {
                 connection.cancel().await?;
             }
             bail!("cancelled");
         }
         result = async {
-            match &mut connection {
-                Some(connection) => connection.prompt(prompt).await,
-                None => {
-                    let agent = NativeAgent::new(profile)?;
+            match &mut session {
+                Session::Stdio(connection) => connection.prompt(prompt).await,
+                Session::Native(agent) => {
                     let broker = tools::ToolBroker::task(&input.task, actor, events.clone())?;
                     agent.submit(prompt.session_id, plan, broker, &events).await
                 }

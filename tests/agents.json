@@ -2,37 +2,49 @@
   "default": "teammates",
   "agents": {
     "teammates": {
-      "command": "./acp_agent.py",
-      "args": [
-        "edit"
-      ],
+      "backend": {
+        "kind": "stdio",
+        "executable": "./acp_agent.py",
+        "args": [
+          "edit"
+        ]
+      },
       "allow_read_file": true,
       "allow_read_context": true,
       "allow_drafts": true
     },
     "review": {
       "name": "Code Reviewer",
-      "command": "./acp_agent.py",
-      "args": [
-        "review"
-      ],
+      "backend": {
+        "kind": "stdio",
+        "executable": "./acp_agent.py",
+        "args": [
+          "review"
+        ]
+      },
       "allow_read_file": true,
       "allow_read_context": true
     },
     "slow": {
-      "command": "./acp_agent.py",
-      "args": [
-        "slow"
-      ],
+      "backend": {
+        "kind": "stdio",
+        "executable": "./acp_agent.py",
+        "args": [
+          "slow"
+        ]
+      },
       "allow_read_file": true,
       "allow_read_context": true,
       "allow_drafts": true
     },
     "echo": {
-      "command": "./acp_agent.py",
-      "args": [
-        "echo"
-      ],
+      "backend": {
+        "kind": "stdio",
+        "executable": "./acp_agent.py",
+        "args": [
+          "echo"
+        ]
+      },
       "allow_read_file": true,
       "allow_read_context": true,
       "allow_drafts": true

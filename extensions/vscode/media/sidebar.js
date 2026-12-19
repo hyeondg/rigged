@@ -11,8 +11,8 @@ function updatePort() {
 }
 function showAgents(ids) {
   el("agents").textContent = ids.length
-    ? "ACP agents · " + ids.join(", ")
-    : "No ACP agents configured";
+    ? "Agents · " + ids.join(", ")
+    : "No agents configured";
 }
 function showOwner(status) {
   el("owner").hidden = !status;

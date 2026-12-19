@@ -65,7 +65,7 @@ async function chooseAgent(root: Root) {
   const ids = root.j.state.agents ?? [];
   if (!ids.length)
     throw Error(
-      "Configure ACP agents in ~/.config/teammates/agents.json and restart the owner.",
+      "Configure agents in ~/.config/teammates/agents.json and restart teammates-automation.",
     );
   if (ids.length === 1) return ids[0];
   const choice = await v.window.showQuickPick(
@@ -74,7 +74,7 @@ async function chooseAgent(root: Root) {
       label: root.actors[id]?.name ?? id,
       description: id,
     })),
-    { title: "Choose an ACP agent" },
+    { title: "Choose an agent" },
   );
   return choice?.id;
 }

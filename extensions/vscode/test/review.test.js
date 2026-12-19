@@ -43,10 +43,11 @@ test("coordination requires a separate choice and keeps draft branches directly 
                 {
                   actor_id: "review",
                   name: "Code Reviewer",
-                  model: "test",
+                  model: null,
                   peers: ["reader"],
                   subagents: ["writer"],
                 },
+                { actor_id: "reader", model: "test" },
               ],
             };
           case "thread.read":
@@ -68,8 +69,11 @@ test("coordination requires a separate choice and keeps draft branches directly 
   for (const coordinated of [false, true]) {
     requests.length = 0;
     exports.window.showQuickPick = async (options) => {
-      assert.equal(options.length, 2);
+      assert.equal(options.length, 3);
       assert.equal(options[Number(coordinated)].label, "Code Reviewer");
+      assert.equal(options[0].description, "review");
+      assert.equal(options[1].description, "Coordinate · review");
+      assert.equal(options[2].description, "reader · test");
       assert.match(options[1].detail, /reader, writer/);
       return options[Number(coordinated)];
     };
@@ -110,10 +114,11 @@ test("responsibilities require explicit activation and revision-bound approval",
         if (method === "jobs.actors")
           return {
             actors: [
-              { actor_id: "b" },
+              { actor_id: "b", model: "test" },
               {
                 actor_id: "a",
                 name: "Scheduled Reviewer",
+                model: null,
                 allow_schedules: true,
                 allow_drafts: true,
               },
@@ -127,7 +132,11 @@ test("responsibilities require explicit activation and revision-bound approval",
     },
   };
   let choices = [0, 0, 0, 1];
-  exports.window.showQuickPick = async (items) => items[choices.shift()];
+  exports.window.showQuickPick = async (items, options) => {
+    if (options.title === "Choose the agent and permissions")
+      assert.equal(items[0].description, "a · read only");
+    return items[choices.shift()];
+  };
   await responsibilities(target);
   assert.equal(calls.length, 1);
   const [method, params] = calls[0];

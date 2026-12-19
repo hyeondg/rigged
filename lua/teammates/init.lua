@@ -915,19 +915,19 @@ function M.agent(id)
         return
       end
       if not vim.tbl_contains(result.agents, agent) then
-        ui.error('Unknown ACP agent: ' .. agent)
+        ui.error('Unknown agent: ' .. agent)
         return
       end
       state.opts.agent_id = agent
-      vim.notify('Teammates ACP agent: ' .. agent)
+      vim.notify('Teammates agent: ' .. agent)
     end
     if id and id ~= '' then
       select_agent(id)
     elseif #result.agents == 0 then
-      ui.error('Configure ACP agents on the owner')
+      ui.error('Configure agents in ~/.config/teammates/agents.json and restart teammates-automation')
     else
       vim.ui.select(result.agents, {
-        prompt = 'Choose an ACP agent',
+        prompt = 'Choose an agent',
         format_item = function(agent)
           local actor = result.actors and result.actors[agent]
           return actor and actor.name .. ' · ' .. agent or agent
@@ -948,7 +948,7 @@ function M.assign(id, opts, bound)
   end
   local agent = opts.agent_id or state.opts.agent_id or state.default_agent
   if not agent then
-    ui.error('Use :TeammatesAgent to select an ACP agent')
+    ui.error('Use :TeammatesAgent to select an agent')
     return
   end
   if not id or id == '' then

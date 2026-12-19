@@ -400,7 +400,7 @@ impl Service {
         };
         let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"frontiers":frontiers,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":plan.profile_revision,
-            "model":profile.model,"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
+            "model":profile.model(),"limits":{"max_model_calls":8,"max_tool_calls":16,"max_delegations":0},
             "responsibility":{"responsibility_id":plan.responsibility_id,"revision":plan.revision,
                 "occurrence_id":occurrence.id,"source_frontiers":occurrence.source_frontiers,"thread_id":plan.thread_id,
                 "slot":occurrence.slot.key,"delta_id":occurrence.slot.delta}});

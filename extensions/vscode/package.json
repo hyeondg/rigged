@@ -124,7 +124,7 @@
       },
       {
         "command": "teammates.assign",
-        "title": "Assign to ACP Agent",
+        "title": "Assign to Agent",
         "category": "Teammates"
       },
       {

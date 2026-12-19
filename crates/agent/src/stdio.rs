@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agent_client_protocol::{self as sdk, Agent, Client, UntypedMessage};
 use anyhow::{Context, Result, ensure};
@@ -11,7 +12,7 @@ use futures_util::{
     future::{Abortable, BoxFuture},
     stream::FuturesUnordered,
 };
-use protocol::{MessageId, RigSessionId};
+use protocol::{Grants, MessageId, RigSessionId};
 use rusqlite::{Connection, OptionalExtension, params};
 use sdk::schema::ProtocolVersion;
 use sdk::v2::schema::{
@@ -26,6 +27,7 @@ use tokio::sync::mpsc;
 use crate::Registry;
 use crate::conversation::{NativeConversation, Submission};
 use crate::native_agent::NativeAgent;
+use crate::registry::Backend;
 use crate::tools::ToolBroker;
 
 /// Private ACP endpoint schema. The workspace database must never contain these tables.
@@ -46,7 +48,10 @@ CREATE TABLE IF NOT EXISTS rig_messages (
 pub async fn serve_stdio(id: &str, path: &Path) -> Result<()> {
     let (name, profile) = Registry::load()?.resolve(id)?;
     let scope = format!("{name}/{}", profile.revision()?);
-    let native = NativeAgent::new(profile)?;
+    let grants = profile.grants();
+    let Backend::Native(config) = profile.backend else {
+        anyhow::bail!("teammates-rig requires a native backend");
+    };
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -59,7 +64,8 @@ pub async fn serve_stdio(id: &str, path: &Path) -> Result<()> {
     serve(
         tokio::io::stdin(),
         tokio::io::stdout(),
-        native,
+        NativeAgent::new(config),
+        grants,
         database,
         scope,
     )
@@ -79,7 +85,8 @@ struct Completion {
 }
 
 struct Endpoint {
-    native: NativeAgent,
+    native: Arc<NativeAgent>,
+    grants: Grants,
     database: Connection,
     scope: String,
     client: ConnectionTo<Client>,
@@ -92,6 +99,7 @@ async fn serve(
     reader: impl AsyncRead + Send + 'static,
     writer: impl AsyncWrite + Send + Unpin + 'static,
     native: NativeAgent,
+    grants: Grants,
     database: Connection,
     scope: String,
 ) -> Result<()> {
@@ -147,7 +155,8 @@ async fn serve(
     let outcome = agent
         .connect_with(sdk::Lines::new(output, input), async move |client| {
             let mut endpoint = Endpoint {
-                native,
+                native: Arc::new(native),
+                grants,
                 database,
                 scope,
                 client,
@@ -409,6 +418,7 @@ impl Endpoint {
         self.state(&id, None)?;
 
         let native = self.native.clone();
+        let grants = self.grants.clone();
         let client = self.client.clone();
         let capabilities = self
             .capabilities
@@ -419,13 +429,8 @@ impl Endpoint {
         self.running.push(
             async move {
                 let work = async move {
-                    let broker = ToolBroker::standalone(
-                        id,
-                        client,
-                        &turn.source,
-                        &capabilities,
-                        native.grants(),
-                    )?;
+                    let broker =
+                        ToolBroker::standalone(id, client, &turn.source, &capabilities, grants)?;
                     native.generate(turn.plan, turn.history, broker).await
                 };
                 let result = Abortable::new(work, turn.registration).await.ok()?;
@@ -501,7 +506,16 @@ mod tests {
         let endpoint = tokio::spawn(serve(
             reader,
             writer,
-            NativeAgent::new(crate::Profile::default())?,
+            NativeAgent::new(crate::registry::NativeConfig {
+                model: "fixture".into(),
+                base_url: "https://example.invalid/v1".into(),
+                api_key_env: format!(
+                    "MISSING_{}",
+                    MessageId::random().to_string().replace('-', "")
+                ),
+                instructions: "Review.".into(),
+            }),
+            Grants::default(),
             Connection::open_in_memory()?,
             "test".into(),
         ));

@@ -55,9 +55,9 @@ reset when the server restarts. Native undo publishes a new local change.
 With a private socket, select code and choose **Teammates: Show Selection
 Context** to inspect the source, paired discussions and related symbols.
 **Teammates: Ask About Selection** freezes the selection before opening the
-prompt. [Configure ACP agents](https://github.com/hyeondg/teammates#agent-review)
+prompt. [Configure native or external agents](https://github.com/hyeondg/teammates#agent-tasks)
 in the automation process and restart it. Choose an agent for the prompt or use **Assign
-to ACP Agent** on a thread. Mention registered IDs such as `@reviewer` and
+to Agent** on a thread. Mention registered IDs such as `@reviewer` and
 `@editor` in one submitted comment or reply to request separate reviews.
 Open **Review Child Changes** to verify and approve a proposed edit.
 

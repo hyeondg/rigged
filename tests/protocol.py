@@ -28,6 +28,14 @@ def fixture_uuid(label):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, label))
 
 
+def stdio_backend(mode):
+    return dict(
+        kind="stdio",
+        executable=str(Path(__file__).with_name("acp_agent.py").resolve()),
+        args=[mode],
+    )
+
+
 REPOSITORY = Path(__file__).resolve().parents[1]
 BINARY = Path(
     os.environ.get("TEAMMATES_BIN", REPOSITORY / "target/debug/teammates")
@@ -254,10 +262,13 @@ class AgentFixture(unittest.TestCase):
         self.addCleanup(self.listener.close)
         self.listener.settimeout(TIMEOUT)
         profile = {
-            "model": "fixture",
-            "base_url": f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1",
-            "api_key_env": "TEAMMATES_TEST_KEY",
-            "instructions": "Review edits.",
+            "backend": {
+                "kind": "native",
+                "model": "fixture",
+                "base_url": f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1",
+                "api_key_env": "TEAMMATES_TEST_KEY",
+                "instructions": "Review edits.",
+            },
             "allow_read_file": True,
             "allow_read_context": True,
         }
@@ -1517,8 +1528,7 @@ class AgentTaskTests(AgentFixture):
         self.disconnect()
         config = json.loads(self.config.read_text())
         config["agents"]["review"] = dict(
-            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
-            args=["coordinate"],
+            backend=stdio_backend("coordinate"),
             allow_read_file=True,
             allow_read_context=True,
             allow_drafts=True,
@@ -1538,18 +1548,20 @@ class AgentTaskTests(AgentFixture):
     def test_mixed_endpoints_share_registry_callbacks_and_task_isolation(self):
         self.disconnect()
         config = json.loads(self.config.read_text())
-        command = dict(
-            command=str(Path(__file__).with_name("acp_agent.py").resolve()),
-            allow_read_file=True,
-            allow_read_context=True,
+        grants = dict(allow_read_file=True, allow_read_context=True)
+        config["agents"]["reader"] = dict(grants, backend=stdio_backend("review"))
+        config["agents"]["writer"] = dict(
+            grants, backend=stdio_backend("edit"), allow_drafts=True
         )
-        config["agents"]["reader"] = dict(command, args=["review"])
-        config["agents"]["writer"] = dict(command, args=["edit"], allow_drafts=True)
         self.config.write_text(json.dumps(config))
         self.connect()
         listing = self.client.request("_teammates/jobs.agents")
         actors = self.client.request("_teammates/jobs.actors")["actors"]
         self.assertEqual(listing["agents"], [profile["actor_id"] for profile in actors])
+        self.assertEqual(
+            {profile["actor_id"]: profile["model"] for profile in actors},
+            {"reader": None, "review": "fixture", "writer": None},
+        )
         for profile in actors:
             self.assertEqual(
                 listing["actors"][profile["actor_id"]]["id"], profile["id"]
@@ -2276,15 +2288,13 @@ class AutomationTests(AgentFixture):
         self.assertEqual(view["text"], "one")
 
     def test_restricted_command_cannot_forge_grants_or_use_a_child_session(self):
-        command = str(Path(__file__).with_name("acp_agent.py").resolve())
         self.config.write_text(
             json.dumps(
                 {
                     "agents": {
-                        "restricted": dict(command=command, args=["restricted"]),
+                        "restricted": dict(backend=stdio_backend("restricted")),
                         "review": dict(
-                            command=command,
-                            args=["review"],
+                            backend=stdio_backend("review"),
                             allow_read_file=True,
                             allow_read_context=True,
                         ),

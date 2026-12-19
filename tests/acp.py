@@ -960,12 +960,15 @@ class RigSessionTests(unittest.TestCase):
                 {
                     "agents": {
                         "review": {
-                            "model": "fixture",
-                            "instructions": "Review.",
-                            "api_key_env": "TEAMMATES_ACP_CONFIG",
+                            "backend": {
+                                "kind": "native",
+                                "model": "fixture",
+                                "instructions": "Review.",
+                                "api_key_env": "TEAMMATES_ACP_CONFIG",
+                                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                            },
                             "allow_read_file": True,
                             "allow_drafts": True,
-                            "base_url": f"http://127.0.0.1:{server.server_port}/v1",
                         }
                     }
                 }
@@ -1388,6 +1391,20 @@ class RigSessionTests(unittest.TestCase):
         self.assertFalse(request.get("tools"))
         self.assertNotIn(source.read_text(), json.dumps(request))
         self.assertEqual(source.read_text(), "private editor content")
+
+    def test_rig_endpoint_rejects_external_agents_before_opening_state(self):
+        state = self.root / "external.db"
+        config = Path(__file__).with_name("agents.json")
+        result = subprocess.run(
+            [BINARY, "rig", "--agent-id", "review", "--state", state],
+            env=dict(os.environ, TEAMMATES_ACP_CONFIG=str(config)),
+            capture_output=True,
+            input=b"",
+            timeout=TIMEOUT,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"requires a native backend", result.stderr)
+        self.assertFalse(state.exists())
 
     def test_unknown_agent_is_explicit(self):
         result = subprocess.run(

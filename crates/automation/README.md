@@ -7,7 +7,7 @@ when automation is stopped. The owner has no model registry or scheduling loop.
 
 ## Run a shared installation
 
-Build with `cargo build --locked`. Configure the [agent registry](../agent/README.md)
+Build with `cargo build --locked`. Configure the [agent registry](../agent/README.md#profile-and-backend)
 in the automation process environment. Start the owner in one terminal.
 
 ```sh
@@ -80,8 +80,9 @@ creates a child at the pinned version. The [store](../store/src/task.rs)
 commits the fork, task and command receipt together. A peer answers on
 the original checkout with no draft permission. A spawned agent gets a
 separate identity and child Thread. Both use the same [dispatch path](../agent/src/agent.rs)
-as the initial job. A model profile runs [`NativeAgent`](../agent/README.md#native-execution)
-in process. A command profile opens a fresh ACP v2 session over stdio.
+as the initial job. A `native` profile runs [`NativeAgent`](../agent/README.md#native-execution)
+in process. A `stdio` profile opens a fresh ACP v2 session with the configured
+executable.
 Only a successful read of the assigned snapshot in an earlier turn of the
 same run and generation can authorize a draft. The private owner verifies
 the proposed change at human review and checks eligibility again before
@@ -101,15 +102,19 @@ interrupted and never reissues their prompts.
 1. Stop the former writer. Reconcile pending editor receipts and prepared
    changes. Back up the stopped database and its WAL. Pause plans first
    if they should remain inactive during deployment.
-2. Start the workspace owner, then a single automation client. An exclusive
+2. Give every profile a `backend` object with `kind` set to `native` or
+   `stdio`. Flat settings fail registry validation. Conversion changes the
+   [profile revision](../agent/README.md#profile-revisions). Review and
+   save affected responsibilities before reactivating them.
+3. Start the workspace owner, then a single automation client. An exclusive
    lock prevents a second scheduler. [Schedule admission](src/schedule.rs)
    retains plan revisions, occurrence receipts, capacity and coalescing.
    Active plans may dispatch immediately.
-3. Reuse the original editor journal. Repeating a command with its original
+4. Reuse the original editor journal. Repeating a command with its original
    issuer and operation ID returns its receipt. Changed parameters conflict.
    Fingerprints include the ACP job method. Drain queued work before an upgrade.
    Interrupted work requires a new explicit request.
-4. Review eligible drafts with **Review Child Changes** or
+5. Review eligible drafts with **Review Child Changes** or
    `:TeammatesReviewIntegration`. Old direct grants confer no authority on
    new assignments. Use [archive](../teammates/README.md#historical-sessions)
    for historical conversations. Start new conversations at the actual ACP
@@ -128,7 +133,7 @@ python3 tests/protocol.py -k automation
 python3 tests/shared.py -k separate_automation
 ```
 
-The first suite exercises both command and native profiles, keyed prompts,
+The first suite exercises both stdio and native profiles, keyed prompts,
 cancellation, selection context, Memory, assignment replay and plan transfer.
 The second requires Unix sockets and checks duplicate ownership, endpoint
 separation and approved draft integration.

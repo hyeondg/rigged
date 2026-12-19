@@ -44,7 +44,7 @@ owner and its temporary directory is removed on normal shutdown.
 | `debug-server` | Temporary local owner for editor development | Requires `--root`. Keep the host's input pipe open. |
 | `serve --workspace-only` | Disable access administration and WebSockets | Requires `--root`, `--db` and a private `--socket`. |
 | `provider` | [ACP v2 workspace extensions](../../docs/acp-provider.md) | Use `--socket` or `--root` with `--db`. Add `--delegated` for restricted callbacks. |
-| `rig` | Run the adjacent `teammates-rig` executable | Select a Rig profile with `--agent-id` and a separate private database with `--state`. |
+| `rig` | Run the adjacent `teammates-rig` executable | Select a `native` profile with `--agent-id` and a separate private database with `--state`. |
 | `archive` | Read historical conversations | Supply `--db` and `--root` and a query below. |
 | `connect` | Bridge editor JSONL to a remote WebSocket | Pass an origin to `--server`, without an RPC path or credentials. |
 | `access` | Manage remote GitHub access through a private socket | Use `list`, `grant` or `revoke` after `--socket PATH`. |
@@ -75,9 +75,9 @@ private socket grants owner access. Keep it separate from guest access.
 - Pass `--treesitter-config` for [grammar manifests](../semantic/README.md)
   and `--lsp-config` for trusted language servers. Both `serve --workspace-only`
   and `provider --db` accept these options. For `provider --socket` configure them on the existing owner.
-- Only the Rig endpoint and automation client read `TEAMMATES_ACP_CONFIG` for the [agent registry](../agent/README.md).
-  Configure commands and Rig endpoints together under `agents`. Editing and
-  commenting work without any registered agents.
+- Only the Rig endpoint and automation client read `TEAMMATES_ACP_CONFIG` for the [agent registry](../agent/README.md#profile-and-backend).
+  Each entry in `agents` requires `backend.kind` set to `native` or `stdio`.
+  Editing and commenting work without any registered agents.
 - `serve --listen` requires a socket and binds a loopback endpoint.
   Set `TEAMMATES_GITHUB_CLIENT_ID` on the owner to enable GitHub device sign-in.
   Follow the [deployment guide](../../docs/shared-server.md) for TLS and

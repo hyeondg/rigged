@@ -32,7 +32,7 @@ async function create(target: Target, thread_id: string) {
     actors: {
       actor_id: string;
       name?: string;
-      model: string;
+      model: string | null;
       allow_schedules: boolean;
       allow_drafts: boolean;
     }[];

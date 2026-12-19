@@ -1,4 +1,5 @@
-//! Existing ACP command profiles own their own model and conversation.
+//! External ACP agents choose their own model and own their conversation.
+use crate::registry::StdioConfig;
 use crate::{
     AgentEvent, AgentInput, AgentThread, CONTEXT, MODEL_EVENT, PROPOSE_EDIT, READ_FILE,
     callback_permission, record, supports, task,
@@ -15,7 +16,7 @@ use protocol::{Actor, MAX_BUFFER_BYTES, MAX_FRAME_BYTES};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
@@ -102,12 +103,11 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) async fn open(
         root: PathBuf,
-        executable: &Path,
-        args: &[String],
+        config: &StdioConfig,
         input: &AgentInput,
         events: &mpsc::Sender<AgentEvent>,
     ) -> Result<(schema::SessionId, Self)> {
-        let mut command = tokio::process::Command::new(executable);
+        let mut command = tokio::process::Command::new(&config.executable);
         for (key, _) in std::env::vars_os() {
             if let Some(name) = key.to_str()
                 && name.starts_with("TEAMMATES_")
@@ -117,7 +117,7 @@ impl Connection {
             }
         }
         let mut child = command
-            .args(args)
+            .args(&config.args)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

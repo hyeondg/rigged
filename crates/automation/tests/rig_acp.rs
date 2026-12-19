@@ -80,9 +80,12 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
     std::fs::write(
         &config,
         json!({"agents":{"review":{
-            "model":"fixture", "api_key_env":"TEST_RIG_TOKEN",
-            "base_url":format!("http://{}/v1", listener.local_addr()?),
-            "allow_read_file":true, "instructions":"Review one file."
+            "backend": {
+                "kind":"native", "model":"fixture", "api_key_env":"TEST_RIG_TOKEN",
+                "base_url":format!("http://{}/v1", listener.local_addr()?),
+                "instructions":"Review one file."
+            },
+            "allow_read_file":true
         }}})
         .to_string(),
     )?;

@@ -33,25 +33,31 @@ Requires Neovim 0.10+. The `binary` option can name an absolute sidecar
 path. `root` and `db` override the project root and local SQLite state file.
 Use sockets for agent work. Configure ~/.config/teammates/agents.json or
 TEAMMATES_ACP_CONFIG in the automation environment.
-Agent permissions default to false. Register trusted ACP profiles on the
-automation client and restart it. This example allows reading files and discussions.
+Every profile requires a backend. Keep grants at the profile level.
+Register trusted agents and restart teammates-automation. This example
+allows reading files and discussions.
 >json
     {
       "agents": {
         "reviewer": {
-          "command": "codex-acp",
+          "backend": { "kind": "stdio", "executable": "codex-acp" },
           "allow_read_file": true,
           "allow_read_context": true
         }
       }
     }
 <
+The stdio backend launches the executable directly without a shell. Each
+item in its optional args array is one literal argument. A native backend
+uses kind "native" with model, base_url, api_key_env and instructions.
+Flat backend fields are rejected. After converting profiles, review and
+save affected schedules before activating them again.
 Set allow_drafts to true to enable proposals after reading a file.
 Omit agent_id to use the server default. Editing needs no agents.
 
 COMMANDS                                                    *teammates-commands*
 
-:TeammatesAgent [id]           Select a registered ACP agent by ID or picker.
+:TeammatesAgent [id]           Select a registered agent by ID or picker.
 :Teammates                     Open the activity pane.
 :TeammatesAsk [prompt]          Ask about the current named UTF-8 file buffer.
 :TeammatesCancel                Cancel the active run and fence delayed results.
@@ -69,7 +75,7 @@ SHARED DOCUMENTS                                            *teammates-workspace
                             Review Subagent drafts from the parent file.
 :TeammatesResponsibilities     Save a manual, scheduled or file-change review
                             on a synchronized default Thread file. Set
-                            allow_schedules on the owner profile. Run once,
+                            allow_schedules on the agent profile. Run once,
                             activate, inspect results, approve instructions
                             or pause. Child drafts require human approval.
 :TeammatesReviewIntegration    Compare a child edit or draft with its parent.

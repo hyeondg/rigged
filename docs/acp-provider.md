@@ -10,7 +10,7 @@ workspace change. A conversation ID has no meaning to the provider.
 | `teammates provider --socket PATH` | Local editor extensions | Private socket to the existing owner |
 | `teammates provider --socket PATH --delegated` | One agent's restricted callback route | Single-use grant bound to one connection |
 | `teammates provider --db FILE --root DIR` | Exclusive workspace access over stdio | In-process workspace owner. Also supports `--delegated` |
-| `teammates rig --agent-id ID --state FILE` | Standalone agent with reusable sessions | Private SQLite transcript scoped to the profile and its revision |
+| `teammates rig --agent-id ID --state FILE` | Standalone agent with a [`native` backend](../crates/agent/README.md#profile-and-backend) | Private SQLite transcript scoped to the profile and its revision |
 | [`teammates-automation`](../crates/automation/README.md) | Trusted ACP client for background jobs | Private editor control socket and separate provider attachment |
 
 Run `teammates serve --root DIR --db FILE --socket PATH`
