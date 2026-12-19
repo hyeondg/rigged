@@ -45,9 +45,11 @@ the protocol reference together.
 | Which request on this connection? | `Request.id` | A string such as `hello-1`. |
 
 [identity.rs](src/identity.rs) accepts canonical lowercase, hyphenated,
-non-nil UUID strings. Each registered type derives repeatable IDs using
-a domain and key. Keep the domain stable when reconstructing existing records.
-`Identifier<Id>` pairs a registered UUID with its associated version.
+non-nil UUID strings. The sealed `EntityId` trait covers parsing and typed
+keys. Only types implementing `Pinnable` can be paired with a checkout.
+`DocumentId` selects `Version` and `Publication` selects `PublishedVersion`.
+Adding a new UUID type never grants it a checkout or a revision.
+
 A document pin contains `uuid: DocumentId` and `version: Version`. The
 version holds `thread_id` and `frontiers`. Detached checkouts can carry
 this pair without appearing in the publication log.
@@ -73,8 +75,10 @@ Lexical ordering of base64 strings cannot establish causal order.
 
 ## Identifier registry
 
-Register every UUID-backed identity in the `identifier!` declaration in
-[identity.rs](src/identity.rs) and add its row here in declaration order.
+Register each shared record identity once in [identity.rs](src/identity.rs)
+and document it here in declaration order. The `random` group allows fresh
+allocation. The `derived` group requires an existing identity or encoded
+input and has no random constructor. Both groups support canonical parsing.
 Use the registered type for the owning struct, references, and map keys.
 Reuse the same type when a field refers to an existing entity. For example,
 `Approval.id` refers to the candidate and therefore uses `ReviewCandidateId`.
@@ -83,7 +87,7 @@ identify different records.
 
 Only this module handles raw UUIDs. Use `DocumentId::random()` for a new
 document and `DocumentId::parse(value, "document_id")` for external text.
-Use the type's `derive` method only for a stable domain and key. Keep
+Prefer a named constructor for a derived key. Keep
 canonical strings at the wire and SQLite boundaries. A string carries no
 type tag, so the receiving endpoint must check the record, its scope and
 the caller's authority. External identifiers such as model profile names,
@@ -98,43 +102,51 @@ provider call IDs and request correlation strings follow their own protocols.
 | `DocumentId` | Document across renames, also exposed as `file_id` |
 | `AnnotationId` | Anchored annotation (`annotation_id` in Delta history, `discussion_id` in memory search) |
 | `ActorId` | Human or agent identity, including an agent's parent |
-| `DeltaId` | Edge derived from the Thread and admitted operation |
-| `Publication` | A single admitted Thread checkout, including revision zero. |
 | `RunId` | Agent execution, including parent and child execution references |
 | `TaskId` | Assignment or task spanning execution attempts |
 | `ClientId` | Enrolled editor or automation client instance |
-| `ClaimId` | Annotation binding or workflow claim |
-| `ReplyId` | Discussion reply and its reference in observed replies |
-| `ContextId` | Deterministic selection or discussion context |
 | `OperationId` | Logical mutation, including scoped and retry identities |
-| `ReplicaId` | Local replica and its primary change stream |
-| `RootId` | Workspace root derived from the workspace identity |
+| `ReplicaId` | Local replica that owns independent change streams |
 | `ReviewSourceId` | Pinned source issued for delegated review |
 | `ReviewCandidateId` | Staged document replacement and the approval referencing it |
 | `ReadReceiptId` | Successful delegated read required to stage that replacement |
-| `ReviewGrant` | Single-use delegation credential, stored only as a hash |
-| `IntegrationCandidateId` | Prepared or resolved Thread comparison |
-| `VerificationId` | Round-trip verification evidence for an integration candidate |
 | `ProposalId` | Durable edit proposed by an automation run |
-| `EventId` | Stored execution event, also used to correlate a permission request |
+| `EventId` | Stored execution event, also referenced by permission requests and handoff `offer_id` |
 | `InvocationReceiptId` | Task tool result, including the read required by a task draft |
 | `ApplyToken` | Application attempt recorded for a proposal |
-| `OfferId` | Handoff offer that a successor accepts |
 | `ResponsibilityId` | Recurring responsibility across plan revisions |
 | `OccurrenceId` | One scheduled or manual occurrence of a responsibility |
-| `StreamId` | Child Thread change stream scoped to a replica |
 | `ConnectionId` | Live transport connection used to fence stale clients |
 | `ServerGenerationId` | Running language server instance associated with evidence |
 | `RigSessionId` | Session issued by the Rig ACP endpoint |
 | `MessageId` | Persisted Rig user or agent message |
-| `ToolCallId` | Locally generated ACP tool call update |
-| `SemanticFileId` | Child Thread's isolated document key in the semantic index |
+| `DeltaId` | Edge derived from the Thread and admitted operation |
+| `Publication` | A single admitted Thread checkout, including revision zero. |
+| `ClaimId` | Binding, workflow or rename claim, including staged rename previews |
+| `ReplyId` | Discussion reply and its reference in observed replies |
+| `ContextId` | Deterministic selection or discussion context |
+| `RootId` | Workspace root derived from the workspace identity |
+| `IntegrationCandidateId` | Prepared or resolved Thread comparison |
+| `VerificationId` | Round-trip verification evidence for an integration candidate |
+| `StreamId` | Primary or child change stream scoped to a replica |
 
 The protocol tests compare this table with the registry and verify canonical
 serialization. The workspace dependency test restricts direct use of the
 `uuid` crate to `protocol`. Clippy flags raw UUIDs outside the identity module.
-The sealed `EntityId` trait ensures that
-`Identifier<Id>` accepts only registered types.
+
+## Values outside the registry
+
+- `ReviewGrant` is a single-use bearer credential. Issue it at capture,
+  store only `token_hash()` and consume it with `into_wire()` for the private
+  response. Parsing a presented grant checks UUID syntax. The atomic database
+  update checks its owner, Thread, expiry and connection. Debug output is
+  redacted. The type implements neither `Display` nor `Serialize`.
+- A permission prompt gets a fresh ACP `ToolCallId` at the adapter boundary.
+  A provider call ID still belongs to the provider.
+- `DocumentId::semantic_key` supplies the syntax index with a scoped string.
+  This cache key must never replace a document ID in a response.
+- A handoff uses the issuing `task.offered` event’s `EventId`. Its wire
+  field remains `offer_id`. The store validates both event and payload.
 
 ## Preserving a capture
 

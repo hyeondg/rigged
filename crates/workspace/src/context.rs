@@ -42,7 +42,7 @@ impl Seed {
     }
 
     fn digest(&self) -> Result<ContextId> {
-        Ok(ContextId::derive("context", serde_json::to_vec(self)?))
+        Ok(ContextId::from_seed(&serde_json::to_vec(self)?))
     }
 }
 
@@ -354,10 +354,7 @@ mod tests {
             format!(r#"{{"frontiers":"{frontiers}","document_id":"{id}","start":3,"end":3}}"#);
         let seed: super::Seed = serde_json::from_str(&wire)?;
         assert_eq!(serde_json::to_string(&seed)?, wire);
-        assert_eq!(
-            seed.digest()?,
-            ContextId::derive("context", wire.as_bytes())
-        );
+        assert_eq!(seed.digest()?, ContextId::from_seed(wire.as_bytes()));
 
         let selection: protocol::RunSelection = serde_json::from_str(&wire)?;
         assert_eq!(selection.range, 3..3);

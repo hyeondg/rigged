@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use loro::LoroDoc;
 use protocol::{
-    ActorId, AnnotationId, ClaimId, DeltaId, DocumentId, Frontiers, Method, ReplyId, RootId,
-    ThreadId, WorkspaceId,
+    ActorId, AnnotationId, DeltaId, DocumentId, Frontiers, Method, ReplyId, RootId, ThreadId,
+    WorkspaceId,
 };
 use rusqlite::{Connection, params};
 use semantic::{ByteRange, SemanticIndex, Symbol, SymbolKind};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::history::History;
 use super::{
-    Delta, Workspace, checked, hash, read_map, read_record, string, validate_path, validate_text,
+    Delta, Workspace, checked, hash, maps, read_record, string, validate_path, validate_text,
 };
 
 const MAX_VIEWS: usize = 4;
@@ -438,7 +438,7 @@ impl View {
             actors: HashMap::new(),
             search: None,
         };
-        for (id, record) in read_map::<DocumentId>(&doc, "documents")? {
+        for (id, record) in maps::DOCUMENTS.read(&doc)? {
             let document = snapshot
                 .documents
                 .get(&id)
@@ -456,7 +456,7 @@ impl View {
             view.files.insert(id, file);
         }
         let mut renames = HashMap::new();
-        for (operation, rename) in read_map::<ClaimId>(&doc, "renames")? {
+        for (operation, rename) in maps::RENAMES.read(&doc)? {
             let id = DocumentId::parse(string(&rename, "document_id")?, "document_id")?;
             let path = PathBuf::from(string(&rename, "path")?);
             if let Some(file) = view.files.get_mut(&id) {
@@ -466,7 +466,7 @@ impl View {
                 }
             }
         }
-        for (id, note) in read_map::<AnnotationId>(&doc, "annotations")? {
+        for (id, note) in maps::ANNOTATIONS.read(&doc)? {
             view.link_discussion(
                 DocumentId::parse(string(&note["original"], "document_id")?, "document_id")?,
                 id,
@@ -691,17 +691,7 @@ impl Search {
                     index_text(&file.text())?;
                     continue;
                 }
-                // Child syntax uses startup grammar rules without inheriting a
-                // live editor's per-document language override or LSP state.
-                let key = if workspace.child_id().is_some() {
-                    protocol::SemanticFileId::derive(
-                        "semantic-file",
-                        format!("{}/{}", workspace.id(), id),
-                    )
-                    .to_string()
-                } else {
-                    id.to_string()
-                };
+                let key = id.semantic_key(workspace.child_id());
                 let snapshot = semantics.snapshot(
                     &key,
                     path,
@@ -1319,6 +1309,32 @@ mod tests {
             )?["items"],
             json!([])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn child_index_ignores_the_live_language_override() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("api.rs", "fn retry() {}");
+        let child = owner.request(Method::ThreadFork, json!({}));
+        let mut syntax = SemanticIndex::fixture(
+            "rust",
+            tree_sitter_rust::LANGUAGE.into(),
+            Some("(function_item name: (identifier) @name) @definition.function"),
+        )?;
+        syntax.bind_document(string(&file, "document_id")?, Some("plaintext"))?;
+        let primary =
+            owner
+                .workspace
+                .memory(Method::MemoryRelated, &json!({"query":"retry"}), &syntax)?;
+        let branch = owner.workspace.memory(
+            Method::MemoryRelated,
+            &json!({"query":"retry", "thread_id":child["thread_id"]}),
+            &syntax,
+        )?;
+        assert_eq!(primary["coverage"][0]["search"]["definition_coverage"], 0);
+        assert_eq!(branch["coverage"][0]["search"]["definition_coverage"], 1);
+        assert_eq!(item(&branch, &file)?["symbol"]["definition"], true);
         Ok(())
     }
 

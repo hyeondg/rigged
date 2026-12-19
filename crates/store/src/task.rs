@@ -547,23 +547,33 @@ pub(super) fn cancel_dependents(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn latest_transfer(connection: &Connection, id: &str) -> Result<Option<Value>> {
-    let bytes: Option<Vec<u8>> = connection
+fn latest_transfer(connection: &Connection, id: &str) -> Result<Option<Event>> {
+    let transfer = connection
         .query_row(
-            "SELECT b.bytes FROM events e JOIN blobs b ON e.payload_hash=b.hash
-        WHERE e.run_id=? AND e.kind IN ('task.offered','task.accepted') ORDER BY e.sequence DESC LIMIT 1",
+            "SELECT e.sequence,e.id,e.session_id,e.run_id,e.kind,b.bytes,e.created_at
+         FROM events e JOIN blobs b ON e.payload_hash=b.hash
+         WHERE e.run_id=? AND e.kind IN ('task.offered','task.accepted')
+         ORDER BY e.sequence DESC LIMIT 1",
             [id],
-            |row| row.get(0),
+            event_row,
         )
-        .optional()?;
-    bytes
-        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
-        .transpose()
+        .optional()?
+        .map(decode_event)
+        .transpose()?;
+    if let Some(event) = &transfer
+        && event.kind == "task.offered"
+    {
+        ensure!(
+            event.payload["offer_id"] == event.id.to_string(),
+            "storage: offer does not identify its issuing event"
+        );
+    }
+    Ok(transfer)
 }
 
 impl Store {
     pub fn latest_handoff(&self, id: &str) -> Result<Option<Value>> {
-        latest_transfer(&self.connection, id)
+        Ok(latest_transfer(&self.connection, id)?.map(|event| event.payload))
     }
 
     pub fn offer_handoff(
@@ -575,11 +585,13 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        offer["offer_id"] = protocol::OfferId::random().to_string().into();
-        Self::record_tool_event_in(
+        let event_id = protocol::EventId::random();
+        offer["offer_id"] = json!(event_id);
+        Self::record_event_with_id(
             &tx,
             &run.id.to_string(),
             &run.generation,
+            event_id,
             "task.offered",
             &offer,
         )?;
@@ -599,7 +611,8 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
-            latest_transfer(&tx, &run.id.to_string())?.as_ref() == Some(offer),
+            latest_transfer(&tx, &run.id.to_string())?
+                .is_some_and(|event| event.kind == "task.offered" && event.payload == *offer),
             "stale_offer: select the latest handoff for this revision"
         );
         let context = input.context;

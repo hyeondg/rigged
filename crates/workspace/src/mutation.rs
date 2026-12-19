@@ -31,11 +31,11 @@ impl WorkspaceSession<'_> {
         &self,
         method: Method,
         input: &Value,
+        operation: OperationId,
         origin: MutationOrigin<'_>,
         request_hash: &str,
         applied: &AppliedMutation,
     ) -> Result<(Delta, Value)> {
-        let op_id = string(input, "op_id")?;
         let (actor, mut run_id, mut task_id) = match origin {
             MutationOrigin::System => (None, None, None),
             MutationOrigin::Actor { actor, .. } | MutationOrigin::Review { actor, .. } => {
@@ -92,7 +92,7 @@ impl WorkspaceSession<'_> {
         let annotation_id = annotation
             .map(|id| AnnotationId::parse(id, "annotation_id"))
             .transpose()?;
-        let delta_id = thread::delta_id(self.id(), op_id);
+        let delta_id = DeltaId::from_operation(self.id(), operation);
         // The operation cannot include the frontiers of its own commit.
         let record = json!({
             "delta_id": delta_id,
@@ -107,7 +107,7 @@ impl WorkspaceSession<'_> {
         insert_record(
             &self.doc,
             "operations",
-            op_id,
+            &operation.to_string(),
             &json!({
                 "method": method,
                 "request_hash": request_hash,
@@ -312,8 +312,12 @@ impl<'a> Mutation<'a> {
         }
     }
 
-    pub(super) fn parse(method: Method, input: &'a Value, head: &Frontiers) -> Result<Self> {
-        let operation = string(input, "op_id")?;
+    pub(super) fn parse(
+        method: Method,
+        input: &'a Value,
+        operation: OperationId,
+        head: &Frontiers,
+    ) -> Result<Self> {
         let document = || DocumentId::parse(string(input, "document_id")?, "document_id");
         let annotation = || AnnotationId::parse(string(input, "annotation_id")?, "annotation_id");
         let observed = || match optional_string(input, "observed_frontiers")? {
@@ -323,7 +327,7 @@ impl<'a> Mutation<'a> {
         let claim = || -> Result<_> {
             Ok(Claim {
                 annotation: annotation()?,
-                claim_id: ClaimId::parse(operation, "op_id")?,
+                claim_id: ClaimId::from_operation(operation),
                 author: author(input)?,
                 observed: observed()?,
             })
@@ -342,7 +346,7 @@ impl<'a> Mutation<'a> {
                 document: document()?,
                 path: Path::new(string(input, "path")?),
                 observed: observed()?,
-                claim_id: ClaimId::parse(operation, "op_id")?,
+                claim_id: ClaimId::from_operation(operation),
                 author: author(input)?,
             }),
             Method::AnnotationCreate => Self::Create {
@@ -355,7 +359,7 @@ impl<'a> Mutation<'a> {
             },
             Method::AnnotationReply => Self::Reply {
                 annotation: annotation()?,
-                reply_id: ReplyId::parse(operation, "op_id")?,
+                reply_id: ReplyId::from_operation(operation),
                 author: author(input)?,
                 body: string(input, "body")?,
             },
@@ -385,7 +389,7 @@ impl<'a> Mutation<'a> {
                 change: match method {
                     Method::DocumentRetire => TextChange::Retire {
                         base: base()?,
-                        operation: OperationId::parse(operation, "op_id")?,
+                        operation,
                     },
                     Method::DocumentEdit => TextChange::Edit {
                         base: base()?,

@@ -271,23 +271,25 @@ impl ThreadView<'_> {
     ) -> Result<()> {
         let historical = self.checkout(frontiers)?;
         let base = self.projected(&historical, id)?;
-        let before = read_map::<OperationId>(&historical, "operations")?;
-        let text_operation_since_base = read_map::<OperationId>(&self.doc, "operations")?
-            .iter()
-            .any(|(op, record)| {
-                record["document_id"].as_str() == Some(id)
-                    && !before.contains_key(op)
-                    && matches!(
-                        record["method"].as_str().map(Method::from_wire),
-                        Some(
-                            Method::DocumentEditLocal
-                                | Method::DocumentEdit
-                                | Method::DocumentReplace
-                                | Method::DocumentUndo
-                                | Method::DocumentRedo
+        let before = maps::OPERATIONS.read(&historical)?;
+        let text_operation_since_base =
+            maps::OPERATIONS
+                .read(&self.doc)?
+                .iter()
+                .any(|(op, record)| {
+                    record["document_id"].as_str() == Some(id)
+                        && !before.contains_key(op)
+                        && matches!(
+                            record["method"].as_str().map(Method::from_wire),
+                            Some(
+                                Method::DocumentEditLocal
+                                    | Method::DocumentEdit
+                                    | Method::DocumentReplace
+                                    | Method::DocumentUndo
+                                    | Method::DocumentRedo
+                            )
                         )
-                    )
-            });
+                });
         if base.content_hash != current.content_hash || text_operation_since_base {
             bail!(
                 "stale_version: document changed; preserve local edits and reconcile against a fresh read"
@@ -335,7 +337,7 @@ impl WorkspaceSession<'_> {
         claim_id: ClaimId,
         author: &str,
     ) -> Result<()> {
-        let existing = read_map::<ClaimId>(observed, "renames")?;
+        let existing = maps::RENAMES.read(observed)?;
         let supersedes: Vec<_> = existing
             .iter()
             .filter(|(_, v)| v["document_id"].as_str() == Some(id))

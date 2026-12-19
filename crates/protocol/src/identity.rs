@@ -45,14 +45,24 @@ mod sealed {
 
 /// Only types declared in this module can identify an entity.
 pub trait EntityId: sealed::Registered + Copy + Ord + fmt::Display {
-    type Version: Clone + fmt::Debug + Eq + Serialize + serde::de::DeserializeOwned;
     fn parse(value: &str, field: &str) -> Result<Self>;
 }
 
+/// Only IDs with a defined checkout lookup can appear in a pin.
+pub trait Pinnable: EntityId {
+    type Version: Clone + fmt::Debug + Eq + Serialize + serde::de::DeserializeOwned;
+}
+
 macro_rules! identifier {
-    (@version) => { Version };
-    (@version $version:ty) => { $version };
-    ($($name:ident $(=> $version:ty)?),+ $(,)?) => {$(
+    (random { $($fresh:ident),+ $(,)? } derived { $($stable:ident),+ $(,)? }) => {
+        identifier!($($fresh,)+ $($stable),+);
+        $(impl $fresh {
+            pub fn random() -> Self {
+                Self(Uuid::new_v4())
+            }
+        })+
+    };
+    ($($name:ident),+ $(,)?) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String")]
         pub struct $name(Uuid);
@@ -61,19 +71,10 @@ macro_rules! identifier {
             pub fn parse(value: &str, field: &str) -> Result<Self> {
                 parse_uuid(value, field).map(Self)
             }
-
-            pub fn random() -> Self {
-                Self(Uuid::new_v4())
-            }
-
-            pub fn derive(domain: &str, key: impl AsRef<[u8]>) -> Self {
-                Self(stable_uuid(domain, key))
-            }
         }
 
         impl sealed::Registered for $name {}
         impl EntityId for $name {
-            type Version = identifier!(@version $($version)?);
             fn parse(value: &str, field: &str) -> Result<Self> {
                 Self::parse(value, field)
             }
@@ -97,7 +98,7 @@ macro_rules! identifier {
     #[test]
     fn registered_ids_use_canonical_strings() -> Result<()> {
         $(
-            let id = $name::random();
+            let id = $name(Uuid::new_v4());
             let text = id.to_string();
             assert_eq!($name::parse(&text, "id")?, id);
             assert_eq!(serde_json::to_value(id)?, text);
@@ -110,46 +111,135 @@ macro_rules! identifier {
     };
 }
 
-identifier!(
-    SessionId,
-    SnapshotId,
-    WorkspaceId,
-    ThreadId,
+identifier! {
+    random {
+        SessionId, SnapshotId, WorkspaceId, ThreadId, DocumentId, AnnotationId,
+        ActorId, RunId, TaskId, ClientId, OperationId, ReplicaId, ReviewSourceId,
+        ReviewCandidateId, ReadReceiptId, ProposalId, EventId, InvocationReceiptId,
+        ApplyToken, ResponsibilityId, OccurrenceId, ConnectionId, ServerGenerationId,
+        RigSessionId, MessageId,
+    }
+    derived {
+        DeltaId, Publication, ClaimId, ReplyId, ContextId, RootId,
+        IntegrationCandidateId, VerificationId, StreamId,
+    }
+}
+
+macro_rules! derivable {
+    ($($name:ident),+ $(,)?) => {$(
+        impl $name {
+            pub fn derive(domain: &str, key: impl AsRef<[u8]>) -> Self {
+                Self(stable_uuid(domain, key))
+            }
+        }
+    )+};
+}
+
+derivable!(
+    OperationId,
+    ActorId,
+    ClientId,
     DocumentId,
     AnnotationId,
-    ActorId,
-    DeltaId,
-    Publication => PublishedVersion,
-    RunId,
-    TaskId,
-    ClientId,
-    ClaimId,
-    ReplyId,
-    ContextId,
-    OperationId,
-    ReplicaId,
-    RootId,
-    ReviewSourceId,
-    ReviewCandidateId,
-    ReadReceiptId,
-    ReviewGrant,
-    IntegrationCandidateId,
-    VerificationId,
-    ProposalId,
-    EventId,
-    InvocationReceiptId,
-    ApplyToken,
-    OfferId,
-    ResponsibilityId,
-    OccurrenceId,
-    StreamId,
-    ConnectionId,
-    ServerGenerationId,
-    RigSessionId,
-    MessageId,
-    ToolCallId,
-    SemanticFileId,
+    ThreadId
 );
+
+impl Pinnable for DocumentId {
+    type Version = Version;
+}
+
+impl Pinnable for Publication {
+    type Version = PublishedVersion;
+}
+
+/// A single-use bearer credential. Only the issuance response may reveal its value.
+///
+/// ```compile_fail
+/// let _ = serde_json::to_value(protocol::ReviewGrant::issue());
+/// ```
+pub struct ReviewGrant(Uuid);
+
+impl ReviewGrant {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        parse_uuid(value, "grant").map(Self)
+    }
+
+    /// The digest covers the canonical wire text, including hyphens.
+    pub fn token_hash(&self) -> String {
+        format!("{:x}", Sha256::digest(self.0.to_string().as_bytes()))
+    }
+
+    pub fn into_wire(self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl fmt::Debug for ReviewGrant {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ReviewGrant([redacted])")
+    }
+}
+
+/// The ACP adapter owns the prompt ID. Provider call IDs have separate lifetimes.
+pub fn new_acp_prompt_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+impl ReplicaId {
+    /// A primary cursor uses the replica UUID. Sibling sequences are independent.
+    pub fn stream_for(self, child: Option<ThreadId>) -> StreamId {
+        match child {
+            None => StreamId(self.0),
+            Some(thread) => StreamId(stable_uuid("stream", format!("{self}/{thread}"))),
+        }
+    }
+}
+
+impl ClaimId {
+    /// Call only after applying issuer and branch scoping to the operation.
+    pub fn from_operation(operation: OperationId) -> Self {
+        Self(operation.0)
+    }
+
+    pub fn preview(candidate: IntegrationCandidateId) -> Self {
+        Self(stable_uuid("preview", candidate.to_string()))
+    }
+}
+
+impl ReplyId {
+    /// Observed replies reference the qualified operation's exact UUID.
+    pub fn from_operation(operation: OperationId) -> Self {
+        Self(operation.0)
+    }
+}
+
+impl ContextId {
+    pub fn from_seed(seed: &[u8]) -> Self {
+        Self(stable_uuid("context", seed))
+    }
+}
+
+impl IntegrationCandidateId {
+    pub fn from_comparison(encoded: &str) -> Self {
+        Self(stable_uuid("candidate", encoded))
+    }
+}
+
+impl VerificationId {
+    pub fn from_evidence(encoded: &str) -> Self {
+        Self(stable_uuid("verification", encoded))
+    }
+}
+
+impl DeltaId {
+    pub fn from_operation(thread: ThreadId, operation: OperationId) -> Self {
+        Self(stable_uuid("delta", format!("{thread}/{operation}")))
+    }
+}
 
 /// A scoped Loro checkout, including detached states with no publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,17 +274,25 @@ pub struct PublishedVersion {
 /// history when resolving the version.
 ///
 /// ```compile_fail
+/// fn pin_run(_: protocol::Identifier<protocol::RunId>) {}
+/// ```
+///
+/// ```compile_fail
+/// fn pin_connection(_: protocol::Identifier<protocol::ConnectionId>) {}
+/// ```
+///
+/// ```compile_fail
 /// use protocol::Identifier;
 /// fn unregistered(_: Identifier<String>) {}
 /// ```
 ///
 /// ```compile_fail
 /// use protocol::{ReviewCandidateId, IntegrationCandidateId};
-/// let _: ReviewCandidateId = IntegrationCandidateId::random();
+/// let _: ReviewCandidateId = IntegrationCandidateId::from_comparison("example");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Identifier<Id: EntityId> {
+pub struct Identifier<Id: Pinnable> {
     pub uuid: Id,
     pub version: Id::Version,
 }
@@ -209,7 +307,7 @@ impl Identifier<Publication> {
             encode_frontiers(&checkout.frontiers)
         );
         Self {
-            uuid: Publication::derive("publication", key),
+            uuid: Publication(stable_uuid("publication", key)),
             version: PublishedVersion { checkout, revision },
         }
     }
@@ -229,15 +327,23 @@ impl Identifier<Publication> {
 
 impl WorkspaceId {
     pub fn primary_thread_id(self) -> ThreadId {
-        ThreadId::derive("thread", self.to_string())
+        ThreadId(stable_uuid("thread", self.to_string()))
     }
 
     pub fn root_id(self) -> RootId {
-        RootId::derive("root", self.0.as_bytes())
+        RootId(stable_uuid("root", self.0.as_bytes()))
     }
 }
 
 impl DocumentId {
+    /// Keep child syntax separate from the live editor's per-document bindings.
+    pub fn semantic_key(self, child: Option<ThreadId>) -> String {
+        match child {
+            None => self.to_string(),
+            Some(thread) => stable_uuid("semantic-file", format!("{thread}/{self}")).to_string(),
+        }
+    }
+
     pub fn buffer_number(self) -> u64 {
         self.0.as_u64_pair().1.max(1)
     }
@@ -313,6 +419,52 @@ mod tests {
             })
             .collect();
         assert_eq!(documented, REGISTERED_IDS);
+    }
+
+    #[test]
+    fn credential_and_acp_prompt_are_canonical_and_independent() -> Result<()> {
+        let grant = ReviewGrant::issue();
+        assert_eq!(format!("{grant:?}"), "ReviewGrant([redacted])");
+        let digest = grant.token_hash();
+        let wire = grant.into_wire();
+        assert_eq!(ReviewGrant::parse(&wire)?.token_hash(), digest);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(wire.as_bytes())));
+        assert!(ReviewGrant::parse("00000000-0000-0000-0000-000000000000").is_err());
+        assert!(ReviewGrant::parse("ABCDEF01-0000-4000-8000-000000000001").is_err());
+        let prompt = new_acp_prompt_id();
+        validate_uuid(&prompt, "tool_call_id")?;
+        assert_ne!(prompt, new_acp_prompt_id());
+        Ok(())
+    }
+
+    #[test]
+    fn streams_and_semantic_keys_use_distinct_scopes() {
+        let replica = ReplicaId::random();
+        let file = DocumentId::random();
+        let left = ThreadId::random();
+        let right = ThreadId::random();
+        assert_eq!(replica.stream_for(None).to_string(), replica.to_string());
+        assert_eq!(file.semantic_key(None), file.to_string());
+        assert_ne!(
+            replica.stream_for(Some(left)),
+            replica.stream_for(Some(right))
+        );
+        assert_ne!(
+            replica.stream_for(Some(left)),
+            ReplicaId::random().stream_for(Some(left))
+        );
+        assert_ne!(
+            file.semantic_key(Some(left)),
+            file.semantic_key(Some(right))
+        );
+        assert_eq!(
+            replica.stream_for(Some(left)).0,
+            stable_uuid("stream", format!("{replica}/{left}"))
+        );
+        assert_eq!(
+            file.semantic_key(Some(left)),
+            stable_uuid("semantic-file", format!("{left}/{file}")).to_string()
+        );
     }
 
     #[test]

@@ -112,8 +112,15 @@ cargo test --locked -p teammates --test schema
 ## Other transaction boundaries
 
 - [task.rs](src/task.rs) records task command fingerprints, invocation
-  results, dependent runs and task handoffs. A draft refers to a prior
-  read receipt.
+  results, dependent runs and task handoffs. A draft requires a successful
+  read receipt from an earlier turn of the same run and generation.
+- The store allocates one `EventId` for `task.offered` and embeds it as
+  `offer_id` before hashing the payload. Event insertion, run head update
+  and command receipt commit together. A retry returns the saved receipt.
+  An independent offer UUID fails validation. Acceptance checks the latest
+  transfer for that run and compares the complete offer, then commits the
+  successor, predecessor cancellation and receipt together. Generic tool
+  events cannot create or consume offers.
 - [fork.rs](src/fork.rs) persists a `StagedFork` inside the caller's
   transaction. It inserts the fork point, checkpoint and metadata. The
   pair `(parent_id, parent_publication_id)` identifies the inherited prefix.

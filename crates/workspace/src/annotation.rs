@@ -107,13 +107,14 @@ impl WorkspaceSession<'_> {
         let supersedes = if let Some(ids) = supersedes {
             ids
         } else {
-            active_claims(&observed, "statuses", id)?
+            active_claims(&observed, maps::STATUSES, id)?
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect()
         };
         validate_supersedes(&observed, "statuses", id, &supersedes)?;
-        let observed_reply_ids: Vec<ReplyId> = read_map::<ReplyId>(&observed, "replies")?
+        let observed_reply_ids: Vec<ReplyId> = maps::REPLIES
+            .read(&observed)?
             .into_iter()
             .filter(|(_, reply)| reply["annotation_id"].as_str() == Some(id))
             .map(|(id, _)| id)
@@ -137,7 +138,7 @@ impl ThreadView<'_> {
     pub(super) fn annotation_view(&self, doc: &LoroDoc, id: &str) -> Result<Value> {
         let annotation: AnnotationRecord =
             serde_json::from_value(require_record(doc, "annotations", id)?)?;
-        let active = active_claims(doc, "bindings", id)?;
+        let active = active_claims(doc, maps::BINDINGS, id)?;
         let mut targets = Vec::new();
         if active.is_empty() {
             targets.push(self.resolve_range(doc, &annotation.original)?);
@@ -156,7 +157,7 @@ impl ThreadView<'_> {
                 .unwrap_or("unavailable_history")
                 .to_owned()
         };
-        let statuses = active_claims(doc, "statuses", id)?;
+        let statuses = active_claims(doc, maps::STATUSES, id)?;
         let status_values: BTreeSet<_> = statuses
             .iter()
             .filter_map(|(_, v)| v["status"].as_str())
@@ -166,11 +167,13 @@ impl ThreadView<'_> {
         } else {
             status_values.first().copied().unwrap_or("open")
         };
-        let claims: Vec<_> = read_map::<ClaimId>(doc, "bindings")?
+        let claims: Vec<_> = maps::BINDINGS
+            .read(doc)?
             .into_values()
             .filter(|v| v["annotation_id"].as_str() == Some(id))
             .collect();
-        let replies: Vec<_> = read_map::<ReplyId>(doc, "replies")?
+        let replies: Vec<_> = maps::REPLIES
+            .read(doc)?
             .into_values()
             .filter(|v| v["annotation_id"].as_str() == Some(id))
             .collect();
@@ -349,7 +352,7 @@ impl AnnotationDirectory {
 
     pub(super) fn historical(doc: &LoroDoc) -> Result<Self> {
         let mut directory = Self::default();
-        for (id, annotation) in read_map::<AnnotationId>(doc, "annotations")? {
+        for (id, annotation) in maps::ANNOTATIONS.read(doc)? {
             directory.original(
                 DocumentId::parse(
                     string(&annotation["original"], "document_id")?,
@@ -358,7 +361,7 @@ impl AnnotationDirectory {
                 id,
             );
         }
-        directory.bind(read_map::<ClaimId>(doc, "bindings")?)?;
+        directory.bind(maps::BINDINGS.read(doc)?)?;
         Ok(directory)
     }
 }
@@ -462,7 +465,7 @@ mod index_tests {
     #[test]
     fn resolved_spans_keep_flat_wire_fields() -> Result<()> {
         let annotation_id = AnnotationId::random();
-        for claim_id in [None, Some(ClaimId::random())] {
+        for claim_id in [None, Some(ClaimId::from_operation(OperationId::random()))] {
             let ambiguous = claim_id.is_some();
             let span = AnnotationSpan {
                 range: 3..8,

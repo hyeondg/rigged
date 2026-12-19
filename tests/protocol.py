@@ -987,14 +987,30 @@ class AgentTaskTests(AgentFixture):
             "_teammates/jobs.handoff", dict(request, op_id=fixture_uuid("replace"))
         )
         self.assertNotEqual(old["offer_id"], offer["offer_id"])
+        with sqlite3.connect(self.root / "state") as db:
+            events = db.execute(
+                "SELECT id FROM events WHERE run_id=? AND kind='task.offered' ORDER BY sequence",
+                (request["run_id"],),
+            ).fetchall()
+            unrelated = db.execute(
+                "SELECT id FROM events WHERE run_id=? AND kind='run.started'",
+                (request["run_id"],),
+            ).fetchone()[0]
+        self.assertEqual(events, [(old["offer_id"],), (offer["offer_id"],)])
         self.assertEqual(self.get_children()[0]["status"], "running")
         accept = dict(request, op_id=fixture_uuid("accept"), offer_id=offer["offer_id"])
-        self.assertEqual(
-            self.client.request_raw(
-                "_teammates/jobs.accept", dict(accept, offer_id=old["offer_id"])
-            )["error"]["code"],
-            "stale_offer",
-        )
+        for change, error in [
+            (dict(offer_id=old["offer_id"]), "stale_offer"),
+            (dict(offer_id=unrelated), "stale_offer"),
+            (dict(offer_id="invalid"), "invalid_params"),
+            (dict(generation="1"), "stale_generation"),
+        ]:
+            self.assertEqual(
+                self.client.request_raw(
+                    "_teammates/jobs.accept", dict(accept, **change)
+                )["error"]["code"],
+                error,
+            )
         with sqlite3.connect(self.root / "state") as db:
             db.execute(
                 "CREATE TRIGGER fail_accept BEFORE INSERT ON task_commands BEGIN SELECT RAISE(ABORT,'rollback'); END"
@@ -1012,6 +1028,14 @@ class AgentTaskTests(AgentFixture):
         self.assertEqual(
             self.client.request("_teammates/jobs.accept", accept), successor
         )
+        with sqlite3.connect(self.root / "state") as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM events WHERE run_id=? AND kind='task.accepted'",
+                    (request["run_id"],),
+                ).fetchone()[0],
+                1,
+            )
         self.assertEqual(successor["actor"]["name"], "writer")
         self.assertNotEqual(successor["actor"]["id"], self.handle["actor"]["id"])
         self.assertEqual(

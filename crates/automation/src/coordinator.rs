@@ -931,7 +931,8 @@ impl Service {
             return Ok(receipt);
         }
         let mut expected = offer;
-        expected["offer_id"] = string(input, "offer_id")?.into();
+        let offer_id = protocol::EventId::parse(string(input, "offer_id")?, "offer_id")?;
+        expected["offer_id"] = json!(offer_id);
         ensure!(
             profile.available(),
             "unavailable: missing provider credential"
@@ -951,8 +952,7 @@ impl Service {
             .checked_add(1)
             .context("task revision exhausted")?
             .into();
-        next["predecessor"] =
-            json!({"run_id":run.id,"actor_id":run.agent_id,"offer_id":expected["offer_id"]});
+        next["predecessor"] = json!({"run_id":run.id,"actor_id":run.agent_id,"offer_id":offer_id});
         next["actor"] = json!(
             self.workspace
                 .store()

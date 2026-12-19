@@ -67,7 +67,7 @@ fn only_protocol_depends_directly_on_uuid() -> Result<()> {
     assert_eq!(
         owners,
         ["protocol"],
-        "register UUIDs in protocol/src/identity.rs"
+        "keep raw UUIDs in protocol/src/identity.rs"
     );
     Ok(())
 }

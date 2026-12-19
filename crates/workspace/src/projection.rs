@@ -32,7 +32,7 @@ impl ThreadSnapshot {
         }
         let mut documents = BTreeMap::new();
         let staged_id = staged.map(|candidate| candidate.id);
-        for key in read_map::<DocumentId>(doc, "documents")?.into_keys() {
+        for key in maps::DOCUMENTS.read(doc)?.into_keys() {
             let id = key.to_string();
             let previous = if staged_id == Some(key) {
                 staged
@@ -46,7 +46,7 @@ impl ThreadSnapshot {
             documents.insert(key, document);
         }
         let mut attachments = annotation::AnnotationDirectory::default();
-        for (id, record) in read_map::<AnnotationId>(doc, "annotations")? {
+        for (id, record) in maps::ANNOTATIONS.read(doc)? {
             let annotation: AnnotationRecord = serde_json::from_value(record)
                 .context("invalid_params: invalid stored annotation")?;
             if annotation.annotation_id != id {
@@ -59,15 +59,16 @@ impl ThreadSnapshot {
             validate_anchored_range(doc, workspace_id, &annotation.original)?;
             attachments.original(document.id, annotation.annotation_id);
         }
-        for (key, reply) in read_map::<ReplyId>(doc, "replies")? {
+        for (key, reply) in maps::REPLIES.read(doc)? {
             if ReplyId::parse(string(&reply, "reply_id")?, "reply_id")? != key {
                 bail!("invalid_params: mismatched reply_id");
             }
             require_record(doc, "annotations", string(&reply, "annotation_id")?)?;
             validate_text(string(&reply, "body")?, MAX_BODY, "stored reply")?;
         }
-        for namespace in ["bindings", "statuses"] {
-            let records = read_map::<ClaimId>(doc, namespace)?;
+        for claims in [maps::BINDINGS, maps::STATUSES] {
+            let namespace = claims.name();
+            let records = claims.read(doc)?;
             for (key, record) in &records {
                 if ClaimId::parse(string(record, "claim_id")?, "claim_id")? != *key {
                     bail!("invalid_params: mismatched claim_id");
@@ -377,7 +378,8 @@ impl Document {
         if record.document_id.to_string() != id {
             bail!("invalid_params: document identity mismatch");
         }
-        let renames: Vec<_> = read_map::<ClaimId>(doc, "renames")?
+        let renames: Vec<_> = maps::RENAMES
+            .read(doc)?
             .into_iter()
             .filter(|(_, r)| r["document_id"].as_str() == Some(id))
             .collect();

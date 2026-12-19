@@ -337,10 +337,11 @@ impl Worker {
         }
         let name = call["name"].as_str().context("invalid_tool")?;
         let title = format!("Allow {name} on {path}?");
-        let tool = schema::ToolCallUpdate::new(protocol::ToolCallId::random().to_string())
-            .title(title.clone())
-            .status(schema::ToolCallStatus::Pending)
-            .raw_input(call["arguments"].clone());
+        let tool =
+            schema::ToolCallUpdate::new(schema::ToolCallId::new(protocol::new_acp_prompt_id()))
+                .title(title.clone())
+                .status(schema::ToolCallStatus::Pending)
+                .raw_input(call["arguments"].clone());
         let permission = schema::RequestPermissionRequest::new(
             self.session.to_string(),
             title,

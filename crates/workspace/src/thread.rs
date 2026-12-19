@@ -14,7 +14,7 @@ use store::StagedFork;
 use super::history::History;
 use super::{
     Actor, AnnotationId, DeltaId, MutationOrigin, RunId, TaskId, ThreadView, Workspace, checked,
-    crdt, hash, insert_record, optional_string, read_map, string,
+    crdt, hash, insert_record, maps, optional_string, string,
 };
 use super::{WorkspaceSession, WorkspaceStore};
 
@@ -87,10 +87,6 @@ impl Delta {
     pub fn transition(&self) -> &Transition<Identifier<Publication>> {
         &self.transition
     }
-}
-
-pub(super) fn delta_id(thread_id: ThreadId, operation: &str) -> DeltaId {
-    DeltaId::derive("delta", format!("{thread_id}/{operation}"))
 }
 
 impl Thread {
@@ -174,18 +170,6 @@ impl Thread {
 
     pub(super) fn root_id(&self) -> RootId {
         self.workspace_id.root_id()
-    }
-}
-
-impl WorkspaceStore {
-    pub(super) fn stream_for(&self, branch: Option<ThreadId>) -> String {
-        branch.map_or_else(
-            || self.replica_id(),
-            |id| {
-                protocol::StreamId::derive("stream", format!("{}/{id}", self.replica_id))
-                    .to_string()
-            },
-        )
     }
 }
 
@@ -580,7 +564,7 @@ impl ThreadView<'_> {
             "invalid_params: pin the Worktree frontiers before paging"
         );
         let doc = self.observed_frontiers(frontiers)?;
-        let ids = read_map::<DocumentId>(&doc, "documents")?;
+        let ids = maps::DOCUMENTS.read(&doc)?;
         ensure!(
             offset <= ids.len(),
             "invalid_params: invalid Worktree offset"
@@ -606,7 +590,7 @@ impl WorkspaceSession<'_> {
             |row| row.get(0),
         )?;
         Ok(
-            json!({"thread_id":child,"workspace_id":self.workspace_id,"stream_id":self.store.stream_for(Some(child)),
+            json!({"thread_id":child,"workspace_id":self.workspace_id,"stream_id":self.store.replica_id.stream_for(Some(child)),
             "sequence":sequence,"frontiers":protocol::encode_frontiers(&self.current_frontiers())}),
         )
     }
@@ -725,14 +709,14 @@ impl WorkspaceSession<'_> {
         let parent = &tip.parent;
         let inherited_through = tip.offset;
         let through = history.through;
-        let stream = self.store.stream_for(branch);
+        let stream = self.store.replica_id.stream_for(branch);
         let mut response = json!({
             "thread_id": selected, "stream_id": stream, "parent": parent,
             "inherited_through": inherited_through, "through": through,
         });
         if method == Method::ThreadHistory {
             ensure!(
-                string(input, "stream_id")? == stream,
+                string(input, "stream_id")? == stream.to_string(),
                 "resnapshot: wrong history stream"
             );
             let (after, through) = page_bounds(input, through, "history")?;
@@ -960,16 +944,60 @@ mod tests {
     }
 
     #[test]
+    fn reply_and_claim_keys_preserve_the_qualified_operation() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("source", "abc");
+        let note = owner.request(
+            Method::AnnotationCreate,
+            json!({
+                "document_id":file["document_id"],"frontiers":file["frontiers"],
+                "start":0,"end":1,"body":"note"
+            }),
+        );
+        let reply = OperationId::random();
+        let decision = OperationId::random();
+        let mut ids = BTreeSet::new();
+        for _ in 0..2 {
+            let fork = owner.request(Method::ThreadFork, json!({}));
+            let child = string(&fork, "thread_id")?;
+            let request = json!({"thread_id":child,"op_id":reply,"annotation_id":note["annotation_id"],"body":"answer"});
+            let result = owner
+                .workspace
+                .request(Method::AnnotationReply, request.clone())?;
+            assert_eq!(
+                owner.workspace.request(Method::AnnotationReply, request)?,
+                result
+            );
+            let qualified = OperationId::derive("branch-operation", format!("{child}/{reply}"));
+            assert!(ids.insert(qualified));
+            assert_eq!(result["replies"][0]["reply_id"], json!(qualified));
+            let resolved = owner.workspace.request(Method::AnnotationSetStatus,json!({
+                "thread_id":child,"op_id":decision,"annotation_id":note["annotation_id"],"status":"resolved"
+            }))?;
+            let claim = &resolved["status_claims"][0];
+            assert_eq!(
+                claim["claim_id"],
+                json!(OperationId::derive(
+                    "branch-operation",
+                    format!("{child}/{decision}")
+                ))
+            );
+            assert_eq!(claim["observed_reply_ids"], json!([qualified]));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delta_ids_use_the_routing_thread_id() -> Result<()> {
         let workspace = WorkspaceId::parse("10000000-0000-4000-8000-000000000001", "workspace_id")?;
         let child = ThreadId::parse("20000000-0000-4000-8000-000000000002", "thread_id")?;
-        let operation = "815b6a67-9450-55f4-b152-99850cdf8f00";
+        let operation = OperationId::parse("815b6a67-9450-55f4-b152-99850cdf8f00", "op_id")?;
         assert_eq!(
-            super::delta_id(workspace.primary_thread_id(), operation).to_string(),
+            DeltaId::from_operation(workspace.primary_thread_id(), operation).to_string(),
             "cfa0b971-39b9-8242-9c6d-d2845ab9c4ba"
         );
         assert_eq!(
-            super::delta_id(child, operation).to_string(),
+            DeltaId::from_operation(child, operation).to_string(),
             "cf82169f-7d0a-8e17-8b79-ba8fef1cf11f"
         );
         Ok(())
@@ -1179,17 +1207,12 @@ mod tests {
         owner.create("sample", "abc");
         let head = owner.request(Method::ThreadRead, json!({}));
         let connection = &owner.workspace.store.connection;
+        let foreign =
+            Identifier::publication(Version::new(ThreadId::random(), Frontiers::new()), 0).uuid;
         let damage = "UPDATE thread_publications SET publication_id=? WHERE revision=1";
-        assert!(
-            connection
-                .execute(damage, [Publication::random().to_string()])
-                .is_err()
-        );
+        assert!(connection.execute(damage, [foreign.to_string()]).is_err());
         connection.execute_batch("DROP TRIGGER thread_publications_no_update;")?;
-        assert_eq!(
-            connection.execute(damage, [Publication::random().to_string()])?,
-            1
-        );
+        assert_eq!(connection.execute(damage, [foreign.to_string()])?, 1);
         assert!(
             owner
                 .workspace

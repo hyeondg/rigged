@@ -503,7 +503,8 @@ impl ThreadView<'_> {
     /// Fails if the revision or any document cannot be resolved.
     pub fn documents(&self, frontiers: Option<&str>) -> Result<Vec<DocumentView>> {
         let doc = self.observed_frontiers(frontiers)?;
-        read_map::<DocumentId>(&doc, "documents")?
+        maps::DOCUMENTS
+            .read(&doc)?
             .keys()
             .map(|id| self.document_view(&doc, &id.to_string()))
             .collect()
@@ -546,7 +547,7 @@ impl ThreadView<'_> {
         mut visit: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
         let doc = self.at_frontiers(frontiers)?;
-        for id in read_map::<AnnotationId>(&doc, "annotations")?.keys() {
+        for id in maps::ANNOTATIONS.read(&doc)?.keys() {
             visit(self.annotation_view(&doc, &id.to_string())?)?;
         }
         Ok(())
@@ -621,7 +622,7 @@ impl WorkspaceStore {
             |r| r.get(0),
         )?;
         Ok(
-            json!({"stream_id":self.replica_id,"workspace_id":self.workspace_id,"sequence":sequence,"frontiers":protocol::encode_frontiers(&thread.current_frontiers())}),
+            json!({"stream_id":self.replica_id.stream_for(None),"workspace_id":self.workspace_id,"sequence":sequence,"frontiers":protocol::encode_frontiers(&thread.current_frontiers())}),
         )
     }
 }
@@ -808,7 +809,7 @@ impl WorkspaceSession<'_> {
                 let filter = optional_string(&input, "document_id")?;
                 let mut annotations = Vec::new();
                 let doc = self.observed_frontiers(optional_string(&input, "frontiers")?)?;
-                for (id, record) in read_map::<AnnotationId>(&doc, "annotations")? {
+                for (id, record) in maps::ANNOTATIONS.read(&doc)? {
                     let annotation = self.view().annotation_view(&doc, &id.to_string())?;
                     let live_match =
                         annotation["resolution"]["targets"]
@@ -835,7 +836,8 @@ impl WorkspaceSession<'_> {
             bail!("method_not_found: unsupported workspace method {method}");
         }
         let mut input = input;
-        let op_id = self.qualified_operation_id(&input)?.to_string();
+        let operation = self.qualified_operation_id(&input)?;
+        let op_id = operation.to_string();
         if self.child_id().is_some() {
             input["op_id"] = json!(op_id);
         }
@@ -891,13 +893,13 @@ impl WorkspaceSession<'_> {
         let before_vv = self.doc.oplog_vv();
         let outcome = (|| -> Result<Value> {
             let mut staged = None;
-            let command = Mutation::parse(method, &input, &before_frontiers)?;
+            let command = Mutation::parse(method, &input, operation, &before_frontiers)?;
             let mut applied = self.mutate(command, &before_frontiers, &mut staged)?;
             if let Some(approval) = approval {
                 if applied.result["path"] != approval.candidate["path"] {
                     applied.result = self.rename_document(Rename {
                         document: DocumentId::parse(string(&input, "document_id")?, "document_id")?,
-                        claim_id: ClaimId::parse(&op_id, "op_id")?,
+                        claim_id: ClaimId::from_operation(operation),
                         path: Path::new(string(approval.candidate, "path")?),
                         observed: before_frontiers.clone(),
                         author: author(&input)?,
@@ -907,7 +909,7 @@ impl WorkspaceSession<'_> {
                 approval.validate_result(&applied.result)?;
             }
             let (delta, record) =
-                self.commit_operation(method, &input, origin, &request_hash, &applied)?;
+                self.commit_operation(method, &input, operation, origin, &request_hash, &applied)?;
             let mut result = applied.result;
             if let Some(id) = result.get("annotation_id").and_then(Value::as_str) {
                 result = self.view().annotation_view(&self.doc, id)?;
@@ -1225,8 +1227,8 @@ impl WorkspaceSession<'_> {
         Ok(
             json!({"workspace_id":self.store.workspace_id,"thread_id":self.id(),"replica_id":self.store.replica_id,
             "frontiers":protocol::encode_frontiers(&self.current_frontiers()),"engine":"loro-1.20.0","index":"zed-rope","tree":"gpui_sum_tree",
-            "documents":read_map::<DocumentId>(&self.doc,"documents")?.len(),
-            "annotations":read_map::<AnnotationId>(&self.doc,"annotations")?.len(),
+            "documents":maps::DOCUMENTS.read(&self.doc)?.len(),
+            "annotations":maps::ANNOTATIONS.read(&self.doc)?.len(),
             "history":"full","undo_scope":"local-document-current-service-session",
             "sync":"editor-journal"}),
         )
@@ -1450,8 +1452,32 @@ fn validate_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read_map<K: EntityId>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
-    decode_map(doc, namespace, |key| K::parse(key, namespace))
+// Keep the decoder with its namespace so a caller cannot read replies as claims.
+mod maps {
+    use std::marker::PhantomData;
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct RecordMap<K>(&'static str, PhantomData<K>);
+
+    impl<K: EntityId> RecordMap<K> {
+        pub(super) fn name(self) -> &'static str {
+            self.0
+        }
+
+        pub(super) fn read(self, doc: &LoroDoc) -> Result<BTreeMap<K, Value>> {
+            decode_map(doc, self.0, |key| K::parse(key, self.0))
+        }
+    }
+
+    pub(super) const DOCUMENTS: RecordMap<DocumentId> = RecordMap("documents", PhantomData);
+    pub(super) const ANNOTATIONS: RecordMap<AnnotationId> = RecordMap("annotations", PhantomData);
+    pub(super) const REPLIES: RecordMap<ReplyId> = RecordMap("replies", PhantomData);
+    pub(super) const BINDINGS: RecordMap<ClaimId> = RecordMap("bindings", PhantomData);
+    pub(super) const STATUSES: RecordMap<ClaimId> = RecordMap("statuses", PhantomData);
+    pub(super) const RENAMES: RecordMap<ClaimId> = RecordMap("renames", PhantomData);
+    pub(super) const OPERATIONS: RecordMap<OperationId> = RecordMap("operations", PhantomData);
 }
 
 fn read_wire_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
@@ -1579,10 +1605,11 @@ fn validate_claim_dag(records: &BTreeMap<ClaimId, Value>, namespace: &str) -> Re
 }
 fn active_claims(
     doc: &LoroDoc,
-    namespace: &str,
+    claims: maps::RecordMap<ClaimId>,
     annotation: &str,
 ) -> Result<Vec<(ClaimId, Value)>> {
-    let claims: Vec<_> = read_map::<ClaimId>(doc, namespace)?
+    let claims: Vec<_> = claims
+        .read(doc)?
         .into_iter()
         .filter(|(_, v)| v["annotation_id"].as_str() == Some(annotation))
         .collect();

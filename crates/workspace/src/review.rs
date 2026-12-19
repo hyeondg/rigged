@@ -71,7 +71,7 @@ impl WorkspaceSession<'_> {
         let encoded: Option<String> = self.store.connection.query_row(
             "UPDATE workspace_reviews SET connection=? WHERE token_hash=? AND principal=? AND thread_id=? AND
              connection IS NULL AND state='issued' AND expires>unixepoch() RETURNING source",
-            params![connection.to_string(),hash(grant.to_string().as_bytes()),principal,self.id().to_string()],|row|row.get(0)).optional()?;
+            params![connection.to_string(),grant.token_hash(),principal,self.id().to_string()],|row|row.get(0)).optional()?;
         let source: Source =
             serde_json::from_str(&encoded.context("permission_denied: invalid grant")?)?;
         Ok(json!(source.actor.id))
@@ -139,13 +139,13 @@ impl WorkspaceSession<'_> {
             content_hash: document.content_hash.clone(),
             actor: self.store.agent_actor(agent, Some(name)),
         };
-        let grant = ReviewGrant::random();
+        let grant = ReviewGrant::issue();
         let expires:i64 = self.store.connection.query_row(
             "INSERT INTO workspace_reviews(source_id,token_hash,principal,thread_id,source,expires,state)
              VALUES(?,?,?,?,?,unixepoch()+?,'issued') RETURNING expires",
             params![
                 source.source_id.to_string(),
-                hash(grant.to_string().as_bytes()),
+                grant.token_hash(),
                 principal,
                 self.id().to_string(),
                 serde_json::to_string(&source)?,
@@ -153,7 +153,7 @@ impl WorkspaceSession<'_> {
             ],
             |row|row.get(0),
         )?;
-        Ok(json!({"source":source,"grant":grant,"expires":expires}))
+        Ok(json!({"source":source,"grant":grant.into_wire(),"expires":expires}))
     }
 
     fn delegation(
@@ -387,5 +387,59 @@ impl WorkspaceSession<'_> {
             |row| row.get(0),
         )?;
         Ok(serde_json::from_str(&receipt)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestWorkspace;
+    use protocol::ConnectionId;
+
+    #[test]
+    fn grant_binds_once_to_its_principal_and_thread_before_expiry() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("source.rs", "fn run() {}");
+        let child = owner.request(Method::ThreadFork, json!({}));
+        let input = json!({"document_id":file["document_id"],"frontiers":file["frontiers"],
+            "agent_id":"review","name":"Reviewer"});
+        let connection = ConnectionId::random();
+        let other = ConnectionId::random();
+        let issued = owner
+            .workspace
+            .edit_primary()
+            .issue_source(&input, "owner")?;
+        let token = string(&issued, "grant")?;
+        let stored: String = owner.workspace.store.connection.query_row(
+            "SELECT token_hash FROM workspace_reviews",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored, hash(token.as_bytes()));
+        let parse = || ReviewGrant::parse(token);
+        assert!(
+            owner
+                .workspace
+                .select(string(&child, "thread_id")?)?
+                .bind_source(parse()?, "owner", &connection)
+                .is_err()
+        );
+        let session = owner.workspace.edit_primary();
+        assert!(session.bind_source(parse()?, "other", &connection).is_err());
+        session.bind_source(parse()?, "owner", &connection)?;
+        assert!(session.bind_source(parse()?, "owner", &other).is_err());
+        assert!(session.read_source(&input, "owner", &other).is_err());
+        assert_eq!(
+            session.read_source(&input, "owner", &connection)?["text"],
+            "fn run() {}"
+        );
+        let expiring = session.issue_source(&input, "owner")?;
+        session.store.connection.execute(
+            "UPDATE workspace_reviews SET expires=0 WHERE connection IS NULL",
+            [],
+        )?;
+        let expired = ReviewGrant::parse(string(&expiring, "grant")?)?;
+        assert!(session.bind_source(expired, "owner", &other).is_err());
+        Ok(())
     }
 }

@@ -718,6 +718,10 @@ impl Store {
         kind: &str,
         payload: &Value,
     ) -> Result<Event> {
+        ensure!(
+            !matches!(kind, "task.offered" | "task.accepted"),
+            "invalid_params: handoff events require a task command"
+        );
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -733,6 +737,25 @@ impl Store {
         kind: &str,
         payload: &Value,
     ) -> Result<Event> {
+        Self::record_event_with_id(
+            tx,
+            id,
+            generation,
+            protocol::EventId::random(),
+            kind,
+            payload,
+        )
+    }
+
+    // Only store-owned transactions may allocate an ID before constructing the payload.
+    fn record_event_with_id(
+        tx: &Transaction<'_>,
+        id: &str,
+        generation: &str,
+        event_id: protocol::EventId,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<Event> {
         validate_text(kind, 128, "event kind")?;
         if kind.is_empty() {
             bail!("invalid_params: event kind must not be empty");
@@ -743,7 +766,7 @@ impl Store {
         ensure_running(&run)?;
         let event = append_event(
             tx,
-            &protocol::EventId::random().to_string(),
+            &event_id.to_string(),
             &run.session_id,
             Some(id),
             kind,
@@ -1423,6 +1446,78 @@ mod tests {
                 "Improve code",
             )
             .unwrap()
+    }
+
+    #[test]
+    fn offer_uses_the_event_id_and_rolls_back_with_its_receipt() -> Result<()> {
+        let project = Project::new();
+        let mut store = project.open();
+        let (session, snapshot) = setup(&mut store);
+        let run = start(&mut store, &session, &snapshot, "review");
+        let id = run.id.to_string();
+        let command = task::Command {
+            thread: snapshot.thread_id,
+            operation: protocol::OperationId::random(),
+            fingerprint: "offer".into(),
+        };
+        let offer = json!({"run_id":run.id,"generation":run.generation,"profile_revision":"one"});
+        let previous = run_last_event(&store.connection, &id)?;
+        store.connection.execute_batch(
+            "CREATE TEMP TRIGGER fail_offer BEFORE INSERT ON task_commands
+             BEGIN SELECT RAISE(ABORT,'receipt failed'); END;",
+        )?;
+        assert!(store.offer_handoff(&command, &run, offer.clone()).is_err());
+        assert_eq!(run_last_event(&store.connection, &id)?, previous);
+        assert!(store.latest_handoff(&id)?.is_none());
+        assert!(store.task_replay(&command)?.is_none());
+        store.connection.execute_batch("DROP TRIGGER fail_offer")?;
+        let saved = store.offer_handoff(&command, &run, offer)?;
+        let events = store.events(&session.id)?;
+        let event = events.last().context("missing offer")?;
+        assert_eq!(event.kind, "task.offered");
+        assert_eq!(event.payload, saved);
+        assert_eq!(saved["offer_id"], json!(event.id));
+        assert_eq!(store.task_replay(&command)?.as_ref(), Some(&saved));
+        for kind in ["task.offered", "task.accepted"] {
+            assert!(
+                store
+                    .record_tool_event(&id, &run.generation, kind, &saved)
+                    .is_err()
+            );
+        }
+        let mut changed = saved.clone();
+        changed["profile_revision"] = json!("two");
+        let input = task::TaskInput {
+            capture: capture_input()?,
+            actor_id: "writer".into(),
+            prompt: "review".into(),
+            context: &Value::Null,
+        };
+        let error = store
+            .accept_handoff(&command, &run, &changed, input)
+            .expect_err("profile revision changed");
+        assert!(error.to_string().contains("stale_offer"));
+        assert_eq!(store.latest_handoff(&id)?, Some(saved));
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_rejects_an_offer_with_an_independent_uuid() -> Result<()> {
+        let project = Project::new();
+        let mut store = project.open();
+        let (session, snapshot) = setup(&mut store);
+        let run = start(&mut store, &session, &snapshot, "review");
+        let tx = store.connection.transaction()?;
+        Store::record_tool_event_in(
+            &tx,
+            &run.id.to_string(),
+            &run.generation,
+            "task.offered",
+            &json!({"offer_id":protocol::EventId::random()}),
+        )?;
+        tx.commit()?;
+        assert!(store.latest_handoff(&run.id.to_string()).is_err());
+        Ok(())
     }
 
     #[test]

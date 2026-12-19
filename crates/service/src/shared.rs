@@ -202,7 +202,7 @@ pub fn enroll(
     if request.params.get("grant").is_some() {
         let thread = selected(workspace, &request.params)?;
         result["principal_id"] = thread.bind_source(
-            protocol::ReviewGrant::parse(string(&request.params, "grant")?, "grant")?,
+            protocol::ReviewGrant::parse(string(&request.params, "grant")?)?,
             principal,
             connection,
         )?;

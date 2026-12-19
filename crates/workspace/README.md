@@ -53,6 +53,27 @@ lets the buffer go and retains a way to reopen it while history is available.
 Use `pin.version.thread_id` for routing. A path can be
 renamed, disputed or reused after retirement.
 
+## Identity and scope
+
+The owner scopes a shared operation to its issuer before a child Thread
+qualifies it with the branch UUID. Admission uses this final `OperationId`
+for retries, the immutable operation record and Delta derivation. Claims and
+replies preserve its UUID through `ClaimId::from_operation` and
+`ReplyId::from_operation`. Their types distinguish claim supersession from
+observed replies. A preview rename derives its claim from the integration
+candidate and cannot consume an operation receipt.
+
+Each typed Loro map binds its name to its key type. Document, annotation,
+reply and operation maps have distinct keys. Bindings, statuses and renames
+all use `ClaimId`. Dynamic wire pages validate their keys separately.
+The record projection still checks embedded IDs against map keys.
+
+The primary stream uses the replica UUID. Child streams derive from the
+`stream` domain and `<replica>/<thread>`. A cursor belongs to one stream.
+The primary syntax index uses the document UUID so editor overrides apply.
+Child index keys derive from `semantic-file` and `<thread>/<document>`,
+keeping each branch independent of live language bindings.
+
 ## Choosing a view of history
 
 | Question | API | Detail |

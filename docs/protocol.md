@@ -290,7 +290,8 @@ also include `publication` from `thread.read`. The owner verifies it against
 the selected Thread and the requested `frontiers`, or the head if omitted.
 
 Keep the `thread_id` and `frontiers` returned by `thread.read` together.
-The primary ID derives from `ThreadId::derive("thread", workspace_id.to_string())`.
+`WorkspaceId::primary_thread_id` derives the primary ID using the `thread`
+domain and the canonical workspace UUID string.
 The `frontiers` string contains standard base64 of `loro::Frontiers::encode()`.
 Clients pass it through unchanged. The owner rejects UUID-prefixed tokens,
 noncanonical encodings, unavailable history and checkouts predating the
@@ -302,9 +303,9 @@ A's UUIDs and local revisions. Use `transition.after.version` to select
 the original result, or `origin.version` to inspect B at creation.
 
 An operation record contains `thread_id`. The owner derives its Delta ID
-with `DeltaId::derive("delta", format!("{thread_id}/{operation}"))` using the
-admitted operation UUID after any branch qualification. For example, the
-following inputs reproduce the primary Thread test in
+with `DeltaId::from_operation(thread_id, operation)`. The domain is `delta`
+and the key is `<thread_id>/<operation>` using the qualified operation UUID.
+The following inputs reproduce the primary Thread test in
 [thread.rs](../crates/workspace/src/thread.rs).
 
 | Field | Value |
@@ -693,13 +694,18 @@ nor WebSocket guests can authorize a transfer.
 
 1. Send `_teammates/jobs.handoff` with the active `thread_id`, `run_id`, `generation`,
    `task_id`, `revision`, the proposed recipient `actor_id` and a fresh
-   `op_id`. Save the returned `offer_id`. Another offer supersedes it.
-   The original run remains active while the offer is pending.
+   `op_id`. Save the returned `offer_id`, the canonical UUID of the issuing
+   `task.offered` event. The event payload and command receipt carry this
+   same UUID. Another offer supersedes it. The original run remains active
+   while the offer is pending.
 2. Send `_teammates/jobs.accept` with the same identifiers, the selected `offer_id`
    and a new `op_id`. The owner checks the current run, generation, revision,
-   latest offer and recipient profile revision. The transaction cancels the
-   predecessor and its live dependents and records the successor before
-   dispatch. Stale acceptance cannot replace a newer assignee.
+   latest offer and recipient profile revision. The latest transfer must be
+   `task.offered` and its entire payload must match. An unrelated event ID,
+   an older offer or a consumed offer cannot authorize a successor.
+   The transaction cancels the predecessor and its live dependents and
+   records the successor before dispatch. Stale acceptance cannot replace
+   a newer assignee.
 3. Use the returned handle. The successor keeps the task ID, original
    prompt, file and version. Its revision increases by one. It receives a
    fresh per-run budget, no delegation, and draft permission only if both

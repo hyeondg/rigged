@@ -325,7 +325,7 @@ impl WorkspaceSession<'_> {
             .context("malformed candidate")?
             .remove("candidate_id");
         let encoded = serde_json::to_string(&body)?;
-        let id = IntegrationCandidateId::derive("candidate", &encoded);
+        let id = IntegrationCandidateId::from_comparison(&encoded);
         body["candidate_id"] = json!(id);
         let candidate = checked(body)?;
         self.store.connection.execute(
@@ -354,7 +354,7 @@ impl WorkspaceSession<'_> {
             .optional()?
             .context("not_found: no candidate in this target")?;
         ensure!(
-            IntegrationCandidateId::derive("candidate", &bytes) == id,
+            IntegrationCandidateId::from_comparison(&bytes) == id,
             "storage: invalid integration digest"
         );
         let mut body: Value = serde_json::from_str(&bytes)?;
@@ -421,7 +421,7 @@ impl WorkspaceSession<'_> {
         };
         let verification = VerificationId::parse(&verification, "verification_id")?;
         ensure!(
-            VerificationId::derive("verification", &evidence) == verification,
+            VerificationId::from_evidence(&evidence) == verification,
             "storage: invalid verification digest"
         );
         let evidence: Value = serde_json::from_str(&evidence)?;
@@ -454,7 +454,7 @@ impl WorkspaceSession<'_> {
                 &self.doc,
                 file,
                 path,
-                ClaimId::derive("preview", id.to_string()),
+                ClaimId::preview(id),
                 "review",
             )?;
         }
@@ -473,7 +473,7 @@ impl WorkspaceSession<'_> {
         let evidence = json!({"candidate_id":id,"check":"loro_snapshot_roundtrip_v1","path":path,
             "content_hash":result.content_hash,"byte_length":result.rope().len()});
         let encoded = serde_json::to_string(&evidence)?;
-        let verification = VerificationId::derive("verification", &encoded);
+        let verification = VerificationId::from_evidence(&encoded);
         self.store.connection.execute(
             "INSERT INTO integration_checks(id,candidate_id,evidence) VALUES(?,?,?)
             ON CONFLICT(id) DO NOTHING",

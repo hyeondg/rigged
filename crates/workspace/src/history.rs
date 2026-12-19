@@ -6,10 +6,7 @@ use protocol::{Frontiers, Identifier, Publication, ThreadId, Version, decode_fro
 use rusqlite::{Transaction, params};
 use serde_json::{Map, Value, json};
 
-use super::{
-    Thread, Transition, WorkspaceStore,
-    thread::{Delta, delta_id},
-};
+use super::{Delta, DeltaId, OperationId, Thread, Transition, WorkspaceStore};
 
 pub(super) fn append_delta(
     transaction: &Transaction<'_>,
@@ -185,7 +182,10 @@ impl WorkspaceStore {
             ensure!(
                 row.get::<_, i64>("position")? == i64::try_from(thread.deltas().len())? + 1
                     && row.get_ref("delta_id")?.as_str()? == delta.id().to_string()
-                    && delta_id(id, row.get_ref("op_id")?.as_str()?) == delta.id()
+                    && DeltaId::from_operation(
+                        id,
+                        OperationId::parse(row.get_ref("op_id")?.as_str()?, "op_id")?
+                    ) == delta.id()
                     && row.get_ref("method")?.as_str()? == delta.method().as_str()
                     && &transition.before == thread.last_publication()
                     && row.get_ref("branch_id")?.as_str_or_null()? == branch.as_deref(),
@@ -321,7 +321,10 @@ impl History {
                 )?;
                 ensure!(
                     delta.id().to_string() == row.get_ref("delta_id")?.as_str()?
-                        && delta_id(origin, row.get_ref("op_id")?.as_str()?) == delta.id()
+                        && DeltaId::from_operation(
+                            origin,
+                            OperationId::parse(row.get_ref("op_id")?.as_str()?, "op_id")?
+                        ) == delta.id()
                         && delta.method().as_str() == row.get_ref("method")?.as_str()?,
                     "storage: inconsistent Delta identity"
                 );

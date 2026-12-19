@@ -203,7 +203,8 @@ discussions. Open a new connection after 4,096 distinct expanded selections.
 2. Attach a new delegated provider with `{"grant":"<grant>"}` and the same
    child `thread_id` if applicable. It advertises only `workspace.attach`,
    `document.read` and `candidate.stage`. Only a token hash is persisted.
-   Losing the connection consumes the credential. Revoke the old source
+   Binding consumes the credential atomically for the issuing principal and
+   Thread before expiry. Reconnection requires a new grant. Revoke the old source
    before issuing a replacement.
 3. The ACP client gives Rig `_meta.teammates.source` in the prompt and
    advertises the workspace and candidate groups with `methods` containing
@@ -211,7 +212,9 @@ discussions. Open a new connection after 4,096 distinct expanded selections.
    the prompt. Bind the session to the delegated provider. Check `sessionId`
    on each callback and remove it before forwarding. Return the result to the
    same ACP request. During a policy confirmation answer the specific
-   `session/request_permission`. The decision applies once to the named tool.
+   `session/request_permission`. Each prompt uses a fresh ACP tool call ID.
+   The decision applies once to the named tool. Provider call IDs and
+   successful read receipts remain independent.
 4. A delegated `document.read` at the assigned document and version returns
    `source`, `text` and `read_receipt`. Rig retains the receipt outside model
    arguments. Only a subsequent model turn may call `candidate.stage` with
