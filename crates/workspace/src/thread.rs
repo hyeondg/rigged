@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use loro::{CommitOptions, ExportMode, LoroDoc};
 use protocol::{DocumentId, Frontiers, Method, OperationId, RootId, ThreadId, WorkspaceId};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use store::StagedFork;
 
@@ -28,6 +28,16 @@ pub struct Thread {
     pub(super) undo: crdt::UndoState,
 }
 
+/// Two checkouts of the same Loro document. The caller supplies the Thread scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transition {
+    #[serde(with = "protocol::frontiers")]
+    pub before: Frontiers,
+    #[serde(with = "protocol::frontiers")]
+    pub after: Frontiers,
+}
+
 /// A Thread publication. The operation record retains the author's checkouts.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,8 +51,7 @@ pub struct Delta {
     pub(super) task_id: Option<TaskId>,
     pub(super) file_id: Option<DocumentId>,
     pub(super) annotation_id: Option<AnnotationId>,
-    #[serde(with = "protocol::frontiers")]
-    pub(super) frontiers: Frontiers,
+    pub(super) transition: Transition,
 }
 
 impl Delta {
@@ -84,9 +93,10 @@ impl Delta {
         self.annotation_id
     }
 
-    /// The published checkout includes the owner's operation record.
-    pub fn frontiers(&self) -> &Frontiers {
-        &self.frontiers
+    /// Starts at the previous local publication or Thread origin. The result
+    /// includes the owner's operation record, even for a detached edit.
+    pub fn transition(&self) -> &Transition {
+        &self.transition
     }
 }
 
@@ -134,7 +144,9 @@ impl Thread {
 
     /// During restoration the live document is already at its final checkout.
     pub(super) fn last_publication(&self) -> &Frontiers {
-        self.deltas.last().map_or(self.origin(), Delta::frontiers)
+        self.deltas
+            .last()
+            .map_or(self.origin(), |delta| &delta.transition().after)
     }
 
     pub(super) fn content_positions(&self) -> &[usize] {
@@ -445,7 +457,7 @@ impl Thread {
         }
         self.deltas
             .iter()
-            .rposition(|delta| delta.frontiers() == frontiers)
+            .rposition(|delta| &delta.transition().after == frontiers)
             .map(|index| index + 1)
             .context("unavailable_history: expected an admitted Thread frontiers")
     }
@@ -891,8 +903,12 @@ mod tests {
             assert_eq!(thread.published_len(&origin)?, 0);
             assert_eq!(thread.snapshot_at(&origin)?.frontiers(), &origin);
             let first = thread.deltas().first().context("missing first Delta")?;
-            assert_eq!(first.frontiers(), &thread.current_frontiers());
-            assert_eq!(thread.previous_frontiers(first.frontiers())?, Some(origin));
+            assert_eq!(&first.transition().before, thread.origin());
+            assert_eq!(&first.transition().after, &thread.current_frontiers());
+            assert_eq!(
+                thread.previous_frontiers(&first.transition().after)?,
+                Some(origin)
+            );
         }
         Ok(())
     }
@@ -1001,13 +1017,14 @@ mod tests {
                 assert_eq!(item["thread_id"], json!(thread.id()));
                 assert_eq!(item.get("parent_delta_id"), Some(&json!(parent)));
                 parent = Some(delta.id());
+                assert_eq!(&delta.transition().before, before);
                 assert_eq!(protocol::encode_frontiers(before), item["before_frontiers"]);
                 assert_eq!(
-                    protocol::encode_frontiers(delta.frontiers()),
+                    protocol::encode_frontiers(&delta.transition().after),
                     item["after_frontiers"]
                 );
-                assert_ne!(delta.frontiers(), &detached);
-                before = delta.frontiers();
+                assert_ne!(&delta.transition().after, &detached);
+                before = &delta.transition().after;
             }
             assert_eq!(
                 items[0]["base_frontiers"],
@@ -1056,30 +1073,76 @@ mod tests {
     }
 
     #[test]
-    fn delta_accepts_only_the_publication_checkout() -> Result<()> {
+    fn delta_requires_a_complete_publication_transition() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let file = owner.create("demo", "text");
+        let thread = owner.workspace.primary();
+        let expected = Transition {
+            before: thread.origin().clone(),
+            after: thread.current_frontiers(),
+        };
         let mut publication = json!({
             "delta_id": file["delta_id"],
-            "thread_id": owner.workspace.primary().id(),
+            "thread_id": thread.id(),
             "parent_delta_id": null,
             "method": Method::DocumentOpen,
             "file_id": file["document_id"],
-            "frontiers": file["frontiers"],
+            "transition": expected,
         });
         let delta: Delta = serde_json::from_value(publication.clone())?;
-        assert_eq!(
-            delta.frontiers(),
-            &owner.workspace.primary().current_frontiers()
-        );
-        let origin = protocol::encode_frontiers(owner.workspace.primary().origin());
-        for key in ["base_frontiers", "authored_frontiers"] {
+        assert_eq!(delta.transition(), &expected);
+        assert_eq!(publication["transition"]["after"], file["frontiers"]);
+        for key in ["before", "after"] {
             let mut invalid = publication.clone();
-            invalid[key] = json!(origin);
+            invalid["transition"]
+                .as_object_mut()
+                .context("missing transition")?
+                .remove(key);
+            assert!(serde_json::from_value::<Delta>(invalid.clone()).is_err());
+            for value in [Value::Null, json!("malformed!")] {
+                invalid["transition"][key] = value;
+                assert!(serde_json::from_value::<Delta>(invalid.clone()).is_err());
+            }
+        }
+        for key in ["base_frontiers", "authored_frontiers", "frontiers"] {
+            let mut invalid = publication.clone();
+            invalid[key] = file["frontiers"].clone();
             assert!(serde_json::from_value::<Delta>(invalid).is_err());
         }
-        publication["frontiers"] = Value::Null;
+        publication
+            .as_object_mut()
+            .context("missing publication")?
+            .remove("transition");
+        publication["frontiers"] = file["frontiers"].clone();
         assert!(serde_json::from_value::<Delta>(publication).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_discontinuous_or_empty_publication_transitions() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("demo", "first");
+        let edit = owner.edit(string(&file, "document_id")?, 0..5, "second");
+        let db = &owner.workspace.store.connection;
+        db.execute_batch("DROP TRIGGER workspace_changes_no_update;")?;
+        let origin = protocol::encode_frontiers(owner.workspace.primary().origin());
+        for (before, reason) in [
+            (origin.as_str(), "inconsistent Delta history"),
+            (string(&edit, "frontiers")?, "invalid Delta frontiers"),
+            ("malformed!", "invalid Delta record"),
+        ] {
+            assert_eq!(
+                db.execute(
+                    "UPDATE workspace_changes SET before_frontiers=? WHERE after_frontiers=?",
+                    params![before, string(&edit, "frontiers")?],
+                )?,
+                1
+            );
+            let error = Workspace::open(&owner.db, &owner.root)
+                .err()
+                .context("accepted a broken publication chain")?;
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
         Ok(())
     }
 
@@ -1114,14 +1177,15 @@ mod tests {
             assert!(record.get("discussion_id").is_none());
             assert!(record.get("metadata").is_none());
             assert!(record.get("frontiers").is_none());
+            assert!(record.get("transition").is_none());
             assert_eq!(log[0].id().to_string(), file["delta_id"]);
             assert_eq!(
-                protocol::encode_frontiers(log[0].frontiers()),
+                protocol::encode_frontiers(&log[0].transition().after),
                 file["frontiers"]
             );
             assert_eq!(log[1].id().to_string(), second["delta_id"]);
             assert_eq!(
-                protocol::encode_frontiers(log[1].frontiers()),
+                protocol::encode_frontiers(&log[1].transition().after),
                 second["frontiers"]
             );
             assert_eq!(log[1].method(), Method::AnnotationCreate);
@@ -1132,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn history_normalizes_legacy_annotation_links_after_restart() -> Result<()> {
+    fn history_and_memory_use_the_published_annotation_link() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let file = owner.create("demo", "text");
         let note = owner.request(
@@ -1149,12 +1213,6 @@ mod tests {
         assert_eq!(items[1]["annotation_id"], note["annotation_id"]);
         assert!(items.iter().all(|item| item.get("discussion_id").is_none()));
 
-        owner.workspace.store.connection.execute_batch(
-            "DROP TRIGGER thread_deltas_no_update;
-             UPDATE thread_deltas SET metadata=json_remove(
-                 json_set(metadata,'$.discussion_id',json_extract(metadata,'$.annotation_id')),
-                 '$.annotation_id');",
-        )?;
         owner.restart();
         assert_eq!(
             json!(owner.workspace.primary().deltas()[1].annotation_id()),
@@ -1169,6 +1227,20 @@ mod tests {
         let citation = &result["items"][0]["evidence"][0];
         assert_eq!(citation["delta_id"], note["delta_id"]);
         assert_eq!(citation["discussion_id"], note["annotation_id"]);
+
+        owner.workspace.store.connection.execute_batch(
+            "DROP TRIGGER thread_deltas_no_update;
+             UPDATE thread_deltas SET metadata=json_remove(
+                 json_set(metadata,'$.discussion_id',json_extract(metadata,'$.annotation_id')),
+                 '$.annotation_id');",
+        )?;
+        let error = Workspace::open(&owner.db, &owner.root)
+            .err()
+            .context("accepted a legacy annotation link")?;
+        assert!(
+            error.to_string().contains("invalid Delta record"),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -1219,10 +1291,11 @@ mod tests {
             assert_eq!(event.file_id(), None);
             assert_eq!(event.annotation_id(), None);
             assert_eq!(thread.content_positions(), &[0, 1]);
-            assert_ne!(assignment.frontiers(), annotated.frontiers());
-            assert_ne!(event.frontiers(), assignment.frontiers());
-            assert_eq!(thread.head_frontiers(), annotated.frontiers());
-            assert_eq!(&thread.current_frontiers(), event.frontiers());
+            assert_eq!(assignment.transition().before, annotated.transition().after);
+            assert_eq!(event.transition().before, assignment.transition().after);
+            assert_ne!(event.transition().before, event.transition().after);
+            assert_eq!(thread.head_frontiers(), &annotated.transition().after);
+            assert_eq!(&thread.current_frontiers(), &event.transition().after);
             Ok(())
         };
         check(&owner.workspace.primary())?;
@@ -1786,6 +1859,11 @@ mod tests {
             };
             assert_eq!(delta.thread_id(), thread.id());
             assert_eq!(json!(delta.parent_delta_id()), file["delta_id"]);
+            assert_eq!(&delta.transition().before, thread.origin());
+            assert_eq!(
+                protocol::encode_frontiers(&delta.transition().after),
+                edit["frontiers"]
+            );
             let mut cursor = owner.request(Method::ThreadRead, json!({"thread_id":thread_id}))?;
             cursor["limit"] = json!(1);
             let first = owner.request(Method::ThreadHistory, cursor.clone())?;

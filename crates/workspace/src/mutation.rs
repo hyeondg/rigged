@@ -23,8 +23,7 @@ pub(super) enum MutationOrigin<'a> {
 
 pub(super) struct AppliedMutation {
     pub result: Value,
-    pub base_frontiers: Frontiers,
-    pub authored_frontiers: Frontiers,
+    pub authored: Transition,
 }
 
 impl WorkspaceSession<'_> {
@@ -103,8 +102,8 @@ impl WorkspaceSession<'_> {
             "task_id": task_id,
             "file_id": file_id,
             "annotation_id": annotation_id,
-            "base_frontiers": protocol::encode_frontiers(&applied.base_frontiers),
-            "authored_frontiers": protocol::encode_frontiers(&applied.authored_frontiers),
+            "base_frontiers": protocol::encode_frontiers(&applied.authored.before),
+            "authored_frontiers": protocol::encode_frontiers(&applied.authored.after),
         });
         insert_record(
             &self.doc,
@@ -132,8 +131,12 @@ impl WorkspaceSession<'_> {
             task_id,
             file_id,
             annotation_id,
-            frontiers: self.current_frontiers(),
+            transition: Transition {
+                before: self.last_publication().clone(),
+                after: self.current_frontiers(),
+            },
         };
+        delta.validate_transitions(&self.doc, self.origin(), &applied.authored)?;
         Ok((delta, record))
     }
 }

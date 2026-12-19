@@ -387,7 +387,7 @@ impl Workspace {
 impl super::WorkspaceStore {
     fn memory_citation(&self, id: &str, doc: &LoroDoc, history: &History) -> Result<Value> {
         let mut query = self.connection.prepare_cached(
-            "SELECT d.thread_id,d.position,d.metadata,c.after_frontiers
+            "SELECT d.thread_id,d.position,d.metadata,c.before_frontiers,c.after_frontiers
              FROM thread_deltas d JOIN workspace_changes c ON c.sequence=d.change_sequence
              WHERE d.delta_id=?",
         )?;
@@ -406,17 +406,18 @@ impl super::WorkspaceStore {
             history.delta_at(&self.connection, sequence - 1)?,
             row.get_ref(2)?.as_str()?,
             row.get_ref(3)?.as_str()?,
+            row.get_ref(4)?.as_str()?,
         )?;
         ensure!(
             delta.id().to_string() == id,
             "storage: mismatched evidence Delta"
         );
-        let checkpoint = doc.fork_at(delta.frontiers())?;
+        let checkpoint = doc.fork_at(&delta.transition().after)?;
         let file = delta.file_id().context("storage: missing evidence file")?;
         let document = super::Document::project(&checkpoint, &file.to_string(), None)?;
         Ok(json!({
             "thread_id": origin,
-            "frontiers": protocol::encode_frontiers(delta.frontiers()),
+            "frontiers": protocol::encode_frontiers(&delta.transition().after),
             "path": document.path,
             "file_id": file,
             "delta_id": delta.id(),

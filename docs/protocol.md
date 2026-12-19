@@ -208,9 +208,8 @@ discussion grants and cannot enumerate the owner's history.
    cursor separate from the publication cursor used by `workspace.changes`.
 4. To inspect an edit, pass the item's `file_id` as `document_id` to
    `document.read` with the desired version. Pass the item's `annotation_id`
-   directly to `annotation.read`. History returns `annotation_id` even for
-   older entries stored with `discussion_id`. A file may first exist at the
-   authored result of its creation.
+   directly to `annotation.read`. Delta records use `annotation_id` exclusively.
+   A file may first exist at the authored result of its creation.
 
 | Item field | Meaning |
 | --- | --- |
@@ -227,9 +226,11 @@ discussion grants and cannot enumerate the owner's history.
 
 Every history item includes non-null `base_frontiers`, `authored_frontiers`,
 `before_frontiers` and `after_frontiers`. The operation record supplies
-the first two fields. The previous and current publications supply the last two.
-The Delta's sole checkout and the receipt's `frontiers` both equal
-`after_frontiers`. For an offline chain, `previous_op` selects the preceding
+the first two fields. The Delta's publication transition supplies the last
+two. The first local `before_frontiers` equals the Thread origin. Later
+entries start at the preceding local `after_frontiers`, including service
+records. The receipt's `frontiers` equals `after_frontiers`.
+For an offline chain, `previous_op` selects the preceding
 edit's `authored_frontiers`, which can differ from `before_frontiers`.
 
 The `kind` field carries one of two roles, `human` or `agent`. Only an agent

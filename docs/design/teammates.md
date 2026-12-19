@@ -177,6 +177,11 @@ The Thread owns a linear sequence of these records. Its Loro document retains
 the operations needed to reconstruct each checkout.
 
 ```rust
+struct Transition {
+    before: Frontiers,
+    after: Frontiers,
+}
+
 struct Delta {
     delta_id: DeltaId,
     thread_id: ThreadId,
@@ -187,12 +192,20 @@ struct Delta {
     task_id: Option<TaskId>,
     file_id: Option<DocumentId>,
     annotation_id: Option<AnnotationId>,
-    frontiers: Frontiers,
+    transition: Transition,
 }
 ```
 
-The Thread log retains one checkout per Delta. The `frontiers` field identifies
-the published state after reconciliation and the owner's operation commit.
+Each Delta retains the owner's head before admission and the published
+state after reconciliation and the operation commit. The same Rust type
+represents three intervals with different endpoints.
+
+| Owner | `before` | `after` |
+| --- | --- | --- |
+| `Delta.transition` | Previous local publication or Thread origin | New publication including metadata |
+| `AppliedMutation.authored` | Source checkout used for the command | Author's result before publication |
+| `ClientUndoHistory` | Head before the text operation | Merged text before the operation record |
+
 The publishing `thread_id` remains stable in every descendant. The
 `parent_delta_id` links to the previous local publication or, for the first
 local entry, to the last inherited publication. It is absent only when the
@@ -214,7 +227,7 @@ Restoration checks two independent causal relationships before appending each
 Delta to the in-memory log.
 
 - The Thread origin precedes or equals the author's base, the base precedes or equals the authored result, and the published state includes that result.
-- The published state strictly follows the previous publication. The authored result may be concurrent with that previous publication.
+- The publication starts at the previous local result or the Thread origin and strictly advances it. The authored result may be concurrent with the preceding publication.
 
 ### Operation identity and provenance
 

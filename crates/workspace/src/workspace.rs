@@ -30,6 +30,9 @@
 //! }))?;
 //!
 //! let thread = project.primary();
+//! let delta = thread.deltas().first().ok_or_else(|| anyhow::anyhow!("missing publication"))?;
+//! assert_eq!(delta.transition().before, initial);
+//! assert_eq!(delta.transition().after, thread.current_frontiers());
 //! assert!(thread.snapshot_at(&initial)?.documents().next().is_none());
 //! let view = thread.cached_snapshot()?.documents().next().ok_or_else(|| anyhow::anyhow!("missing file"))?;
 //! let pin = view.identifier();
@@ -102,7 +105,7 @@ pub use protocol::{
     Actor, ActorId, AnnotationId, ClaimId, ClientId, ContextId, DeltaId, DocumentId, Identifier,
     OperationId, ReplicaId, ReplyId, RootId, RunId, TaskId, ThreadId, WorkspaceId,
 };
-pub use thread::{Delta, Thread};
+pub use thread::{Delta, Thread, Transition};
 
 const MAX_RESULT: usize = MAX_FRAME_BYTES - 2048;
 const MAX_BODY: usize = 64 * 1024;
@@ -867,6 +870,10 @@ impl WorkspaceSession<'_> {
         let previous = self.view().cached_snapshot()?;
         let before = self.doc.export(ExportMode::Snapshot)?;
         let before_frontiers = self.current_frontiers();
+        ensure!(
+            &before_frontiers == self.last_publication(),
+            "storage: Delta history differs from Thread head"
+        );
         let before_vv = self.doc.oplog_vv();
         let outcome = (|| -> Result<Value> {
             let mut staged = None;
@@ -881,7 +888,7 @@ impl WorkspaceSession<'_> {
                         observed: before_frontiers.clone(),
                         author: author(&input)?,
                     })?;
-                    applied.authored_frontiers = self.current_frontiers();
+                    applied.authored.after = self.current_frontiers();
                 }
                 approval.validate_result(&applied.result)?;
             }
@@ -896,7 +903,8 @@ impl WorkspaceSession<'_> {
             } else {
                 None
             };
-            let after_frontiers = protocol::encode_frontiers(delta.frontiers());
+            let transition = delta.transition();
+            let after_frontiers = protocol::encode_frontiers(&transition.after);
             if let Some(object) = result.as_object_mut() {
                 object.insert("frontiers".into(), json!(after_frontiers));
                 object.insert("delta_id".into(), json!(delta.id()));
@@ -907,30 +915,29 @@ impl WorkspaceSession<'_> {
             enrich(&mut result)?;
             let result = checked(result)?;
             // A local document command only changes its returned document.
-            let projection =
-                if projection::advances(&self.doc, &before_frontiers, delta.frontiers())? {
-                    Some(ThreadSnapshot::project(
-                        &self.doc,
-                        self.workspace_id,
-                        self.id(),
-                        delta.frontiers().clone(),
-                        Some(&previous),
-                        staged.as_ref(),
-                        |id| match method {
-                            method if method.is_annotation() => false,
-                            _ => result["document_id"]
-                                .as_str()
-                                .is_none_or(|changed| changed == id),
-                        },
-                    )?)
-                } else {
-                    None
-                };
+            let projection = if projection::advances(&self.doc, transition)? {
+                Some(ThreadSnapshot::project(
+                    &self.doc,
+                    self.workspace_id,
+                    self.id(),
+                    transition.after.clone(),
+                    Some(&previous),
+                    staged.as_ref(),
+                    |id| match method {
+                        method if method.is_annotation() => false,
+                        _ => result["document_id"]
+                            .as_str()
+                            .is_none_or(|changed| changed == id),
+                    },
+                )?)
+            } else {
+                None
+            };
             let snapshot = self.doc.export(ExportMode::Snapshot)?;
             let update = self.doc.export(ExportMode::updates(&before_vv))?;
             let position = self.deltas().len() + 1;
             let thread_id = self.id();
-            let before_frontiers = protocol::encode_frontiers(&before_frontiers);
+            let before_frontiers = protocol::encode_frontiers(&transition.before);
             let thread = self.id().to_string();
             let child_id = self.child_id();
             let tx = self
@@ -1143,8 +1150,10 @@ impl WorkspaceSession<'_> {
         }?;
         Ok(AppliedMutation {
             result,
-            base_frontiers: base,
-            authored_frontiers: self.current_frontiers(),
+            authored: Transition {
+                before: base,
+                after: self.current_frontiers(),
+            },
         })
     }
 }

@@ -67,19 +67,19 @@ renamed, disputed or reused after retirement.
 
 [WorkspaceId::primary_thread_id](../protocol/src/identity.rs) derives the
 primary Thread UUID. A [Thread](src/thread.rs) stores `id: ThreadId` once.
-The Thread ID scopes its `origin: Frontiers` and the published checkout of
+The Thread ID scopes its `origin: Frontiers` and both endpoints of
 every local Delta. Deterministic Delta IDs use this Thread ID and the
 operation key.
 
 `Thread::origin()` identifies the checkout immediately after the workspace
 identity or child fork marker commits. The live `LoroDoc` retains the
-operations needed to reopen it. Each local Delta records the resulting
-checkout after publication.
+operations needed to reopen it. Each local Delta records the transition from the
+previous local head to the new publication.
 
 | Observation | Empty child | After an edit | After a service record |
 | --- | --- | --- | --- |
 | `origin()` | B0 | B0 | B0 |
-| `deltas().last().map(Delta::frontiers)` | `None` | B1 | B2 |
+| `deltas().last().map(Delta::transition)` | `None` | B0 → B1 | B1 → B2 |
 | `current_frontiers()` at rest | B0 | B1 | B2 |
 | `head_frontiers()` for files and annotations | B0 | B1 | B1 |
 
@@ -128,11 +128,24 @@ returned as `origin_thread_id`) and its own frontiers.
 
 ## What a Delta records
 
-Each [Delta](src/thread.rs) holds one Loro checkout, accessible through
-`Delta::frontiers()`. It identifies the publication after the owner commits
-the operation record. Loro follows the causal dependencies of these operation
-IDs to reconstruct the published state. The Delta also carries its ID, method,
-optional actor and entity links.
+[Delta::transition()](src/thread.rs) borrows a `Transition { before, after }`.
+Both endpoints are Loro frontiers scoped to the publishing Thread. The first
+local transition starts at `Thread::origin()`. Every subsequent transition
+starts at the preceding local transition's `after`. Its result includes
+the owner's operation record, even when the files and annotations are unchanged.
+
+```rust
+let mut previous = thread.origin();
+for delta in thread.deltas() {
+    let change = delta.transition();
+    assert_eq!(&change.before, previous);
+    previous = &change.after;
+}
+```
+
+Use `transition().before` to inspect the previous publication.
+`Thread::previous_frontiers` walks the content index and can skip service
+records. Use `transition().after` to reopen the published result.
 
 `Delta::thread_id()` identifies the publishing Thread. `Delta::parent_delta_id()`
 identifies the preceding publication in visible history, including service
@@ -155,7 +168,7 @@ identifies four checkouts.
 | `base_frontiers` | `ab` | The operation record identifies the source VS Code edited. |
 | `authored_frontiers` | `abV` | The operation record captures the result before reconciliation. |
 | `before_frontiers` | `aNb` | The preceding publication includes Neovim's edit. |
-| `after_frontiers` | `aNbV` | The published checkout identified by `Delta::frontiers()` includes both edits and the operation record. |
+| `after_frontiers` | `aNbV` | The published checkout at `delta.transition().after` includes both edits and the operation record. |
 
 ## Finding content changes
 
@@ -228,17 +241,19 @@ Follow `Workspace::request` and `WorkspaceSession::admit` in
    changed Loro state from the checkpoint. Restoration can reset ephemeral
    undo stacks.
 
-SQLite stores the operation's base and authored checkouts in
-`thread_deltas.metadata`. The publication follows the operation record, so
-its checkout lives in `workspace_changes.after_frontiers`. Content positions
-exist only in memory and survive projection cache eviction.
+SQLite stores `AppliedMutation::authored` as `base_frontiers` and
+`authored_frontiers` in `thread_deltas.metadata`. The operation record
+cannot contain the version of its own commit. The linked `workspace_changes`
+row supplies `before_frontiers` and `after_frontiers` for the publication.
+Content positions exist only in memory and survive projection cache eviction.
 
 [History restoration](src/history.rs) and [Memory citations](src/memory.rs)
 decode the authoring checkouts temporarily. They verify that the base includes
 the Thread origin, the authored result includes the base, and the publication
-includes the authored result. A missing, null
-or malformed checkout fails validation. Only the published checkout remains
-in the in-memory Delta.
+includes the authored result. The publication must strictly advance the
+Thread. Restoration also checks continuity against the last local publication
+or origin. A missing, null or malformed endpoint fails validation. The
+in-memory Delta retains the publication transition only.
 
 ### Concurrent edits and undo
 
@@ -254,8 +269,12 @@ token from the operation record. After a restart, `previous_op` resolves
 against that client's saved chain on the same Thread and document.
 
 Use [coordinates](../coordinates/README.md) for all byte ranges. Selective
-undo is scoped to client and document. The resulting edits persist across
-restart while the undo stacks are session-local.
+undo is scoped to client and document. Each client stack stores a separate
+`Transition` from the current head to the merged text before the owner
+commits metadata. Undo computes the inverse from `after` to `before`,
+transforms it over intervening changes, and records the applied transition
+for redo. Inverting the full Delta would also undo its operation record.
+The resulting edits persist across restart while the stacks are session-local.
 
 ## Finding discussions and related code
 

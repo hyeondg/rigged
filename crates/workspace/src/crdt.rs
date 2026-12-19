@@ -8,8 +8,8 @@ use super::*;
 
 #[derive(Default)]
 struct ClientUndoHistory {
-    undo: VecDeque<(Frontiers, Frontiers)>,
-    redo: VecDeque<(Frontiers, Frontiers)>,
+    undo: VecDeque<Transition>,
+    redo: VecDeque<Transition>,
 }
 
 #[derive(Default)]
@@ -19,7 +19,7 @@ pub(super) struct UndoState {
 }
 
 impl UndoState {
-    fn record(&mut self, key: (ClientId, DocumentId), before: Frontiers, after: Frontiers) {
+    fn record(&mut self, key: (ClientId, DocumentId), transition: Transition) {
         if self.clients.len() >= 128 && !self.clients.contains_key(&key) {
             self.clients.pop_first();
         }
@@ -28,7 +28,7 @@ impl UndoState {
         if ledger.undo.len() >= 100 {
             ledger.undo.pop_front();
         }
-        ledger.undo.push_back((before, after));
+        ledger.undo.push_back(transition);
     }
 }
 
@@ -124,7 +124,6 @@ impl WorkspaceSession<'_> {
             EditBase::Frontiers(frontiers) => frontiers.to_owned(),
         };
         let authored_base = protocol::decode_frontiers(&base)?;
-        let base_frontiers = &authored_base;
         let retained: bool = self.store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_views WHERE thread_id=? AND frontiers=?)",
             params![thread_id, base],
@@ -146,28 +145,30 @@ impl WorkspaceSession<'_> {
         let before = self.doc.state_frontiers();
         // Checkout changes the native peer when detached editing is enabled.
         // Only the text delta is authored there. Metadata is committed at head.
-        if base_frontiers != &before {
+        if authored_base != before {
             self.doc.set_detached_editing(true);
-            self.doc.checkout(base_frontiers)?;
+            self.doc.checkout(&authored_base)?;
         }
         let current = self.view().projected(&self.doc, id)?;
         if current.content_hash != edit.before {
             bail!("preimage: wrong source hash")
         }
         self.apply_edits(edit.edits, current, edit.agent, Some(edit.after), staged)?;
-        let authored = self.current_frontiers();
+        let authored = Transition {
+            before: authored_base,
+            after: self.current_frontiers(),
+        };
         self.doc.try_checkout_to_latest()?;
         let after = self.doc.state_frontiers();
         let key = (edit.client, DocumentId::parse(id, "document_id")?);
-        self.undo.record(key, before, after);
+        self.undo.record(key, Transition { before, after });
         // Detached edits may merge with newer work when returning to head.
         let merged = Document::project(&self.doc, id, staged.as_ref())?;
         let view = serde_json::to_value(merged.view(self.id(), self.current_frontiers()))?;
         *staged = Some(merged);
         Ok(AppliedMutation {
             result: view,
-            base_frontiers: authored_base,
-            authored_frontiers: authored,
+            authored,
         })
     }
 }
@@ -380,17 +381,21 @@ impl WorkspaceSession<'_> {
             } else {
                 (&mut ledger.undo, &mut ledger.redo)
             };
-            let (a, b) = from.back().context("undo_unavailable: empty stack")?;
+            let Transition { before, after } =
+                from.back().context("undo_unavailable: empty stack")?;
             let head = self.thread.doc.state_frontiers();
             // The recorded interval contains only the merged text effect, never metadata.
-            let mut inverse = self.thread.doc.inner().diff(b, a)?;
-            inverse.transform(&self.thread.doc.inner().diff(b, &head)?, true);
+            let mut inverse = self.thread.doc.inner().diff(after, before)?;
+            inverse.transform(&self.thread.doc.inner().diff(after, &head)?, true);
             self.thread.doc.inner().apply_diff(inverse)?;
             self.thread
                 .doc
                 .commit_with(CommitOptions::new().origin("teammates/text"));
             from.pop_back();
-            to.push_back((head, self.thread.doc.state_frontiers()));
+            to.push_back(Transition {
+                before: head,
+                after: self.thread.doc.state_frontiers(),
+            });
             return Ok(serde_json::to_value(
                 self.view().document_view(&self.doc, id)?,
             )?);
@@ -457,6 +462,72 @@ mod tests {
                 .starts_with("stale_version:"),
             "equal bytes must not hide intervening edit history"
         );
+    }
+
+    #[test]
+    fn offline_undo_and_redo_reverse_only_the_merged_text() -> Result<()> {
+        let mut owner = TestWorkspace::new();
+        let file = owner.create("demo", "ab");
+        let id = string(&file, "document_id")?;
+        let client = ClientId::random();
+        let operation = OperationId::random();
+        let concurrent = owner.edit(id, 0..0, "N");
+        let receipt = owner.request(
+            Method::DocumentEditLocal,
+            json!({
+                "_client": client, "_external": OperationId::random(), "op_id": operation,
+                "document_id": id, "base_frontiers": file["frontiers"], "sequence": 1,
+                "before_hash": hash(b"ab"), "after_hash": hash(b"abV"),
+                "edits": [{"start": 2, "end": 2, "text": "V"}],
+            }),
+        );
+        assert_eq!(owner.read(id).text(), "NabV");
+        let thread = owner.workspace.primary();
+        let key = (client, DocumentId::parse(id, "document_id")?);
+        let text = thread
+            .undo
+            .clients
+            .get(&key)
+            .and_then(|ledger| ledger.undo.back())
+            .context("missing undo transition")?;
+        let publication = thread
+            .deltas()
+            .last()
+            .context("missing publication")?
+            .transition();
+        assert_eq!(text.before, publication.before);
+        assert_eq!(
+            protocol::encode_frontiers(&text.before),
+            concurrent["frontiers"]
+        );
+        assert_ne!(text.after, publication.after);
+        assert_ne!(
+            protocol::encode_frontiers(&text.after),
+            receipt["authored_frontiers"]
+        );
+        let merged = thread.doc.fork_at(&text.after)?;
+        assert_eq!(merged.get_text(text_root(id)).to_string(), "NabV");
+        assert!(read_record(&merged, "operations", &operation.to_string())?.is_none());
+
+        owner.edit(id, 0..0, "!");
+        for (method, expected) in [
+            (Method::DocumentUndo, "!Nab"),
+            (Method::DocumentRedo, "!NabV"),
+        ] {
+            owner.request(
+                method,
+                json!({
+                    "document_id": id, "_client": client, "_external": OperationId::random(),
+                }),
+            );
+            assert_eq!(owner.read(id).text(), expected);
+            let thread = owner.workspace.primary();
+            let record = require_record(&thread.doc, "operations", &operation.to_string())?;
+            assert_eq!(record["delta"]["delta_id"], receipt["delta_id"]);
+        }
+        owner.restart();
+        assert_eq!(owner.read(id).text(), "!NabV");
+        Ok(())
     }
 
     #[test]

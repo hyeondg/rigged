@@ -7,7 +7,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Thread, WorkspaceStore,
+    Thread, Transition, WorkspaceStore,
     thread::{Delta, delta_id},
 };
 
@@ -45,17 +45,15 @@ fn delta_fields(
     parent_delta_id: Option<DeltaId>,
 ) -> Result<Map<String, Value>> {
     let mut fields: Map<String, Value> = serde_json::from_str(record)?;
-    // Older entries are immutable. Normalize their link for both restoration and history pages.
-    if let Some(id) = fields.remove("discussion_id") {
-        ensure!(
-            !fields.contains_key("annotation_id"),
-            "storage: invalid Delta record, duplicate annotation link"
-        );
-        fields.insert("annotation_id".into(), id);
-    }
     ensure!(
-        !fields.contains_key("thread_id") && !fields.contains_key("parent_delta_id"),
-        "storage: publication links in operation record"
+        !fields.contains_key("discussion_id"),
+        "storage: invalid Delta record, expected annotation_id"
+    );
+    ensure!(
+        ["thread_id", "parent_delta_id", "frontiers", "transition"]
+            .iter()
+            .all(|key| !fields.contains_key(*key)),
+        "storage: publication fields in operation record"
     );
     fields.insert("thread_id".into(), json!(thread_id));
     fields.insert("parent_delta_id".into(), json!(parent_delta_id));
@@ -69,13 +67,10 @@ impl Delta {
         thread_id: ThreadId,
         parent_delta_id: Option<DeltaId>,
         record: &str,
-        frontiers: &str,
+        before: &str,
+        after: &str,
     ) -> Result<Self> {
         let mut fields = delta_fields(record, thread_id, parent_delta_id)?;
-        ensure!(
-            !fields.contains_key("frontiers"),
-            "storage: publication fields in operation record"
-        );
         let mut take_checkout = |key: &str| {
             let Some(Value::String(token)) = fields.remove(key) else {
                 bail!("storage: invalid Delta record, expected {key}");
@@ -83,20 +78,41 @@ impl Delta {
             decode_frontiers(&token)
                 .with_context(|| format!("storage: invalid Delta record, malformed {key}"))
         };
-        let base = take_checkout("base_frontiers")?;
-        let authored = take_checkout("authored_frontiers")?;
-        fields.insert("frontiers".into(), frontiers.into());
+        let authored = Transition {
+            before: take_checkout("base_frontiers")?,
+            after: take_checkout("authored_frontiers")?,
+        };
+        fields.insert(
+            "transition".into(),
+            json!({ "before": before, "after": after }),
+        );
         let delta: Self = serde_json::from_value(Value::Object(fields))
             .context("storage: invalid Delta record")?;
-        // An offline edit may be concurrent with the previous publication.
-        // Its own causal chain must still fit between the origin and this publication.
+        delta.validate_transitions(doc, origin, &authored)?;
+        Ok(delta)
+    }
+
+    pub(super) fn validate_transitions(
+        &self,
+        doc: &LoroDoc,
+        origin: &Frontiers,
+        authored: &Transition,
+    ) -> Result<()> {
+        let publication = self.transition();
+        // A detached author's result can be concurrent with the previous
+        // publication. Both histories must be included in the new head.
         ensure!(
-            at_or_before(doc, origin, &base)
-                && at_or_before(doc, &base, &authored)
-                && at_or_before(doc, &authored, delta.frontiers()),
+            at_or_before(doc, origin, &authored.before)
+                && at_or_before(doc, &authored.before, &authored.after)
+                && at_or_before(doc, &authored.after, &publication.after)
+                && at_or_before(doc, origin, &publication.before)
+                && matches!(
+                    doc.cmp_frontiers(&publication.before, &publication.after),
+                    Ok(Some(Ordering::Less))
+                ),
             "storage: invalid Delta frontiers"
         );
-        Ok(delta)
+        Ok(())
     }
 }
 
@@ -133,26 +149,20 @@ impl WorkspaceStore {
                 id,
                 self.publication_parent(thread)?,
                 row.get_ref(2)?.as_str()?,
+                row.get_ref(5)?.as_str()?,
                 row.get_ref(6)?.as_str()?,
             )?;
-            let before = thread.last_publication();
+            let transition = delta.transition();
             ensure!(
                 row.get::<_, i64>(0)? == i64::try_from(thread.deltas().len())? + 1
                     && row.get_ref(1)?.as_str()? == delta.id().to_string()
                     && delta_id(id, row.get_ref(3)?.as_str()?) == delta.id()
                     && row.get_ref(4)?.as_str()? == delta.method().as_str()
-                    && row.get_ref(5)?.as_str()? == protocol::encode_frontiers(before)
+                    && &transition.before == thread.last_publication()
                     && row.get_ref(7)?.as_str_or_null()? == branch.as_deref(),
                 "storage: inconsistent Delta history"
             );
-            ensure!(
-                matches!(
-                    thread.doc.cmp_frontiers(before, delta.frontiers()),
-                    Ok(Some(Ordering::Less))
-                ),
-                "storage: invalid Delta frontiers"
-            );
-            let advances = super::projection::advances(&thread.doc, before, delta.frontiers())?;
+            let advances = super::projection::advances(&thread.doc, transition)?;
             thread.append_publication(delta, advances);
         }
         ensure!(

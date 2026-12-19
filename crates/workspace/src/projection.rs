@@ -238,8 +238,8 @@ impl ProjectionCache {
     }
 }
 
-pub(super) fn advances(doc: &LoroDoc, before: &Frontiers, after: &Frontiers) -> Result<bool> {
-    let changes = doc.try_find_id_spans_between(before, after)?;
+pub(super) fn advances(doc: &LoroDoc, transition: &Transition) -> Result<bool> {
+    let changes = doc.try_find_id_spans_between(&transition.before, &transition.after)?;
     ensure!(
         changes.retreat.is_empty(),
         "storage: thread publication moved backwards"
@@ -303,7 +303,7 @@ impl Thread {
         positions
             .last()
             .and_then(|&position| self.deltas().get(position))
-            .map_or(self.origin(), Delta::frontiers)
+            .map_or(self.origin(), |delta| &delta.transition().after)
     }
 
     fn content_through(&self, revision: &Frontiers) -> Result<&[usize]> {
@@ -642,9 +642,14 @@ mod tests {
             ];
             assert_eq!(thread.deltas().len(), expected.len());
             for (delta, (content, previous)) in thread.deltas().iter().zip(expected) {
-                assert_eq!(thread.snapshot_at(delta.frontiers())?.frontiers(), content);
                 assert_eq!(
-                    thread.previous_frontiers(delta.frontiers())?.as_ref(),
+                    thread.snapshot_at(&delta.transition().after)?.frontiers(),
+                    content
+                );
+                assert_eq!(
+                    thread
+                        .previous_frontiers(&delta.transition().after)?
+                        .as_ref(),
                     previous
                 );
             }

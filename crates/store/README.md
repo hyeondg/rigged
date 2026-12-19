@@ -43,9 +43,10 @@ branch keys as distinct.
 
 `thread_deltas.thread_id` scopes each operation's base and authored
 checkouts in `thread_deltas.metadata`. The linked change supplies
-`workspace_changes.after_frontiers`, the only checkout retained in a
-loaded Delta. Restoration validates the authoring checkouts against Loro
-and checks that each publication strictly advances the local chain.
+`workspace_changes.before_frontiers` and `workspace_changes.after_frontiers`
+for the loaded Delta's publication transition. Restoration validates the
+authoring checkouts against Loro. Each publication must start at the previous
+local result or the Thread origin and strictly advance that checkout.
 The owner derives the in-memory content positions from the Loro operations
 between consecutive checkouts, starting at the Thread origin. SQLite stores
 the publication order and the checkpoint used to rebuild that index.
