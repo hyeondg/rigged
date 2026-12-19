@@ -1988,10 +1988,10 @@ class AgentTaskTests(AgentFixture):
         )
         self.stream.close()
         self.finish("failed")
-        self.assertEqual(
-            self.events()[-1]["payload"]["message"],
-            "ACP session/prompt failed: provider_error",
-        )
+        events = self.events()
+        self.assertEqual(events[-1]["payload"]["message"], "provider_error")
+        self.assertEqual(sum(e["kind"] == "model.requested" for e in events), 1)
+        self.assertFalse(any(e["kind"] == "model.responded" for e in events))
 
     def test_cancel_with_outstanding_model_request(self):
         self.begin()
@@ -2117,6 +2117,31 @@ class AutomationTests(AgentFixture):
         self.addCleanup(self.client.close)
         hello = self.client.request("_teammates/jobs.attach", self.enrollment)
         self.assertIn("acp_automation", hello["capabilities"])
+
+    def test_native_turn_counts_model_calls_separately_from_tool_effects(self):
+        self.automate()
+        self.begin(limits={"max_model_calls": 1, "max_tool_calls": 2})
+        self.receive()
+        self.respond(self.read, self.memory)
+        self.finish("failed")
+        events = self.events()
+        self.assertEqual(events[-1]["payload"]["message"], "budget_exceeded")
+        self.assertEqual(
+            [e["payload"]["turn"] for e in events if e["kind"] == "model.requested"],
+            [1],
+        )
+        self.assertEqual(
+            [e["payload"]["call_id"] for e in events if e["kind"] == "tool.result"],
+            ["r", "m"],
+        )
+        self.assertEqual(
+            [
+                e["payload"]["success"]
+                for e in events
+                if e["kind"] == "acp.request_outcome"
+            ],
+            [False],
+        )
 
     def test_workspace_cutover_preserves_pending_run_and_private_archive(self):
         self.automate()

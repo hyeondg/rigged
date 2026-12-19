@@ -1,6 +1,11 @@
-use super::*;
+use crate::{AgentEvent, CONTEXT, PROPOSE_EDIT, READ_FILE, TASK_TOOLS};
+use anyhow::{Context, Result, bail, ensure};
+use protocol::Actor;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug)]
 pub struct Task {
@@ -13,22 +18,36 @@ pub struct Task {
 }
 
 impl Task {
+    pub(super) fn visible_file(&self, actor: &Actor) -> Option<protocol::DocumentId> {
+        (actor.grants.allow_read_file || actor.grants.allow_read_context).then_some(self.file_id)
+    }
+
     pub(super) fn metadata(&self, actor: &Actor) -> Value {
         let mut value = json!({"limits":{"max_model_calls":self.turns,"max_tool_calls":self.tools},
             "peers":self.peers,"subagents":self.subagents});
-        if actor.grants.allow_read_file || actor.grants.allow_read_context {
-            value["file_id"] = json!(self.file_id);
+        if let Some(file_id) = self.visible_file(actor) {
+            value["file_id"] = json!(file_id);
         }
         value
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
     pub call_id: String,
     pub name: String,
     pub arguments: Value,
+}
+
+impl Call {
+    pub(super) fn valid_batch(calls: &[Self]) -> bool {
+        let mut ids = HashSet::new();
+        !calls.is_empty()
+            && calls.iter().all(|call| {
+                !call.call_id.is_empty() && call.call_id.len() <= 256 && ids.insert(&call.call_id)
+            })
+    }
 }
 
 pub(super) struct Broker {
@@ -105,38 +124,7 @@ impl Broker {
             }
             _ => bail!("unsupported ACP task callback"),
         };
-        let mut ids = HashSet::new();
-        ensure!(
-            !calls.is_empty()
-                && calls.iter().all(|c| !c.call_id.is_empty()
-                    && c.call_id.len() <= 256
-                    && ids.insert(&c.call_id)),
-            "invalid tool calls"
-        );
-        ensure!(
-            self.turn < self.max_turns && calls.len() <= self.remaining,
-            "budget_exceeded"
-        );
-        self.remaining -= calls.len();
-        self.turn += 1;
-        // Admit the entire batch before waiting. Two peers may need to run concurrently.
-        let mut pending = Vec::new();
-        for call in calls {
-            let (reply, receiver) = oneshot::channel();
-            events
-                .send(AgentEvent::Invoke {
-                    call,
-                    turn: self.turn,
-                    reply,
-                })
-                .await
-                .context("owner disconnected")?;
-            pending.push(receiver);
-        }
-        let mut results = Vec::new();
-        for receiver in pending {
-            results.push(receiver.await.context("missing tool receipt")??);
-        }
+        let mut results = self.invoke(events, calls, self.turn + 1).await?;
         if method == TASK_TOOLS {
             return Ok(Value::Array(results));
         }
@@ -157,4 +145,42 @@ impl Broker {
             Ok(json!({"status":"draft","applied":false}))
         }
     }
+
+    pub(super) async fn invoke(
+        &mut self,
+        events: &mpsc::Sender<AgentEvent>,
+        calls: Vec<Call>,
+        turn: usize,
+    ) -> Result<Vec<Value>> {
+        ensure!(
+            self.turn < turn && turn <= self.max_turns,
+            "budget_exceeded"
+        );
+        admit_batch(&mut self.remaining, &calls)?;
+        self.turn = turn;
+        // The owner may need both peer requests before it can answer either.
+        let mut pending = Vec::with_capacity(calls.len());
+        for call in calls {
+            let (reply, receiver) = oneshot::channel();
+            events
+                .send(AgentEvent::Invoke { call, turn, reply })
+                .await
+                .context("owner disconnected")?;
+            pending.push(receiver);
+        }
+        let mut results = Vec::with_capacity(pending.len());
+        for receiver in pending {
+            results.push(receiver.await.context("missing tool receipt")??);
+        }
+        Ok(results)
+    }
+}
+
+// A rejected batch must not consume budget or allow any call to reach its owner.
+pub(super) fn admit_batch(remaining: &mut usize, calls: &[Call]) -> Result<()> {
+    ensure!(Call::valid_batch(calls), "invalid tool calls");
+    *remaining = remaining
+        .checked_sub(calls.len())
+        .context("budget_exceeded")?;
+    Ok(())
 }

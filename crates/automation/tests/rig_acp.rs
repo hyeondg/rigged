@@ -189,17 +189,38 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         assert_eq!(task["answer"], "Read the assigned version.");
         let resumed = controller.request("_teammates/jobs.events", scope).await?;
         let events = resumed["events"].as_array().context("task events")?;
-        for kind in [
-            "acp.request_prepared",
-            "model.requested",
-            "tool.result",
-            "acp.request_outcome",
-        ] {
-            ensure!(
-                events.iter().any(|event| event["kind"] == kind),
-                "missing {kind}"
-            );
-        }
+        let lifecycle: Vec<_> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .filter(|kind| {
+                kind.starts_with("acp.") || kind.starts_with("model.") || *kind == "tool.result"
+            })
+            .collect();
+        assert_eq!(
+            lifecycle,
+            [
+                "acp.request_prepared",
+                "acp.prompt_accepted",
+                "model.requested",
+                "model.responded",
+                "tool.result",
+                "model.requested",
+                "model.responded",
+                "acp.request_outcome",
+            ]
+        );
+        let prepared = events
+            .iter()
+            .find(|event| event["kind"] == "acp.request_prepared")
+            .context("prepared request")?;
+        let accepted = events
+            .iter()
+            .find(|event| event["kind"] == "acp.prompt_accepted")
+            .context("submission receipt")?;
+        let request = &prepared["payload"]["request"];
+        assert_eq!(request["idempotencyKey"], run["run_id"]);
+        assert_eq!(request["sessionId"], accepted["payload"]["session_id"]);
+        ensure!(accepted["payload"]["message_id"].is_string());
         ensure!(!resumed.to_string().contains("fixture-token"));
         Ok::<_, anyhow::Error>(())
     };

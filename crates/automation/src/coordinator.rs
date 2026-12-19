@@ -382,7 +382,7 @@ impl Service {
                 subagents: profile.subagents.clone(),
             },
         };
-        self.launch_acp(&run, profile, input);
+        self.launch_agent(&run, profile, input);
         Ok(())
     }
 

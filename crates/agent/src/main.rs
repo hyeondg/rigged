@@ -15,5 +15,5 @@ struct Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    agent::serve_rig(&options.agent_id, &options.state).await
+    agent::serve_stdio(&options.agent_id, &options.state).await
 }

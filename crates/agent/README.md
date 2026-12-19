@@ -1,8 +1,74 @@
 # agent
 
-This crate implements an ACP v2 client for [automation jobs](../automation/README.md) and an independent
-Rig agent. [rig_session.rs](src/rig_session.rs) owns session state and request
-ordering. [rig_agent.rs](src/rig_agent.rs) drives model calls and tool execution.
+This crate runs native model profiles for [automation jobs](../automation/README.md)
+and serves reusable ACP v2 sessions through `teammates-rig`. A command profile
+instead launches a trusted ACP v2 executable over stdio.
+
+## Native execution
+
+One accepted prompt starts one **user turn**. The same turn can span several
+**model calls**. For example, an initial call can request a read and a peer
+opinion. The next call sees the two results in request order and can answer.
+This costs two model calls and two tool calls.
+
+```mermaid
+classDiagram
+    class Endpoint
+    class NativeAgent
+    class NativeConversation
+    class RunningTurn
+    class ModelExecutionLoop {
+        RunSpec spec
+        ModelHandle model
+        AgentRun run
+        drive()
+    }
+    class AgentThread
+    class ToolBroker
+    class AgentRun
+    Endpoint *-- NativeAgent : shared configuration
+    Endpoint "1" *-- "*" NativeConversation
+    NativeConversation "1" *-- "0..1" RunningTurn
+    NativeAgent ..> ModelExecutionLoop : creates per prompt
+    ModelExecutionLoop *-- AgentRun : owns run state
+    ModelExecutionLoop --> ToolBroker : submits batches
+    NativeAgent ..> AgentThread : reports task output
+```
+
+- [`NativeAgent`](src/native_agent.rs) builds a reusable Rig `Agent` on
+  the profile's first live request. A [`PromptPlan`](src/prompt.rs)
+  keeps user text separate from authorized evidence and the model-call
+  limit. Automation uses the same plan to produce its audit request and
+  the input for the model.
+- For automation, [`AgentThread`](src/agent_thread.rs) tracks acceptance,
+  activity and the final answer for one job. The workspace Thread continues
+  to identify the checked-out CRDT branch.
+- The [stdio endpoint](src/stdio.rs) shares its native agent across
+  [conversations](src/conversation.rs). Each has a queue and at most one
+  active `RunningTurn`. The endpoint persists the conversation text in
+  SQLite. Tool results and raw model responses stay out of that transcript.
+  If a cancelled turn completes after its successor starts, the endpoint
+  discards the late answer by checking the active message ID.
+
+### Model execution invariants
+
+[`ModelExecutionLoop`](src/model_execution_loop.rs) drives Rig's
+[`AgentRun`](https://rig.rs/docs/concepts/runs) directly. The run owns the
+working history, pending calls, usage and model-call count. The loop has a
+single owner. It awaits each step before advancing because polling Rig again
+while a request is pending can return that same request.
+
+| Rig step | Invariant |
+| --- | --- |
+| `CallModel` | The first request and every follow-up consume the model budget. Advertise only authorized tools. In automation, wait for durable acknowledgement of `model.requested` before inference and `model.responded` before tool execution. Reject malformed calls, incomplete responses and empty final answers. |
+| `CallTools` | The [tool broker](src/tools.rs) checks the whole batch against the remaining tool budget before any dispatch. Submit all admitted task calls before awaiting replies. Pair each reply with its original `ExecCall` and call `answer_all` only with a complete batch. |
+| `Done` | Publish the final text once. A cancelled or failed invocation has no successful completion. Automation fences late effects by run generation. |
+
+Automation submits peer calls concurrently. If two calls compete for a
+single remaining slot, neither runs. Within an admitted batch, a fabricated
+call to a known, withheld tool gets a denial receipt. Authorized siblings
+can still succeed. Unknown names fail the turn. Model output cannot
+register a new tool or expand the actor's permissions.
 
 ## Direct Rig sessions
 
@@ -18,8 +84,8 @@ to the profile ID and configuration digest. A changed profile cannot resume an
 old conversation. A keyed user message and its insertion ID occupy one SQLite
 row. Closing the connection stops live model work. Resume with the same cwd
 and `replayFrom: {"type":"start"}` to recover ordered messages, a completion
-marker and the current state. Replayed messages never run a tool. Turn-local
-model calls and tool results stay out of the persisted text history.
+marker and the current state. Replay requires no provider credential and
+never calls the model or a tool.
 
 Concurrent sessions run independently. Within a session the endpoint holds
 busy submissions in order. `$/cancel_request` removes one pending request.
@@ -28,9 +94,10 @@ callback. `session/close` does the same before detaching. A retained submission
 key always identifies the original inserted message in that session.
 
 To delegate a file, follow the [provider callback contract](../../docs/acp-provider.md).
-A negotiated callback and a configured grant are both required. The agent
-keeps the read receipt outside model arguments and checks its turn. Confirmation
-uses `session/request_permission` with a 90-second timeout. An allow-once
+A negotiated callback and a configured grant are both required. Prompt
+metadata cannot grant automation rights. The agent keeps `ReadReceiptId`
+outside model arguments and checks that the read occurred in an earlier
+model call for this submission. Confirmation uses `session/request_permission` with a 90-second timeout. An allow-once
 decision never commits an edit.
 
 ## Registering an agent
@@ -74,7 +141,7 @@ configuration file. A bare executable name uses process command lookup.
 `info_for` exposes actors and their effective grants without command arguments.
 
 For the [mixed configuration example](../../README.md#agent-tasks), each
-key names one endpoint. A command accepts `args`. A Rig profile requires
+key names one profile. A command accepts `args`. A Rig profile requires
 `model`, `base_url`, `api_key_env` and `instructions`. The registry rejects
 ambiguous entries and unknown peers. Provider URLs require HTTPS except
 for HTTP on loopback IP addresses. The HTTP client disables redirects
@@ -83,33 +150,37 @@ and automatic retries. Credentials remain outside ACP frames.
 ## Following one automation job
 
 1. [run](src/agent.rs) verifies the actor's grants against the `Profile`
-   scoped to the snapshot path. Sending pinned
-   workspace context can require confirmation.
-2. The transport supplies a reader and a writer to `exchange`. A child
-   process starts in the project root with piped stdin and stdout,
-   discarded stderr and Teammates socket and token variables removed. Trust the executable
-   with the automation client's OS privileges. The embedded server uses a bounded
-   Tokio duplex stream and has no workspace or store handle.
-3. `initialize` and `session/new` share a 30-second timeout. The agent
-   must select version 2 and advertise `capabilities.session`. Each run
-   starts a new ACP session. The broker binds callbacks to that session and the pinned task.
-4. The prompt contains instructions, serialized context and the user's
-   text. `record` waits for the automation client's durable acknowledgement of
-   `acp.request_prepared` before sending `session/prompt`. The durable job ID is the prompt idempotency key. The acceptance receipt links the ACP session and message IDs.
-5. The client waits for both the prompt’s `messageId` and a transition from
+   scoped to the snapshot path. Sending pinned workspace context can
+   require confirmation.
+2. A model profile receives a typed plan in process. The
+   [command client](src/command.rs) starts a child process in the project
+   root with piped stdin and stdout, discarded stderr and Teammates socket
+   and token variables removed. Trust the executable with the automation
+   client's OS privileges. For commands, `initialize` and `session/new` share
+   a 30-second timeout and require ACP v2 with `capabilities.session`.
+3. `record` waits for the automation client's durable acknowledgement of
+   `acp.request_prepared` before dispatch. The job ID is the prompt
+   idempotency key. `acp.prompt_accepted` links the session and message IDs.
+4. The client waits for both the prompt’s `messageId` and a transition from
    active work to idle. Either can arrive first. A ready-state notification
    after `session/new` cannot finish the run.
-6. `agent_message_chunk` appends to the indicated message. A complete
+5. `agent_message_chunk` appends to the indicated message. A complete
    `agent_message` replaces its content, an omitted field preserves it
    and `null` clears it. The client combines root messages in first-seen
    order. Child messages cannot contribute text or invoke tools.
-7. The client closes the session and records `acp.request_outcome`.
+6. Command sessions close after the final update. Both execution paths
+   record `acp.request_outcome` when the result is available.
    An explicit stop reason other than `end_turn` fails the run. The
    [v2 lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
    permits an idle update with no reported reason. `AgentOutput` carries
-   the answer, an optional `Draft` and the turn’s user and assistant messages.
+   the answer and the turn’s user and assistant messages. The automation
+   store records any draft separately with its tool receipt.
 
 ## Callback contract
+
+This wire contract applies to command profiles. Native jobs submit typed
+calls to the same [task broker](src/task.rs) in process. Direct Rig sessions
+use the separate [delegated source contract](../../docs/acp-provider.md).
 
 The client advertises granted extensions under `capabilities._meta` at
 initialization. For example, `"teammates/read_text_file":true` permits
@@ -137,19 +208,11 @@ a draft citing that read. Task context uses `memory_for_file`.
 
 For multiple calls in one turn, send [`_teammates/tools`](../../docs/protocol.md#agent-tasks).
 The client assigns the batch number, charges its budget before dispatch
-and pairs replies in request order. A draft requires a read from an
-earlier batch in the same generation. Each approved peer question or
-delegation starts a new ACP exchange through the automation client.
-
-### Rig completion loop
-
-[rig_agent.rs](src/rig_agent.rs) derives tools from the negotiated grants
-and task metadata. Each iteration reports `model.requested` and
-`model.responded` through `_teammates/model_event`. The server appends
-the current input and assistant message to history, then uses the
-corresponding tool results as the next input. The final answer arrives as
-an `agent_message` update followed by idle with `stopReason` set to `end_turn`. Cancellation sends `session/cancel`
-and closes the transport after a bounded wait.
+and pairs replies in request order. A draft requires an `InvocationReceiptId`
+from a successful read in an earlier batch in the same run and generation.
+An identical retry of a call ID reuses the recorded receipt. Reusing an ID
+with different arguments fails the run. Each approved peer question or delegation starts an
+independent job through the automation client.
 
 ## Integrating an event consumer
 
@@ -167,8 +230,13 @@ Run from the repository root.
 cargo test --locked -p agent
 cargo test --locked -p teammates-automation --test rig_acp
 cargo test --locked -p store task_draft_and_receipt_roll_back_together_and_cancellation_fences_retries
+cargo build --locked
+python3 tests/protocol.py AgentTaskTests
+python3 tests/acp.py
 ```
 
-The tests cover registry selection, capability advertisement, parentage
-and immutable reads. [acp_agent.py](../../tests/acp_agent.py) implements
-the subprocess side of the process tests.
+The [task tests](../../tests/protocol.py) exercise mixed permissions,
+parallel replies, prior reads, audit ordering and cancellation.
+[acp_agent.py](../../tests/acp_agent.py) implements the command fixture.
+The [ACP tests](../../tests/acp.py) cover standalone sessions, replay,
+delegated source grants and review.

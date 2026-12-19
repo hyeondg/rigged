@@ -383,18 +383,19 @@ is private and can launch trusted commands. Never expose it to remote guests.
 
 ## Agent tasks
 
-Every request to an agent uses [ACP v2](https://agentclientprotocol.com/protocol/v2/overview).
-The automation client resolves one profile, initializes a session and sends a prompt.
-The same [ACP client](crates/agent/README.md) handles editor reviews, Thread
-tasks, peer questions, delegated work, handoffs and scheduled runs.
+The [automation client](crates/automation/README.md) resolves one profile for
+each editor review, Thread task, peer question, delegation or scheduled run.
+The profile determines how the agent receives the prompt.
 
 Configure `~/.config/teammates/agents.json` for automation or point
-`TEAMMATES_ACP_CONFIG` at another file. Each entry selects an ACP endpoint.
-A `command` speaks ACP over stdio. A model profile starts the embedded
-[Rig ACP server](crates/agent/src/rig_agent.rs) over an in-memory stream.
-Only that server calls the Chat Completions provider. Set the named key
-in the automation process environment and restart it. Choose a trusted
-executable and a provider authorized to see the assigned material.
+`TEAMMATES_ACP_CONFIG` at another file.
+
+- A model profile runs [`NativeAgent`](crates/agent/README.md#native-execution)
+  in the automation process. Rig calls the configured Chat Completions
+  provider. Set the named key in the automation process environment and
+  restart it. Choose a provider authorized to see the assigned material.
+- A `command` profile launches a trusted executable and speaks
+  [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) over stdio.
 
 ```json
 {
@@ -425,7 +426,7 @@ Use `_teammates/jobs.agents` for selection and `_teammates/jobs.actors` for coor
 Both expose the same IDs. Submit a synchronized selection or use
 [`_teammates/jobs.submit`](docs/protocol.md#agent-tasks) with a Thread, version and file ID.
 For example, `review` can ask `reader` a question when the request permits
-delegation. Each recipient gets its own ACP session.
+delegation. Each recipient gets an independent run with its own scoped grants.
 
 The optional `name` appears in both editors and defaults to the profile key.
 Changing the display name preserves the UUID in `actor.id` and earlier attributions.
@@ -439,7 +440,7 @@ Automation never applies it automatically.
 Use a stable registry ID of 1–64 ASCII letters, digits, underscores or hyphens.
 Changing the ID creates a different actor. Duplicate IDs fail startup.
 
-Test both endpoints with `cargo build --workspace --locked` followed by
+Test both profile types with `cargo build --workspace --locked` followed by
 `python3 tests/protocol.py AgentTaskTests`. The fixture supplies a local
 provider and a test credential.
 
@@ -580,7 +581,7 @@ generation and approval at commit. All assignments require review.
 
 Use `:TeammatesAssign <annotation-id>` to request a review or
 `:TeammatesAsk [prompt]` to ask about synchronized code. Use `:TeammatesCancel`
-to stop an active prompt. Each job creates a new ACP session. Profile policy
+to stop an active prompt. Each job starts with fresh conversation state. Profile policy
 governs the pinned evidence included with the prompt and every tool call.
 
 **Only register trusted commands.** The process runs in the project
@@ -1108,7 +1109,7 @@ dependencies among members of the root workspace.
 | [`service`](crates/service/README.md) | Serialized owner, [connections](crates/service/src/shared.rs), LSP and versioned evidence | `coordinates`, `protocol`, `semantic`, `store`, `workspace` |
 | [`workspace`](crates/workspace/README.md) | [Documents](crates/workspace/src/document.rs), [editing](crates/workspace/src/crdt.rs), [Thread trees](crates/workspace/src/thread.rs), [Delta logs](crates/workspace/src/history.rs), Memory and [reviewed integration](crates/workspace/src/integration.rs) | `coordinates`, `protocol`, `semantic`, `store` |
 | [`store`](crates/store/README.md) | SQLite sessions, [task receipts](crates/store/src/task.rs), schedules and atomic fork persistence | `protocol` |
-| [`agent`](crates/agent/README.md) | ACP client, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `acp`, `protocol` |
+| [`agent`](crates/agent/README.md) | Native Rig execution, ACP v2 sessions, [agent registry](crates/agent/src/registry.rs) and snapshot-scoped tools | `acp`, `protocol` |
 | [`acp`](crates/acp/README.md) | ACP v2 workspace extension endpoint | `protocol` |
 | [`teammates-automation`](crates/automation/README.md) | ACP client, assignments, peer and child coordination, scheduling | `agent`, `coordinates`, `protocol`, `service`, `store`, `teammates`, `workspace` |
 | [`semantic`](crates/semantic/README.md) | Tree-sitter [registry](crates/semantic/src/registry.rs), symbol indexing and parser cache | `coordinates` |
@@ -1117,7 +1118,7 @@ dependencies among members of the root workspace.
 
 The workspace prepares a branch at a retained version. The store persists
 its [staged fork](crates/store/src/fork.rs) in the same transaction as the
-dependent Run. The automation client starts an [ACP session](crates/agent/src/agent.rs)
+dependent Run. The automation client [starts the agent](crates/agent/src/agent.rs)
 after commit. This keeps the store independent of the CRDT and model clients.
 All members share the root [lockfile](Cargo.lock), [migrations](migrations/)
 and `target/` directory.

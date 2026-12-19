@@ -79,17 +79,22 @@ from the selected profile. An assignment or selection that permits drafting
 creates a child at the pinned version. The [store](../store/src/task.rs)
 commits the fork, task and command receipt together. A peer answers on
 the original checkout with no draft permission. A spawned agent gets a
-separate identity and child Thread. Both use the same [ACP client](../agent/src/agent.rs)
-as the initial job. Only a prior successful read of the assigned snapshot
-can authorize a draft. The private owner verifies the proposed change at
-human review and checks eligibility again before integration.
+separate identity and child Thread. Both use the same [dispatch path](../agent/src/agent.rs)
+as the initial job. A model profile runs [`NativeAgent`](../agent/README.md#native-execution)
+in process. A command profile opens a fresh ACP v2 session over stdio.
+Only a successful read of the assigned snapshot in an earlier turn of the
+same run and generation can authorize a draft. The private owner verifies
+the proposed change at human review and checks eligibility again before
+integration.
 
 The automation client reads a projection of the colocated database to stage
 atomic forks and validate pinned text. These SQLite connections are read-only.
 The job store writes job receipts and staged forks in its own transactions.
-A submitted job ID is also its ACP prompt key. Durable events record the
-prepared prompt, accepted ACP message and final outcome. No interrupted
-prompt is automatically retried against a different session.
+A submitted job ID is also its prompt key. Durable events record the
+prepared prompt, accepted message and final outcome. For native work the
+event channel also acknowledges each model request before inference and
+each response before tools can run. Recovery marks unfinished jobs as
+interrupted and never reissues their prompts.
 
 ## Migration and recovery
 
@@ -123,7 +128,7 @@ python3 tests/protocol.py -k automation
 python3 tests/shared.py -k separate_automation
 ```
 
-The first suite exercises both command and Rig endpoints, keyed prompts,
+The first suite exercises both command and native profiles, keyed prompts,
 cancellation, selection context, Memory, assignment replay and plan transfer.
 The second requires Unix sockets and checks duplicate ownership, endpoint
 separation and approved draft integration.

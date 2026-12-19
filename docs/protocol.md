@@ -48,8 +48,9 @@ assignments, file and selection tasks, permissions, handoffs and schedules.
 Notifications carry their data in `params`. Application errors have a numeric
 JSON-RPC error code and a symbolic `error.data.code`. Preserve `op_id` on retry.
 The job receipt identifies an execution Thread and a local audit record.
-Automation opens a separate ACP v2 session for each agent and dispatches
-`session/prompt` only after the job transaction commits.
+Automation dispatches only after the job transaction commits. A model
+profile runs the native agent in process. A command profile opens a
+separate ACP v2 session and sends `session/prompt`.
 
 The [negative surface tests](../tests/acp.py) check that the workspace
 provider rejects private commands. Its `_teammates/document.capture` issues
@@ -483,7 +484,7 @@ a retrieval limit was reached. Pagination covers the resulting set.
 ### Agent tasks
 
 The automation socket advertises `agent_tasks`. Each [configured profile](../README.md#agent-tasks)
-selects an ACP endpoint. Requests cannot override credentials, command,
+selects a model or an ACP command. Requests cannot override credentials, command,
 provider, instructions or policy. A selection request uses `_teammates/jobs.submit`
 with `op_id`, `thread_id`, `selection`, `prompt` and optional `agent_id`
 and `source_hash`. The selection contains `document_id`, `frontiers`, `start` and
@@ -541,13 +542,17 @@ A request accepts one live, unambiguous file of up to 256 KiB at a retained
 version and a prompt of up to 64 KiB. The optional limits default to 8 model
 calls and 16 tool calls. Clients may lower either limit, with a minimum of
 one model call and zero tools. The worker has a 180-second deadline.
-The Rig endpoint enforces the model call limit and requests at most
-8,192 output tokens per turn. The owner can enforce callback limits
-for any endpoint. It cannot observe private inference inside a command.
+The [native execution loop](../crates/agent/README.md#native-execution)
+charges each inference, including the initial request, against the
+model-call limit. It requests at most 8,192 output tokens per call.
+Automation enforces task tool budgets for both profile types. It cannot
+observe private inference inside a command.
 
 #### ACP task callbacks
 
-The owner advertises `_meta["teammates/tools"]` in the client capabilities.
+For a command profile, automation advertises `_meta["teammates/tools"]`
+in the client capabilities. A native task submits the equivalent batch
+directly to the task broker.
 `session/prompt.params._meta.teammates.task` carries `limits`, `peers`,
 `subagents` and, when file or context access permits, `file_id`.
 Only the active root session may send requests. A batch looks like this.
@@ -593,12 +598,14 @@ result event and receipt commit together. No tool applies edits.
 
 `_teammates/jobs.progress` is a notification with `thread_id`, `default_thread`,
 `run_id` and `kind`. Use `_teammates/jobs.events` to inspect `acp.request_prepared`,
-`acp.request_outcome`, tool receipts and terminal events. The Rig server
-also sends `_teammates/model_event` with `sessionId`, `kind` and `payload`.
-It records `model.requested` before inference and `model.responded` with
-text, calls and usage before tool dispatch. These events confer no grants.
-`run.failed` carries a diagnostic code. Cancellation signals `session/cancel` on an active prompt and fences late results
-before aborting the worker. An outstanding provider call may still incur
+`acp.prompt_accepted`, `acp.request_outcome`, tool receipts and terminal events.
+Native execution waits for durable acknowledgement of `model.requested`
+before inference and `model.responded` with text, calls and usage before
+tool dispatch. A command can report these events through `_teammates/model_event`
+with `sessionId`, `kind` and `payload`. These events confer no grants.
+`run.failed` carries a diagnostic code. Cancellation fences late results
+and interrupts native work or sends `session/cancel` to an active command
+session. An outstanding provider call may still incur
 charges. Restart marks unfinished runs `interrupted` and never resends them.
 
 Inspect the `draft` field of `_teammates/jobs.get`. Use
@@ -669,7 +676,7 @@ For each admission, a single transaction records `tool.called`, the new
 run and its capture, the link keyed by caller, generation and call ID,
 `coordination.started` and any new Thread. The owner dispatches after commit.
 Calls in one response can run concurrently. The event log records reply
-arrival order. The ACP client returns paired results in request order.
+arrival order. The task broker returns paired results in request order.
 Identical retries reuse the receipt without consuming another slot.
 A changed call body under the same ID fails the run.
 
@@ -927,8 +934,10 @@ Omitting `agent_id` selects the default, implicit for a single agent. An empty
 registry or missing choice returns `agent_configuration`. Unregistered IDs
 return `unknown_agent`. Grants are scoped to the resolved ID and document.
 
-Each run opens an ACP v2 connection, initializes it, creates a session and
-sends the user's prompt. The owner supplies the same `access` value in
+Native jobs derive the model input from the authorized prompt and pinned
+context. The native tool broker receives the effective permissions directly.
+Command jobs open an ACP v2 connection, initialize it, create a session and
+send the user's prompt. Automation supplies the same `access` value in
 `initialize.params.capabilities._meta["teammates/access"]` and
 `session/prompt.params._meta.teammates.access`. Teammates uses ACP v2 metadata
 for these extensions. Agents can ignore them.
@@ -946,10 +955,9 @@ can expose source excerpts. The `allow_read_file` grant enables snapshot reads.
 The `allow_drafts` grant also requires file access and a successful read.
 `acp.request_prepared` records the prompt before dispatch. The subsequent
 `acp.request_outcome` records success or failure if a result is available.
-The client requires ACP v2 with `capabilities.session`
-before it sends a prompt. A command and the embedded Rig endpoint use
-the same protocol. The client waits for prompt acceptance and a transition
-from active work back to idle, then closes the session. The initial idle
+For commands, the client requires ACP v2 with `capabilities.session`
+before sending a prompt. The client waits for prompt acceptance and a transition
+from active work back to idle, then closes the command session. The initial idle
 snapshot cannot complete a run. An explicit stop reason other than `end_turn`
 fails the run. The client accepts an idle transition without a stop reason.
 

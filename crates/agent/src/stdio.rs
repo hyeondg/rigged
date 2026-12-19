@@ -1,20 +1,32 @@
-//! A session belongs to the selected Rig endpoint. A dropped connection stops
-//! live work but does not erase an insertion or resubmit it on resume.
-use super::*;
-use std::collections::VecDeque;
+//! Standalone ACP v2 transport and session directory for the native agent.
+//! A connection owns live work. Its database retains committed messages only.
+use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol::{self as sdk, Agent, Client, UntypedMessage};
+use anyhow::{Context, Result, ensure};
 use futures_util::{
-    FutureExt,
-    future::{AbortHandle, Abortable, BoxFuture},
+    FutureExt, StreamExt,
+    future::{Abortable, BoxFuture},
     stream::FuturesUnordered,
 };
-use protocol::RigSessionId;
-use rig::message::Message;
+use protocol::{MessageId, RigSessionId};
 use rusqlite::{Connection, OptionalExtension, params};
+use sdk::schema::ProtocolVersion;
+use sdk::v2::schema::{
+    self, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
+    PromptRequest, SessionUpdate, StateUpdate, StopReason,
+};
 use sdk::v2::{ConnectionTo, Dispatch, Responder};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+
+use crate::Registry;
+use crate::conversation::{NativeConversation, Submission};
+use crate::native_agent::NativeAgent;
+use crate::tools::ToolBroker;
 
 /// Private ACP endpoint schema. The workspace database must never contain these tables.
 pub const SESSION_SCHEMA: &str = "
@@ -33,7 +45,8 @@ CREATE TABLE IF NOT EXISTS rig_messages (
 
 pub async fn serve_stdio(id: &str, path: &Path) -> Result<()> {
     let (name, profile) = Registry::load()?.resolve(id)?;
-    ensure!(profile.command.is_none(), "Select a Rig agent profile");
+    let scope = format!("{name}/{}", profile.revision()?);
+    let native = NativeAgent::new(profile)?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -43,41 +56,14 @@ pub async fn serve_stdio(id: &str, path: &Path) -> Result<()> {
         .open(path)?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Rig session database in use")?;
     let database = Connection::open(path)?;
-    let scope = format!("{name}/{}", profile.revision()?);
     serve(
         tokio::io::stdin(),
         tokio::io::stdout(),
-        profile,
+        native,
         database,
         scope,
     )
     .await
-}
-
-pub(super) async fn serve_embedded(
-    stream: tokio::io::DuplexStream,
-    profile: Profile,
-) -> Result<()> {
-    let (reader, writer) = tokio::io::split(stream);
-    serve(
-        reader,
-        writer,
-        profile,
-        Connection::open_in_memory()?,
-        "embedded".into(),
-    )
-    .await
-}
-
-struct Pending {
-    request: PromptRequest,
-    replies: Vec<Responder>,
-}
-
-#[derive(Default)]
-struct Session {
-    held: VecDeque<Pending>,
-    active: Option<AbortHandle>,
 }
 
 enum Input {
@@ -86,22 +72,26 @@ enum Input {
     Withdraw(schema::RequestId),
 }
 
-type Completion = Option<(RigSessionId, Result<String>)>;
+struct Completion {
+    session: RigSessionId,
+    message: MessageId,
+    result: Result<String>,
+}
 
 struct Endpoint {
-    profile: Profile,
+    native: NativeAgent,
     database: Connection,
     scope: String,
     client: ConnectionTo<Client>,
     capabilities: Option<Value>,
-    sessions: HashMap<RigSessionId, Session>,
-    running: FuturesUnordered<BoxFuture<'static, Completion>>,
+    sessions: HashMap<RigSessionId, NativeConversation>,
+    running: FuturesUnordered<BoxFuture<'static, Option<Completion>>>,
 }
 
 async fn serve(
     reader: impl AsyncRead + Send + 'static,
     writer: impl AsyncWrite + Send + Unpin + 'static,
-    profile: Profile,
+    native: NativeAgent,
     database: Connection,
     scope: String,
 ) -> Result<()> {
@@ -157,7 +147,7 @@ async fn serve(
     let outcome = agent
         .connect_with(sdk::Lines::new(output, input), async move |client| {
             let mut endpoint = Endpoint {
-                profile,
+                native,
                 database,
                 scope,
                 client,
@@ -175,8 +165,8 @@ async fn serve(
                             Input::Withdraw(id) => endpoint.withdraw(&id)?,
                         },
                         Some(output) = endpoint.running.next(), if !endpoint.running.is_empty() => {
-                            if let Some((session, result)) = output {
-                                endpoint.finish(&session, result)?;
+                            if let Some(completion) = output {
+                                endpoint.finish(completion)?;
                             }
                         }
                     }
@@ -198,24 +188,6 @@ fn invalid() -> sdk::Error {
     sdk::Error::new(-32602, "Invalid or unsupported session parameters")
 }
 
-fn recorded_text(content: MaybeUndefined<Vec<ContentBlock>>) -> Result<String> {
-    let MaybeUndefined::Value(blocks) = content else {
-        bail!("Missing recorded message body")
-    };
-    Ok(text(&blocks))
-}
-
-fn text(blocks: &[ContentBlock]) -> String {
-    blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(value) => Some(value.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 impl Endpoint {
     fn update(&self, id: &RigSessionId, update: SessionUpdate) -> Result<()> {
         self.client
@@ -230,23 +202,13 @@ impl Endpoint {
         let state = if self
             .sessions
             .get(id)
-            .is_some_and(|session| session.active.is_some())
+            .is_some_and(NativeConversation::is_running)
         {
             StateUpdate::Running(schema::RunningStateUpdate::new())
         } else {
             StateUpdate::Idle(schema::IdleStateUpdate::new().stop_reason(reason))
         };
         self.update(id, SessionUpdate::StateUpdate(state))
-    }
-
-    fn messages(&self, id: &RigSessionId) -> Result<Vec<SessionUpdate>> {
-        let mut query = self
-            .database
-            .prepare("SELECT body FROM rig_messages WHERE session=? ORDER BY rowid")?;
-        query
-            .query_map([id.to_string()], |row| row.get::<_, String>(0))?
-            .map(|row| Ok(serde_json::from_str(&row?)?))
-            .collect()
     }
 
     fn request(&mut self, message: UntypedMessage, responder: Responder) -> Result<()> {
@@ -300,7 +262,7 @@ impl Endpoint {
             "INSERT INTO rig_sessions VALUES (?,?,?)",
             params![id.to_string(), self.scope, request.cwd.0.to_string_lossy()],
         )?;
-        self.sessions.insert(id, Session::default());
+        self.sessions.insert(id, NativeConversation::new(id));
         responder.respond(serde_json::to_value(NewSessionResponse::new(
             id.to_string(),
         ))?)?;
@@ -317,11 +279,15 @@ impl Endpoint {
         }
         let cwd = request.cwd.map(|path| path.0.to_string_lossy().to_string());
         let before = if let Some(cursor) = request.cursor {
-            let row:Option<i64>=self.database.query_row(
-                "SELECT rowid FROM rig_sessions WHERE scope=?1 AND (?2 IS NULL OR cwd=?2) AND id=?3",
-                params![self.scope,cwd,cursor.0.as_ref()],
-                |row|row.get(0),
-            ).optional()?;
+            let row: Option<i64> = self
+                .database
+                .query_row(
+                    "SELECT rowid FROM rig_sessions
+                 WHERE scope=?1 AND (?2 IS NULL OR cwd=?2) AND id=?3",
+                    params![self.scope, cwd, cursor.0.as_ref()],
+                    |row| row.get(0),
+                )
+                .optional()?;
             let Some(row) = row else {
                 return Ok(responder.respond_with_error(invalid())?);
             };
@@ -381,9 +347,12 @@ impl Endpoint {
             return Ok(responder
                 .respond_with_error(schema::Error::session_not_found(id.to_string()).into())?);
         }
-        self.sessions.entry(id).or_default();
+        let conversation = self
+            .sessions
+            .entry(id)
+            .or_insert_with(|| NativeConversation::new(id));
         if request.replay_from.is_some() {
-            for update in self.messages(&id)? {
+            for update in conversation.messages(&self.database)? {
                 self.update(&id, update)?;
             }
             self.update(
@@ -415,11 +384,6 @@ impl Endpoint {
         let Ok(request) = serde_json::from_value::<PromptRequest>(params) else {
             return Ok(responder.respond_with_error(invalid())?);
         };
-        self.submit(request, responder)?;
-        Ok(())
-    }
-
-    fn submit(&mut self, request: PromptRequest, responder: Responder) -> Result<()> {
         let Ok(id) = RigSessionId::parse(&request.session_id.to_string(), "session_id") else {
             return Ok(responder.respond_with_error(
                 schema::Error::session_not_found(request.session_id).into(),
@@ -429,174 +393,175 @@ impl Endpoint {
             return Ok(responder
                 .respond_with_error(schema::Error::session_not_found(id.to_string()).into())?);
         };
-        if request
-            .prompt
-            .iter()
-            .any(|block| !matches!(block, ContentBlock::Text(_)))
-            || text(&request.prompt).trim().is_empty()
-        {
+        let Some(submission) = Submission::from_request(request) else {
             return Ok(responder.respond_with_error(invalid())?);
-        }
-        if let Some(key) = &request.idempotency_key {
-            let original: Option<String> = self
-                .database
-                .query_row(
-                    "SELECT id FROM rig_messages WHERE session=? AND submission=?",
-                    params![id.to_string(), key.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(message) = original {
-                return Ok(responder.respond(serde_json::to_value(PromptResponse::new(message))?)?);
-            }
-            if let Some(held) = session
-                .held
-                .iter_mut()
-                .find(|held| held.request.idempotency_key == request.idempotency_key)
-            {
-                if held.replies.len() >= 64 {
-                    return Ok(responder.respond_with_error(sdk::Error::new(
-                        -32000,
-                        "Too many pending retries",
-                    ))?);
-                }
-                held.replies.push(responder);
-                return Ok(());
-            }
-        }
-        if session.held.len() >= 64 {
-            return Ok(responder.respond_with_error(sdk::Error::new(-32000, "Session queue full"))?);
-        }
-        session.held.push_back(Pending {
-            request,
-            replies: vec![responder],
-        });
-        self.advance(&id)
+        };
+        session.enqueue(&self.database, submission, responder)?;
+        self.advance(id)
     }
 
-    fn advance(&mut self, id: &RigSessionId) -> Result<()> {
-        let session = self.sessions.get_mut(id).context("Missing session")?;
-        if session.active.is_some() {
-            return Ok(());
-        }
-        let Some(Pending { request, replies }) = session.held.pop_front() else {
+    fn advance(&mut self, id: RigSessionId) -> Result<()> {
+        let session = self.sessions.get_mut(&id).context("Missing session")?;
+        let Some(turn) = session.start_next(&self.database)? else {
             return Ok(());
         };
-        let mut history = Vec::new();
-        for update in self.messages(id)? {
-            match update {
-                SessionUpdate::UserMessage(message) => {
-                    history.push(Message::user(recorded_text(message.content)?))
-                }
-                SessionUpdate::AgentMessage(message) => {
-                    history.push(Message::assistant(recorded_text(message.content)?))
-                }
-                _ => {}
-            }
-        }
-        let message = protocol::MessageId::random();
-        let params = serde_json::to_value(&request)?;
-        let update = SessionUpdate::UserMessage(
-            schema::UserMessage::new(message.to_string()).content(request.prompt),
-        );
-        let encoded = serde_json::to_string(&update)?;
-        self.database.execute(
-            "INSERT INTO rig_messages(id,session,submission,body) VALUES(?,?,?,?)",
-            params![
-                message.to_string(),
-                id.to_string(),
-                request.idempotency_key.as_ref().map(|key| key.as_str()),
-                encoded
-            ],
-        )?;
-        let response = serde_json::to_value(PromptResponse::new(message.to_string()))?;
-        for reply in replies {
-            reply.respond(response.clone())?;
-        }
-        self.update(id, update)?;
-        let (handle, registration) = AbortHandle::new_pair();
-        self.sessions.get_mut(id).context("Missing session")?.active = Some(handle);
-        self.state(id, None)?;
-        let worker = rig_agent::Worker {
-            embedded: self.scope == "embedded",
-            client: self.client.clone(),
-            session: *id,
-        };
-        let profile = self.profile.clone();
+        self.update(&id, turn.update)?;
+        self.state(&id, None)?;
+
+        let native = self.native.clone();
+        let client = self.client.clone();
         let capabilities = self
             .capabilities
             .clone()
             .context("Missing initialization")?;
+        // Poll independent sessions together. No detached task may outlive the
+        // connection or execute a tool after its session has been cancelled.
         self.running.push(
             async move {
-                let result = Abortable::new(
-                    worker.generate(profile, &params, &capabilities, history),
-                    registration,
-                )
-                .await
-                .ok()?;
-                Some((worker.session, result))
+                let work = async move {
+                    let broker = ToolBroker::standalone(
+                        id,
+                        client,
+                        &turn.source,
+                        &capabilities,
+                        native.grants(),
+                    )?;
+                    native.generate(turn.plan, turn.history, broker).await
+                };
+                let result = Abortable::new(work, turn.registration).await.ok()?;
+                Some(Completion {
+                    session: id,
+                    message: turn.message,
+                    result,
+                })
             }
             .boxed(),
         );
         Ok(())
     }
 
-    fn finish(&mut self, id: &RigSessionId, result: Result<String>) -> Result<()> {
-        self.sessions.get_mut(id).context("Missing session")?.active = None;
-        let reason = match result {
+    fn finish(&mut self, completion: Completion) -> Result<()> {
+        let id = completion.session;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        if !session.finish(completion.message) {
+            return Ok(());
+        }
+        let reason = match completion.result {
             Ok(answer) => {
-                let message = protocol::MessageId::random();
-                let update = SessionUpdate::AgentMessage(
-                    schema::AgentMessage::new(message.to_string()).content(vec![answer.into()]),
-                );
-                self.database.execute(
-                    "INSERT INTO rig_messages(id,session,body) VALUES(?,?,?)",
-                    params![
-                        message.to_string(),
-                        id.to_string(),
-                        serde_json::to_string(&update)?
-                    ],
-                )?;
-                self.update(id, update)?;
+                let update = session.record_answer(&self.database, answer)?;
+                self.update(&id, update)?;
                 StopReason::EndTurn
             }
             Err(error) => StopReason::Error(
                 schema::ErrorStopReason::new().error(schema::Error::new(-32603, error.to_string())),
             ),
         };
-        self.state(id, Some(reason))?;
+        self.state(&id, Some(reason))?;
         self.advance(id)
     }
 
     fn withdraw(&mut self, id: &schema::RequestId) -> Result<()> {
         for session in self.sessions.values_mut() {
-            for held in &mut session.held {
-                if let Some(index) = held.replies.iter().position(|reply| reply.id() == id) {
-                    held.replies
-                        .remove(index)
-                        .respond_with_error(sdk::Error::request_cancelled())?;
-                    session.held.retain(|held| !held.replies.is_empty());
-                    return Ok(());
-                }
+            if session.withdraw(id)? {
+                break;
             }
         }
         Ok(())
     }
 
     fn cancel(&mut self, id: &RigSessionId) -> Result<()> {
-        let Some(session) = self.sessions.get_mut(id) else {
-            return Ok(());
-        };
-        for pending in session.held.drain(..) {
-            for reply in pending.replies {
-                reply.respond_with_error(sdk::Error::request_cancelled())?;
-            }
-        }
-        if let Some(handle) = session.active.take() {
-            handle.abort();
+        if let Some(session) = self.sessions.get_mut(id)
+            && session.cancel()?
+        {
             self.state(id, Some(StopReason::Cancelled))?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
+
+    async fn receive(lines: &mut Lines<impl AsyncBufRead + Unpin>) -> Result<Value> {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await??
+            .context("unexpected EOF")?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    #[tokio::test]
+    async fn provider_failure_follows_insertion_and_preserves_the_receipt() -> Result<()> {
+        let (server, client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let endpoint = tokio::spawn(serve(
+            reader,
+            writer,
+            NativeAgent::new(crate::Profile::default())?,
+            Connection::open_in_memory()?,
+            "test".into(),
+        ));
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+        let mut send = async |id: i32, method: &str, params: Value| {
+            acp::write_frame(
+                &mut writer,
+                &json!({
+                    "jsonrpc":"2.0","id":id,"method":method,"params":params
+                }),
+            )
+            .await
+        };
+
+        send(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion":2,"info":{"name":"editor","version":"1"},"capabilities":{}
+            }),
+        )
+        .await?;
+        assert_eq!(receive(&mut lines).await?["result"]["protocolVersion"], 2);
+        send(2, "session/new", json!({"cwd":"/","mcpServers":[]})).await?;
+        let session = receive(&mut lines).await?["result"]["sessionId"].clone();
+        assert_eq!(
+            receive(&mut lines).await?["params"]["update"]["state"],
+            "idle"
+        );
+
+        let prompt = json!({
+            "sessionId":session,
+            "prompt":[{"type":"text","text":"hello"}],
+            "idempotencyKey":"retry"
+        });
+        send(3, "session/prompt", prompt.clone()).await?;
+        let receipt = receive(&mut lines).await?["result"].clone();
+        assert!(receipt["messageId"].is_string());
+        assert_eq!(
+            receive(&mut lines).await?["params"]["update"]["messageId"],
+            receipt["messageId"]
+        );
+        assert_eq!(
+            receive(&mut lines).await?["params"]["update"]["state"],
+            "running"
+        );
+        let stopped = receive(&mut lines).await?;
+        let update = &stopped["params"]["update"];
+        assert_eq!(update["state"], "idle");
+        assert_eq!(update["stopReason"], "error");
+        assert_eq!(update["error"]["message"], "missing Rig credential");
+
+        send(4, "session/prompt", prompt).await?;
+        assert_eq!(receive(&mut lines).await?["result"], receipt);
+        send(5, "session/close", json!({"sessionId":session})).await?;
+        assert_eq!(receive(&mut lines).await?["id"], 5);
+        drop(writer);
+        drop(lines);
+        tokio::time::timeout(Duration::from_secs(5), endpoint).await???;
         Ok(())
     }
 }

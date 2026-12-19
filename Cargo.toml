@@ -46,6 +46,7 @@ loro = "=1.20.0"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "form", "json"] }
 rig = { package = "rig-core", version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+rig-agent = { version = "=0.47.2", default-features = false }
 rig-reqwest = "=0.47.2"
 text = { path = "vendor/zed/text" }
 rusqlite = { version = "0.38", features = ["bundled"] }

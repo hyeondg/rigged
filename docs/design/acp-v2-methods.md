@@ -61,7 +61,7 @@ Every retained method still requires explicit capability negotiation, subject au
 
 ## Existing ACP callbacks and new operations
 
-These are outside the 90-method v1 inventory. Their current implementations are in [the client](../../crates/agent/src/agent.rs), [task broker](../../crates/agent/src/task.rs), [Rig endpoint](../../crates/agent/src/rig_agent.rs) and [editor adapter](../../crates/acp/src/acp.rs).
+These are outside the 90-method v1 inventory. Their current implementations are in [the command client](../../crates/agent/src/command.rs), [task broker](../../crates/agent/src/task.rs), [Rig endpoint](../../crates/agent/src/stdio.rs) and [editor adapter](../../crates/acp/src/acp.rs). Native automation uses the [tool broker](../../crates/agent/src/tools.rs) in process.
 
 | Existing callback or gap | Priority | Change | Risk and required guard |
 | --- | --- | --- | --- |

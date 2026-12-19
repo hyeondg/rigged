@@ -8,7 +8,7 @@ Baseline [b3d0756](https://github.com/hyeondg/rigged/tree/b3d0756981e8b7df2f4fa3
 
 A person should be able to select a function, ask a teammate to investigate it every week, leave the editor, and return to a reviewable change. Another person should be able to ask why that function behaves as it does and reach the exact edit, discussion and evidence, even after a rename or a rejected alternative.
 
-**The durable unit of collaboration is the Thread.** Actors contribute to it. A Workspace supplies the directories. Memory finds the relevant Threads. Teammates owns agent sessions and commits every authorized effect. Rig supplies model calls inside an ACP endpoint. Closing a chat, replacing a model or restarting a worker leaves the work intact.
+**The durable unit of collaboration is the Thread.** Actors contribute to it. A Workspace supplies the directories. Memory finds the relevant Threads. Teammates owns agent sessions and commits every authorized effect. Rig supplies model calls for native jobs and direct ACP sessions. Closing a chat, replacing a model or restarting a worker leaves the work intact.
 
 This document proposes changes. [The current workspace](replicated-workspace.md) and [protocol v1](../protocol.md) describe shipped behavior. Names, wire examples, limits and migration stages below are proposals unless explicitly marked current.
 
@@ -523,43 +523,45 @@ For browser, terminal or desktop work, allocate a separately isolated execution 
 ## Agent API and Rig
 
 The [agent API](../protocol.md#agent-tasks) and editor assignments share
-an ACP client. Each recipient gets a fresh session. A task pins one file
-at a retained Thread version. A human can approve a default Thread draft.
-Child drafts use the integration path above. The extended task API below
+the [automation client](../../crates/automation/README.md). Each task pins
+one file at a retained Thread version. Drafts on an isolated child go
+through human review and checked integration. The extended task API below
 remains a design target.
 
 ### Component ownership
 
 ```mermaid
 flowchart TD
-    UI["Editors and schedules"] --> Owner["Teammates owner"]
-    Owner --> Journal["Run journal"]
-    Owner --> Client["ACP v2 client"]
-    Client <-->|stdio| Command["Configured command"]
-    Client <-->|duplex stream| Rig["Rig ACP server"]
-    Rig --> Provider["Chat Completions"]
-    Client --> Broker["Owner tool authorization"]
+    UI["Editors and schedules"] --> Automation["Automation client"]
+    Automation --> Journal["Run journal"]
+    Automation <-->|ACP v2 stdio| Command["Configured command"]
+    Automation -->|Typed prompt| Native["NativeAgent"]
+    Native --> Provider["Rig model call"]
+    Native --> Broker["Task broker"]
+    Command -->|Callbacks| Broker
     Broker --> Journal
     Broker --> Workspace["Pinned workspace"]
 ```
 
-[Registry entries](../../crates/agent/src/registry.rs) determine the
-transport. The [Rig ACP server](../../crates/agent/src/rig_agent.rs)
-receives negotiated capabilities and prompt blocks, constructs model
-requests and returns tool batches through ACP. It has no access to
-workspace or store handles. The owner enforces grants, pins and receipts
-regardless of which endpoint requests a tool.
+[Registry entries](../../crates/agent/src/registry.rs) select the profile.
+The [native model loop](../../crates/agent/src/model_execution_loop.rs)
+runs in the automation process and submits each tool batch directly to the
+[broker](../../crates/agent/src/task.rs). A command manages its own model
+calls and requests tools through the [ACP client](../../crates/agent/src/command.rs).
+The automation host checks the same grants, snapshot and receipts on both paths.
+Keep credentials, generation checks and writable workspace handles outside
+model arguments.
 
-**Rig boundary.** The following references describe the Rig 0.47.2 APIs.
+The standalone [ACP server](../../crates/agent/src/stdio.rs) runs the same
+native loop with a private transcript and scoped callbacks. See the
+[class diagram and execution invariants](../../crates/agent/README.md#native-execution).
 
-| Requirement | Rig primitive | Teammates responsibility |
+| Responsibility | Rig 0.47.2 primitive | Teammates behavior |
 | --- | --- | --- |
-| Build one turn | [`CompletionRequest`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/completion/request.rs#L1550-L1633) | Assemble authorized messages, model profile, tools, constraints and token allowance |
-| Invoke a model | [`Model::call` and `Model::stream`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/driver.rs#L369-L392) | Select provider, apply timeout and cancellation, record attempts, usage and normalized outcomes |
-| Define a tool | [`Tool`, `ToolContext`, `tool_definition` and `DynamicTool`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/tool/contextual.rs) | Register typed handlers, validate arguments, inject trusted Run context and enforce side-effect policy |
-| Pair requests and results | [`ToolCall` and `ToolResult`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-core/src/completion/message.rs#L411-L520) | Preserve provider identifiers and order, store receipts, map to durable invocation IDs |
-
-The endpoint owns the completion loop. The [ACP broker](../../crates/agent/src/task.rs) forwards each call to the owner and waits for a recorded result. The owner derives allowed reads and writes from authenticated state. Keep grants, credentials, run generation and writable root handles out of model-generated arguments. Never let a second autonomous loop issue the same effect.
+| Advance one prompt | [`AgentRun` and `AgentRunStep`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-agent/src/run/mod.rs#L77-L102) | One task owns all advances, including waits for tool receipts. |
+| Prepare a request | [`prepare_request`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-agent/src/run/prepare.rs#L63-L74) | Bind the profile settings and prompt budget. Expose only authorized tools to the provider. |
+| Call the model | [`ModelHandle::call`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-agent/src/handlers.rs#L642-L674) | Record the request and validate the reply before dispatching tools. |
+| Pair calls and results | [`ExecCall::answer`](https://github.com/0xPlaygrounds/rig/blob/681638ff4d5d9dc84b115568947da9396a055a5c/crates/rig-agent/src/run/calls.rs#L14-L59) | Validate the complete batch and return one answer per call in emission order. |
 
 ### Model-facing tools
 
@@ -670,8 +672,8 @@ worker only after commit. The implementation stages below describe the original 
 
 | Existing implementation | Change to make | Invariant to preserve |
 | --- | --- | --- |
-| [Service](../../crates/service/src/service.rs) starts generation-tagged ACP workers | Route interactive and scheduled runs through `launch_acp`. | The writer never waits on model I/O. Late events cannot commit. |
-| [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage endpoints, snapshot reads and drafts | Use the same session lifecycle and permission checks across transports. | Every agent request crosses ACP. |
+| [Automation](../../crates/automation/src/main.rs) starts generation-tagged agent workers | Route interactive and scheduled runs through `launch_agent`. | The writer never waits on model I/O. Late events cannot commit. |
+| [Agent](../../crates/agent/src/agent.rs) and [registry](../../crates/agent/src/registry.rs) manage endpoints, snapshot reads and drafts | Use the same session lifecycle and permission checks across transports. | Native and command profiles enforce the same task permissions. |
 | [Workspace](../../crates/workspace/src/workspace.rs) owns one SQLite connection and loads each Thread with its own `LoroDoc` | Admit a single Delta through a session borrowing the Thread and store. | Existing insertion identities, historical views, retry receipts and selective undo survive. |
 | [Projection](../../crates/workspace/src/projection.rs), [range index](../../crates/workspace/src/annotation.rs) and [context](../../crates/workspace/src/context.rs) resolve attached Discussions | Key caches and context handles by Thread and frontier. Use `AnnotationSpan` for resolved Discussion ranges. | A child cannot borrow a parent’s current spans or parser results. |
 | [Semantic index](../../crates/semantic/src/index.rs) and [selection service](../../crates/service/src/evidence.rs) compute versioned evidence | Feed Memory from the same projections, including explicit coverage gaps. | Captured-buffer-only scope never expands to Workspace search implicitly. |

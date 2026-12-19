@@ -95,7 +95,7 @@ impl Service {
             .await
     }
 
-    fn launch_acp(&mut self, run: &protocol::Run, profile: agent::Profile, input: AgentInput) {
+    fn launch_agent(&mut self, run: &protocol::Run, profile: agent::Profile, input: AgentInput) {
         let run_id = run.id;
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
@@ -114,7 +114,7 @@ impl Service {
                     _ = timeout => "timeout",
                 };
                 drop(stop);
-                // Allow session/cancel to reach the endpoint before dropping its transport.
+                // A command may need to send session/cancel before its transport closes.
                 drop(tokio::time::timeout(std::time::Duration::from_secs(1), exchange).await);
                 bail!(reason)
             };
