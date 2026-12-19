@@ -7,12 +7,11 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use store::StagedFork;
-use uuid::Uuid;
 
 use super::history::History;
 use super::{
     Actor, AnnotationId, DeltaId, MutationOrigin, RunId, TaskId, ThreadView, Workspace, checked,
-    crdt, hash, insert_record, optional_string, read_map, stable_uuid, string,
+    crdt, hash, insert_record, optional_string, read_map, string,
 };
 use super::{WorkspaceSession, WorkspaceStore};
 
@@ -80,7 +79,7 @@ impl Delta {
 }
 
 pub(super) fn delta_id(thread_id: ThreadId, operation: &str) -> DeltaId {
-    stable_uuid("delta", format!("{thread_id}/{operation}")).into()
+    DeltaId::derive("delta", format!("{thread_id}/{operation}"))
 }
 
 impl Thread {
@@ -161,7 +160,7 @@ impl Thread {
     }
 
     pub(super) fn root_id(&self) -> RootId {
-        stable_uuid("root", self.workspace_id.uuid()).into()
+        self.workspace_id.root_id()
     }
 }
 
@@ -169,7 +168,10 @@ impl WorkspaceStore {
     pub(super) fn stream_for(&self, branch: Option<ThreadId>) -> String {
         branch.map_or_else(
             || self.replica_id(),
-            |id| stable_uuid("stream", format!("{}/{id}", self.replica_id)).to_string(),
+            |id| {
+                protocol::StreamId::derive("stream", format!("{}/{id}", self.replica_id))
+                    .to_string()
+            },
         )
     }
 }
@@ -405,7 +407,7 @@ impl Thread {
         let operation = OperationId::parse(string(input, "op_id")?, "op_id")?;
         Ok(match self.child_id() {
             None => operation,
-            Some(child) => stable_uuid("branch-operation", format!("{child}/{operation}")).into(),
+            Some(child) => OperationId::derive("branch-operation", format!("{child}/{operation}")),
         })
     }
 
@@ -504,7 +506,7 @@ impl Thread {
             .fork_at(base)
             .context("unavailable_history: invalid fork point")?;
         self.check_lineage(&child)?;
-        let id = ThreadId::from(Uuid::new_v4());
+        let id = ThreadId::random();
         let mut link = json!({"thread_id": self.id(), "delta_id":parent_delta});
         let marker = json!({"thread_id":id,"parent":link,"actor":actor});
         insert_record(&child, "identity", &id.to_string(), &marker)?;
@@ -820,7 +822,7 @@ mod tests {
 
     #[test]
     fn empty_thread_can_be_read_without_a_store() -> Result<()> {
-        let workspace = WorkspaceId::from(Uuid::new_v4());
+        let workspace = WorkspaceId::random();
         let doc = LoroDoc::new();
         insert_record(
             &doc,
@@ -927,14 +929,14 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let file = instance.create("demo.rs", "ab");
         let doc = string(&file, "document_id")?;
-        let first = json!({"_client":protocol::stable_uuid("test","neovim"),"_external":protocol::stable_uuid("test","one"),"op_id":protocol::stable_uuid("test","nvim-1"),"document_id":doc,
+        let first = json!({"_client":protocol::ClientId::derive("test","neovim"),"_external":protocol::OperationId::derive("test","one"),"op_id":protocol::OperationId::derive("test","nvim-1"),"document_id":doc,
             "base_frontiers":file["frontiers"],"sequence":1,"before_hash":hash(b"ab"),"after_hash":hash(b"aNb"),
             "edits":[{"start":1,"end":1,"text":"N"}]});
-        let second = json!({"_client":protocol::stable_uuid("test","vscode"),"_external":protocol::stable_uuid("test","one"),"op_id":protocol::stable_uuid("test","code-1"),"document_id":doc,
+        let second = json!({"_client":protocol::ClientId::derive("test","vscode"),"_external":protocol::OperationId::derive("test","one"),"op_id":protocol::OperationId::derive("test","code-1"),"document_id":doc,
             "base_frontiers":file["frontiers"],"sequence":1,"before_hash":hash(b"ab"),"after_hash":hash(b"aVb"),
             "edits":[{"start":1,"end":1,"text":"V"}]});
-        let third = json!({"_client":protocol::stable_uuid("test","vscode"),"_external":protocol::stable_uuid("test","two"),"op_id":protocol::stable_uuid("test","code-2"),"document_id":doc,
-            "previous_op":protocol::stable_uuid("test","one"),"sequence":2,"before_hash":hash(b"aVb"),"after_hash":hash(b"aV!b"),
+        let third = json!({"_client":protocol::ClientId::derive("test","vscode"),"_external":protocol::OperationId::derive("test","two"),"op_id":protocol::OperationId::derive("test","code-2"),"document_id":doc,
+            "previous_op":protocol::OperationId::derive("test","one"),"sequence":2,"before_hash":hash(b"aVb"),"after_hash":hash(b"aV!b"),
             "edits":[{"start":2,"end":2,"text":"!"}]});
         let nvim = instance
             .workspace
@@ -1064,7 +1066,7 @@ mod tests {
     #[test]
     fn local_log_has_one_delta_per_operation_even_after_restart() -> Result<()> {
         let mut instance = TestWorkspace::new();
-        let input = json!({"op_id":uuid(), "path":"one","text":"a"});
+        let input = json!({"op_id":protocol::OperationId::random(), "path":"one","text":"a"});
         let file = instance.request(Method::DocumentOpen, input.clone());
         let second = instance.request(
             Method::AnnotationCreate,
@@ -1118,8 +1120,8 @@ mod tests {
                 "start": 0, "end": 1, "body": "review",
             }),
         );
-        let task = TaskId::from(Uuid::new_v4());
-        let run = RunId::from(Uuid::new_v4());
+        let task = TaskId::random();
+        let run = RunId::random();
         owner.workspace.edit_primary().put_record(
             "assignments",
             &task.to_string(),
@@ -1129,7 +1131,7 @@ mod tests {
         )?;
         owner.workspace.edit_primary().put_record(
             "task_events",
-            &uuid(),
+            &protocol::EventId::random().to_string(),
             json!({
                 "task_id": task, "run_id": run,
             }),
@@ -1168,8 +1170,7 @@ mod tests {
         let mut instance = TestWorkspace::new();
         let before = instance.workspace.request(Method::ThreadRead, json!({}))?;
         let recent = instance.workspace.request(Method::ThreadList, json!({}))?;
-        let input =
-            json!({"op_id":protocol::stable_uuid("test","test"),"path":"demo","text":"original"});
+        let input = json!({"op_id":protocol::OperationId::derive("test","test"),"path":"demo","text":"original"});
         let mut wrong = input.clone();
         wrong["thread_id"] = json!("unrelated");
         assert!(
@@ -1227,7 +1228,7 @@ mod tests {
 
     #[test]
     fn reject_noncanonical_operation_keys_and_references() -> Result<()> {
-        let id = Uuid::new_v4().to_string();
+        let id = protocol::OperationId::random().to_string();
         let invalid = format!("{id}@1");
         let doc = LoroDoc::new();
         doc.get_map(crate::map_root("operations"))
@@ -1250,7 +1251,7 @@ mod tests {
         );
         let replacement = instance.create("demo.rs", "other");
         let snapshot = instance.workspace.request(Method::ThreadRead, json!({}))?;
-        let delayed = json!({"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","first"),"op_id":protocol::stable_uuid("test","edit-1"),"document_id":id,
+        let delayed = json!({"_client":protocol::ClientId::derive("test","editor"),"_external":protocol::OperationId::derive("test","first"),"op_id":protocol::OperationId::derive("test","edit-1"),"document_id":id,
             "sequence":1, "base_frontiers":file["frontiers"], "before_hash":hash(b"a"),"after_hash":hash(b"ab"),
             "edits":[{"start":1,"end":1,"text":"b"}]});
         let error = instance
@@ -1386,7 +1387,7 @@ mod tests {
     fn fork(owner: &mut Workspace, parent: &Value, operation: &str) -> Result<Value> {
         owner.request(
             Method::ThreadFork,
-            json!({"op_id":protocol::stable_uuid("test",operation),"thread_id":parent["thread_id"],"frontiers":parent["frontiers"]}),
+            json!({"op_id":protocol::OperationId::derive("test",operation),"thread_id":parent["thread_id"],"frontiers":parent["frontiers"]}),
         )
     }
 
@@ -1468,8 +1469,10 @@ mod tests {
         let workspace = &mut owner.workspace;
         let second = fork(workspace, &head, "second")?;
         for id in [first_id, string(&second, "thread_id")?] {
-            let receipt =
-                workspace.request(Method::ThreadFork, json!({"op_id":uuid(),"thread_id":id}))?;
+            let receipt = workspace.request(
+                Method::ThreadFork,
+                json!({"op_id":protocol::OperationId::random(),"thread_id":id}),
+            )?;
             assert_eq!(receipt["actor"]["name"], "Reviewer");
         }
         Ok(())
@@ -1485,7 +1488,7 @@ mod tests {
     fn replace(owner: &mut Workspace, branch: &Value, file: &Value, text: &str) -> Result<Value> {
         owner.request(
             Method::DocumentReplace,
-            json!({"thread_id":branch["thread_id"],"op_id":protocol::stable_uuid("test","same-command"),
+            json!({"thread_id":branch["thread_id"],"op_id":protocol::OperationId::derive("test","same-command"),
             "document_id":file["document_id"],"base_frontiers":branch["frontiers"],"text":text}),
         )
     }
@@ -1535,7 +1538,7 @@ mod tests {
         let branch = owner.thread(child_id)?;
         let original = branch.current_frontiers();
         branch.annotations_in(id, &original, 0..6)?;
-        let invalid = json!({"thread_id":child_id,"op_id":Uuid::new_v4(),
+        let invalid = json!({"thread_id":child_id,"op_id":protocol::OperationId::random(),
             "document_id":id,"base_frontiers":protocol::encode_frontiers(&original),"edits":[{"start":1,"end":3,"text":"x"}]});
         assert!(owner.request(Method::DocumentEdit, invalid).is_err());
         let branch = owner.thread(child_id)?;
@@ -1598,13 +1601,13 @@ mod tests {
         replace(owner, &leaf, &file, "leaf")?;
         let reply = owner.request(
             Method::AnnotationReply,
-            json!({"thread_id":left["thread_id"],"annotation_id":note["annotation_id"],"op_id":protocol::stable_uuid("test","late"),"body":"later"}),
+            json!({"thread_id":left["thread_id"],"annotation_id":note["annotation_id"],"op_id":protocol::OperationId::derive("test","late"),"body":"later"}),
         )?;
         assert_eq!(reply["replies"].as_array().context("replies")?.len(), 1);
         let left_renamed = owner.request(
             Method::DocumentRename,
             json!({"thread_id":left["thread_id"],"document_id":file["document_id"],
-            "observed_frontiers":reply["frontiers"],"op_id":protocol::stable_uuid("test","rename"),"path":"b.rs"}),
+            "observed_frontiers":reply["frontiers"],"op_id":protocol::OperationId::derive("test","rename"),"path":"b.rs"}),
         )?;
         assert_eq!(left_renamed["path"], "b.rs");
         assert_eq!(owner.cursor()?, root_cursor);
@@ -1673,7 +1676,7 @@ mod tests {
             owner.request(Method::ThreadRead, json!({"thread_id":child["thread_id"]}))?;
         owner.request(Method::DocumentReplace, json!({
             "thread_id":child["thread_id"],"document_id":file["document_id"],
-            "op_id":stable_uuid("test", "later-edit"),"base_frontiers":checkpoint["frontiers"],"text":"later"
+            "op_id":protocol::OperationId::derive("test", "later-edit"),"base_frontiers":checkpoint["frontiers"],"text":"later"
         }))?;
         instance.restart();
         let owner = &mut instance.workspace;
@@ -1702,13 +1705,13 @@ mod tests {
         let b = fork(owner, &base, "b")?;
         let cursor = owner.request(Method::WorkspaceSubscribe, a.clone())?;
         let first = |branch: &Value, text: &str| {
-            json!({"thread_id":branch["thread_id"],"op_id":protocol::stable_uuid("test","edit-1"),"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","one"),
+            json!({"thread_id":branch["thread_id"],"op_id":protocol::OperationId::derive("test","edit-1"),"_client":protocol::ClientId::derive("test","editor"),"_external":protocol::OperationId::derive("test","one"),
             "base_frontiers":branch["frontiers"],"sequence":1,"document_id":file["document_id"],"before_hash":hash(b"ab"),
             "after_hash":hash(format!("a{text}b").as_bytes()),"edits":[{"start":1,"end":1,"text":text}]})
         };
         let first_a = owner.request(Method::DocumentEditLocal, first(&a, "A"))?;
         let other = owner.request(Method::DocumentEditLocal, first(&b, "B"))?;
-        let next = json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","edit-2"),"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","two"),"previous_op":protocol::stable_uuid("test","one"),
+        let next = json!({"thread_id":a["thread_id"],"op_id":protocol::OperationId::derive("test","edit-2"),"_client":protocol::ClientId::derive("test","editor"),"_external":protocol::OperationId::derive("test","two"),"previous_op":protocol::OperationId::derive("test","one"),
             "sequence":2,"document_id":file["document_id"],"before_hash":hash(b"aAb"),"after_hash":hash(b"aA!b"),
             "edits":[{"start":2,"end":2,"text":"!"}]});
         let second = owner.request(Method::DocumentEditLocal, next.clone())?;
@@ -1729,11 +1732,11 @@ mod tests {
         assert_eq!(events["sequence"], 2);
         assert_eq!(
             events["events"][0]["client_instance_id"],
-            protocol::stable_uuid("test", "editor").to_string()
+            protocol::ClientId::derive("test", "editor").to_string()
         );
         assert_eq!(
             events["events"][1]["op_id"],
-            protocol::stable_uuid("test", "two").to_string()
+            protocol::OperationId::derive("test", "two").to_string()
         );
         assert!(
             owner
@@ -1743,7 +1746,7 @@ mod tests {
                 )
                 .is_err()
         );
-        owner.request(Method::DocumentUndo,json!({"thread_id":a["thread_id"],"op_id":protocol::stable_uuid("test","undo"),"document_id":file["document_id"],"_client":protocol::stable_uuid("test","editor"),"_external":protocol::stable_uuid("test","undo")}))?;
+        owner.request(Method::DocumentUndo,json!({"thread_id":a["thread_id"],"op_id":protocol::OperationId::derive("test","undo"),"document_id":file["document_id"],"_client":protocol::ClientId::derive("test","editor"),"_external":protocol::OperationId::derive("test","undo")}))?;
         assert_eq!(read(owner, &a, &file)?["text"], "aAb");
         assert_eq!(read(owner, &b, &file)?["text"], "aBb");
         instance.restart();
@@ -1792,7 +1795,7 @@ mod tests {
         let empty = owner.request(Method::ThreadRead, json!({}))?;
         owner.request(
             Method::DocumentOpen,
-            json!({"op_id":protocol::stable_uuid("test","first"),"path":"a","text":"hello"}),
+            json!({"op_id":protocol::OperationId::derive("test","first"),"path":"a","text":"hello"}),
         )?;
         assert!(fork(owner, &empty, "first").is_err());
         let child = fork(owner, &empty, "fork")?;
@@ -1800,7 +1803,7 @@ mod tests {
             owner
                 .request(
                     Method::DocumentOpen,
-                    json!({"op_id":protocol::stable_uuid("test","fork"),"path":"b","text":"no"})
+                    json!({"op_id":protocol::OperationId::derive("test","fork"),"path":"b","text":"no"})
                 )
                 .is_err()
         );
@@ -1822,7 +1825,7 @@ mod tests {
             owner
                 .request(
                     Method::DocumentOpen,
-                    json!({"thread_id":child["thread_id"],"op_id":protocol::stable_uuid("test","open"),"path":"a"})
+                    json!({"thread_id":child["thread_id"],"op_id":protocol::OperationId::derive("test","open"),"path":"a"})
                 )
                 .is_err()
         );
@@ -1839,7 +1842,6 @@ mod tests {
 mod metadata_tests {
     use super::*;
     use crate::test_support::TestWorkspace;
-    use protocol::stable_uuid;
 
     #[test]
     fn metadata_and_restore_reject_the_same_inconsistent_fork() -> Result<()> {
@@ -2121,7 +2123,7 @@ mod metadata_tests {
     #[test]
     fn head_forks_are_idempotent_and_list_pages_detect_activity() -> Result<()> {
         let mut instance = TestWorkspace::new();
-        let fork = json!({"op_id":stable_uuid("test","head-fork")});
+        let fork = json!({"op_id":protocol::OperationId::derive("test","head-fork")});
         let root = instance.request(Method::ThreadRead, json!({}));
         let child = instance.request(Method::ThreadFork, fork.clone());
         assert_eq!(child["parent"]["frontiers"], root["frontiers"]);
@@ -2151,7 +2153,7 @@ mod metadata_tests {
                 .workspace
                 .request(
                     Method::ThreadAncestry,
-                    json!({"thread_id":stable_uuid("test","absent")})
+                    json!({"thread_id":protocol::ThreadId::derive("test","absent")})
                 )
                 .is_err()
         );

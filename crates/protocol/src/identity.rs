@@ -1,17 +1,57 @@
+#![allow(
+    clippy::disallowed_types,
+    reason = "This module owns the UUID representation for registered identifiers."
+)]
+
 use std::fmt;
 
-use crate::parse_uuid;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 pub use loro::Frontiers;
 use serde::{Deserialize, Serialize, Serializer};
-use uuid::Uuid;
+use sha2::{Digest, Sha256};
+use uuid::{Builder, Uuid};
+
+fn parse_uuid(value: &str, field: &str) -> Result<Uuid> {
+    let invalid = || anyhow::anyhow!("invalid_params: {field} must be a canonical UUID");
+    let id = Uuid::parse_str(value).map_err(|_| invalid())?;
+    if id.is_nil() || id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != value {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+/// Domain separation keeps deterministic UUIDs distinct across kinds of records.
+fn stable_uuid(domain: &str, key: impl AsRef<[u8]>) -> Uuid {
+    let digest = Sha256::new()
+        .chain_update(domain)
+        .chain_update([0])
+        .chain_update(key)
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// Validate a wire field whose semantic type is selected dynamically.
+pub fn validate_uuid(value: &str, field: &str) -> Result<()> {
+    parse_uuid(value, field).map(drop)
+}
+
+mod sealed {
+    pub trait Registered {}
+}
+
+/// Only types declared in this module can identify an entity.
+pub trait EntityId: sealed::Registered + Copy + Ord + fmt::Display {
+    fn parse(value: &str, field: &str) -> Result<Self>;
+}
 
 macro_rules! identifier {
     ($($name:ident),+ $(,)?) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "Uuid")]
+        #[serde(try_from = "String")]
         pub struct $name(Uuid);
 
         impl $name {
@@ -19,8 +59,19 @@ macro_rules! identifier {
                 parse_uuid(value, field).map(Self)
             }
 
-            pub fn uuid(self) -> Uuid {
-                self.0
+            pub fn random() -> Self {
+                Self(Uuid::new_v4())
+            }
+
+            pub fn derive(domain: &str, key: impl AsRef<[u8]>) -> Self {
+                Self(stable_uuid(domain, key))
+            }
+        }
+
+        impl sealed::Registered for $name {}
+        impl EntityId for $name {
+            fn parse(value: &str, field: &str) -> Result<Self> {
+                Self::parse(value, field)
             }
         }
 
@@ -28,20 +79,31 @@ macro_rules! identifier {
             type Error = anyhow::Error;
             fn try_from(value: String) -> Result<Self> { Self::parse(&value, stringify!($name)) }
         }
-        impl From<$name> for Uuid {
-            fn from(id: $name) -> Uuid { id.0 }
-        }
-
-        impl From<Uuid> for $name {
-            fn from(id: Uuid) -> Self { Self(id) }
-        }
 
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 self.0.fmt(formatter)
             }
         }
-    )+};
+    )+
+
+    #[cfg(test)]
+    const REGISTERED_IDS: &[&str] = &[$(stringify!($name)),+];
+
+    #[test]
+    fn registered_ids_use_canonical_strings() -> Result<()> {
+        $(
+            let id = $name::random();
+            let text = id.to_string();
+            assert_eq!($name::parse(&text, "id")?, id);
+            assert_eq!(serde_json::to_value(id)?, text);
+            assert_eq!(serde_json::from_value::<$name>(serde_json::json!(text))?, id);
+            assert!($name::parse("00000000-0000-0000-0000-000000000000", "id").is_err());
+            assert!($name::parse("ABCDEF01-0000-4000-8000-000000000001", "id").is_err());
+        )+
+        Ok(())
+    }
+    };
 }
 
 identifier!(
@@ -62,40 +124,63 @@ identifier!(
     OperationId,
     ReplicaId,
     RootId,
+    ReviewSourceId,
+    ReviewCandidateId,
+    ReadReceiptId,
+    ReviewGrant,
+    IntegrationCandidateId,
+    VerificationId,
+    ProposalId,
+    EventId,
+    InvocationReceiptId,
+    ApplyToken,
+    OfferId,
+    ResponsibilityId,
+    OccurrenceId,
+    StreamId,
+    ConnectionId,
+    ServerGenerationId,
+    RigSessionId,
+    MessageId,
+    ToolCallId,
+    SemanticFileId,
 );
 
 /// An entity observed at a particular checkout. Keep the stable UUID alone
 /// for routing and storage. The owning thread checks the thread ID and
 /// history when resolving the version.
+///
+/// ```compile_fail
+/// use protocol::Identifier;
+/// fn unregistered(_: Identifier<String>) {}
+/// ```
+///
+/// ```compile_fail
+/// use protocol::{ReviewCandidateId, IntegrationCandidateId};
+/// let _: ReviewCandidateId = IntegrationCandidateId::random();
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "Id: From<Uuid>"))]
-pub struct Identifier<Id: Into<Uuid> = Uuid> {
-    #[serde(deserialize_with = "entity_uuid")]
+#[serde(deny_unknown_fields)]
+pub struct Identifier<Id: EntityId> {
     pub uuid: Id,
     pub thread_id: ThreadId,
     #[serde(with = "frontiers")]
     pub frontiers: Frontiers,
 }
 
-fn entity_uuid<'de, Id: From<Uuid>, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Id, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    parse_uuid(&value, "uuid")
-        .map(Id::from)
-        .map_err(serde::de::Error::custom)
-}
-
 impl WorkspaceId {
-    /// All replicas derive the same primary Thread ID from the workspace identity.
     pub fn primary_thread_id(self) -> ThreadId {
-        crate::stable_uuid("thread", self.to_string()).into()
+        ThreadId::derive("thread", self.to_string())
+    }
+
+    pub fn root_id(self) -> RootId {
+        RootId::derive("root", self.0.as_bytes())
     }
 }
 
-impl ActorId {
-    pub fn random() -> Self {
-        Self(Uuid::new_v4())
+impl DocumentId {
+    pub fn buffer_number(self) -> u64 {
+        self.0.as_u64_pair().1.max(1)
     }
 }
 
@@ -156,10 +241,26 @@ mod tests {
     use loro::LoroDoc;
 
     #[test]
+    fn readme_lists_every_registered_id_once() {
+        let documented: Vec<_> = include_str!("../README.md")
+            .lines()
+            .skip_while(|line| *line != "## Identifier registry")
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .filter_map(|line| {
+                line.strip_prefix("| `")?
+                    .split_once("` |")
+                    .map(|(name, _)| name)
+            })
+            .collect();
+        assert_eq!(documented, REGISTERED_IDS);
+    }
+
+    #[test]
     fn a_pin_changes_without_rekeying_the_entity() -> Result<()> {
         let doc = LoroDoc::new();
-        let thread_id = ThreadId::from(Uuid::new_v4());
-        let uuid = DocumentId::from(Uuid::new_v4());
+        let thread_id = ThreadId::random();
+        let uuid = DocumentId::random();
         let before = Identifier {
             uuid,
             thread_id,
@@ -181,7 +282,7 @@ mod tests {
             after
         );
         wire["uuid"] = format!("{uuid}@1").into();
-        assert!(serde_json::from_value::<Identifier>(wire).is_err());
+        assert!(serde_json::from_value::<Identifier<DocumentId>>(wire).is_err());
         assert!(DocumentId::parse(&format!("{uuid}@1"), "document_id").is_err());
         assert!(decode_frontiers(&format!("{uuid}@1:AA==")).is_err());
         Ok(())
@@ -199,8 +300,8 @@ mod tests {
 
     #[test]
     fn ids_and_frontiers_retain_wire_identity() -> Result<()> {
-        let uuid = Uuid::new_v4();
-        let id = DocumentId::from(uuid);
+        let id = DocumentId::random();
+        let uuid = id.0;
         assert_eq!(serde_json::to_value(id)?, serde_json::to_value(uuid)?);
         assert!(
             serde_json::from_value::<DocumentId>(serde_json::json!(uuid.simple().to_string()))
@@ -209,9 +310,9 @@ mod tests {
         assert!(serde_json::from_value::<ThreadId>(serde_json::json!(Uuid::nil())).is_err());
         let doc = LoroDoc::new();
         doc.get_text("test").insert(0, "ok")?;
-        let workspace = WorkspaceId::from(Uuid::new_v4());
+        let workspace = WorkspaceId::random();
         let primary = workspace.primary_thread_id();
-        let fork = ThreadId::from(Uuid::new_v4());
+        let fork = ThreadId::random();
         let pin = Identifier {
             uuid: id,
             thread_id: primary,

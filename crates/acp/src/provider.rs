@@ -165,8 +165,8 @@ struct Enrollment {
     evidence: evidence::Evidence,
     initialized: bool,
     notifications: HashSet<String>,
-    thread: Option<String>,
-    workspace: Option<String>,
+    thread: Option<protocol::ThreadId>,
+    workspace: Option<protocol::WorkspaceId>,
     subscribed: bool,
     child: bool,
 }
@@ -235,16 +235,16 @@ impl Enrollment {
                 .any(|key| key != identity && key != "thread_id")
                 || !params[identity]
                     .as_str()
-                    .is_some_and(|id| protocol::parse_uuid(id, "id").is_ok())
+                    .is_some_and(|id| protocol::validate_uuid(id, "id").is_ok())
                 || params.get("thread_id").is_some_and(|id| {
                     !id.as_str()
-                        .is_some_and(|id| protocol::parse_uuid(id, "id").is_ok())
+                        .is_some_and(|id| protocol::validate_uuid(id, "id").is_ok())
                 })
             {
                 return Err(invalid());
             }
             if access == Access::Delegated {
-                params["client_instance_id"] = json!(uuid::Uuid::new_v4());
+                params["client_instance_id"] = json!(protocol::ClientId::random());
             }
             return Ok(method);
         }
@@ -281,10 +281,13 @@ impl Enrollment {
                 "Identity is bound by the owner",
             ));
         }
-        if params.get("workspace_id").is_some_and(|id| id != workspace)
-            || params
-                .get("thread_id")
-                .is_some_and(|id| id.as_str().is_none() || id.as_str() != self.thread.as_deref())
+        if params
+            .get("workspace_id")
+            .is_some_and(|id| id != &workspace.to_string())
+            || params.get("thread_id").is_some_and(|id| {
+                id.as_str().is_none()
+                    || id.as_str() != self.thread.map(|id| id.to_string()).as_deref()
+            })
         {
             return Err(failure("thread_mismatch", "Reconnect to change checkout"));
         }
@@ -367,8 +370,12 @@ impl Enrollment {
             if !self.child {
                 result["thread_id"] = result["primary_thread_id"].take();
             }
-            self.thread = result["thread_id"].as_str().map(str::to_owned);
-            self.workspace = result["workspace_id"].as_str().map(str::to_owned);
+            self.thread = result["thread_id"]
+                .as_str()
+                .and_then(|id| protocol::ThreadId::parse(id, "thread_id").ok());
+            self.workspace = result["workspace_id"]
+                .as_str()
+                .and_then(|id| protocol::WorkspaceId::parse(id, "workspace_id").ok());
             if self.thread.is_none() || self.workspace.is_none() {
                 return Err(failure("unsupported_owner", "Upgrade the workspace owner"));
             }
@@ -406,10 +413,11 @@ impl Enrollment {
         let data = &frame["data"];
         if !self.subscribed
             || !self.notifications.contains(event)
-            || data["workspace_id"].as_str() != self.workspace.as_deref()
+            || data["workspace_id"].as_str() != self.workspace.map(|id| id.to_string()).as_deref()
             || (self.child
                 && (event != "thread.available"
-                    || data["thread_id"].as_str() != self.thread.as_deref()))
+                    || data["thread_id"].as_str()
+                        != self.thread.map(|id| id.to_string()).as_deref()))
             || (!self.child && event != "workspace.available")
         {
             return Ok(());

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 pub(super) struct Worker {
     pub client: ConnectionTo<Client>,
-    pub session: String,
+    pub session: protocol::RigSessionId,
     pub embedded: bool,
 }
 
@@ -208,7 +208,7 @@ struct ScopedTools {
     checkout: Option<Checkout>,
     read: ToolPermissionMode,
     stage: ToolPermissionMode,
-    receipt: Option<(usize, String)>,
+    receipt: Option<(usize, protocol::ReadReceiptId)>,
     staged: bool,
 }
 
@@ -288,7 +288,10 @@ impl ScopedTools {
                         let receipt = result["read_receipt"].take();
                         self.receipt = Some((
                             turn,
-                            receipt.as_str().context("missing_read_receipt")?.to_owned(),
+                            protocol::ReadReceiptId::parse(
+                                receipt.as_str().context("missing_read_receipt")?,
+                                "read_receipt",
+                            )?,
                         ));
                         json!({"text":result["text"]})
                     }
@@ -334,12 +337,12 @@ impl Worker {
         }
         let name = call["name"].as_str().context("invalid_tool")?;
         let title = format!("Allow {name} on {path}?");
-        let tool = schema::ToolCallUpdate::new(uuid::Uuid::new_v4().to_string())
+        let tool = schema::ToolCallUpdate::new(protocol::ToolCallId::random().to_string())
             .title(title.clone())
             .status(schema::ToolCallStatus::Pending)
             .raw_input(call["arguments"].clone());
         let permission = schema::RequestPermissionRequest::new(
-            self.session.clone(),
+            self.session.to_string(),
             title,
             vec![
                 schema::PermissionOption::new(
@@ -374,7 +377,7 @@ impl Worker {
     fn state(&self, state: StateUpdate) -> Result<()> {
         self.client
             .send_notification(schema::UpdateSessionNotification::new(
-                self.session.clone(),
+                self.session.to_string(),
                 SessionUpdate::StateUpdate(state),
             ))?;
         Ok(())

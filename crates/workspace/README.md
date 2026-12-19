@@ -28,12 +28,11 @@ for isolated setup with a temporary database.
 ```rust
 use protocol::Method;
 use serde_json::json;
-use uuid::Uuid;
 use workspace::Workspace;
 
 fn read_selection(project: &mut Workspace) -> anyhow::Result<()> {
     let result = project.request(Method::DocumentOpen, json!({
-        "op_id": Uuid::new_v4(),
+        "op_id": protocol::OperationId::random(),
         "path": "notes.txt",
         "text": "aλb"
     }))?;

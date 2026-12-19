@@ -156,7 +156,7 @@ An annotation separates original evidence, live attachment, and discussion state
 
 ```rust
 struct OriginalRange {
-    document_id: Uuid,
+    document_id: DocumentId,
     path: PathBuf,
     thread_id: ThreadId,
     frontiers: Frontiers,
@@ -169,7 +169,7 @@ struct OriginalRange {
 }
 
 struct AnnotationRecord {
-    annotation_id: Uuid,
+    annotation_id: AnnotationId,
     body: String,
     author: String,
     original: OriginalRange,

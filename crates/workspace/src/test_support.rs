@@ -32,7 +32,7 @@ impl TestWorkspace {
 
     pub(super) fn request(&mut self, method: Method, mut input: Value) -> Value {
         if !input.as_object().unwrap().contains_key("op_id") {
-            input["op_id"] = uuid().into();
+            input["op_id"] = json!(OperationId::random());
         }
         self.workspace.request(method, input).unwrap()
     }

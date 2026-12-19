@@ -1,4 +1,4 @@
-use crate::{ActorId, Grants, Permission, ToolPermissionMode, stable_uuid};
+use crate::{ActorId, Grants, Permission, ToolPermissionMode};
 use anyhow::{Result, ensure};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -70,7 +70,7 @@ impl Actor {
         Self {
             kind: ActorKind::Human,
             grants: Grants::HUMAN,
-            id: stable_uuid("teammates:actor:human", key).into(),
+            id: ActorId::derive("teammates:actor:human", key),
             name: name.trim().to_owned(),
         }
     }
@@ -81,11 +81,10 @@ impl Actor {
             grants: Grants::default(),
             kind: ActorKind::Agent { parent_id: None },
             // Preserve the original namespace so a profile keeps its previously assigned UUID.
-            id: stable_uuid(
+            id: ActorId::derive(
                 "teammates:actor:ai_agent",
                 format!("{replica}:agent:{agent}"),
-            )
-            .into(),
+            ),
             name: name.trim().to_owned(),
         }
     }
@@ -184,7 +183,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn only_global_principals_share_identity_across_replicas() {
@@ -205,8 +203,8 @@ mod tests {
     #[test]
     fn ids_preserve_previously_issued_uuids() {
         assert_eq!(
-            Actor::human("owner", "github:42", "Sam").id.uuid(),
-            uuid::uuid!("63bb77a3-9a5c-8a7e-9e0b-ead434733c0c")
+            Actor::human("owner", "github:42", "Sam").id.to_string(),
+            "63bb77a3-9a5c-8a7e-9e0b-ead434733c0c"
         );
         assert_eq!(
             Actor::agent("owner", "lead", None).id,
@@ -296,7 +294,7 @@ mod tests {
 
     #[test]
     fn duplicate_actor_fields_are_rejected_before_map_conversion() {
-        let id = Uuid::new_v4();
+        let id = ActorId::random();
         for duplicate in [
             r#""kind":"agent","kind":"human""#,
             r#""kind":"agent","parent_id":null,"parent_id":null"#,
@@ -309,15 +307,15 @@ mod tests {
 
     #[test]
     fn malformed_identity_and_unscoped_grants_are_rejected() {
-        let id = Uuid::new_v4();
+        let id = ActorId::random();
         for value in [
-            json!({"kind":"human","id":id,"name":"Sam","parent_id":Uuid::new_v4()}),
+            json!({"kind":"human","id":id,"name":"Sam","parent_id":ActorId::random()}),
             json!({"kind":"agent","id":id,"name":"Sam","parent_id":id}),
             json!({"kind":"agent","id":id,"name":"Sam","parent_id":"lead"}),
-            json!({"kind":"agent","id":id,"name":"Sam","parent_id":Uuid::nil()}),
-            json!({"kind":"agent","id":id.simple().to_string(),"name":"Sam"}),
+            json!({"kind":"agent","id":id,"name":"Sam","parent_id":"00000000-0000-0000-0000-000000000000"}),
+            json!({"kind":"agent","id":id.to_string().replace('-', ""),"name":"Sam"}),
             json!({"kind":"agent","id":"lead","name":"Sam"}),
-            json!({"kind":"agent","id":Uuid::nil(),"name":"Sam"}),
+            json!({"kind":"agent","id":"00000000-0000-0000-0000-000000000000","name":"Sam"}),
             json!({"kind":"agent","id":id,"name":"Sam","uuid":id}),
             json!({"kind":"agent","id":id,"name":"Sam","allow_drafts":true}),
             json!({"kind":"agent","id":id}),

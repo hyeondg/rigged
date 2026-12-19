@@ -42,7 +42,7 @@ impl Seed {
     }
 
     fn digest(&self) -> Result<ContextId> {
-        Ok(protocol::stable_uuid("context", serde_json::to_vec(self)?).into())
+        Ok(ContextId::derive("context", serde_json::to_vec(self)?))
     }
 }
 
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn selection_ranges_preserve_wire_fields_and_context_identity() -> Result<()> {
-        let id = Uuid::new_v4();
+        let id = protocol::DocumentId::random();
         let frontiers = protocol::encode_frontiers(&Frontiers::new());
         let wire =
             format!(r#"{{"frontiers":"{frontiers}","document_id":"{id}","start":3,"end":3}}"#);
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&seed)?, wire);
         assert_eq!(
             seed.digest()?,
-            ContextId::from(stable_uuid("context", wire.as_bytes()))
+            ContextId::derive("context", wire.as_bytes())
         );
 
         let selection: protocol::RunSelection = serde_json::from_str(&wire)?;
@@ -373,12 +373,12 @@ mod tests {
     fn context_rejects_noncanonical_keys_even_inside_continuations() -> Result<()> {
         let mut instance = TestWorkspace::new();
         let doc = instance.create("a", "code");
-        let id = Uuid::parse_str(string(&doc, "document_id")?)?;
+        let id = DocumentId::parse(string(&doc, "document_id")?, "document_id")?;
         let seed = json!({"frontiers":doc["frontiers"],"document_id":id,"start":0,"end":1});
         let page = instance.workspace.request(Method::ContextSelection, seed)?;
         let mut handle = page["context"].clone();
         ContextId::parse(string(&handle, "context_id")?, "context_id")?;
-        handle["seed"]["document_id"] = id.simple().to_string().into();
+        handle["seed"]["document_id"] = id.to_string().replace('-', "").into();
         assert!(
             instance
                 .workspace
@@ -676,7 +676,7 @@ mod benchmark {
     use crate::*;
 
     fn fixture_id(number: usize) -> String {
-        Uuid::from_u128(number as u128 + 1).to_string()
+        DocumentId::derive("test-document", number.to_string()).to_string()
     }
 
     const SOURCE: &str = "fn retry() { work(); }\nfn caller() { retry(); }\n// ";

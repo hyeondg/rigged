@@ -12,7 +12,7 @@ pub struct Session {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
-    pub id: String,
+    pub id: RunId,
     pub session_id: SessionId,
     pub snapshot_id: SnapshotId,
     pub prompt: String,
@@ -36,9 +36,9 @@ impl Run {
 
 #[derive(Debug, Serialize)]
 pub struct Proposal {
-    pub id: String,
+    pub id: ProposalId,
     pub session_id: SessionId,
-    pub run_id: String,
+    pub run_id: RunId,
     pub run_generation: String,
     /// Exact capture against which the edit was proposed.
     pub base: Snapshot,
@@ -46,7 +46,7 @@ pub struct Proposal {
     pub replacement_lines: Vec<String>,
     pub reason: String,
     pub status: String,
-    pub apply_token: Option<String>,
+    pub apply_token: Option<ApplyToken>,
 }
 
 impl Proposal {
@@ -59,9 +59,9 @@ impl Proposal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub sequence: String,
-    pub id: String,
+    pub id: EventId,
     pub session_id: SessionId,
-    pub run_id: Option<String>,
+    pub run_id: Option<RunId>,
     pub kind: String,
     pub payload: Value,
     pub created_at: String,
@@ -70,7 +70,7 @@ pub struct Event {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSelection {
-    pub document_id: String,
+    pub document_id: DocumentId,
     pub frontiers: String,
     #[serde(flatten)]
     pub range: Range<usize>,

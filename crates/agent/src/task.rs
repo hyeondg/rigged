@@ -4,8 +4,8 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub struct Task {
-    pub run_id: String,
-    pub file_id: String,
+    pub run_id: protocol::RunId,
+    pub file_id: protocol::DocumentId,
     pub turns: usize,
     pub tools: usize,
     pub peers: Vec<String>,
@@ -32,17 +32,17 @@ pub struct Call {
 }
 
 pub(super) struct Broker {
-    file_id: String,
+    file_id: protocol::DocumentId,
     turn: usize,
     max_turns: usize,
     remaining: usize,
-    last_read: Option<String>,
+    last_read: Option<protocol::InvocationReceiptId>,
 }
 
 impl Broker {
     pub(super) fn new(task: &Task) -> Self {
         Self {
-            file_id: task.file_id.clone(),
+            file_id: task.file_id,
             turn: 0,
             max_turns: task.turns,
             remaining: task.tools,
@@ -148,7 +148,10 @@ impl Broker {
             return Ok(result);
         }
         if method == READ_FILE {
-            self.last_read = result["receipt_id"].as_str().map(str::to_owned);
+            self.last_read = result["receipt_id"]
+                .as_str()
+                .map(|id| protocol::InvocationReceiptId::parse(id, "receipt_id"))
+                .transpose()?;
             Ok(json!({"content":result["text"]}))
         } else {
             Ok(json!({"status":"draft","applied":false}))

@@ -79,19 +79,19 @@ impl JobMethod {
     }
 }
 
-pub struct Command<'a> {
-    pub thread: &'a str,
-    pub operation: &'a str,
+pub struct Command {
+    pub thread: ThreadId,
+    pub operation: protocol::OperationId,
     pub fingerprint: String,
 }
 
-impl Command<'_> {
+impl Command {
     pub(super) fn save(&self, transaction: &Transaction<'_>, receipt: &Value) -> Result<()> {
         transaction.execute(
             "INSERT INTO task_commands VALUES (?,?,?,?)",
             params![
-                self.thread,
-                self.operation,
+                self.thread.to_string(),
+                self.operation.to_string(),
                 self.fingerprint,
                 serde_json::to_string(receipt)?
             ],
@@ -113,7 +113,7 @@ pub enum Outcome {
     Reply(Value),
     Denied(&'static str),
     Draft {
-        read_receipt: String,
+        read_receipt: protocol::InvocationReceiptId,
         text: String,
         reason: String,
     },
@@ -147,7 +147,7 @@ impl Store {
         let mut tasks = Vec::new();
         for row in rows {
             let run = self.get_run(&row?)?;
-            let context = self.run_context(&run.id)?;
+            let context = self.run_context(&run.id.to_string())?;
             let mut task = handle(&run, &context);
             task["id"] = context["task_id"].clone();
             task["annotation_id"] = context["annotation_id"].clone();
@@ -157,12 +157,12 @@ impl Store {
         Ok(tasks)
     }
 
-    pub fn task_replay(&self, command: &Command<'_>) -> Result<Option<Value>> {
+    pub fn task_replay(&self, command: &Command) -> Result<Option<Value>> {
         let saved: Option<(String, String)> = self
             .connection
             .query_row(
                 "SELECT fingerprint,receipt FROM task_commands WHERE thread_id=? AND op_id=?",
-                params![command.thread, command.operation],
+                params![command.thread.to_string(), command.operation.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -203,14 +203,17 @@ impl Store {
             prompt,
         };
         let run = Self::start_with_context_in(transaction, &input, context)?;
-        transaction.execute("INSERT INTO task_runs(run_id) VALUES (?)", [&run.id])?;
+        transaction.execute(
+            "INSERT INTO task_runs(run_id) VALUES (?)",
+            [&run.id.to_string()],
+        )?;
         Ok(run)
     }
 
     #[cfg(test)]
     pub(super) fn start_task(
         &mut self,
-        command: &Command<'_>,
+        command: &Command,
         input: TaskInput,
     ) -> Result<(Run, Value)> {
         self.start_scoped_task(command, input, None)
@@ -218,7 +221,7 @@ impl Store {
 
     pub fn start_scoped_task(
         &mut self,
-        command: &Command<'_>,
+        command: &Command,
         input: TaskInput,
         fork: Option<StagedFork>,
     ) -> Result<(Run, Value)> {
@@ -264,7 +267,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM task_links WHERE parent_id=?",
-            [&parent.id],
+            [&parent.id.to_string()],
             |row| row.get(0),
         )?;
         ensure!(
@@ -273,7 +276,7 @@ impl Store {
         );
         Self::record_tool_event_in(
             &tx,
-            &parent.id,
+            &parent.id.to_string(),
             &parent.generation,
             "tool.called",
             &serde_json::to_value(call)?,
@@ -281,7 +284,7 @@ impl Store {
         if let Some(fork) = fork {
             fork.persist(
                 &tx,
-                &format!("subagent-fork:{}", new_id()),
+                &format!("subagent-fork:{}", protocol::OperationId::random()),
                 &call.fingerprint()?,
             )?;
         }
@@ -289,11 +292,11 @@ impl Store {
         let run = Self::create_task_in(&tx, &self.root, input)?;
         tx.execute(
             "INSERT INTO task_links(child_id,parent_id,parent_generation,call_id,kind) VALUES(?,?,?,?,?)",
-            params![run.id, parent.id, parent.generation, call.call_id, call.name],
+            params![run.id.to_string(), parent.id.to_string(), parent.generation, call.call_id, call.name],
         )?;
         Self::record_tool_event_in(
             &tx,
-            &parent.id,
+            &parent.id.to_string(),
             &parent.generation,
             "coordination.started",
             &json!({"call_id":call.call_id,"kind":call.name,"child":handle(&run,context)}),
@@ -351,7 +354,7 @@ impl Store {
 
     pub fn cancel_task(
         &mut self,
-        command: &Command<'_>,
+        command: &Command,
         id: &str,
         generation: &str,
         context: &Value,
@@ -370,7 +373,7 @@ impl Store {
     }
 
     pub fn previous_invocation(&self, run: &Run, call: &Invocation) -> Result<Option<Value>> {
-        replay_invocation(&self.connection, &run.id, &run.generation, call)
+        replay_invocation(&self.connection, &run.id.to_string(), &run.generation, call)
     }
 
     pub fn invocation_result(
@@ -411,7 +414,7 @@ impl Store {
                 let authorized: bool = transaction.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_invocations WHERE run_id=? AND generation=?
                      AND name='read_file' AND successful=1 AND receipt_id=? AND turn<?)",
-                    params![id, generation, read_receipt, turn],
+                    params![id, generation, read_receipt.to_string(), turn],
                     |row| row.get(0),
                 )?;
                 let exists: bool = transaction.query_row(
@@ -431,8 +434,8 @@ impl Store {
                 }
             }
         };
-        let receipt = new_id();
-        result["receipt_id"] = receipt.clone().into();
+        let receipt = protocol::InvocationReceiptId::random();
+        result["receipt_id"] = json!(receipt);
         let event = Self::record_tool_event_in(
             &transaction,
             id,
@@ -449,8 +452,8 @@ impl Store {
                 turn,
                 fingerprint,
                 call.name,
-                receipt,
-                event.id,
+                receipt.to_string(),
+                event.id.to_string(),
                 result.get("error").is_none()
             ],
         )?;
@@ -461,29 +464,29 @@ impl Store {
 
 pub fn integrate_proposal(transaction: &Transaction<'_>, id: &str, receipt: &Value) -> Result<()> {
     let draft = load_proposal(transaction, id)?;
-    let run = load_run(transaction, &draft.run_id)?;
+    let run = load_run(transaction, &draft.run_id.to_string())?;
     ensure!(
         run.status == "completed"
             && run.generation == draft.run_generation
             && draft.status == "proposed",
         "stale_approval: task draft is no longer available"
     );
-    let event = new_id();
+    let event = protocol::EventId::random().to_string();
     append_event(
         transaction,
         &event,
         &run.session_id,
-        Some(&run.id),
+        Some(&run.id.to_string()),
         "proposal.integrated",
         &json!({"proposal_id":id,"integration":receipt}),
         &[
             proposal_last_event(transaction, id)?,
-            run_last_event(transaction, &run.id)?,
+            run_last_event(transaction, &run.id.to_string())?,
         ],
     )?;
     require_cas(transaction.execute(
         "UPDATE proposals SET status='applied',apply_token=?,receipt_json=?,last_event_id=? WHERE id=? AND status='proposed'",
-        params![new_id(),serde_json::to_string(receipt)?,event,id])?)?;
+        params![protocol::ApplyToken::random().to_string(),serde_json::to_string(receipt)?,event,id])?)?;
     Ok(())
 }
 
@@ -565,15 +568,21 @@ impl Store {
 
     pub fn offer_handoff(
         &mut self,
-        command: &Command<'_>,
+        command: &Command,
         run: &Run,
         mut offer: Value,
     ) -> Result<Value> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        offer["offer_id"] = new_id().into();
-        Self::record_tool_event_in(&tx, &run.id, &run.generation, "task.offered", &offer)?;
+        offer["offer_id"] = protocol::OfferId::random().to_string().into();
+        Self::record_tool_event_in(
+            &tx,
+            &run.id.to_string(),
+            &run.generation,
+            "task.offered",
+            &offer,
+        )?;
         command.save(&tx, &offer)?;
         tx.commit()?;
         Ok(offer)
@@ -581,7 +590,7 @@ impl Store {
 
     pub fn accept_handoff(
         &mut self,
-        command: &Command<'_>,
+        command: &Command,
         run: &Run,
         offer: &Value,
         input: TaskInput,
@@ -590,7 +599,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
-            latest_transfer(&tx, &run.id)?.as_ref() == Some(offer),
+            latest_transfer(&tx, &run.id.to_string())?.as_ref() == Some(offer),
             "stale_offer: select the latest handoff for this revision"
         );
         let context = input.context;
@@ -598,13 +607,13 @@ impl Store {
         let receipt = handle(&successor, context);
         Self::record_tool_event_in(
             &tx,
-            &run.id,
+            &run.id.to_string(),
             &run.generation,
             "task.accepted",
             &json!({"offer_id":offer["offer_id"],"successor":receipt}),
         )?;
-        cancel_dependents(&tx, &run.id)?;
-        Self::cancel_run_in(&tx, &run.id)?;
+        cancel_dependents(&tx, &run.id.to_string())?;
+        Self::cancel_run_in(&tx, &run.id.to_string())?;
         command.save(&tx, &receipt)?;
         tx.commit()?;
         Ok((successor, receipt))
@@ -629,15 +638,15 @@ pub fn draft_is_reviewable(connection: &Connection, id: &str) -> Result<bool> {
 impl Store {
     pub fn reviewable_draft(&self, id: &str, source: &str, file: &str) -> Result<ReviewableDraft> {
         let proposal = self.get_proposal(id)?;
-        let run = self.get_run(&proposal.run_id)?;
+        let run = self.get_run(&proposal.run_id.to_string())?;
         ensure!(
-            self.is_task_run(&run.id)?
+            self.is_task_run(&run.id.to_string())?
                 && run.status == "completed"
                 && run.generation == proposal.run_generation
                 && proposal.status == "proposed",
             "invalid_state: expected a completed task run with a pending draft"
         );
-        let context = self.run_context(&run.id)?;
+        let context = self.run_context(&run.id.to_string())?;
         ensure!(
             context["thread_id"] == source && context["file_id"] == file,
             "thread_mismatch: draft scope differs"

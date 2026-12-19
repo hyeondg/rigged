@@ -364,7 +364,7 @@ impl Server {
 
 impl Report {
     pub(super) fn current(&self, server: &Server, snapshot: &Snapshot) -> bool {
-        self.provider["generation"] == server.generation
+        self.provider["generation"] == server.generation.to_string()
             && server
                 .mirrors
                 .get(&snapshot.uri)

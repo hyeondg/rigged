@@ -66,7 +66,7 @@ impl Provider {
                 "unsupported provider extension: {group}"
             );
         }
-        let mut params = json!({"client_instance_id":uuid::Uuid::new_v4()});
+        let mut params = json!({"client_instance_id":protocol::ClientId::random()});
         if let Some(id) = thread {
             params["thread_id"] = json!(id);
         }

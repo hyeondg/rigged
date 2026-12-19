@@ -38,7 +38,7 @@ impl Archive {
     }
 
     pub fn context(&self, run_id: &str) -> Result<Value> {
-        protocol::parse_uuid(run_id, "run_id")?;
+        protocol::validate_uuid(run_id, "run_id")?;
         self.0.run_context(run_id)
     }
 

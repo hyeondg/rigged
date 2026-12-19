@@ -71,7 +71,7 @@ pub(super) struct Server {
     sequence: u64,
     pub capabilities: Value,
     pub encoding: Encoding,
-    pub generation: String,
+    pub generation: protocol::ServerGenerationId,
     pub server_version: Option<String>,
     pub mirrors: BTreeMap<String, Mirror>,
 }
@@ -116,7 +116,7 @@ impl Server {
             capabilities: Value::Null,
             encoding: Encoding::Utf16,
             server_version: None,
-            generation: uuid::Uuid::new_v4().to_string(),
+            generation: protocol::ServerGenerationId::random(),
             mirrors: BTreeMap::new(),
         };
         let root_uri =

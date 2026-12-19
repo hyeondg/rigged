@@ -14,7 +14,6 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
- "uuid",
 ]
 
 [[package]]
@@ -39,7 +38,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -3240,7 +3238,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
- "uuid",
  "workspace",
 ]
 
@@ -3393,7 +3390,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "uuid",
 ]
 
 [[package]]
@@ -3529,7 +3525,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "uuid",
  "workspace",
 ]
 
@@ -3555,7 +3550,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "uuid",
  "workspace",
 ]
 
@@ -4484,7 +4478,6 @@ dependencies = [
  "tempfile",
  "text",
  "tree-sitter-rust",
- "uuid",
 ]
 
 [[package]]

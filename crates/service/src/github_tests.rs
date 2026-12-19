@@ -63,7 +63,7 @@ async fn owner(path: &Path, method: Method, params: Value) -> Result<Value> {
     for (name, args) in [
         (
             Method::Hello,
-            json!({"client_instance_id":protocol::stable_uuid("test","owner")}),
+            json!({"client_instance_id":protocol::ClientId::derive("test","owner")}),
         ),
         (method, params),
     ] {
@@ -90,8 +90,11 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     method: Method,
     params: Value,
 ) -> Result<Value> {
-    let frame =
-        json!({"v":1,"id":uuid::Uuid::new_v4().to_string(),"method":method,"params":params});
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let request_id = NEXT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_string();
+    let frame = json!({"v":1,"id":request_id,"method":method,"params":params});
     socket.send(Message::text(frame.to_string())).await?;
     let answer = socket.next().await.context("missing response")??;
     Ok(serde_json::from_str(answer.to_text()?)?)
@@ -108,9 +111,9 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
     let mut workspace = Workspace::open(&db, root.path())?;
     let doc = workspace.request(
         Method::DocumentOpen,
-        json!({"op_id":protocol::stable_uuid("test","doc"),"path":"demo","text":"abc"}),
+        json!({"op_id":protocol::OperationId::derive("test","doc"),"path":"demo","text":"abc"}),
     )?;
-    let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::stable_uuid("test","note"),"document_id":doc["document_id"],"frontiers":doc["frontiers"],"start":0,"end":1,"body":"why?"}))?;
+    let note=workspace.request(Method::AnnotationCreate, json!({"op_id":protocol::OperationId::derive("test","note"),"document_id":doc["document_id"],"frontiers":doc["frontiers"],"start":0,"end":1,"body":"why?"}))?;
     let thread = &note["annotation_id"];
     let expected_actor = workspace.store().human_actor("github:42", "octocat");
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -162,7 +165,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
         let hello = request(
             &mut socket,
             Method::Hello,
-            json!({"client_instance_id":protocol::stable_uuid("test","guest"),"username":"fake"}),
+            json!({"client_instance_id":protocol::ClientId::derive("test","guest"),"username":"fake"}),
         )
         .await?;
         assert_eq!(hello["result"]["principal_id"], "github:42");
@@ -186,8 +189,7 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             json!({"id":42,"access":{"threads":[thread]}}),
         )
         .await?;
-        let unauthorized =
-            json!({"id":thread,"op_id":protocol::stable_uuid("test","denied"),"body":"denied"});
+        let unauthorized = json!({"id":thread,"op_id":protocol::OperationId::derive("test","denied"),"body":"denied"});
         assert_eq!(
             request(&mut socket, Method::SharedReply, unauthorized).await?["error"]["code"],
             "permission_denied"
@@ -197,12 +199,12 @@ async fn onboard_grant_reply_and_revoke_on_one_connection() -> Result<()> {
             request(&mut socket, Method::SharedList, json!({})).await?["result"]["items"][0]["id"],
             *thread
         );
-        let reply = json!({"id":thread,"body":"new reply","op_id":protocol::stable_uuid("test","reply"),"author":"fake"});
+        let reply = json!({"id":thread,"body":"new reply","op_id":protocol::OperationId::derive("test","reply"),"author":"fake"});
         assert_eq!(
             request(&mut socket, Method::SharedReply, reply).await?["result"]["posted"],
             true
         );
-        let hidden = json!({"kind":"thread","id":protocol::stable_uuid("test","hidden")});
+        let hidden = json!({"kind":"thread","id":protocol::AnnotationId::derive("test","hidden")});
         assert_eq!(
             request(&mut socket, Method::SharedRead, hidden).await?["error"]["code"],
             "permission_denied"
@@ -282,7 +284,7 @@ fn grants_follow_an_account_across_restarts_and_renames() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("state");
     let store = Store::open_workspace(&db, root.path())?;
-    let session = protocol::SessionId::from(uuid::Uuid::new_v4());
+    let session = protocol::SessionId::random();
     let grant = Grants {
         sessions: vec![session],
         ..Grants::default()

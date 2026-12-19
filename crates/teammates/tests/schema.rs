@@ -9,7 +9,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use teammates::store::Store;
 use teammates::workspace::Workspace;
-use uuid::Uuid;
 
 fn migrations() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")
@@ -165,7 +164,7 @@ fn verify(ddl: &str, root: &Path, expected: &Connection) -> Result<()> {
         let result = workspace.request(
             Method::DocumentOpen,
             json!({
-                "op_id":Uuid::new_v4(),"path":"sample.txt","text":"first edit"
+                "op_id":protocol::OperationId::random(),"path":"sample.txt","text":"first edit"
             }),
         )?;
         ensure!(workspace.cursor()?["frontiers"] == result["frontiers"]);

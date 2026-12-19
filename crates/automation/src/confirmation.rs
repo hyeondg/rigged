@@ -10,7 +10,7 @@ pub(super) enum Invocation {
 }
 
 pub(super) struct Pending {
-    run_id: String,
+    run_id: RunId,
     generation: String,
     invocation: Invocation,
     deadline: tokio::time::Instant,
@@ -26,21 +26,21 @@ enum Decision {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
-    request_id: String,
+    request_id: EventId,
     decision: Decision,
 }
 
 impl Service {
     pub(super) async fn confirm(
         &mut self,
-        run_id: String,
+        run_id: RunId,
         generation: String,
         permission: Permission,
         target: String,
         detail: String,
         invocation: Invocation,
     ) -> Result<()> {
-        let run = self.store.get_run(&run_id)?;
+        let run = self.store.get_run(&run_id.to_string())?;
         if run.status != "running" || run.generation != generation {
             return Ok(());
         }
@@ -50,14 +50,17 @@ impl Service {
             "actor_id":actor.id, "agent_id":run.agent_id, "name":actor.name,
             "tool":permission, "target":target, "detail":detail,
         });
-        let record =
-            self.store
-                .record_tool_event(&run_id, &generation, "permission.requested", &data)?;
+        let record = self.store.record_tool_event(
+            &run_id.to_string(),
+            &generation,
+            "permission.requested",
+            &data,
+        )?;
         let id = record.id;
         data["request_id"] = json!(id);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         self.confirmations.insert(
-            id.clone(),
+            id,
             Pending {
                 run_id,
                 generation,
@@ -75,9 +78,9 @@ impl Service {
         self.emit("jobs.permission", data).await
     }
 
-    pub(super) fn forget_confirmations(&mut self, run: &str) {
+    pub(super) fn forget_confirmations(&mut self, run: &RunId) {
         self.confirmations
-            .retain(|_, pending| pending.run_id != run);
+            .retain(|_, pending| pending.run_id != *run);
     }
 
     pub(super) async fn respond(&mut self, params: &Value) -> Result<Value> {
@@ -90,12 +93,12 @@ impl Service {
         Ok(json!({"resolved":true}))
     }
 
-    pub(super) async fn resolve_confirmation(&mut self, id: &str, allow: bool) -> Result<()> {
+    pub(super) async fn resolve_confirmation(&mut self, id: &EventId, allow: bool) -> Result<()> {
         let pending = self
             .confirmations
             .get(id)
             .context("permission_denied: no pending request")?;
-        let run = self.store.get_run(&pending.run_id)?;
+        let run = self.store.get_run(&pending.run_id.to_string())?;
         if run.generation != pending.generation || run.status != "running" {
             self.confirmations.remove(id);
             bail!("permission_denied: inactive run");
@@ -103,7 +106,7 @@ impl Service {
         let expired = tokio::time::Instant::now() >= pending.deadline;
         let allowed = allow && !expired;
         self.store.record_tool_event(
-            &run.id,
+            &run.id.to_string(),
             &run.generation,
             "permission.resolved",
             &json!({"request_id":id,"allowed":allowed,"expired":expired}),

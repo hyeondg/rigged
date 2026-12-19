@@ -44,7 +44,7 @@ impl Member {
         store: &store::Store,
         workspace: &mut workspace::Workspace,
         semantics: &semantic::SemanticIndex,
-        client: &str,
+        client: &protocol::ClientId,
         uid: u32,
         req: &mut super::Request,
     ) -> Result<Value> {

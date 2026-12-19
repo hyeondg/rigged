@@ -1,0 +1,3 @@
+disallowed-types = [
+    { path = "uuid::Uuid", reason = "Register a typed identifier in crates/protocol/src/identity.rs and document it in crates/protocol/README.md" },
+]

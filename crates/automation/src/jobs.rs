@@ -18,8 +18,8 @@ pub(super) struct Request {
 }
 
 pub(super) struct Call {
-    pub connection: Arc<String>,
-    pub client: String,
+    pub connection: Arc<protocol::ConnectionId>,
+    pub client: protocol::ClientId,
     pub request: Request,
     pub reply: oneshot::Sender<Result<Value>>,
 }
@@ -42,7 +42,7 @@ fn failure(error: anyhow::Error) -> sdk::Error {
 #[derive(Default)]
 struct Enrollment {
     initialized: bool,
-    client: Option<String>,
+    client: Option<protocol::ClientId>,
 }
 
 impl Enrollment {
@@ -76,7 +76,7 @@ impl Enrollment {
     async fn request(
         &mut self,
         message: UntypedMessage,
-        connection: &Arc<String>,
+        connection: &Arc<protocol::ConnectionId>,
         sender: &mpsc::Sender<Call>,
     ) -> Result<Value> {
         if message.method == "initialize" {
@@ -95,17 +95,14 @@ impl Enrollment {
         let client = if method == JobMethod::Attach {
             ensure!(self.client.is_none(), "invalid_request: already attached");
             let id = string(&message.params, "client_instance_id")?;
-            protocol::ClientId::parse(id, "client_instance_id")?;
-            id.to_owned()
+            protocol::ClientId::parse(id, "client_instance_id")?
         } else {
-            self.client
-                .clone()
-                .context("permission_denied: attach first")?
+            self.client.context("permission_denied: attach first")?
         };
         let (reply, response) = oneshot::channel();
         sender
             .send(Call {
-                client: client.clone(),
+                client,
                 connection: connection.clone(),
                 request: Request {
                     method,
@@ -182,7 +179,7 @@ async fn forward(
     mut notifications: broadcast::Receiver<Value>,
     mut requests: mpsc::Receiver<(UntypedMessage, Responder)>,
 ) -> Result<()> {
-    let connection = Arc::new(uuid::Uuid::new_v4().to_string());
+    let connection = Arc::new(protocol::ConnectionId::random());
     let mut enrollment = Enrollment::default();
     loop {
         tokio::select! {

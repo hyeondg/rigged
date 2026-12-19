@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use futures_util::StreamExt;
 use jobs::{Call, Request};
-use protocol::{MAX_FRAME_BYTES, Permission, string};
+use protocol::{EventId, MAX_FRAME_BYTES, Permission, RunId, string};
 use provider::Provider;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,30 +40,30 @@ struct Options {
 }
 
 enum RuntimeMessage {
-    Expire(String),
+    Expire(EventId),
     Notice {
-        run_id: String,
+        run_id: RunId,
         generation: String,
         event: AgentEvent,
     },
     Finished {
-        run_id: String,
+        run_id: RunId,
         generation: String,
         output: Result<AgentOutput>,
     },
 }
 
 struct Service {
-    confirmations: HashMap<String, confirmation::Pending>,
-    waiting_peers: HashMap<String, coordinator::Waiter>,
+    confirmations: HashMap<EventId, confirmation::Pending>,
+    waiting_peers: HashMap<RunId, coordinator::Waiter>,
     agents: agent::Registry,
     store: Store,
     workspace: Workspace,
     provider: Provider,
     db: PathBuf,
     root: PathBuf,
-    tasks: HashMap<String, oneshot::Sender<()>>,
-    workers: HashMap<String, tokio::task::JoinHandle<()>>,
+    tasks: HashMap<RunId, oneshot::Sender<()>>,
+    workers: HashMap<RunId, tokio::task::JoinHandle<()>>,
     runtime_tx: mpsc::Sender<RuntimeMessage>,
     output: broadcast::Sender<Value>,
 }
@@ -96,7 +96,7 @@ impl Service {
     }
 
     fn launch_acp(&mut self, run: &protocol::Run, profile: agent::Profile, input: AgentInput) {
-        let run_id = run.id.clone();
+        let run_id = run.id;
         let generation = run.generation.clone();
         let tx = self.runtime_tx.clone();
         let root = self.root.clone();
@@ -122,11 +122,11 @@ impl Service {
             loop {
                 tokio::select! {
                     Some(event) = notices.recv() => {
-                        if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { break; }
+                        if tx.send(RuntimeMessage::Notice { run_id, generation: generation.clone(), event }).await.is_err() { break; }
                     }
                     output = &mut future => {
                         while let Ok(event) = notices.try_recv() {
-                            if tx.send(RuntimeMessage::Notice { run_id: run_id.clone(), generation: generation.clone(), event }).await.is_err() { return; }
+                            if tx.send(RuntimeMessage::Notice { run_id, generation: generation.clone(), event }).await.is_err() { return; }
                         }
                         drop(tx.send(RuntimeMessage::Finished { run_id, generation, output }).await);
                         break;
@@ -134,8 +134,8 @@ impl Service {
                 }
             }
         });
-        self.workers.insert(run.id.clone(), worker);
-        self.tasks.insert(run.id.clone(), cancel);
+        self.workers.insert(run.id, worker);
+        self.tasks.insert(run.id, cancel);
     }
 
     fn workspace_capture(
@@ -161,8 +161,8 @@ impl Service {
 
     fn proposal_view(&self, proposal: &protocol::Proposal) -> Result<Value> {
         let mut value = serde_json::to_value(proposal)?;
-        if self.store.is_task_run(&proposal.run_id)? {
-            let context = self.store.run_context(&proposal.run_id)?;
+        if self.store.is_task_run(&proposal.run_id.to_string())? {
+            let context = self.store.run_context(&proposal.run_id.to_string())?;
             value["thread_id"] = context["thread_id"].clone();
             value["document_id"] = context["file_id"].clone();
             value["base_frontiers"] = context["frontiers"].clone();
@@ -243,16 +243,23 @@ impl Service {
                     payload,
                     acknowledgement,
                 } => {
-                    let result =
-                        self.store
-                            .record_tool_event(&run_id, &generation, &kind, &payload);
+                    let result = self.store.record_tool_event(
+                        &run_id.to_string(),
+                        &generation,
+                        &kind,
+                        &payload,
+                    );
                     match result {
                         Ok(record) => {
-                            drop(acknowledgement.send(Ok(record.id)));
+                            drop(acknowledgement.send(Ok(record.id.to_string())));
                             if matches!(kind.as_str(), "model.requested" | "model.responded") {
-                                let context = self.store.run_context(&run_id)?;
-                                self.progress(&run_id, string(&context, "thread_id")?, &kind)
-                                    .await?;
+                                let context = self.store.run_context(&run_id.to_string())?;
+                                self.progress(
+                                    &run_id.to_string(),
+                                    string(&context, "thread_id")?,
+                                    &kind,
+                                )
+                                .await?;
                             }
                         }
                         Err(error) => {
@@ -270,7 +277,8 @@ impl Service {
                 self.forget_confirmations(&run_id);
                 self.tasks.remove(&run_id);
                 self.workers.remove(&run_id);
-                self.finish_task(&run_id, &generation, output).await?;
+                self.finish_task(&run_id.to_string(), &generation, output)
+                    .await?;
             }
         }
         Ok(())
@@ -457,7 +465,7 @@ impl Service {
     async fn handle(
         &mut self,
         mut call: Call,
-        connections: &mut HashMap<String, std::sync::Weak<String>>,
+        connections: &mut HashMap<protocol::ClientId, std::sync::Weak<protocol::ConnectionId>>,
         uid: u32,
         principal: &str,
     ) -> Result<()> {
@@ -465,10 +473,7 @@ impl Service {
             let hello = self.enroll(&call);
             if hello.is_ok() {
                 connections.retain(|_, weak| weak.strong_count() > 0);
-                connections.insert(
-                    call.client.clone(),
-                    std::sync::Arc::downgrade(&call.connection),
-                );
+                connections.insert(call.client, std::sync::Arc::downgrade(&call.connection));
             }
             hello
         } else if connections
@@ -614,7 +619,7 @@ async fn run(options: Options, endpoint: provider::Endpoint) -> Result<()> {
     };
     for (id, cancel) in service.tasks.drain() {
         drop(cancel);
-        if let Err(error) = service.store.cancel_run(&id) {
+        if let Err(error) = service.store.cancel_run(&id.to_string()) {
             eprintln!("could not cancel {id}: {error:#}");
         }
     }

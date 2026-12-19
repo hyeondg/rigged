@@ -272,7 +272,7 @@ before exposing its own origin. Its frontiers therefore differ from
 the parent's even when the text is identical.
 
 Keep the `thread_id` and `frontiers` returned by `thread.read` together.
-The primary ID derives from `stable_uuid("thread", workspace_id.to_string())`.
+The primary ID derives from `ThreadId::derive("thread", workspace_id.to_string())`.
 The `frontiers` string contains standard base64 of `loro::Frontiers::encode()`.
 Clients pass it through unchanged. The owner rejects UUID-prefixed tokens,
 noncanonical encodings, unavailable history and checkouts predating the
@@ -285,7 +285,7 @@ that entry's `after_frontiers` to inspect its published content. Use B
 with B's `origin` to inspect the inherited content in the child.
 
 An operation record contains `thread_id`. The owner derives its Delta ID
-with `stable_uuid("delta", format!("{thread_id}/{operation}"))` using the
+with `DeltaId::derive("delta", format!("{thread_id}/{operation}"))` using the
 admitted operation UUID after any branch qualification. For example, the
 following inputs reproduce the primary Thread test in
 [thread.rs](../crates/workspace/src/thread.rs).

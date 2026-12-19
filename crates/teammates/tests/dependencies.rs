@@ -32,3 +32,42 @@ fn workspace_binary_has_no_execution_runtime() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn only_protocol_depends_directly_on_uuid() -> Result<()> {
+    let graph = Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "--depth",
+            "1",
+            "--prefix",
+            "depth",
+            "--no-dedupe",
+            "--edges",
+            "normal,build,dev",
+        ])
+        .output()?;
+    ensure!(
+        graph.status.success(),
+        "{}",
+        String::from_utf8_lossy(&graph.stderr)
+    );
+    let mut owners = Vec::new();
+    let mut member = "";
+    for line in std::str::from_utf8(&graph.stdout)?.lines() {
+        if let Some(name) = line.strip_prefix('0') {
+            member = name.split_whitespace().next().unwrap_or_default();
+        } else if line.starts_with("1uuid ") {
+            owners.push(member);
+        }
+    }
+    assert_eq!(
+        owners,
+        ["protocol"],
+        "register UUIDs in protocol/src/identity.rs"
+    );
+    Ok(())
+}

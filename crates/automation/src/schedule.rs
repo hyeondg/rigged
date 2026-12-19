@@ -3,7 +3,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store::StagedFork;
 use store::schedule::{Admission, Occurrence, Plan, Slot, Trigger};
 use tokio::time::{Interval, MissedTickBehavior};
-use uuid::Uuid;
 
 use super::*;
 
@@ -221,11 +220,12 @@ impl Service {
             };
             Plan {
                 responsibility_id: id
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    .map(|value| protocol::ResponsibilityId::parse(value, "responsibility_id"))
+                    .transpose()?
+                    .unwrap_or_else(protocol::ResponsibilityId::random),
                 revision: expected,
-                thread_id: thread.to_owned(),
-                file_id: file.to_owned(),
+                thread_id: protocol::ThreadId::parse(thread, "thread_id")?,
+                file_id: protocol::DocumentId::parse(file, "file_id")?,
                 actor_id: actor.to_owned(),
                 profile_revision: revision,
                 owner: json!(self.workspace.store().local_actor()),
@@ -242,7 +242,10 @@ impl Service {
                 fields(input, &["occurrence_id", "prompt"])?;
                 plan.prompt = prompt(input)?;
                 plan.template_id = None;
-                plan.feedback_from = Some(string(input, "occurrence_id")?.to_owned());
+                plan.feedback_from = Some(protocol::OccurrenceId::parse(
+                    string(input, "occurrence_id")?,
+                    "occurrence_id",
+                )?);
             } else {
                 fields(input, &[])?;
                 match method {
@@ -280,8 +283,9 @@ impl Service {
         plan.owner = json!(self.workspace.store().local_actor());
         let (receipt, cancelled) = self.store.save_plan(&command, &plan, method, now)?;
         if let Some(id) = cancelled {
-            self.forget_confirmations(&id);
-            self.tasks.remove(&id);
+            let run = RunId::parse(&id, "run_id")?;
+            self.forget_confirmations(&run);
+            self.tasks.remove(&run);
             let context = self.store.run_context(&id)?;
             self.progress(&id, string(&context, "thread_id")?, "run.cancelled")
                 .await?;
@@ -294,17 +298,20 @@ impl Service {
         plan: &Plan,
         slot: Slot,
         now: i64,
-        command: Option<&Command<'_>>,
+        command: Option<&Command>,
     ) -> Result<Value> {
         let source_frontiers = match &slot.frontiers {
             Some(frontiers) => frontiers.clone(),
             None => protocol::encode_frontiers(
-                &self.workspace.thread(&plan.thread_id)?.current_frontiers(),
+                &self
+                    .workspace
+                    .thread(&plan.thread_id.to_string())?
+                    .current_frontiers(),
             ),
         };
         let occurrence = Occurrence {
-            id: Uuid::new_v4().to_string(),
-            task: Uuid::new_v4().to_string(),
+            id: protocol::OccurrenceId::random(),
+            task: protocol::TaskId::random(),
             source_frontiers,
             plan,
             slot,
@@ -333,7 +340,7 @@ impl Service {
         self.launch_task(
             run.context("missing scheduled run")?,
             prepared.profile,
-            plan.file_id.clone(),
+            plan.file_id,
             8,
             16,
         )?;
@@ -359,8 +366,11 @@ impl Service {
             .store()
             .agent_actor(&plan.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
-        let branch = self.workspace.thread(&plan.thread_id)?;
-        let document = branch.document(&plan.file_id, Some(&occurrence.source_frontiers))?;
+        let branch = self.workspace.thread(&plan.thread_id.to_string())?;
+        let document = branch.document(
+            &plan.file_id.to_string(),
+            Some(&occurrence.source_frontiers),
+        )?;
         if document.retired
             || document.path_candidates.len() != 1
             || document.byte_length() > 256 * 1024
@@ -378,15 +388,12 @@ impl Service {
         };
         let (thread, frontiers) = match &fork {
             Some(child) => (
-                string(child.receipt(), "thread_id")?,
+                protocol::ThreadId::parse(string(child.receipt(), "thread_id")?, "thread_id")?,
                 child.receipt()["frontiers"]
                     .as_str()
                     .context("missing child frontiers")?,
             ),
-            None => (
-                plan.thread_id.as_str(),
-                occurrence.source_frontiers.as_str(),
-            ),
+            None => (plan.thread_id, occurrence.source_frontiers.as_str()),
         };
         let context = json!({"actor":actor,"task_id":occurrence.task,"revision":0,"thread_id":thread,"file_id":plan.file_id,"frontiers":frontiers,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":plan.profile_revision,

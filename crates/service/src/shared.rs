@@ -6,14 +6,13 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use protocol::Method;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, oneshot};
-use uuid::Uuid;
 
 use super::*;
 
 pub struct Call {
     pub member: Option<std::sync::Arc<websocket::Member>>,
-    pub connection: std::sync::Arc<String>,
-    pub client: String,
+    pub connection: std::sync::Arc<protocol::ConnectionId>,
+    pub client: protocol::ClientId,
     pub request: Request,
     pub reply: oneshot::Sender<Value>,
 }
@@ -184,7 +183,7 @@ pub fn access(store: &Store, workspace: &Workspace, request: &Request) -> Result
 pub fn enroll(
     workspace: &mut Workspace,
     request: &Request,
-    connection: &str,
+    connection: &protocol::ConnectionId,
     principal: &str,
     head: &Value,
 ) -> Result<Value> {
@@ -202,8 +201,11 @@ pub fn enroll(
     result["connection_id"] = json!(connection);
     if request.params.get("grant").is_some() {
         let thread = selected(workspace, &request.params)?;
-        result["principal_id"] =
-            thread.bind_source(string(&request.params, "grant")?, principal, connection)?;
+        result["principal_id"] = thread.bind_source(
+            protocol::ReviewGrant::parse(string(&request.params, "grant")?, "grant")?,
+            principal,
+            connection,
+        )?;
         result["capabilities"] = json!([]);
     } else {
         result["principal_id"] = json!(principal);
@@ -227,10 +229,10 @@ fn selected<'a>(
 pub fn review(
     workspace: &mut Workspace,
     request: &mut Request,
-    client: &str,
+    client: &protocol::ClientId,
     uid: u32,
     principal: &str,
-    connection: &str,
+    connection: &protocol::ConnectionId,
 ) -> Result<domain::Outcome> {
     ensure!(
         request.v == PROTOCOL_VERSION,
@@ -255,7 +257,7 @@ pub fn review(
 
 fn normalize(
     workspace: &Workspace,
-    client: &str,
+    client: &protocol::ClientId,
     uid: u32,
     principal: &str,
     req: &mut Request,
@@ -293,7 +295,7 @@ fn normalize(
 
 pub fn scope_operation(
     workspace: &Workspace,
-    client: &str,
+    client: &protocol::ClientId,
     uid: u32,
     author: Option<&str>,
     p: &mut Value,
@@ -329,17 +331,17 @@ pub fn scope_operation(
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .context("invalid_params: op_id")?
             .to_owned();
-        protocol::OperationId::parse(&external, "op_id")?;
+        let external = protocol::OperationId::parse(&external, "op_id")?;
         let issuer = json!([uid, client, external]);
-        p["op_id"] = json!(protocol::stable_uuid(
+        p["op_id"] = json!(protocol::OperationId::derive(
             "shared-operation",
             serde_json::to_vec(&issuer)?
         ));
         let Some(principal) = author else {
             return Ok(());
         };
-        p["_external"] = external.into();
-        p["_client"] = client.into();
+        p["_external"] = json!(external);
+        p["_client"] = json!(client);
         p["author"] = principal.into();
         p["origin"] = format!("editor/{client}").into();
     }
@@ -362,14 +364,14 @@ async fn connection(
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut frames = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
-    let connection = std::sync::Arc::new(Uuid::new_v4().to_string());
+    let connection = std::sync::Arc::new(protocol::ConnectionId::random());
     let mut session = Session {
         member,
         ..Session::default()
     };
     loop {
         let value = tokio::select! {
-            event=events.recv(),if session.member.is_none() && !session.client.is_empty()=>{
+            event=events.recv(),if session.member.is_none() && session.client.is_some()=>{
                 let event = event?;
                 if !session.accepts(&event) {
                     continue;
@@ -391,10 +393,10 @@ async fn connection(
 #[derive(Default)]
 struct Session {
     delegated: bool,
-    bound_child: Option<String>,
-    subscribed_child: Option<String>,
+    bound_child: Option<protocol::ThreadId>,
+    subscribed_child: Option<protocol::ThreadId>,
     member: Option<std::sync::Arc<websocket::Member>>,
-    client: String,
+    client: Option<protocol::ClientId>,
     seen: HashMap<String, String>,
     cached: HashMap<String, Value>,
     bytes: usize,
@@ -407,8 +409,7 @@ impl Session {
         if event["event"] == "thread.available" {
             return self
                 .subscribed_child
-                .as_deref()
-                .is_some_and(|id| event["data"]["thread_id"] == id);
+                .is_some_and(|id| event["data"]["thread_id"] == id.to_string());
         }
         self.bound_child.is_none()
             && (self.subscribed_child.is_none()
@@ -421,7 +422,7 @@ impl Session {
     async fn answer(
         &mut self,
         line: &str,
-        connection: &std::sync::Arc<String>,
+        connection: &std::sync::Arc<protocol::ConnectionId>,
         tx: &mpsc::Sender<Call>,
     ) -> Result<Value> {
         let request: Request = match serde_json::from_str(line) {
@@ -443,26 +444,27 @@ impl Session {
                 })
             }
         } else {
-            if self.client.is_empty() {
+            let client = if let Some(client) = self.client {
+                ensure!(request.method != Method::Hello, "already enrolled");
+                client
+            } else {
                 ensure!(
                     request.method == Method::Hello && request.v == 1,
                     "hello required"
                 );
                 let client = string(&request.params, "client_instance_id")?;
-                protocol::ClientId::parse(client, "client_instance_id")?;
-                self.client = match &self.member {
-                    Some(member) => protocol::stable_uuid(
+                let client = protocol::ClientId::parse(client, "client_instance_id")?;
+                match &self.member {
+                    Some(member) => protocol::ClientId::derive(
                         "member-client",
                         format!("{}/{client}", member.principal()),
-                    )
-                    .to_string(),
-                    None => client.to_owned(),
-                };
-            } else {
-                ensure!(request.method != Method::Hello, "already enrolled");
-            }
+                    ),
+                    None => client,
+                }
+            };
+            self.client = Some(client);
             if let Some(bound) = &self.bound_child
-                && (request.params["thread_id"] != *bound
+                && (request.params["thread_id"] != bound.to_string()
                     || (request.method.is_memory() && request.params.get("threads").is_some()))
             {
                 return Ok(protocol::error(
@@ -488,7 +490,7 @@ impl Session {
             tx.send(Call {
                 member: self.member.clone(),
                 connection: connection.clone(),
-                client: self.client.clone(),
+                client,
                 request,
                 reply,
             })
@@ -497,12 +499,18 @@ impl Session {
             let mut answer = rx.await?;
             if enroll {
                 if answer["result"].is_null() {
-                    self.client.clear();
+                    self.client = None;
                 }
-                self.bound_child = answer["result"]["thread_id"].as_str().map(str::to_owned);
+                self.bound_child = answer["result"]["thread_id"]
+                    .as_str()
+                    .map(|id| protocol::ThreadId::parse(id, "thread_id"))
+                    .transpose()?;
             }
             if (subscribe || enroll) && answer["result"].is_object() {
-                self.subscribed_child = answer["result"]["thread_id"].as_str().map(str::to_owned);
+                self.subscribed_child = answer["result"]["thread_id"]
+                    .as_str()
+                    .map(|id| protocol::ThreadId::parse(id, "thread_id"))
+                    .transpose()?;
             }
             let size = serde_json::to_vec(&answer)?.len();
             if size > MAX_FRAME_BYTES {
@@ -559,7 +567,8 @@ async fn run_owner(
     let (events, _) = broadcast::channel(64);
     let (tx, mut calls) = mpsc::channel::<Call>(64);
     let principal = format!("uid:{uid}");
-    let mut connections = HashMap::<String, std::sync::Weak<String>>::new();
+    let mut connections =
+        HashMap::<protocol::ClientId, std::sync::Weak<protocol::ConnectionId>>::new();
     let mut head = workspace.cursor()?;
     let owner = async {
         let mut pending = Pending::new();
@@ -588,10 +597,7 @@ async fn run_owner(
                         enroll(&mut workspace, req, &call.connection, &principal, &head)?
                     };
                     connections.retain(|_, weak| weak.strong_count() > 0);
-                    connections.insert(
-                        call.client.clone(),
-                        std::sync::Arc::downgrade(&call.connection),
-                    );
+                    connections.insert(call.client, std::sync::Arc::downgrade(&call.connection));
                     return Ok(Preparation::Ready(Some(result)));
                 }
                 let active = connections

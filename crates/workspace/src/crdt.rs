@@ -72,7 +72,7 @@ impl WorkspaceSession<'_> {
         };
         let text = text.replace("\r\n", "\n");
         let document = Arc::new(Document::new(
-            DocumentId::from(Uuid::new_v4()),
+            DocumentId::random(),
             path.into(),
             vec![path.into()],
             false,
@@ -118,7 +118,7 @@ impl WorkspaceSession<'_> {
             EditBase::Previous(dependency) => self.store.connection.query_row(
                 "SELECT authored_frontiers FROM shared_operations
                  WHERE thread_id=? AND client=? AND document_id=? AND external_id=? AND chain_sequence=?",
-                params![thread_id,client,id,dependency,previous],
+                params![thread_id,client,id,dependency.to_string(),previous],
                 |row| row.get::<_, String>(0),
             ).context("dependency: missing preceding authored edit")?,
             EditBase::Frontiers(frontiers) => frontiers.to_owned(),
@@ -306,7 +306,7 @@ impl WorkspaceSession<'_> {
             &observed,
             id,
             path,
-            rename.operation,
+            rename.claim_id,
             &rename.author,
         )?;
         self.doc
@@ -322,7 +322,7 @@ impl WorkspaceSession<'_> {
         observed: &LoroDoc,
         id: &str,
         path: &Path,
-        operation: &str,
+        claim_id: ClaimId,
         author: &str,
     ) -> Result<()> {
         let existing = read_map::<ClaimId>(observed, "renames")?;
@@ -334,7 +334,7 @@ impl WorkspaceSession<'_> {
         insert_record(
             target,
             "renames",
-            operation,
+            &claim_id.to_string(),
             &json!({
                 "document_id":id,"path":path,"supersedes":supersedes,"author":author,
             }),
@@ -431,7 +431,7 @@ mod tests {
         let before = a.workspace.primary().current_frontiers();
         let bad = a.workspace.request(
             Method::DocumentEdit,
-            json!({"op_id":protocol::stable_uuid("test","invalid-boundary"),"document_id":id,
+            json!({"op_id":protocol::OperationId::derive("test","invalid-boundary"),"document_id":id,
             "base_frontiers":doc["frontiers"],"edits":[{"start":0,"end":1,"text":"x"},{"start":2,"end":3,"text":"y"}]}),
         );
         assert!(bad.unwrap_err().to_string().contains("UTF-8"));
@@ -440,7 +440,7 @@ mod tests {
         let before = a.workspace.primary().current_frontiers();
         let stale = a.workspace.request(
             Method::DocumentEdit,
-            json!({"op_id":protocol::stable_uuid("test","stale"),"document_id":id,
+            json!({"op_id":protocol::OperationId::derive("test","stale"),"document_id":id,
             "base_frontiers":doc["frontiers"],"edits":[{"start":0,"end":1,"text":"z"}]}),
         );
         assert!(stale.unwrap_err().to_string().starts_with("stale_version:"));
@@ -489,7 +489,7 @@ mod tests {
             a.workspace
                 .request(
                     Method::DocumentUndo,
-                    json!({"op_id":uuid(),"document_id":first_id})
+                    json!({"op_id":protocol::OperationId::random(),"document_id":first_id})
                 )
                 .unwrap_err()
                 .to_string()

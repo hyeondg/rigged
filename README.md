@@ -988,6 +988,12 @@ See [automation](crates/automation/README.md) for headless operation.
 
 ## Development
 
+For every UUID-backed Rust identity, register the type in
+[identity.rs](crates/protocol/src/identity.rs) and document it in the
+[identifier registry](crates/protocol/README.md#identifier-registry).
+Use that type for the struct's ID and all references to the same entity.
+Keep raw UUIDs inside the identity module.
+
 The [Cargo workspace](Cargo.toml) builds `teammates`, `teammates-automation` and `teammates-rig` by
 default. Run `cargo run -p teammates --locked -- --help` for owner commands.
 Use `cargo test --workspace --locked` to exercise all crates. The process tests use the same executables as editors.

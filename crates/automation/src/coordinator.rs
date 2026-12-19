@@ -36,10 +36,10 @@ struct Limits {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
-    op_id: String,
+    op_id: protocol::OperationId,
     actor_id: String,
-    thread_id: String,
-    file_id: String,
+    thread_id: protocol::ThreadId,
+    file_id: protocol::DocumentId,
     frontiers: String,
     prompt: String,
     #[serde(default)]
@@ -113,7 +113,7 @@ impl Input {
 }
 
 pub(super) struct Waiter {
-    parent: String,
+    parent: RunId,
     generation: String,
     invocation: Invocation,
     reply: oneshot::Sender<Result<Value>>,
@@ -122,26 +122,25 @@ pub(super) struct Waiter {
 enum Dispatch {
     Immediate(Value),
     Waiting {
-        child: String,
+        child: RunId,
         invocation: Invocation,
     },
 }
 
 pub(super) struct RequestMessage {
-    run_id: String,
+    run_id: RunId,
     generation: String,
     call: Invocation,
     input: Input,
     reply: oneshot::Sender<Result<Value>>,
 }
 
-pub(super) fn command<'a>(request: &'a Request, thread: &'a str) -> Result<Command<'a>> {
+pub(super) fn command(request: &Request, thread: &str) -> Result<Command> {
     let operation = string(&request.params, "op_id")?;
-    ensure!(operation.len() <= 256, "invalid_params: long operation id");
     let bytes = serde_json::to_vec(&(request.method.as_str(), &request.params))?;
     Ok(Command {
-        thread,
-        operation,
+        thread: protocol::ThreadId::parse(thread, "thread_id")?,
+        operation: protocol::OperationId::parse(operation, "op_id")?,
         fingerprint: format!("{:x}", Sha256::digest(bytes)),
     })
 }
@@ -195,7 +194,7 @@ impl Service {
                     view["profile_actor_id"] = context["profile_actor_id"].clone();
                 }
                 let drafts = self.store.proposals(&run.session_id)?;
-                if let Some(draft) = drafts.iter().find(|draft| draft.run_id == id) {
+                if let Some(draft) = drafts.iter().find(|draft| draft.run_id == run.id) {
                     view["draft"] = self.proposal_view(draft)?;
                 }
                 Ok(view)
@@ -230,9 +229,9 @@ impl Service {
                 let receipt =
                     self.store
                         .cancel_task(&command, id, string(input, "generation")?, &context)?;
-                self.forget_confirmations(id);
-                self.tasks.remove(id);
-                self.finish_coordination(id).await?;
+                self.forget_confirmations(&run.id);
+                self.tasks.remove(&run.id);
+                self.finish_coordination(&run.id).await?;
                 self.assignment_result(id, &context).await?;
                 self.progress(id, thread, "run.cancelled").await?;
                 Ok(receipt)
@@ -249,7 +248,7 @@ impl Service {
 
     pub(super) fn submit_context(
         &mut self,
-        command: Command<'_>,
+        command: Command,
         mut input: Value,
         page: Value,
         annotation: Option<&str>,
@@ -261,7 +260,7 @@ impl Service {
 
     fn start_task(
         &mut self,
-        command: Command<'_>,
+        command: Command,
         input: Start,
         page: Value,
         annotation: Option<&str>,
@@ -296,8 +295,8 @@ impl Service {
         );
         let document = self
             .workspace
-            .thread(&input.thread_id)?
-            .document(&input.file_id, Some(&input.frontiers))?;
+            .thread(&input.thread_id.to_string())?
+            .document(&input.file_id.to_string(), Some(&input.frontiers))?;
         ensure!(
             protocol::encode_frontiers(&document.frontiers) == input.frontiers
                 && document.path_candidates.len() == 1
@@ -316,7 +315,7 @@ impl Service {
             .store()
             .agent_actor(&input.actor_id, profile.name.as_deref())
             .with_grants(profile.grants.clone());
-        let mut context = json!({"actor":actor,"task_id":uuid::Uuid::new_v4().to_string(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"frontiers":input.frontiers,
+        let mut context = json!({"actor":actor,"task_id":protocol::TaskId::random(),"revision":0,"thread_id":input.thread_id,"file_id":input.file_id,"frontiers":input.frontiers,
             "path":document.path,"content_hash":document.content_hash,"profile_revision":revision,
             "peers":profile.peers,"subagents":profile.subagents,"model":profile.model,
             "allow_subagent_drafts":allow_subagent_drafts,
@@ -337,7 +336,7 @@ impl Service {
         {
             let child = self
                 .workspace
-                .thread(&input.thread_id)?
+                .thread(&input.thread_id.to_string())?
                 .stage_fork(&document.frontiers, actor)?;
             context["source_thread_id"] = json!(input.thread_id);
             context["thread_id"] = child.receipt()["thread_id"].clone();
@@ -365,7 +364,7 @@ impl Service {
         &mut self,
         run: Run,
         profile: Profile,
-        file_id: String,
+        file_id: protocol::DocumentId,
         turns: usize,
         tools: usize,
     ) -> Result<()> {
@@ -374,9 +373,9 @@ impl Service {
             snapshot: self.store.snapshot(&run.snapshot_id)?,
             prompt: run.prompt.clone(),
             agent_id: run.agent_id.clone(),
-            workspace_context: self.store.run_context(&run.id)?["selection"].take(),
+            workspace_context: self.store.run_context(&run.id.to_string())?["selection"].take(),
             task: agent::Task {
-                run_id: run.id.clone(),
+                run_id: run.id,
                 file_id,
                 turns,
                 tools,
@@ -399,7 +398,7 @@ impl Service {
 
     pub(super) async fn invoke(
         &mut self,
-        run_id: String,
+        run_id: RunId,
         generation: String,
         call: agent::Call,
         turn: usize,
@@ -422,7 +421,7 @@ impl Service {
         let call = &message.call;
         let input = &message.input;
         {
-            let (run, context) = self.task_run(&message.run_id)?;
+            let (run, context) = self.task_run(&message.run_id.to_string())?;
             if run.status != "running" || run.generation != message.generation {
                 drop(
                     message
@@ -500,24 +499,26 @@ impl Service {
             input,
             reply,
         } = message;
-        let result = self.task_action(&run_id, &generation, call, input).await;
+        let result = self
+            .task_action(&run_id.to_string(), &generation, call, input)
+            .await;
         match result {
             Ok((thread, kind, Dispatch::Waiting { child, invocation })) => {
                 self.waiting_peers.insert(
                     child,
                     Waiter {
-                        parent: run_id.clone(),
+                        parent: run_id,
                         generation,
                         invocation,
                         reply,
                     },
                 );
-                self.progress(&run_id, &thread, kind).await
+                self.progress(&run_id.to_string(), &thread, kind).await
             }
             Ok((thread, kind, Dispatch::Immediate(value))) => {
                 // A timeout can drop the receiver after the transaction has committed.
                 drop(reply.send(Ok(value)));
-                self.progress(&run_id, &thread, kind).await
+                self.progress(&run_id.to_string(), &thread, kind).await
             }
             Err(error) => {
                 drop(reply.send(Err(error)));
@@ -593,7 +594,7 @@ impl Service {
                 "run.failed"
             }
         };
-        self.finish_coordination(id).await?;
+        self.finish_coordination(&run.id).await?;
         self.assignment_result(id, &context).await?;
         self.progress(id, string(&context, "thread_id")?, kind)
             .await
@@ -609,7 +610,7 @@ impl Service {
                 .store
                 .proposals(&run.session_id)?
                 .iter()
-                .any(|proposal| proposal.run_id == id && proposal.status == "proposed");
+                .any(|proposal| proposal.run_id == run.id && proposal.status == "proposed");
         self.emit(
             "jobs.assignment_updated",
             json!({
@@ -681,7 +682,13 @@ impl Service {
                     return Ok(Outcome::Denied("invalid_patch"));
                 }
                 Ok(Outcome::Draft {
-                    read_receipt: patch.read_receipt,
+                    read_receipt: match protocol::InvocationReceiptId::parse(
+                        &patch.read_receipt,
+                        "read_receipt",
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => return Ok(Outcome::Denied("read_receipt_required")),
+                    },
                     text: patch.text,
                     reason: patch.reason,
                 })
@@ -704,7 +711,12 @@ impl Service {
     ) -> Result<Dispatch> {
         let deny = |store: &mut Store, code| {
             store
-                .invocation_result(&parent.id, &parent.generation, &call, Outcome::Denied(code))
+                .invocation_result(
+                    &parent.id.to_string(),
+                    &parent.generation,
+                    &call,
+                    Outcome::Denied(code),
+                )
                 .map(Dispatch::Immediate)
         };
         let spawn = call.name == "spawn_agent";
@@ -727,7 +739,7 @@ impl Service {
             return deny(&mut self.store, "invalid_arguments");
         }
         let limit: usize = serde_json::from_value(context["limits"]["max_delegations"].clone())?;
-        if self.store.dependents(&parent.id)?.len() >= limit {
+        if self.store.dependents(&parent.id.to_string())?.len() >= limit {
             return deny(&mut self.store, "budget_exceeded");
         }
         let Some(mut profile) = self.agents.get(actor.as_str()).cloned() else {
@@ -777,7 +789,7 @@ impl Service {
             serde_json::from_value::<usize>(context["limits"]["max_tool_calls"].clone())?.min(4);
         let scope = fork.as_ref().map_or(context, store::StagedFork::receipt);
         let task = if spawn {
-            json!(uuid::Uuid::new_v4().to_string())
+            json!(protocol::TaskId::random())
         } else {
             context["task_id"].clone()
         };
@@ -799,46 +811,59 @@ impl Service {
         let run = self
             .store
             .start_dependent(parent, &call, input, fork, limit)?;
-        let child = run.id.clone();
-        self.launch_task(run, profile, file, turns, tools)?;
+        let child = run.id;
+        self.launch_task(
+            run,
+            profile,
+            protocol::DocumentId::parse(&file, "file_id")?,
+            turns,
+            tools,
+        )?;
         Ok(Dispatch::Waiting {
             child,
             invocation: call,
         })
     }
 
-    async fn finish_coordination(&mut self, id: &str) -> Result<()> {
+    async fn finish_coordination(&mut self, id: &RunId) -> Result<()> {
         let abandoned: Vec<_> = self
             .waiting_peers
             .iter()
-            .filter(|(_, waiter)| waiter.parent == id)
-            .map(|(child, _)| child.clone())
+            .filter(|(_, waiter)| waiter.parent == *id)
+            .map(|(child, _)| *child)
             .collect();
         for child in abandoned {
             self.waiting_peers.remove(&child);
             self.forget_confirmations(&child);
             self.tasks.remove(&child);
-            let context = self.store.run_context(&child)?;
-            self.progress(&child, string(&context, "thread_id")?, "run.cancelled")
-                .await?;
+            let context = self.store.run_context(&child.to_string())?;
+            self.progress(
+                &child.to_string(),
+                string(&context, "thread_id")?,
+                "run.cancelled",
+            )
+            .await?;
         }
         let Some(waiter) = self.waiting_peers.remove(id) else {
             return Ok(());
         };
-        let result = self.store.dependent_result(id).and_then(|result| {
-            self.store.invocation_result(
-                &waiter.parent,
-                &waiter.generation,
-                &waiter.invocation,
-                Outcome::Reply(result),
-            )
-        });
+        let result = self
+            .store
+            .dependent_result(&id.to_string())
+            .and_then(|result| {
+                self.store.invocation_result(
+                    &waiter.parent.to_string(),
+                    &waiter.generation,
+                    &waiter.invocation,
+                    Outcome::Reply(result),
+                )
+            });
         let recorded = result.is_ok();
         drop(waiter.reply.send(result));
         if recorded {
-            let context = self.store.run_context(&waiter.parent)?;
+            let context = self.store.run_context(&waiter.parent.to_string())?;
             self.progress(
-                &waiter.parent,
+                &waiter.parent.to_string(),
                 string(&context, "thread_id")?,
                 "tool.result",
             )
@@ -899,7 +924,8 @@ impl Service {
             "thread_id":thread,"run_id":run.id,"actor_id":actor,"profile_revision":profile_revision});
         if !accepting {
             let receipt = self.store.offer_handoff(&command, run, offer)?;
-            self.progress(&run.id, thread, "task.offered").await?;
+            self.progress(&run.id.to_string(), thread, "task.offered")
+                .await?;
             return Ok(receipt);
         }
         let mut expected = offer;
@@ -951,9 +977,16 @@ impl Service {
         let (successor, receipt) = self.store.accept_handoff(&command, run, &expected, input)?;
         self.forget_confirmations(&run.id);
         self.tasks.remove(&run.id);
-        self.launch_task(successor, profile, file, turns, tools)?;
+        self.launch_task(
+            successor,
+            profile,
+            protocol::DocumentId::parse(&file, "file_id")?,
+            turns,
+            tools,
+        )?;
         self.finish_coordination(&run.id).await?;
-        self.progress(&run.id, thread, "run.cancelled").await?;
+        self.progress(&run.id.to_string(), thread, "run.cancelled")
+            .await?;
         Ok(receipt)
     }
 }

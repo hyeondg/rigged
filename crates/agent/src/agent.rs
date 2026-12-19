@@ -603,7 +603,7 @@ async fn exchange(
         "teammates".into(),
         json!({"access":actor.access_metadata(),"task":input.task.metadata(actor)}),
     );
-    let key = schema::IdempotencyKey::new(input.task.run_id)?;
+    let key = schema::IdempotencyKey::new(input.task.run_id.to_string())?;
     let prompt = PromptRequest::new(new.session_id, blocks)
         .meta(meta)
         .idempotency_key(key);

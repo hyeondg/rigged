@@ -1,4 +1,5 @@
 use anyhow::ensure;
+use protocol::{ReadReceiptId, ReviewCandidateId, ReviewGrant, ReviewSourceId};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
@@ -6,7 +7,7 @@ use super::*;
 
 #[derive(Serialize, Deserialize)]
 struct Source {
-    source_id: Uuid,
+    source_id: ReviewSourceId,
     workspace_id: WorkspaceId,
     thread_id: ThreadId,
     document_id: DocumentId,
@@ -19,9 +20,9 @@ struct Source {
 
 #[derive(Serialize, Deserialize)]
 struct Candidate {
-    candidate_id: Uuid,
+    candidate_id: ReviewCandidateId,
     source: Source,
-    read_receipt: Uuid,
+    read_receipt: ReadReceiptId,
     text: String,
 }
 
@@ -35,7 +36,7 @@ struct StoredCandidate {
 }
 
 pub(super) struct Approval<'a> {
-    id: &'a str,
+    id: ReviewCandidateId,
     digest: &'a str,
     fingerprint: String,
     approver: Actor,
@@ -51,7 +52,7 @@ impl Approval<'_> {
                 operation,
                 self.fingerprint,
                 serde_json::to_string(&receipt)?,
-                self.id,
+                self.id.to_string(),
                 self.digest
             ],
         )?;
@@ -61,11 +62,16 @@ impl Approval<'_> {
 }
 
 impl WorkspaceSession<'_> {
-    pub fn bind_source(&self, grant: &str, principal: &str, connection: &str) -> Result<Value> {
+    pub fn bind_source(
+        &self,
+        grant: ReviewGrant,
+        principal: &str,
+        connection: &protocol::ConnectionId,
+    ) -> Result<Value> {
         let encoded: Option<String> = self.store.connection.query_row(
             "UPDATE workspace_reviews SET connection=? WHERE token_hash=? AND principal=? AND thread_id=? AND
              connection IS NULL AND state='issued' AND expires>unixepoch() RETURNING source",
-            params![connection,hash(grant.as_bytes()),principal,self.id().to_string()],|row|row.get(0)).optional()?;
+            params![connection.to_string(),hash(grant.to_string().as_bytes()),principal,self.id().to_string()],|row|row.get(0)).optional()?;
         let source: Source =
             serde_json::from_str(&encoded.context("permission_denied: invalid grant")?)?;
         Ok(json!(source.actor.id))
@@ -76,7 +82,7 @@ impl WorkspaceSession<'_> {
         method: Method,
         input: &Value,
         principal: &str,
-        connection: &str,
+        connection: &protocol::ConnectionId,
     ) -> Result<Value> {
         validate_ids(input)?;
         self.check_thread_scope(input)?;
@@ -84,9 +90,9 @@ impl WorkspaceSession<'_> {
             Method::SourceCapture => self.issue_source(input, principal),
             Method::SourceRead => self.read_source(input, principal, connection),
             Method::SourceRevoke => {
-                let source = string(input, "source_id")?;
+                let source = ReviewSourceId::parse(string(input, "source_id")?, "source_id")?;
                 let rows = self.store.connection.execute("UPDATE workspace_reviews SET state='revoked' WHERE source_id=? AND principal=? AND thread_id=? AND state IN ('issued','pending','sealed','revoked')",
-                    params![source,principal,self.id().to_string()])?;
+                    params![source.to_string(),principal,self.id().to_string()])?;
                 ensure!(
                     rows == 1,
                     "invalid_state: source unavailable or already decided"
@@ -124,7 +130,7 @@ impl WorkspaceSession<'_> {
             "path_conflict: ambiguous or retired source"
         );
         let source = Source {
-            source_id: Uuid::new_v4(),
+            source_id: ReviewSourceId::random(),
             workspace_id: self.store.workspace_id,
             thread_id: self.id(),
             document_id: document.id,
@@ -133,13 +139,13 @@ impl WorkspaceSession<'_> {
             content_hash: document.content_hash.clone(),
             actor: self.store.agent_actor(agent, Some(name)),
         };
-        let grant = Uuid::new_v4().to_string();
+        let grant = ReviewGrant::random();
         let expires:i64 = self.store.connection.query_row(
             "INSERT INTO workspace_reviews(source_id,token_hash,principal,thread_id,source,expires,state)
              VALUES(?,?,?,?,?,unixepoch()+?,'issued') RETURNING expires",
             params![
                 source.source_id.to_string(),
-                hash(grant.as_bytes()),
+                hash(grant.to_string().as_bytes()),
                 principal,
                 self.id().to_string(),
                 serde_json::to_string(&source)?,
@@ -150,7 +156,11 @@ impl WorkspaceSession<'_> {
         Ok(json!({"source":source,"grant":grant,"expires":expires}))
     }
 
-    fn delegation(&self, principal: &str, connection: &str) -> Result<(Source, Option<String>)> {
+    fn delegation(
+        &self,
+        principal: &str,
+        connection: &protocol::ConnectionId,
+    ) -> Result<(Source, Option<ReadReceiptId>)> {
         let (source, receipt): (String, Option<String>) = self
             .store
             .connection
@@ -158,7 +168,7 @@ impl WorkspaceSession<'_> {
                 "SELECT source,read_receipt FROM workspace_reviews
                  WHERE principal=? AND thread_id=? AND connection=?
                  AND state='issued' AND expires>unixepoch()",
-                params![principal, self.id().to_string(), connection],
+                params![principal, self.id().to_string(), connection.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
@@ -168,10 +178,20 @@ impl WorkspaceSession<'_> {
             source.workspace_id == self.store.workspace_id && source.thread_id == self.id(),
             "permission_denied: workspace changed"
         );
-        Ok((source, receipt))
+        Ok((
+            source,
+            receipt
+                .map(|value| ReadReceiptId::parse(&value, "read_receipt"))
+                .transpose()?,
+        ))
     }
 
-    fn read_source(&self, input: &Value, principal: &str, connection: &str) -> Result<Value> {
+    fn read_source(
+        &self,
+        input: &Value,
+        principal: &str,
+        connection: &protocol::ConnectionId,
+    ) -> Result<Value> {
         let (source, receipt) = self.delegation(principal, connection)?;
         ensure!(
             string(input, "document_id")? == source.document_id.to_string()
@@ -186,21 +206,26 @@ impl WorkspaceSession<'_> {
             document.path == source.path && document.content_hash == source.content_hash,
             "source_mismatch: changed source"
         );
-        let receipt = receipt.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let receipt = receipt.unwrap_or_else(ReadReceiptId::random);
         let result =
             checked(json!({"source":source,"text":document.text(),"read_receipt":receipt}))?;
         self.store.connection.execute(
             "UPDATE workspace_reviews SET read_receipt=? WHERE connection=?",
-            params![receipt, connection],
+            params![receipt.to_string(), connection.to_string()],
         )?;
         Ok(result)
     }
 
-    fn stage(&self, input: &Value, principal: &str, connection: &str) -> Result<Value> {
+    fn stage(
+        &self,
+        input: &Value,
+        principal: &str,
+        connection: &protocol::ConnectionId,
+    ) -> Result<Value> {
         let (source, receipt) = self.delegation(principal, connection)?;
-        let read = string(input, "read_receipt")?;
+        let read = ReadReceiptId::parse(string(input, "read_receipt")?, "read_receipt")?;
         ensure!(
-            receipt.as_deref() == Some(read),
+            receipt == Some(read),
             "permission_denied: successful read required"
         );
         let text = string(input, "text")?;
@@ -210,9 +235,9 @@ impl WorkspaceSession<'_> {
             "invalid_params: expected changed LF text"
         );
         let candidate = Candidate {
-            candidate_id: Uuid::new_v4(),
+            candidate_id: ReviewCandidateId::random(),
             source,
-            read_receipt: Uuid::parse_str(read)?,
+            read_receipt: read,
             text: text.to_owned(),
         };
         let encoded = serde_json::to_string(&candidate)?;
@@ -224,7 +249,7 @@ impl WorkspaceSession<'_> {
                 candidate.candidate_id.to_string(),
                 encoded,
                 digest,
-                connection
+                connection.to_string()
             ],
         )?;
         ensure!(
@@ -235,7 +260,7 @@ impl WorkspaceSession<'_> {
     }
 
     fn decide(&mut self, method: Method, input: &Value, principal: &str) -> Result<Value> {
-        let id = string(input, "candidate_id")?;
+        let id = ReviewCandidateId::parse(string(input, "candidate_id")?, "candidate_id")?;
         let StoredCandidate {
             state,
             encoded,
@@ -250,7 +275,7 @@ impl WorkspaceSession<'_> {
                 "SELECT state, candidate, digest, fingerprint, receipt, expires > unixepoch()
                  FROM workspace_reviews
                  WHERE candidate_id=? AND thread_id=? AND principal=?",
-                params![id, self.id().to_string(), principal],
+                params![id.to_string(), self.id().to_string(), principal],
                 |row| {
                     Ok(StoredCandidate {
                         state: row.get(0)?,
@@ -267,7 +292,7 @@ impl WorkspaceSession<'_> {
         let candidate: Candidate = serde_json::from_str(&encoded)?;
         ensure!(
             digest == hash(encoded.as_bytes())
-                && candidate.candidate_id.to_string() == id
+                && candidate.candidate_id == id
                 && candidate.source.workspace_id == self.store.workspace_id
                 && candidate.source.thread_id == self.id(),
             "source_mismatch: invalid candidate"
@@ -288,7 +313,7 @@ impl WorkspaceSession<'_> {
             );
             self.store.connection.execute(
                 "UPDATE workspace_reviews SET state='rejected' WHERE candidate_id=?",
-                [id],
+                [id.to_string()],
             )?;
             return Ok(json!({"candidate_id":id,"status":"rejected"}));
         }
@@ -299,7 +324,7 @@ impl WorkspaceSession<'_> {
             );
             self.store.connection.execute(
                 "UPDATE workspace_reviews SET state='sealed' WHERE candidate_id=?",
-                [id],
+                [id.to_string()],
             )?;
             return Ok(json!({"candidate_id":id,"digest":digest,"status":"sealed"}));
         }
@@ -358,7 +383,7 @@ impl WorkspaceSession<'_> {
         )?;
         let receipt: String = self.store.connection.query_row(
             "SELECT receipt FROM workspace_reviews WHERE candidate_id=?",
-            [id],
+            [id.to_string()],
             |row| row.get(0),
         )?;
         Ok(serde_json::from_str(&receipt)?)

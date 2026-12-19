@@ -11,10 +11,10 @@ use futures_util::{
     future::{AbortHandle, Abortable, BoxFuture},
     stream::FuturesUnordered,
 };
+use protocol::RigSessionId;
 use rig::message::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use sdk::v2::{ConnectionTo, Dispatch, Responder};
-use uuid::Uuid;
 
 /// Private ACP endpoint schema. The workspace database must never contain these tables.
 pub const SESSION_SCHEMA: &str = "
@@ -82,11 +82,11 @@ struct Session {
 
 enum Input {
     Request(UntypedMessage, Box<Responder>),
-    Cancel(String),
+    Cancel(RigSessionId),
     Withdraw(schema::RequestId),
 }
 
-type Completion = Option<(String, Result<String>)>;
+type Completion = Option<(RigSessionId, Result<String>)>;
 
 struct Endpoint {
     profile: Profile,
@@ -94,7 +94,7 @@ struct Endpoint {
     scope: String,
     client: ConnectionTo<Client>,
     capabilities: Option<Value>,
-    sessions: HashMap<String, Session>,
+    sessions: HashMap<RigSessionId, Session>,
     running: FuturesUnordered<BoxFuture<'static, Completion>>,
 }
 
@@ -128,7 +128,11 @@ async fn serve(
                     ) else {
                         return Ok(());
                     };
-                    Input::Cancel(request.session_id.to_string())
+                    let Ok(id) = RigSessionId::parse(&request.session_id.to_string(), "session_id")
+                    else {
+                        return Ok(());
+                    };
+                    Input::Cancel(id)
                 }
                 Dispatch::Notification(notification)
                     if notification.method == "$/cancel_request" =>
@@ -213,16 +217,16 @@ fn text(blocks: &[ContentBlock]) -> String {
 }
 
 impl Endpoint {
-    fn update(&self, id: &str, update: SessionUpdate) -> Result<()> {
+    fn update(&self, id: &RigSessionId, update: SessionUpdate) -> Result<()> {
         self.client
             .send_notification(schema::UpdateSessionNotification::new(
-                id.to_owned(),
+                id.to_string(),
                 update,
             ))?;
         Ok(())
     }
 
-    fn state(&self, id: &str, reason: Option<StopReason>) -> Result<()> {
+    fn state(&self, id: &RigSessionId, reason: Option<StopReason>) -> Result<()> {
         let state = if self
             .sessions
             .get(id)
@@ -235,12 +239,12 @@ impl Endpoint {
         self.update(id, SessionUpdate::StateUpdate(state))
     }
 
-    fn messages(&self, id: &str) -> Result<Vec<SessionUpdate>> {
+    fn messages(&self, id: &RigSessionId) -> Result<Vec<SessionUpdate>> {
         let mut query = self
             .database
             .prepare("SELECT body FROM rig_messages WHERE session=? ORDER BY rowid")?;
         query
-            .query_map([id], |row| row.get::<_, String>(0))?
+            .query_map([id.to_string()], |row| row.get::<_, String>(0))?
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect()
     }
@@ -291,13 +295,15 @@ impl Endpoint {
         {
             return Ok(responder.respond_with_error(invalid())?);
         }
-        let id = Uuid::new_v4().to_string();
+        let id = RigSessionId::random();
         self.database.execute(
             "INSERT INTO rig_sessions VALUES (?,?,?)",
-            params![id, self.scope, request.cwd.0.to_string_lossy()],
+            params![id.to_string(), self.scope, request.cwd.0.to_string_lossy()],
         )?;
-        self.sessions.insert(id.clone(), Session::default());
-        responder.respond(serde_json::to_value(NewSessionResponse::new(id.clone()))?)?;
+        self.sessions.insert(id, Session::default());
+        responder.respond(serde_json::to_value(NewSessionResponse::new(
+            id.to_string(),
+        ))?)?;
         self.state(&id, None)?;
         Ok(())
     }
@@ -361,16 +367,21 @@ impl Endpoint {
         {
             return Ok(responder.respond_with_error(invalid())?);
         }
-        let id = request.session_id.to_string();
+        let Ok(id) = RigSessionId::parse(&request.session_id.to_string(), "session_id") else {
+            return Ok(responder.respond_with_error(
+                schema::Error::session_not_found(request.session_id).into(),
+            )?);
+        };
         let exists: bool = self.database.query_row(
             "SELECT EXISTS(SELECT 1 FROM rig_sessions WHERE id=? AND scope=? AND cwd=?)",
-            params![id, self.scope, request.cwd.0.to_string_lossy()],
+            params![id.to_string(), self.scope, request.cwd.0.to_string_lossy()],
             |row| row.get(0),
         )?;
         if !exists {
-            return Ok(responder.respond_with_error(schema::Error::session_not_found(id).into())?);
+            return Ok(responder
+                .respond_with_error(schema::Error::session_not_found(id.to_string()).into())?);
         }
-        self.sessions.entry(id.clone()).or_default();
+        self.sessions.entry(id).or_default();
         if request.replay_from.is_some() {
             for update in self.messages(&id)? {
                 self.update(&id, update)?;
@@ -389,7 +400,11 @@ impl Endpoint {
         let Ok(request) = serde_json::from_value::<schema::CloseSessionRequest>(params) else {
             return Ok(responder.respond_with_error(invalid())?);
         };
-        let id = request.session_id.to_string();
+        let Ok(id) = RigSessionId::parse(&request.session_id.to_string(), "session_id") else {
+            return Ok(responder.respond_with_error(
+                schema::Error::session_not_found(request.session_id).into(),
+            )?);
+        };
         self.cancel(&id)?;
         self.sessions.remove(&id);
         responder.respond(json!({}))?;
@@ -405,9 +420,14 @@ impl Endpoint {
     }
 
     fn submit(&mut self, request: PromptRequest, responder: Responder) -> Result<()> {
-        let id = request.session_id.to_string();
+        let Ok(id) = RigSessionId::parse(&request.session_id.to_string(), "session_id") else {
+            return Ok(responder.respond_with_error(
+                schema::Error::session_not_found(request.session_id).into(),
+            )?);
+        };
         let Some(session) = self.sessions.get_mut(&id) else {
-            return Ok(responder.respond_with_error(schema::Error::session_not_found(id).into())?);
+            return Ok(responder
+                .respond_with_error(schema::Error::session_not_found(id.to_string()).into())?);
         };
         if request
             .prompt
@@ -422,7 +442,7 @@ impl Endpoint {
                 .database
                 .query_row(
                     "SELECT id FROM rig_messages WHERE session=? AND submission=?",
-                    params![id, key.as_str()],
+                    params![id.to_string(), key.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -454,7 +474,7 @@ impl Endpoint {
         self.advance(&id)
     }
 
-    fn advance(&mut self, id: &str) -> Result<()> {
+    fn advance(&mut self, id: &RigSessionId) -> Result<()> {
         let session = self.sessions.get_mut(id).context("Missing session")?;
         if session.active.is_some() {
             return Ok(());
@@ -474,22 +494,22 @@ impl Endpoint {
                 _ => {}
             }
         }
-        let message = Uuid::new_v4().to_string();
+        let message = protocol::MessageId::random();
         let params = serde_json::to_value(&request)?;
         let update = SessionUpdate::UserMessage(
-            schema::UserMessage::new(message.clone()).content(request.prompt),
+            schema::UserMessage::new(message.to_string()).content(request.prompt),
         );
         let encoded = serde_json::to_string(&update)?;
         self.database.execute(
             "INSERT INTO rig_messages(id,session,submission,body) VALUES(?,?,?,?)",
             params![
-                message,
-                id,
+                message.to_string(),
+                id.to_string(),
                 request.idempotency_key.as_ref().map(|key| key.as_str()),
                 encoded
             ],
         )?;
-        let response = serde_json::to_value(PromptResponse::new(message))?;
+        let response = serde_json::to_value(PromptResponse::new(message.to_string()))?;
         for reply in replies {
             reply.respond(response.clone())?;
         }
@@ -500,7 +520,7 @@ impl Endpoint {
         let worker = rig_agent::Worker {
             embedded: self.scope == "embedded",
             client: self.client.clone(),
-            session: id.to_owned(),
+            session: *id,
         };
         let profile = self.profile.clone();
         let capabilities = self
@@ -522,17 +542,21 @@ impl Endpoint {
         Ok(())
     }
 
-    fn finish(&mut self, id: &str, result: Result<String>) -> Result<()> {
+    fn finish(&mut self, id: &RigSessionId, result: Result<String>) -> Result<()> {
         self.sessions.get_mut(id).context("Missing session")?.active = None;
         let reason = match result {
             Ok(answer) => {
-                let message = Uuid::new_v4().to_string();
+                let message = protocol::MessageId::random();
                 let update = SessionUpdate::AgentMessage(
-                    schema::AgentMessage::new(message.clone()).content(vec![answer.into()]),
+                    schema::AgentMessage::new(message.to_string()).content(vec![answer.into()]),
                 );
                 self.database.execute(
                     "INSERT INTO rig_messages(id,session,body) VALUES(?,?,?)",
-                    params![message, id, serde_json::to_string(&update)?],
+                    params![
+                        message.to_string(),
+                        id.to_string(),
+                        serde_json::to_string(&update)?
+                    ],
                 )?;
                 self.update(id, update)?;
                 StopReason::EndTurn
@@ -560,7 +584,7 @@ impl Endpoint {
         Ok(())
     }
 
-    fn cancel(&mut self, id: &str) -> Result<()> {
+    fn cancel(&mut self, id: &RigSessionId) -> Result<()> {
         let Some(session) = self.sessions.get_mut(id) else {
             return Ok(());
         };

@@ -15,7 +15,6 @@
 //! use protocol::Method;
 //! use serde_json::json;
 //! use store::Store;
-//! use uuid::Uuid;
 //! use workspace::Workspace;
 //!
 //! # fn main() -> anyhow::Result<()> {
@@ -25,7 +24,7 @@
 //! let mut project = Workspace::open(&db, root.path())?;
 //! let initial = project.primary().head_frontiers().clone();
 //! project.request(Method::DocumentOpen, json!({
-//!     "op_id": Uuid::new_v4(),
+//!     "op_id": protocol::OperationId::random(),
 //!     "path": "notes.txt",
 //!     "text": "aλb"
 //! }))?;
@@ -70,11 +69,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use loro::{CommitOptions, ExportMode, Frontiers, LoroDoc};
-use protocol::{MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, parse_uuid, stable_uuid};
+use protocol::{EntityId, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, Method, validate_uuid};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 pub use self::memory::EVIDENCE_SCHEMA;
 use self::projection::ProjectionCache;
@@ -305,7 +303,7 @@ impl Workspace {
         {
             Some(id) => ReplicaId::parse(&id, "replica_id")?,
             None => {
-                let id = ReplicaId::from(Uuid::new_v4());
+                let id = ReplicaId::random();
                 tx.execute(
                     "INSERT INTO workspace_meta VALUES ('replica_id',?)",
                     [id.to_string()],
@@ -328,7 +326,7 @@ impl Workspace {
             }
             None => {
                 let doc = LoroDoc::new();
-                let id = WorkspaceId::from(Uuid::new_v4());
+                let id = WorkspaceId::random();
                 insert_record(
                     &doc,
                     "identity",
@@ -560,11 +558,11 @@ impl WorkspaceSession<'_> {
         if !matches!(namespace, "assignments" | "task_events") {
             bail!("invalid_params: unsupported service record namespace");
         }
-        parse_uuid(id, "record id")?;
+        validate_uuid(id, "record id")?;
         self.request(
             Method::WorkspaceRecord,
             json!({
-                "op_id": stable_uuid(namespace, id), "namespace": namespace,
+                "op_id": OperationId::derive(namespace, id), "namespace": namespace,
                 "record_id": id, "value": value,
             }),
         )?;
@@ -642,7 +640,7 @@ impl WorkspaceSession<'_> {
         for event in &rows {
             for field in ["op_id", "client_instance_id"] {
                 if let Some(id) = event[field].as_str() {
-                    parse_uuid(id, field)?;
+                    validate_uuid(id, field)?;
                 }
             }
         }
@@ -878,7 +876,7 @@ impl WorkspaceSession<'_> {
                 if applied.result["path"] != approval.candidate["path"] {
                     applied.result = self.rename_document(Rename {
                         document: DocumentId::parse(string(&input, "document_id")?, "document_id")?,
-                        operation: &op_id,
+                        claim_id: ClaimId::parse(&op_id, "op_id")?,
                         path: Path::new(string(approval.candidate, "path")?),
                         observed: before_frontiers.clone(),
                         author: author(&input)?,
@@ -1099,7 +1097,7 @@ impl WorkspaceSession<'_> {
                     bail!("invalid_params: annotation body must not be empty");
                 }
                 let annotation = AnnotationRecord {
-                    annotation_id: Uuid::new_v4().into(),
+                    annotation_id: AnnotationId::random(),
                     body: body.into(),
                     author,
                     original: capture.resolve(&self.view())?,
@@ -1112,10 +1110,10 @@ impl WorkspaceSession<'_> {
             }
             Mutation::Reply {
                 annotation,
-                operation,
+                reply_id,
                 author,
                 body,
-            } => self.reply(annotation, operation, author, body),
+            } => self.reply(annotation, reply_id, author, body),
             Mutation::Rebind {
                 claim,
                 capture,
@@ -1227,10 +1225,6 @@ fn text_root(id: &str) -> String {
 fn map_root(namespace: &str) -> String {
     format!("teammates.{namespace}")
 }
-#[cfg(test)]
-fn uuid() -> String {
-    Uuid::new_v4().to_string()
-}
 fn now() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1293,7 +1287,7 @@ fn validate_stored_ids(doc: &LoroDoc) -> Result<()> {
 fn validate_record_ids(namespace: &str, key: &str, value: &Value) -> Result<()> {
     // The sole singleton is a named Loro root, not an entity key.
     if namespace != "identity" || key != "workspace" {
-        parse_uuid(key, namespace)?;
+        validate_uuid(key, namespace)?;
     }
     validate_ids(value)?;
     match namespace {
@@ -1389,7 +1383,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
             .get(field)
             .filter(|value| field == "op_id" || !value.is_null())
         {
-            parse_uuid(
+            validate_uuid(
                 value
                     .as_str()
                     .with_context(|| format!("invalid_params: expected a UUID for {field}"))?,
@@ -1403,7 +1397,7 @@ pub fn validate_ids(input: &Value) -> Result<()> {
                 .as_array()
                 .context("invalid_params: expected UUID list")?
             {
-                parse_uuid(
+                validate_uuid(
                     value.as_str().context("invalid_params: expected UUID")?,
                     field,
                 )?;
@@ -1431,15 +1425,14 @@ fn validate_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read_map<K: From<Uuid> + Ord>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
-    decode_map(doc, namespace, |key| {
-        parse_uuid(key, namespace).map(K::from)
-    })
+fn read_map<K: EntityId>(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<K, Value>> {
+    decode_map(doc, namespace, |key| K::parse(key, namespace))
 }
 
 fn read_wire_map(doc: &LoroDoc, namespace: &str) -> Result<BTreeMap<String, Value>> {
     decode_map(doc, namespace, |key| {
-        Ok(parse_uuid(key, namespace)?.to_string())
+        validate_uuid(key, namespace)?;
+        Ok(key.to_owned())
     })
 }
 
@@ -1631,17 +1624,17 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(instance.workspace.primary.current_frontiers(), before);
         }
-        let request = json!({"op_id":Uuid::new_v4(),"path":"demo","text":"a"});
+        let request = json!({"op_id":protocol::OperationId::random(),"path":"demo","text":"a"});
         let file = instance
             .workspace
             .request(Method::DocumentOpen, request.clone())?;
         let head = instance.workspace.request(Method::ThreadRead, json!({}))?;
         for key in ["workspace_id", "thread_id", "root_id", "stream_id"] {
-            parse_uuid(string(&head, key)?, key)?;
+            validate_uuid(string(&head, key)?, key)?;
         }
         let child = instance.request(Method::ThreadFork, json!({"frontiers":head["frontiers"]}));
-        parse_uuid(string(&child, "thread_id")?, "thread_id")?;
-        parse_uuid(string(&file, "delta_id")?, "delta_id")?;
+        validate_uuid(string(&child, "thread_id")?, "thread_id")?;
+        validate_uuid(string(&file, "delta_id")?, "delta_id")?;
         instance.restart();
         assert_eq!(
             instance.workspace.request(Method::DocumentOpen, request)?,
@@ -1697,7 +1690,7 @@ mod tests {
     #[test]
     fn idempotent_retry_is_exact_and_mismatched_retry_is_rejected() {
         let mut a = TestWorkspace::new();
-        let input = json!({"op_id":protocol::stable_uuid("test","create-once"),"path":"a.txt","text":"original"});
+        let input = json!({"op_id":protocol::OperationId::derive("test","create-once"),"path":"a.txt","text":"original"});
         let first = a
             .workspace
             .request(Method::DocumentOpen, input.clone())
@@ -1718,7 +1711,7 @@ mod tests {
             .request(
                 Method::DocumentOpen,
                 json!({
-                    "op_id":protocol::stable_uuid("test","create-once"),"path":"a.txt","text":"different",
+                    "op_id":protocol::OperationId::derive("test","create-once"),"path":"a.txt","text":"different",
                 }),
             )
             .unwrap_err();

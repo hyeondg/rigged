@@ -443,10 +443,11 @@ mod tests {
         }
         let content = owner.workspace.primary().current_frontiers();
         for _ in 0..192 {
-            owner
-                .workspace
-                .edit_primary()
-                .put_record("task_events", &uuid(), json!({}))?;
+            owner.workspace.edit_primary().put_record(
+                "task_events",
+                &protocol::EventId::random().to_string(),
+                json!({}),
+            )?;
         }
 
         let mut reopen = Vec::new();
@@ -493,7 +494,7 @@ mod tests {
             }),
         );
         let annotation = string(&note, "annotation_id")?;
-        let record = uuid();
+        let record = TaskId::random().to_string();
         owner.workspace.edit_primary().put_record(
             "assignments",
             &record,
@@ -603,10 +604,11 @@ mod tests {
     fn content_positions_skip_service_records_and_reopened_files() -> Result<()> {
         let mut owner = TestWorkspace::new();
         let service_record = |owner: &mut TestWorkspace| {
-            owner
-                .workspace
-                .edit_primary()
-                .put_record("task_events", &uuid(), json!({}))
+            owner.workspace.edit_primary().put_record(
+                "task_events",
+                &protocol::EventId::random().to_string(),
+                json!({}),
+            )
         };
         service_record(&mut owner)?;
         let origin = owner.workspace.primary().origin().clone();
@@ -669,7 +671,7 @@ mod tests {
             Some(root.clone())
         );
         owner.create("file.rs", "abc");
-        let record = uuid();
+        let record = TaskId::random().to_string();
         owner.workspace.edit_primary().put_record(
             "assignments",
             &record,
@@ -696,7 +698,7 @@ mod tests {
         let agent = owner.workspace.store().agent_actor("reviewer", None);
         let reply = owner.workspace.edit_primary().request_with_receipt(
             Method::AnnotationReply,
-            json!({"op_id":uuid(), "annotation_id":note["annotation_id"], "body":"answer"}),
+            json!({"op_id":protocol::OperationId::random(), "annotation_id":note["annotation_id"], "body":"answer"}),
             Some("reviewer"),
             agent,
             |_| Ok(()),
@@ -775,7 +777,7 @@ mod tests {
             .request(
                 Method::DocumentOpen,
                 json!({
-                    "op_id": uuid(), "path":"stale.rs", "text":"second"
+                    "op_id": protocol::OperationId::random(), "path":"stale.rs", "text":"second"
                 }),
             )
             .expect_err("stale primary advanced");
@@ -877,7 +879,7 @@ mod tests {
             .request(
                 Method::DocumentEdit,
                 json!({
-                    "op_id":protocol::stable_uuid("test","failed-edit"), "document_id":id, "base_frontiers":document["frontiers"],
+                    "op_id":protocol::OperationId::derive("test","failed-edit"), "document_id":id, "base_frontiers":document["frontiers"],
                     "edits":[{"start":0,"end":6,"text":"after"}]
                 }),
             )

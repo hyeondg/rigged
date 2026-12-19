@@ -180,13 +180,13 @@ pub(super) struct Rename<'a> {
     pub document: DocumentId,
     pub path: &'a Path,
     pub observed: Frontiers,
-    pub operation: &'a str,
+    pub claim_id: ClaimId,
     pub author: String,
 }
 
 pub(super) enum EditBase<'a> {
     Frontiers(&'a str),
-    Previous(&'a str),
+    Previous(OperationId),
 }
 
 pub(super) struct LocalEdit<'a> {
@@ -202,7 +202,7 @@ pub(super) struct LocalEdit<'a> {
 pub(super) enum TextChange<'a> {
     Retire {
         base: Frontiers,
-        operation: &'a str,
+        operation: OperationId,
     },
     Edit {
         base: Frontiers,
@@ -221,9 +221,9 @@ pub(super) enum TextChange<'a> {
     },
 }
 
-pub(super) struct Claim<'a> {
+pub(super) struct Claim {
     pub annotation: AnnotationId,
-    pub operation: &'a str,
+    pub claim_id: ClaimId,
     pub author: String,
     pub observed: Frontiers,
 }
@@ -248,18 +248,18 @@ pub(super) enum Mutation<'a> {
     },
     Reply {
         annotation: AnnotationId,
-        operation: &'a str,
+        reply_id: ReplyId,
         author: String,
         body: &'a str,
     },
     Rebind {
-        claim: Claim<'a>,
+        claim: Claim,
         capture: Capture<'a>,
         supersedes: Vec<ClaimId>,
         evidence: Option<&'a Value>,
     },
     Status {
-        claim: Claim<'a>,
+        claim: Claim,
         status: &'a str,
         supersedes: Option<Vec<ClaimId>>,
     },
@@ -315,7 +315,7 @@ impl<'a> Mutation<'a> {
         let claim = || -> Result<_> {
             Ok(Claim {
                 annotation: annotation()?,
-                operation,
+                claim_id: ClaimId::parse(operation, "op_id")?,
                 author: author(input)?,
                 observed: observed()?,
             })
@@ -334,7 +334,7 @@ impl<'a> Mutation<'a> {
                 document: document()?,
                 path: Path::new(string(input, "path")?),
                 observed: observed()?,
-                operation,
+                claim_id: ClaimId::parse(operation, "op_id")?,
                 author: author(input)?,
             }),
             Method::AnnotationCreate => Self::Create {
@@ -347,7 +347,7 @@ impl<'a> Mutation<'a> {
             },
             Method::AnnotationReply => Self::Reply {
                 annotation: annotation()?,
-                operation,
+                reply_id: ReplyId::parse(operation, "op_id")?,
                 author: author(input)?,
                 body: string(input, "body")?,
             },
@@ -377,7 +377,7 @@ impl<'a> Mutation<'a> {
                 change: match method {
                     Method::DocumentRetire => TextChange::Retire {
                         base: base()?,
-                        operation,
+                        operation: OperationId::parse(operation, "op_id")?,
                     },
                     Method::DocumentEdit => TextChange::Edit {
                         base: base()?,
@@ -396,7 +396,9 @@ impl<'a> Mutation<'a> {
                             optional_string(input, "previous_op")?,
                             optional_string(input, "base_frontiers")?,
                         ) {
-                            (Some(previous), None) => EditBase::Previous(previous),
+                            (Some(previous), None) => {
+                                EditBase::Previous(OperationId::parse(previous, "previous_op")?)
+                            }
                             (None, Some(frontiers)) => EditBase::Frontiers(frontiers),
                             _ => bail!("dependency: supply exactly one source"),
                         },

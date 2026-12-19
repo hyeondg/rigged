@@ -30,7 +30,7 @@ impl WorkspaceSession<'_> {
     pub(super) fn reply(
         &mut self,
         annotation: AnnotationId,
-        operation: &str,
+        reply_id: ReplyId,
         author: String,
         body: &str,
     ) -> Result<Value> {
@@ -44,9 +44,9 @@ impl WorkspaceSession<'_> {
         insert_record(
             &self.doc,
             "replies",
-            operation,
+            &reply_id.to_string(),
             &json!({
-                "reply_id":operation,"annotation_id":id,"body":body,
+                "reply_id":reply_id,"annotation_id":id,"body":body,
                 "author":author,"created_at":now(),
             }),
         )?;
@@ -57,7 +57,7 @@ impl WorkspaceSession<'_> {
 
     pub(super) fn rebind(
         &mut self,
-        claim: Claim<'_>,
+        claim: Claim,
         capture: mutation::Capture<'_>,
         supersedes: Vec<ClaimId>,
         evidence: Option<&Value>,
@@ -70,14 +70,14 @@ impl WorkspaceSession<'_> {
         validate_supersedes(&observed, "bindings", id, &supersedes)?;
         let target = capture.resolve(&self.view())?;
         let Claim {
-            operation, author, ..
+            claim_id, author, ..
         } = claim;
         insert_record(
             &self.doc,
             "bindings",
-            operation,
+            &claim_id.to_string(),
             &json!({
-                "claim_id":operation,"annotation_id":id,"target":target,
+                "claim_id":claim_id,"annotation_id":id,"target":target,
                 "supersedes":supersedes,"evidence":evidence.cloned().unwrap_or(json!({"kind":"explicit"})),
                 "author":author,"created_at":now(),
             }),
@@ -89,14 +89,14 @@ impl WorkspaceSession<'_> {
 
     pub(super) fn set_status(
         &mut self,
-        claim: Claim<'_>,
+        claim: Claim,
         status: &str,
         supersedes: Option<Vec<ClaimId>>,
     ) -> Result<Value> {
         let id = claim.annotation.to_string();
         let id = id.as_str();
         let Claim {
-            operation, author, ..
+            claim_id, author, ..
         } = claim;
         require_record(&self.doc, "annotations", id)?;
         if !matches!(status, "open" | "resolved") {
@@ -121,9 +121,9 @@ impl WorkspaceSession<'_> {
         insert_record(
             &self.doc,
             "statuses",
-            operation,
+            &claim_id.to_string(),
             &json!({
-                "claim_id":operation,"annotation_id":id,"status":status,
+                "claim_id":claim_id,"annotation_id":id,"status":status,
                 "supersedes":supersedes,"observed_reply_ids":observed_reply_ids,
                 "author":author,"created_at":now(),
             }),
@@ -461,8 +461,8 @@ mod index_tests {
 
     #[test]
     fn resolved_spans_keep_flat_wire_fields() -> Result<()> {
-        let annotation_id = AnnotationId::from(Uuid::new_v4());
-        for claim_id in [None, Some(ClaimId::from(Uuid::new_v4()))] {
+        let annotation_id = AnnotationId::random();
+        for claim_id in [None, Some(ClaimId::random())] {
             let ambiguous = claim_id.is_some();
             let span = AnnotationSpan {
                 range: 3..8,
@@ -491,7 +491,7 @@ mod index_tests {
                 AnnotationSpan {
                     range: start..start + (i * 17) % 49,
                     attachment: Attachment {
-                        annotation_id: AnnotationId::from(Uuid::from_u128(i as u128 + 1)),
+                        annotation_id: AnnotationId::derive("test-annotation", i.to_string()),
                         claim_id: None,
                         ambiguous: false,
                     },

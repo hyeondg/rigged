@@ -45,8 +45,8 @@ the protocol reference together.
 | Which request on this connection? | `Request.id` | A string such as `hello-1`. |
 
 [identity.rs](src/identity.rs) accepts canonical lowercase, hyphenated,
-non-nil UUID strings. `stable_uuid` derives repeatable IDs using a domain
-and key. Keep the domain stable when reconstructing existing records.
+non-nil UUID strings. Each registered type derives repeatable IDs using
+a domain and key. Keep the domain stable when reconstructing existing records.
 A document pin has three fields, `uuid`, `thread_id` and `frontiers`.
 An endpoint can use `document_id` for the entity or select a Thread once
 for an entire request. A Thread stores its ID once. Its origin and local
@@ -63,6 +63,70 @@ The immutable `origin` in a `thread.ancestry` item equals the child's
 to reopen the parent checkout. A mixed history page supplies
 `origin_thread_id` for each Delta. Preserve it when extracting a citation.
 Lexical ordering of base64 strings cannot establish causal order.
+
+## Identifier registry
+
+Register every UUID-backed identity in the `identifier!` declaration in
+[identity.rs](src/identity.rs) and add its row here in declaration order.
+Use the registered type for the owning struct, references, and map keys.
+Reuse the same type when a field refers to an existing entity. For example,
+`Approval.id` refers to the candidate and therefore uses `ReviewCandidateId`.
+Review and integration each publish a field named `candidate_id`, but they
+identify different records.
+
+Only this module handles raw UUIDs. Use `DocumentId::random()` for a new
+document and `DocumentId::parse(value, "document_id")` for external text.
+Use the type's `derive` method only for a stable domain and key. Keep
+canonical strings at the wire and SQLite boundaries. A string carries no
+type tag, so the receiving endpoint must check the record, its scope and
+the caller's authority. External identifiers such as model profile names,
+provider call IDs and request correlation strings follow their own protocols.
+
+| Rust type | Identity or reference |
+| --- | --- |
+| `SessionId` | Durable automation session shared by snapshots, runs and events |
+| `SnapshotId` | Immutable source capture for a run or proposal |
+| `WorkspaceId` | Project workspace shared across replicas |
+| `ThreadId` | Primary or forked Thread, including the owner of a pinned observation |
+| `DocumentId` | Document across renames, also exposed as `file_id` |
+| `AnnotationId` | Anchored discussion, also exposed as `discussion_id` |
+| `ActorId` | Human or agent identity, including an agent's parent |
+| `DeltaId` | Publication derived from the Thread and admitted operation |
+| `RunId` | Agent execution, including parent and child execution references |
+| `TaskId` | Assignment or task spanning execution attempts |
+| `ClientId` | Enrolled editor or automation client instance |
+| `ClaimId` | Annotation binding or workflow claim |
+| `ReplyId` | Discussion reply and its reference in observed replies |
+| `ContextId` | Deterministic selection or discussion context |
+| `OperationId` | Logical mutation, including scoped and retry identities |
+| `ReplicaId` | Local replica and its primary change stream |
+| `RootId` | Workspace root derived from the workspace identity |
+| `ReviewSourceId` | Pinned source issued for delegated review |
+| `ReviewCandidateId` | Staged document replacement and the approval referencing it |
+| `ReadReceiptId` | Successful delegated read required to stage that replacement |
+| `ReviewGrant` | Single-use delegation credential, stored only as a hash |
+| `IntegrationCandidateId` | Prepared or resolved Thread comparison |
+| `VerificationId` | Round-trip verification evidence for an integration candidate |
+| `ProposalId` | Durable edit proposed by an automation run |
+| `EventId` | Stored execution event, also used to correlate a permission request |
+| `InvocationReceiptId` | Task tool result, including the read required by a task draft |
+| `ApplyToken` | Application attempt recorded for a proposal |
+| `OfferId` | Handoff offer that a successor accepts |
+| `ResponsibilityId` | Recurring responsibility across plan revisions |
+| `OccurrenceId` | One scheduled or manual occurrence of a responsibility |
+| `StreamId` | Child Thread change stream scoped to a replica |
+| `ConnectionId` | Live transport connection used to fence stale clients |
+| `ServerGenerationId` | Running language server instance associated with evidence |
+| `RigSessionId` | Session issued by the Rig ACP endpoint |
+| `MessageId` | Persisted Rig user or agent message |
+| `ToolCallId` | Locally generated ACP tool call update |
+| `SemanticFileId` | Child Thread's isolated document key in the semantic index |
+
+The protocol tests compare this table with the registry and verify canonical
+serialization. The workspace dependency test restricts direct use of the
+`uuid` crate to `protocol`. Clippy flags raw UUIDs outside the identity module.
+The sealed `EntityId` trait ensures that
+`Identifier<Id>` accepts only registered types.
 
 ## Preserving a capture
 

@@ -24,7 +24,6 @@ store.workspace = true
 teammates = { path = "../teammates" }
 tokio.workspace = true
 tokio-util.workspace = true
-uuid.workspace = true
 workspace.workspace = true
 
 [dev-dependencies]

@@ -9,7 +9,6 @@ use teammates::workspace::Workspace;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use uuid::Uuid;
 
 async fn model_reply(listener: &TcpListener, message: Value, stop: &str) -> Result<Value> {
     let (stream, _) = listener.accept().await?;
@@ -95,7 +94,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
         let document = workspace.request(
             Method::DocumentOpen,
             json!({
-                "op_id":Uuid::new_v4(), "path":"demo.rs", "text":"pinned\n"
+                "op_id":protocol::OperationId::random(), "path":"demo.rs", "text":"pinned\n"
             }),
         )?;
         (
@@ -149,7 +148,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
     };
     let editor = async {
         let enrollment = json!({
-            "client_instance_id": Uuid::new_v4(),
+            "client_instance_id": protocol::ClientId::random(),
             "workspace_id": cursor["workspace_id"],
             "stream_id": cursor["stream_id"]
         });
@@ -163,7 +162,7 @@ async fn rig_reads_the_editor_snapshot_through_acp() -> Result<()> {
             .request("_teammates/jobs.attach", enrollment)
             .await?;
         let task = json!({
-            "op_id": Uuid::new_v4(),
+            "op_id": protocol::OperationId::random(),
             "actor_id": "review",
             "thread_id": thread,
             "frontiers": document["frontiers"],

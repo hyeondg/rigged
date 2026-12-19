@@ -692,8 +692,11 @@ impl Search {
                 // Child syntax uses startup grammar rules without inheriting a
                 // live editor's per-document language override or LSP state.
                 let key = if workspace.child_id().is_some() {
-                    protocol::stable_uuid("semantic-file", format!("{}/{}", workspace.id(), id))
-                        .to_string()
+                    protocol::SemanticFileId::derive(
+                        "semantic-file",
+                        format!("{}/{}", workspace.id(), id),
+                    )
+                    .to_string()
                 } else {
                     id.to_string()
                 };
@@ -869,10 +872,10 @@ impl View {
     fn related(&self, query: &str, report: &mut Value) -> Result<Hits> {
         let search = self.search.as_ref().context("missing search index")?;
         let path = Path::new(query);
-        let query_id = protocol::parse_uuid(query, "id").ok();
-        let annotation = query_id.map(AnnotationId::from);
+
+        let annotation = AnnotationId::parse(query, "id").ok();
         let mut hits = self.exact(
-            query_id.map(DocumentId::from),
+            DocumentId::parse(query, "id").ok(),
             validate_path(path).is_ok().then_some(path),
         );
         for (id, file) in &self.files {
@@ -898,8 +901,8 @@ impl View {
                 );
             }
         }
-        if let Some(files) = query_id
-            .map(ActorId::from)
+        if let Some(files) = ActorId::parse(query, "id")
+            .ok()
             .and_then(|id| self.actors.get(&id))
         {
             for (id, delta) in files {
@@ -1044,9 +1047,9 @@ mod tests {
         let file = owner.create("file", "text");
         let note = owner.request(Method::AnnotationCreate,
             json!({"document_id":file["document_id"], "frontiers":file["frontiers"], "start":0, "end":1, "body":"note"}));
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let reply = |operation: Uuid, body: &str| {
+        let first = protocol::OperationId::random();
+        let second = protocol::OperationId::random();
+        let reply = |operation: OperationId, body: &str| {
             json!({"op_id": operation,
             "annotation_id": note["annotation_id"], "body":body})
         };
@@ -1126,7 +1129,7 @@ mod tests {
         ] {
             let result = instance.workspace.request(
                 Method::DocumentOpen,
-                json!({"op_id":Uuid::new_v4(), "path":path, "text":"code"}),
+                json!({"op_id":protocol::OperationId::random(), "path":path, "text":"code"}),
             );
             assert!(result.is_err(), "{path}");
             assert!(

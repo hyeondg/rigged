@@ -26,10 +26,10 @@ pub enum Trigger {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
-    pub responsibility_id: String,
+    pub responsibility_id: protocol::ResponsibilityId,
     pub revision: i64,
-    pub thread_id: String,
-    pub file_id: String,
+    pub thread_id: ThreadId,
+    pub file_id: DocumentId,
     pub actor_id: String,
     pub profile_revision: String,
     pub owner: Value,
@@ -38,7 +38,7 @@ pub struct Plan {
     pub trigger: Trigger,
     pub allow_drafts: bool,
     pub active: bool,
-    pub feedback_from: Option<String>,
+    pub feedback_from: Option<protocol::OccurrenceId>,
 }
 
 pub struct Slot {
@@ -46,7 +46,7 @@ pub struct Slot {
     pub at: i64,
     pub next: Option<i64>,
     pub frontiers: Option<String>,
-    pub delta: Option<String>,
+    pub delta: Option<protocol::DeltaId>,
     pub cursor: Option<i64>,
     pub coalesced: i64,
 }
@@ -182,7 +182,7 @@ fn active_run(db: &Connection, id: &str) -> Result<Option<String>> {
 
 fn view(db: &Connection, plan: &Plan) -> Result<Value> {
     let mut value = serde_json::to_value(plan)?;
-    let id = &plan.responsibility_id;
+    let id = &plan.responsibility_id.to_string();
     let (next, blocked): (Option<i64>, Option<String>) = db.query_row(
         "SELECT next_at,blocked FROM responsibilities WHERE id=?",
         [id],
@@ -246,7 +246,7 @@ impl Store {
 
     pub fn save_plan(
         &mut self,
-        command: &Command<'_>,
+        command: &Command,
         plan: &Plan,
         action: JobMethod,
         now: i64,
@@ -254,7 +254,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = &plan.responsibility_id;
+        let id = &plan.responsibility_id.to_string();
         let prior = plan.revision - 1;
         let current: Option<i64> = tx
             .query_row(
@@ -286,7 +286,7 @@ impl Store {
             params![
                 id,
                 plan.revision,
-                plan.thread_id,
+                plan.thread_id.to_string(),
                 serde_json::to_string(plan)?,
                 action.as_str(),
                 now
@@ -296,7 +296,7 @@ impl Store {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM responsibility_occurrences o LEFT JOIN runs r ON o.run_id=r.id
                  WHERE o.id=? AND o.responsibility_id=? AND o.revision=? AND (o.denial IS NOT NULL OR r.status<>'running'))",
-                params![plan.feedback_from, id, prior],
+                params![plan.feedback_from.map(|id| id.to_string()), id, prior],
                 |row| row.get(0),
             )?;
             ensure!(
@@ -345,7 +345,11 @@ impl Store {
                         'document.edit','document.edit_local','document.replace','document.rename',
                         'document.undo','document.redo','document.retire') ORDER BY d.sequence DESC LIMIT 1",
                     )?;
-                    let mut events = events.query(params![plan.thread_id, after, plan.file_id])?;
+                    let mut events = events.query(params![
+                        plan.thread_id.to_string(),
+                        after,
+                        plan.file_id.to_string()
+                    ])?;
                     let Some(event) = events.next()? else {
                         continue;
                     };
@@ -363,7 +367,7 @@ impl Store {
                         at,
                         next: None,
                         frontiers: Some(event.get(2)?),
-                        delta: Some(delta),
+                        delta: Some(protocol::DeltaId::parse(&delta, "delta_id")?),
                         cursor: Some(event.get(0)?),
                         coalesced: event.get::<_, i64>(4)? - 1,
                     }
@@ -378,8 +382,8 @@ impl Store {
 }
 
 pub struct Occurrence<'a> {
-    pub id: String,
-    pub task: String,
+    pub id: protocol::OccurrenceId,
+    pub task: protocol::TaskId,
     pub source_frontiers: String,
     pub plan: &'a Plan,
     pub slot: Slot,
@@ -396,14 +400,14 @@ impl Store {
     pub fn admit_occurrence(
         &mut self,
         occurrence: &Occurrence<'_>,
-        command: Option<&Command<'_>>,
+        command: Option<&Command>,
         execution: Admission<(TaskInput<'_>, Option<StagedFork>)>,
     ) -> Result<(Value, Option<Run>)> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let plan = occurrence.plan;
-        let id = &plan.responsibility_id;
+        let id = &plan.responsibility_id.to_string();
         let slot = &occurrence.slot;
         let valid: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM responsibilities
@@ -425,7 +429,7 @@ impl Store {
                     child.persist(
                         &tx,
                         &format!("scheduled:{}", occurrence.id),
-                        &occurrence.task,
+                        &occurrence.task.to_string(),
                     )?;
                 }
                 let thread = input.context["thread_id"]
@@ -442,8 +446,8 @@ impl Store {
         tx.execute("INSERT INTO responsibility_occurrences
             (id,responsibility_id,revision,slot,task_id,run_id,run_thread_id,source_frontiers,scheduled_at,admitted_at,delta_id,coalesced,denial)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![occurrence.id,id,plan.revision,slot.key,occurrence.task,run.as_ref().map(|r|&r.id),
-                    run_thread,occurrence.source_frontiers,slot.at,occurrence.now,slot.delta,slot.coalesced,denial])?;
+            params![occurrence.id.to_string(),id,plan.revision,slot.key,occurrence.task.to_string(),run.as_ref().map(|r|r.id.to_string()),
+                    run_thread,occurrence.source_frontiers,slot.at,occurrence.now,slot.delta.map(|id| id.to_string()),slot.coalesced,denial])?;
         if command.is_none() {
             tx.execute(
                 "UPDATE responsibilities SET next_at=?,after_delta=coalesce(?,after_delta),blocked=? WHERE id=?",
@@ -452,7 +456,7 @@ impl Store {
         }
         let receipt = notification(&tx, plan, notification_head(&tx)?)?;
         ensure!(
-            receipt["occurrence_id"] == occurrence.id,
+            receipt["occurrence_id"] == occurrence.id.to_string(),
             "storage: missing occurrence notification"
         );
         if let Some(command) = command {
@@ -506,8 +510,8 @@ impl Store {
 fn notification(db: &Connection, plan: &Plan, sequence: i64) -> Result<Value> {
     let mut page = notifications(
         db,
-        Some(&plan.thread_id),
-        Some(&plan.responsibility_id),
+        Some(&plan.thread_id.to_string()),
+        Some(&plan.responsibility_id.to_string()),
         sequence - 1,
         1,
     )?;

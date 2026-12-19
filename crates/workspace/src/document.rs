@@ -110,7 +110,7 @@ impl Document {
     ) -> Result<Self> {
         validate_text(text, MAX_BUFFER_BYTES, "document text")?;
         // Zed needs a local nonzero u64. Loro keys use the full stable document UUID.
-        let local_id = BufferId::new(id.uuid().as_u64_pair().1.max(1))?;
+        let local_id = BufferId::new(id.buffer_number())?;
         let buffer = Buffer::new_normalized(
             ReplicaId::LOCAL,
             local_id,
@@ -228,7 +228,6 @@ mod tests {
     use protocol::Method;
     use serde_json::json;
     use text::{Point, PointUtf16};
-    use uuid::Uuid;
 
     use super::*;
     use crate::string;
@@ -289,7 +288,7 @@ mod tests {
         let result = replica.workspace.request(
             Method::DocumentEdit,
             json!({
-                "op_id":Uuid::new_v4(),"document_id":id,"base_frontiers":file["frontiers"],
+                "op_id":protocol::OperationId::random(),"document_id":id,"base_frontiers":file["frontiers"],
                 "edits":[{"start":8001,"end":8005,"text":"마지막"},{"start":1,"end":8,"text":"🙂\n"}]
             }),
         )?;
@@ -319,7 +318,7 @@ mod tests {
         let result = replica.workspace.request(
             Method::DocumentEdit,
             json!({
-                "op_id":Uuid::new_v4(), "document_id":id,"base_frontiers":protocol::encode_frontiers(&before.frontiers),
+                "op_id":protocol::OperationId::random(), "document_id":id,"base_frontiers":protocol::encode_frontiers(&before.frontiers),
                 "edits":[{"start":6,"end":6,"text":"\n"}]
             }),
         );

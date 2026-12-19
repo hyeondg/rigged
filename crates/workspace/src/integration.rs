@@ -2,7 +2,7 @@
 mod merge;
 
 use anyhow::ensure;
-use protocol::Method;
+use protocol::{IntegrationCandidateId, Method, VerificationId};
 use rusqlite::Transaction;
 use store::{Store, task};
 
@@ -12,7 +12,7 @@ const MAX_FILE: usize = 256 * 1024;
 
 pub(super) struct Approval<'a> {
     pub candidate: &'a Value,
-    verification: &'a str,
+    verification: VerificationId,
     pub(super) approver: Actor,
 }
 
@@ -36,7 +36,7 @@ impl Approval<'_> {
     ) -> Result<()> {
         let candidate = self.candidate;
         let source = string(candidate, "source_thread_id")?;
-        let id = string(candidate, "candidate_id")?;
+        let id = IntegrationCandidateId::parse(string(candidate, "candidate_id")?, "candidate_id")?;
         let delta = string(result, "delta_id")?;
         let receipt = json!({"candidate_id":id,"verification_id":self.verification,"approver":self.approver,
             "source_thread_id":source,"source_frontiers":candidate["source_frontiers"],"thread_id":candidate["thread_id"],
@@ -44,7 +44,7 @@ impl Approval<'_> {
             "path":candidate["path"],"content_hash":candidate["result_hash"],"status":"integrated"});
         transaction.execute(
             "INSERT INTO integrations(source,candidate_id,verification_id,op_id,delta_id,receipt) VALUES (?,?,?,?,?,?)",
-            params![source, id, self.verification, operation, delta, serde_json::to_string(&receipt)?],
+            params![source, id.to_string(), self.verification.to_string(), operation, delta, serde_json::to_string(&receipt)?],
         )?;
         if let Some(proposal) = candidate["draft"]["proposal_id"].as_str() {
             task::integrate_proposal(transaction, proposal, &receipt)?;
@@ -113,7 +113,7 @@ impl Workspace {
             }
             return parent.changed_children(target, file, after);
         }
-        let id = string(input, "candidate_id")?;
+        let id = IntegrationCandidateId::parse(string(input, "candidate_id")?, "candidate_id")?;
         let mut candidate = parent.load_candidate(id)?;
         ensure!(
             store.is_some() || candidate["draft"].is_null(),
@@ -139,7 +139,7 @@ impl Workspace {
                     );
                     parent.store.connection.execute(
                         "INSERT OR IGNORE INTO rejected_integrations(candidate_id) VALUES (?)",
-                        [id],
+                        [id.to_string()],
                     )?;
                     return Ok(json!({"candidate_id":id,"status":"rejected"}));
                 }
@@ -167,7 +167,7 @@ impl Workspace {
                         )),
                     "invalid_params: use LF text and remove conflict markers"
                 );
-                candidate["resolved_from"] = id.into();
+                candidate["resolved_from"] = json!(id);
                 candidate["resolver"] = json!(parent.store.local_actor());
                 candidate["text"] = text.into();
                 candidate["status"] = "resolved".into();
@@ -325,14 +325,14 @@ impl WorkspaceSession<'_> {
             .context("malformed candidate")?
             .remove("candidate_id");
         let encoded = serde_json::to_string(&body)?;
-        let id = stable_uuid("candidate", &encoded).to_string();
-        body["candidate_id"] = id.clone().into();
+        let id = IntegrationCandidateId::derive("candidate", &encoded);
+        body["candidate_id"] = json!(id);
         let candidate = checked(body)?;
         self.store.connection.execute(
             "INSERT INTO integration_candidates(id,target,source,file_id,body) VALUES (?,?,?,?,?)
             ON CONFLICT(id) DO NOTHING",
             params![
-                id,
+                id.to_string(),
                 self.id().to_string(),
                 string(&candidate, "source_thread_id")?,
                 string(&candidate, "file_id")?,
@@ -342,19 +342,19 @@ impl WorkspaceSession<'_> {
         Ok(candidate)
     }
 
-    fn load_candidate(&self, id: &str) -> Result<Value> {
+    fn load_candidate(&self, id: IntegrationCandidateId) -> Result<Value> {
         let bytes: String = self
             .store
             .connection
             .query_row(
                 "SELECT body FROM integration_candidates WHERE id=? AND target=?",
-                params![id, self.id().to_string()],
+                params![id.to_string(), self.id().to_string()],
                 |row| row.get(0),
             )
             .optional()?
             .context("not_found: no candidate in this target")?;
         ensure!(
-            stable_uuid("candidate", &bytes).to_string() == id,
+            IntegrationCandidateId::derive("candidate", &bytes) == id,
             "storage: invalid integration digest"
         );
         let mut body: Value = serde_json::from_str(&bytes)?;
@@ -362,7 +362,7 @@ impl WorkspaceSession<'_> {
             body["thread_id"] == self.id().to_string(),
             "storage: wrong target"
         );
-        body["candidate_id"] = id.into();
+        body["candidate_id"] = json!(id);
         Ok(body)
     }
 
@@ -406,26 +406,27 @@ impl WorkspaceSession<'_> {
         Ok(())
     }
 
-    fn verification(&self, id: &str) -> Result<Option<(String, Value)>> {
+    fn verification(&self, id: IntegrationCandidateId) -> Result<Option<(VerificationId, Value)>> {
         let saved: Option<(String, String)> = self
             .store
             .connection
             .query_row(
                 "SELECT id,evidence FROM integration_checks WHERE candidate_id=?",
-                [id],
+                [id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         let Some((verification, evidence)) = saved else {
             return Ok(None);
         };
+        let verification = VerificationId::parse(&verification, "verification_id")?;
         ensure!(
-            stable_uuid("verification", &evidence).to_string() == verification,
+            VerificationId::derive("verification", &evidence) == verification,
             "storage: invalid verification digest"
         );
         let evidence: Value = serde_json::from_str(&evidence)?;
         ensure!(
-            evidence["candidate_id"] == id,
+            evidence["candidate_id"] == id.to_string(),
             "storage: wrong verification record"
         );
         Ok(Some((verification, evidence)))
@@ -438,7 +439,7 @@ impl WorkspaceSession<'_> {
             "unresolved_conflict: submit a resolution before verification"
         );
         let file = string(candidate, "file_id")?;
-        let id = string(candidate, "candidate_id")?;
+        let id = IntegrationCandidateId::parse(string(candidate, "candidate_id")?, "candidate_id")?;
         let path = Path::new(string(candidate, "path")?);
         self.view().check_destination(file, path)?;
         let staged = self.doc.fork();
@@ -453,7 +454,7 @@ impl WorkspaceSession<'_> {
                 &self.doc,
                 file,
                 path,
-                &stable_uuid("preview", id).to_string(),
+                ClaimId::derive("preview", id.to_string()),
                 "review",
             )?;
         }
@@ -472,22 +473,22 @@ impl WorkspaceSession<'_> {
         let evidence = json!({"candidate_id":id,"check":"loro_snapshot_roundtrip_v1","path":path,
             "content_hash":result.content_hash,"byte_length":result.rope().len()});
         let encoded = serde_json::to_string(&evidence)?;
-        let verification = stable_uuid("verification", &encoded).to_string();
+        let verification = VerificationId::derive("verification", &encoded);
         self.store.connection.execute(
             "INSERT INTO integration_checks(id,candidate_id,evidence) VALUES(?,?,?)
             ON CONFLICT(id) DO NOTHING",
-            params![verification, id, encoded],
+            params![verification.to_string(), id.to_string(), encoded],
         )?;
         Ok(json!({"verification_id":verification,"evidence":evidence}))
     }
 
-    fn receipt(&self, id: &str) -> Result<Option<Value>> {
+    fn receipt(&self, id: IntegrationCandidateId) -> Result<Option<Value>> {
         let saved: Option<String> = self
             .store
             .connection
             .query_row(
                 "SELECT receipt FROM integrations WHERE candidate_id=?",
-                [id],
+                [id.to_string()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -497,7 +498,7 @@ impl WorkspaceSession<'_> {
     }
 
     fn commit_candidate(&mut self, candidate: &Value, input: &Value) -> Result<Value> {
-        let id = string(candidate, "candidate_id")?;
+        let id = IntegrationCandidateId::parse(string(candidate, "candidate_id")?, "candidate_id")?;
         ensure!(
             input
                 .as_object()
@@ -507,7 +508,8 @@ impl WorkspaceSession<'_> {
                 ))),
             "invalid_params: approval accepts identifiers only"
         );
-        let verification = string(input, "verification_id")?;
+        let verification =
+            VerificationId::parse(string(input, "verification_id")?, "verification_id")?;
         let operation = self.qualified_operation_id(input)?.to_string();
         if let Some(saved) = self
             .store
@@ -521,7 +523,8 @@ impl WorkspaceSession<'_> {
         {
             let receipt: Value = serde_json::from_str(&saved)?;
             ensure!(
-                receipt["candidate_id"] == id && receipt["verification_id"] == verification,
+                receipt["candidate_id"] == id.to_string()
+                    && receipt["verification_id"] == verification.to_string(),
                 "idempotency_conflict: operation already used for another review"
             );
             return Ok(receipt);
